@@ -41,7 +41,7 @@ Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference ins
 
 ## Why Quod
 
-Cryptocurrency broke its promise to be a currency and became a casino. Proof-of-Work uses real compute, but the hashes do nothing outside securing the chain. Since Bitcoin, people have wanted Proof-of-Work where the work itself is useful.
+Cryptocurrency broke its promise to be a currency and became a casino. Since the beginning, the dream of Proof-of-Work was always to do *useful* work instead of throwing compute into the void.
 
 When you pay a remote GPU to run an AI model, you have to trust they actually ran it. Quod solves both at once. The work that secures the chain is real AI computation, verified mathematically rather than on trust. There is no ticker, no passive yield, and no way to earn except by doing real work for real users.
 
