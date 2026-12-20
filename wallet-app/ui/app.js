@@ -39,6 +39,20 @@
     return Number.isFinite(num) ? num.toLocaleString("en-US") : "0";
   }
 
+  // Exact string-based 18-decimal amount formatter (ZERO Number.MAX_SAFE_INTEGER precision loss!)
+  function fmtAmount(v) {
+    if (v === undefined || v === null) return "0";
+    const s = String(v).trim();
+    if (!s) return "0";
+    const neg = s.startsWith("-");
+    const raw = neg ? s.slice(1) : s;
+    const dot = raw.indexOf(".");
+    const whole = dot >= 0 ? raw.slice(0, dot) : raw;
+    const frac = dot >= 0 ? raw.slice(dot + 1) : "";
+    const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return (neg ? "-" : "") + (frac ? `${grouped}.${frac}` : grouped);
+  }
+
   function shortHex(hex, head = 10, tail = 8) {
     if (!hex || hex.length <= head + tail + 3) return hex || "—";
     return hex.slice(0, head) + "…" + hex.slice(-tail);
@@ -568,11 +582,11 @@
   function renderOverview(bal) {
     if (!bal) return;
     $("ov-wallet-label").textContent = bal.label || "Primary Quod Wallet";
-    $("bal-total").textContent = fmtInt(bal.total);
-    $("bal-liquid").textContent = fmtInt(bal.liquid_unlocked);
-    $("bal-locked").textContent = fmtInt(bal.locked_nonbond);
-    $("bal-bonded").textContent = fmtInt(bal.bonded_active);
-    $("sb-liquid-avail").textContent = `${fmtInt(bal.liquid_unlocked)} QOD`;
+    $("bal-total").textContent = fmtAmount(bal.total);
+    $("bal-liquid").textContent = fmtAmount(bal.liquid_unlocked);
+    $("bal-locked").textContent = fmtAmount(bal.locked_nonbond);
+    $("bal-bonded").textContent = fmtAmount(bal.bonded_active);
+    $("sb-liquid-avail").textContent = `${fmtAmount(bal.liquid_unlocked)} quods`;
 
     const pq = bal.pq_identity || {};
     $("ov-deriv-path").textContent = pq.derivation_path || "m/44'/9001'/0'";
@@ -628,8 +642,8 @@
       tr.appendChild(el("td", "", desc));
 
       const sign = tx.kind === "transfer" && tx.from_address === bal.address ? "-" : "+";
-      tr.appendChild(el("td", "num mono-code", `${sign}${fmtInt(tx.amount)}`));
-      tr.appendChild(el("td", "num mono-code", `${fmtInt(tx.fee)} / ${fmtInt(tx.burn)}`));
+      tr.appendChild(el("td", "num mono-code", `${sign}${fmtAmount(tx.amount)}`));
+      tr.appendChild(el("td", "num mono-code", `${fmtAmount(tx.fee)} / ${fmtAmount(tx.burn)}`));
       tr.appendChild(el("td", "mono-code", shortHex(tx.tx_id, 10, 6)));
       tbody.appendChild(tr);
     });
@@ -703,8 +717,8 @@
   async function handleSendSubmit(ev) {
     ev.preventDefault();
     const to = $("send-to").value.trim();
-    const amount = parseInt($("send-amount").value, 10);
-    const fee = parseInt($("send-fee").value, 10);
+    const amount = $("send-amount").value.trim();
+    const fee = $("send-fee").value.trim();
     const memo = $("send-memo").value.trim();
 
     try {
@@ -714,7 +728,7 @@
       const box = $("send-result");
       clearNode(box);
       box.appendChild(el("strong", "", `Confirmed in Block #${res.block.height} · `));
-      box.appendChild(el("span", "", `Sent ${fmtInt(res.tx.amount)} QOD (Fee ${res.tx.fee}, Burned ${res.tx.burn}). `));
+      box.appendChild(el("span", "", `Sent ${fmtAmount(res.tx.amount)} quods (Fee ${fmtAmount(res.tx.fee)}, Burned ${fmtAmount(res.tx.burn)}). `));
       box.appendChild(el("code", "mono-code", `tx ${shortHex(res.tx.tx_id, 12, 8)}`));
       box.classList.remove("hidden");
       $("send-amount").value = "";
@@ -728,7 +742,7 @@
 
   async function handleBondSubmit(ev) {
     ev.preventDefault();
-    const amount = parseInt($("bond-amount").value, 10);
+    const amount = $("bond-amount").value.trim();
     const lockBlocks = parseInt($("bond-lock-blocks").value, 10);
     const model = $("bond-model").value;
     const providerName = $("bond-name").value.trim();
@@ -749,7 +763,7 @@
         el(
           "span",
           "",
-          `${fmtInt(res.tx.amount)} QOD locked until height #${fmtInt(res.tx.unlock_height)} for ${res.bond.model}.`
+          `${fmtAmount(res.tx.amount)} quods locked until height #${fmtInt(res.tx.unlock_height)} for ${res.bond.model}.`
         )
       );
       box.classList.remove("hidden");
@@ -786,7 +800,7 @@
     active.forEach((p) => {
       const opt = document.createElement("option");
       opt.value = p.address;
-      opt.textContent = `${p.name} — ${p.model} (${fmtInt(p.bond_amount)} QOD bond)`;
+      opt.textContent = `${p.name} — ${p.model} (${fmtAmount(p.bond_amount)} quods bond)`;
       sel.appendChild(opt);
     });
     if (prev && active.some((p) => p.address === prev)) {
@@ -844,7 +858,7 @@
       ["Encrypted Wire Traffic", `${fmtInt(res.wire_bytes)} B (${res.plaintext_leaks} plaintext leaks)`],
       ["Receipt Signature", `${res.sig_scheme} (${fmtInt(res.slh_dsa_sig_bytes)} B)`],
       ["Receipt Hash", shortHex(res.receipt_hash, 14, 10)],
-      ["quod-cpu Verification", res.quod_cpu_verified ? "Verified live via target/quod-cpu" : "Verified via local BLAKE3 v0.33 engine"],
+      ["quod-cpu Verification", res.quod_cpu_verified ? "Verified natively in Pure-Glorious (quod-cpu)" : "Verified via local BLAKE3 v0.33 engine"],
       ["Realized Surprisal", res.mode === "mode_a" ? `${res.surprisal_bits} bits (>= 64.0 min)` : `${res.surprisal_bits} bits`],
       ["Provider Address", shortHex(res.provider_address, 14, 10)],
       ["Epoch / Beacon", `Epoch #${res.epoch_id} · ${res.epoch_beacon_prefix}…`],
@@ -919,7 +933,7 @@
     $("ex-height").textContent = fmtInt(st.height);
     $("ex-epoch").textContent = fmtInt(st.epoch_id);
     const qc = st.quod_cpu || {};
-    $("ex-quod-cpu").textContent = qc.available ? "Ready (target/quod-cpu)" : "Offline Fallback";
+    $("ex-quod-cpu").textContent = qc.available ? "Ready (native Pure-Glorious)" : "Offline Fallback";
     $("ex-state-root").textContent = st.state_root || "—";
     $("ex-beacon").textContent = st.epoch_beacon || "—";
 
@@ -933,7 +947,7 @@
       tr.appendChild(el("td", "", p.name));
       tr.appendChild(el("td", "mono-code", shortHex(p.address, 14, 8)));
       tr.appendChild(el("td", "", p.model));
-      tr.appendChild(el("td", "num mono-code", fmtInt(p.bond_amount)));
+      tr.appendChild(el("td", "num mono-code", fmtAmount(p.bond_amount)));
       tr.appendChild(el("td", "num mono-code", `#${fmtInt(p.unlock_height)}`));
       const stTd = el("td");
       stTd.appendChild(el("span", "badge badge-emerald", (p.status || "active").toUpperCase()));
@@ -964,7 +978,7 @@
       const tr = el("tr");
       tr.appendChild(el("td", "mono-code", u.utxo_id));
       tr.appendChild(el("td", "mono-code", shortHex(u.owner_address, 12, 6)));
-      tr.appendChild(el("td", "num mono-code", fmtInt(u.amount)));
+      tr.appendChild(el("td", "num mono-code", fmtAmount(u.amount)));
       const lockTd = el("td");
       if (u.is_bond) {
         lockTd.appendChild(el("span", "badge badge-bronze", `BOND #${fmtInt(u.unlock_height)}`));

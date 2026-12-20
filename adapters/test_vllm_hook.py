@@ -78,7 +78,12 @@ def assert_true(cond: bool, label: str) -> None:
 
 
 def main() -> None:
-    quod_bin = os.environ.get("QUOD_BIN", str(REPO_ROOT / "target" / "quod-cpu"))
+    default_bin = REPO_ROOT / "target" / "bin" / "quod-cpu"
+    if not default_bin.exists():
+        legacy_bin = REPO_ROOT / "target" / "quod-cpu"
+        if legacy_bin.exists():
+            default_bin = legacy_bin
+    quod_bin = os.environ.get("QUOD_BIN", str(default_bin))
     assert_true(Path(quod_bin).exists(), f"quod-cpu binary exists at {quod_bin}")
 
     print("============================================================================")
