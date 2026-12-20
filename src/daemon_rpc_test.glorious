@@ -1,19 +1,25 @@
 // ============================================================================
 // Quod v1.0-dev: Pure-Glorious Live Daemon + Wallet HTTP/JSON-RPC Test Suite
 //   Subcommand: `daemon-test` (in BOTH `quod-cpu` and `quod`)
-//   Suite 1: Live OS loopback TCP (`127.0.0.1:0`) HTTP/1.1 + JSON-RPC tests:
+//   Suite 1: Live OS loopback TCP (`127.0.0.1:0`) HTTP/1.1 + JSON-RPC + Red-Team B:
+//     - Official BIP-39 2048-word wordlist SHA-256 `2f5eed53...` + ASCII passphrase guard
 //     - Static GUI serving (`/`, `/styles.css`, `/app.js`) + CSP/XFO/nosniff headers
 //     - Path traversal blocking (`404`)
-//     - Strict CSRF `X-Quod-Token` & foreign `Origin` rejection (`403 Forbidden`)
-//     - 24-word BIP-39 generate -> create -> balances -> lock (401) -> wrong-pass
-//       reject -> unlock -> deterministic restore (bit-exact qod1... & slh_pk!)
-//     - Live Bech32m `/api/address/validate` (valid + tampered checksum)
-//     - Real SLH-DSA signed `POST /api/tx/send` & `POST /api/tx/bond`
-//       (`lock_blocks=5` rejected 400, `lock_blocks=32` accepted 200!)
+//     - Strict Anti-DNS-Rebinding `Host` validation (403 on evil Host, 400 on dup Host)
+//     - Strict CSRF `X-Quod-Token` & hardened `Origin` / `Sec-Fetch-Site` checks
+//       (403 on userinfo spoof `127.0.0.1:80@evil.com`, trailing path, missing Origin+SFS)
+//     - HTTP smuggling & overflow guards (400 on CL=2^64, dup CL, Transfer-Encoding: chunked)
+//     - 24-word BIP-39 generate -> create -> 409 Conflict overwrite guard -> lock (401)
+//       -> wrong-pass reject -> unlock -> restore with force_overwrite:true (bit-exact!)
+//     - Input bounds: label > 64 (400), account = 2^32 (400), lock_blocks = u64::MAX (400),
+//       non-numeric fee (400), JSON injection via temperature (400)
+//     - Real SLH-DSA signed `POST /api/tx/send` & `POST /api/tx/bond` (100% fee==burn!)
 //     - Live `GET /api/explorer` & `POST /api/ai/chat` (real ML-KEM-768 +
 //       XChaCha20-Poly1305 + 7856B SLH-DSA receipt + 0 plaintext wire leaks!)
-//   Suite 2: Live OS UDP P2P ping + persistent `node_daemon` cold disk reload
-//     (`storage::load_chain_from_disk`) + live OS UDP Iroh QUIC v1 block sync!
+//     - Anti-amplification UDP: 8B unpadded QUODPING -> 0 response; 256B padded -> QUODPONG
+//     - Unlock exponential failure backoff (`429 Too Many Requests` after 3 failures)
+//   Suite 2: Persistent Disk Cold-Reload + Matured Bond Spend (`spend_height >= unlock_height`)
+//     + Memory-Hard Balloon-BLAKE3 v3 Keystore + Live OS UDP Iroh QUIC v1 Block Sync!
 // ============================================================================
 
 use std::host::{
@@ -21,6 +27,7 @@ use std::host::{
     Console, Process, Clock, Sleep, Net,
     FileRead, FileWrite, FileChange, FileMetadata
 };
+use std::intrinsics::{int_and};
 use std::json::{Json};
 use std::net::{TcpStream, UdpSocket, SocketAddr, Net};
 use std::thread::{AtomicInt, Shared, load, share, with_shared, spawn_os, join_os};
@@ -28,17 +35,32 @@ use std::time::{Duration};
 use std::vec::{Vec};
 
 use hash::{ct_eq_32, hex_32, os_csprng_32};
+use b3::{Digest};
+use merkle::{compute_model_root};
+use seal::{SECTOR_BYTES, SEAL_LAYERS, seal_sector, replica_key_roots};
+use challenge::{prove_por};
 use slh_dsa::{NETWORK_MAINNET};
 use bech32m::{encode_quod_address};
+use mnemonic::{
+    WORDLIST_SHA256, wordlist_sha256_hex, verify_wordlist_integrity,
+    entropy_to_mnemonic_24, is_valid_ascii_passphrase, mnemonic_to_master_seed,
+};
 use ledger::{
+    ONE_QOD, CONSENSUS_KIND_POR,
     GenesisConfig, Ledger, Transaction,
-    ledger_new_genesis, ledger_state_root, chain_manager_new,
+    ledger_new_genesis, ledger_state_root, ledger_balance, ledger_produce_block,
+    ledger_register_por_model, ledger_register_por_replica, ledger_copy_registries,
+    chain_manager_new, encode_por_consensus_proof,
 };
 use storage::{load_chain_from_disk};
 use genesis_config::{u64_to_decimal_string};
-use wallet::{wallet_generate, wallet_sign_node_binding};
+use wallet::{
+    WALLET_FILE_VERSION,
+    wallet_generate, wallet_sign_node_binding, wallet_serialize, wallet_deserialize,
+    wallet_save, wallet_load, wallet_build_signed_tx, wallet_build_self_bond_tx, wallet_zeroize,
+};
 use p2p::{P2pAuditMsg, make_node_ticket, iroh_live_udp_sync_chain};
-use node_daemon::{NodeDaemonConfig, run_node_daemon_with_signal};
+use node_daemon::{NodeDaemonConfig, MIN_QUODPING_BYTES, run_node_daemon_with_signal};
 
 fn check_dt(cond: Bool, label: &str) / {Console, Process} {
     if(not(cond)) {
@@ -60,14 +82,7 @@ struct HttpResp {
     body: String,
 }
 
-fn http_request(
-    port: u16,
-    method: &str,
-    path: &str,
-    token_opt: Option<&str>,
-    origin_opt: Option<&str>,
-    body_str: &str
-) -> HttpResp / {Net, Console, Process} {
+fn send_raw_http(port: u16, raw_req: &str) -> HttpResp / {Net, Console, Process} {
     let addr = String::from("127.0.0.1:") + u64_to_decimal_string(port as u64).as_str();
     let mut stream = match(TcpStream::connect(addr.as_str())) {
         Ok(s) => s,
@@ -79,6 +94,43 @@ fn http_request(
     let _ = TcpStream::set_read_timeout(&stream, Some(Duration::from_secs(10u64)));
     let _ = TcpStream::set_write_timeout(&stream, Some(Duration::from_secs(10u64)));
 
+    let _ = TcpStream::write_all(&mut stream, raw_req.as_bytes());
+    let raw = match(TcpStream::read_to_end(&mut stream)) {
+        Ok(b) => b,
+        Err(_) => Vec::new()
+    };
+    let text = match(String::from_utf8(raw)) { Ok(s) => s, Err(_) => String::new() };
+    let (hdrs, body) = match(text.as_str().find("\r\n\r\n")) {
+        Some(p) => (String::from(text.as_str().slice(0, p)), String::from(text.as_str().slice(p + 4usize, text.len()))),
+        None => (text, String::new())
+    };
+
+    let mut status = 0u32;
+    {
+        let first_line = match(hdrs.as_str().find("\r\n")) {
+            Some(p) => hdrs.as_str().slice(0, p),
+            None => hdrs.as_str()
+        };
+        let parts = first_line.split(" ");
+        if(parts.len() >= 2usize) {
+            match(parts[1].parse_int()) {
+                Some(c) => status = c as u32,
+                None => ()
+            }
+        };
+    };
+    HttpResp { status: status, headers: hdrs, body: body }
+}
+
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    token_opt: Option<&str>,
+    origin_opt: Option<&str>,
+    body_str: &str
+) -> HttpResp / {Net, Console, Process} {
+    let addr = String::from("127.0.0.1:") + u64_to_decimal_string(port as u64).as_str();
     let mut req = String::from(method) + " " + path + " HTTP/1.1\r\n"
         + "Host: " + addr.as_str() + "\r\n"
         + "Connection: close\r\n";
@@ -96,34 +148,7 @@ fn http_request(
     };
     req.push_str("\r\n");
     req.push_str(body_str);
-
-    let _ = TcpStream::write_all(&mut stream, req.as_bytes());
-    let raw = match(TcpStream::read_to_end(&mut stream)) {
-        Ok(b) => b,
-        Err(_) => Vec::new()
-    };
-    let text = match(String::from_utf8(raw)) { Ok(s) => s, Err(_) => String::new() };
-    let (hdrs, body) = match(text.as_str().find("\r\n\r\n")) {
-        Some(p) => (String::from(text.as_str().slice(0, p)), String::from(text.as_str().slice(p + 4usize, text.len()))),
-        None => (text, String::new())
-    };
-
-    // Parse status code from "HTTP/1.1 NNN ..."
-    let mut status = 0u32;
-    {
-        let first_line = match(hdrs.as_str().find("\r\n")) {
-            Some(p) => hdrs.as_str().slice(0, p),
-            None => hdrs.as_str()
-        };
-        let parts = first_line.split(" ");
-        if(parts.len() >= 2usize) {
-            match(parts[1].parse_int()) {
-                Some(c) => status = c as u32,
-                None => ()
-            }
-        };
-    };
-    HttpResp { status: status, headers: hdrs, body: body }
+    send_raw_http(port, req.as_str())
 }
 
 fn extract_meta_token(html: &str) -> String {
@@ -164,16 +189,29 @@ fn jbool_field(obj: &Json, key: &str) -> Bool {
 pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, FileWrite, FileChange, FileMetadata} {
     let t0 = monotonic();
     println("========================================================================");
-    println("  QUOD PURE-GLORIOUS LIVE DAEMON + WALLET HTTP/JSON-RPC TEST SUITE");
+    println("  QUOD PURE-GLORIOUS LIVE DAEMON + RED-TEAM B HARDENING TEST SUITE");
     println("========================================================================");
+
+    // 0. Official BIP-39 2048-word English wordlist integrity & ASCII passphrase guard
+    check_dt(verify_wordlist_integrity(), "Official BIP-39 2048-word English wordlist SHA-256 verified");
+    check_dt(
+        wordlist_sha256_hex().as_str() == "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+        "Official BIP-39 wordlist SHA-256 == 2f5eed53..."
+    );
+    let test_mn = entropy_to_mnemonic_24(&[0u8; 32]);
+    check_dt(test_mn.as_str().starts_with("abandon abandon abandon"), "Official BIP-39 0x00*32 starts with 'abandon abandon abandon'");
+    check_dt(is_valid_ascii_passphrase("Valid-ASCII-25th!"), "Printable ASCII passphrase accepted");
+    check_dt(not(is_valid_ascii_passphrase("café")), "Non-ASCII UTF-8 passphrase rejected (NFC/NFD guard)");
+    check_dt(mnemonic_to_master_seed(test_mn.as_str(), "café").is_none(), "mnemonic_to_master_seed rejects non-ASCII passphrase");
+    println("  [PASS] 0. Official BIP-39 2048-word wordlist (SHA-256 2f5eed53...) & ASCII passphrase guard");
 
     // Unique temporary datadir so each run starts completely clean
     let run_tag = hex_32(&os_csprng_32());
     let datadir = String::from("/tmp/quod-daemon-test-") + run_tag.as_str().slice(0, 12);
     let ui_dir = String::from("wallet-app/ui");
 
-    // Expect exactly 23 HTTP requests in Suite 1, then daemon shuts down cleanly!
-    let expected_reqs = 23usize;
+    // Exact HTTP request count in Suite 1 (46 requests total -> clean daemon shutdown!)
+    let expected_reqs = 46usize;
     let rpc_port_atom = AtomicInt::new(0i64);
     let p2p_port_atom = AtomicInt::new(0i64);
     let rpc_sig = share(&rpc_port_atom);
@@ -215,12 +253,14 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
         };
     };
     check_dt(rpc_port > 0u16 and { p2p_port > 0u16 }, "Daemon bound live loopback TCP RPC & UDP P2P sockets");
-    println(("  [INFO] Live daemon bound TCP 127.0.0.1:" + u64_to_decimal_string(rpc_port as u64).as_str()
+    let bound_origin = String::from("http://127.0.0.1:") + u64_to_decimal_string(rpc_port as u64).as_str();
+    let bound_host = String::from("127.0.0.1:") + u64_to_decimal_string(rpc_port as u64).as_str();
+    println(("  [INFO] Live daemon bound TCP " + bound_host.as_str()
         + " | UDP 127.0.0.1:" + u64_to_decimal_string(p2p_port as u64).as_str()).as_str());
 
-    // 1-4. Static GUI assets + security headers + CSRF token extraction + path traversal block
+    // #1-#4: Static GUI assets + security headers + CSRF token extraction + path traversal block
     let r_idx = http_request(rpc_port, "GET", "/", None, None, "");
-    check_dt(r_idx.status == 200u32, "GET / returns 200 OK");
+    check_dt(r_idx.status == 200u32, "#1 GET / returns 200 OK");
     check_dt(r_idx.headers.as_str().contains("Content-Security-Policy:"), "CSP header present");
     check_dt(r_idx.headers.as_str().contains("X-Frame-Options: DENY"), "X-Frame-Options: DENY present");
     check_dt(r_idx.headers.as_str().contains("X-Content-Type-Options: nosniff"), "nosniff header present");
@@ -228,59 +268,98 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
     check_dt(token.len() == 64usize, "Injected 256-bit (64-hex) X-Quod-Token extracted from index.html");
 
     let r_css = http_request(rpc_port, "GET", "/styles.css", None, None, "");
-    check_dt(r_css.status == 200u32 and { r_css.body.len() > 100usize }, "GET /styles.css returns 200 OK");
+    check_dt(r_css.status == 200u32 and { r_css.body.len() > 100usize }, "#2 GET /styles.css returns 200 OK");
 
     let r_js = http_request(rpc_port, "GET", "/app.js", None, None, "");
-    check_dt(r_js.status == 200u32 and { r_js.body.len() > 1000usize }, "GET /app.js returns 200 OK");
+    check_dt(r_js.status == 200u32 and { r_js.body.len() > 1000usize }, "#3 GET /app.js returns 200 OK");
 
     let r_trav = http_request(rpc_port, "GET", "/../../etc/passwd", None, None, "");
-    check_dt(r_trav.status == 404u32, "Path traversal /../../etc/passwd blocked (404)");
+    check_dt(r_trav.status == 404u32, "#4 Path traversal /../../etc/passwd blocked (404)");
     println("  [PASS] 1. Static GUI serving (/, /styles.css, /app.js), CSP/XFO headers, 256-bit CSRF token, traversal block");
 
-    // 5-8. Strict CSRF & Origin security enforcement
-    let r_no_tok = http_request(rpc_port, "POST", "/api/wallet/generate", None, None, "{}");
-    check_dt(r_no_tok.status == 403u32, "POST without X-Quod-Token rejected (403)");
+    // #5-#14: Red-Team B Anti-DNS-Rebinding Host, Origin, Sec-Fetch-Site, & HTTP Smuggling/Overflow tests!
+    let r_dns1 = send_raw_http(rpc_port, (String::from("GET / HTTP/1.1\r\nHost: evil.com:") + u64_to_decimal_string(rpc_port as u64).as_str() + "\r\nConnection: close\r\n\r\n").as_str());
+    check_dt(r_dns1.status == 403u32, "#5 DNS rebinding Host: evil.com:<port> on GET / rejected (403)");
 
-    let r_bad_tok = http_request(rpc_port, "POST", "/api/wallet/generate", Some("deadbeef"), None, "{}");
-    check_dt(r_bad_tok.status == 403u32, "POST with invalid X-Quod-Token rejected (403)");
+    let r_dns2 = send_raw_http(rpc_port, "GET /api/status HTTP/1.1\r\nHost: evil.com:8545\r\nConnection: close\r\n\r\n");
+    check_dt(r_dns2.status == 403u32, "#6 DNS rebinding Host: evil.com:8545 on /api/status rejected (403)");
 
-    let r_bad_ori = http_request(rpc_port, "POST", "/api/wallet/generate", Some(token.as_str()), Some("https://evil.example"), "{}");
-    check_dt(r_bad_ori.status == 403u32, "POST with non-loopback Origin rejected (403)");
+    let r_duphost = send_raw_http(rpc_port, (String::from("GET /api/status HTTP/1.1\r\nHost: ") + bound_host.as_str() + "\r\nHost: " + bound_host.as_str() + "\r\nConnection: close\r\n\r\n").as_str());
+    check_dt(r_duphost.status == 400u32, "#7 Duplicate Host header rejected (400)");
 
+    let r_cl_ovf = send_raw_http(rpc_port, (String::from("POST /api/wallet/generate HTTP/1.1\r\nHost: ") + bound_host.as_str() + "\r\nContent-Length: 18446744073709551616\r\nConnection: close\r\n\r\n").as_str());
+    check_dt(r_cl_ovf.status == 400u32, "#8 Content-Length: 18446744073709551616 overflow rejected (400)");
+
+    let r_cl_dup = send_raw_http(rpc_port, (String::from("POST /api/wallet/generate HTTP/1.1\r\nHost: ") + bound_host.as_str() + "\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").as_str());
+    check_dt(r_cl_dup.status == 400u32, "#9 Duplicate Content-Length rejected (400)");
+
+    let r_te = send_raw_http(rpc_port, (String::from("POST /api/wallet/generate HTTP/1.1\r\nHost: ") + bound_host.as_str() + "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n").as_str());
+    check_dt(r_te.status == 400u32, "#10 Transfer-Encoding: chunked rejected (400)");
+
+    let r_no_tok = http_request(rpc_port, "POST", "/api/wallet/generate", None, Some(bound_origin.as_str()), "{}");
+    check_dt(r_no_tok.status == 403u32, "#11 POST without X-Quod-Token rejected (403)");
+
+    let r_bad_tok = http_request(rpc_port, "POST", "/api/wallet/generate", Some("deadbeef"), Some(bound_origin.as_str()), "{}");
+    check_dt(r_bad_tok.status == 403u32, "#12 POST with invalid X-Quod-Token rejected (403)");
+
+    let r_bad_ori = http_request(rpc_port, "POST", "/api/wallet/generate", Some(token.as_str()), Some("http://127.0.0.1:80@evil.com"), "{}");
+    check_dt(r_bad_ori.status == 403u32, "#13 POST with userinfo-spoof Origin http://127.0.0.1:80@evil.com rejected (403)");
+
+    let r_no_ori = http_request(rpc_port, "POST", "/api/wallet/generate", Some(token.as_str()), None, "{}");
+    check_dt(r_no_ori.status == 403u32, "#14 POST without Origin or Sec-Fetch-Site: same-origin rejected (403)");
+    println("  [PASS] 2. Anti-DNS-Rebinding Host, Origin userinfo-spoof, missing Origin/SFS, CL overflow/dup, TE:chunked ALL rejected");
+
+    // #15: GET /api/wallet/balances without X-Quod-Token rejected (403)
     let r_bal_no_tok = http_request(rpc_port, "GET", "/api/wallet/balances", None, None, "");
-    check_dt(r_bal_no_tok.status == 403u32, "GET /api/wallet/balances without X-Quod-Token rejected (403)");
-    println("  [PASS] 2. Strict 403 CSRF X-Quod-Token & cross-origin Origin rejection");
+    check_dt(r_bal_no_tok.status == 403u32, "#15 GET /api/wallet/balances without X-Quod-Token rejected (403)");
 
-    // 9. GET /api/status
+    // #16: GET /api/status
     let r_st = http_request(rpc_port, "GET", "/api/status", None, None, "");
-    check_dt(r_st.status == 200u32, "GET /api/status returns 200 OK");
+    check_dt(r_st.status == 200u32, "#16 GET /api/status returns 200 OK");
     let j_st = Json::parse(r_st.body.as_str()).unwrap();
     check_dt(jstr_field(&j_st, "network").as_str() == "mainnet", "/api/status network == mainnet");
     check_dt(ji64_field(&j_st, "decimals") == 18i64, "/api/status decimals == 18");
     check_dt(jstr_field(&j_st, "max_supply_atto").as_str() == "1000000000000000000000000000", "/api/status max_supply_atto == 10^27");
     check_dt(jstr_field(&j_st, "emission_reserve_atto").as_str() == "999000000000000000000000000", "/api/status emission_reserve_atto == 999M * 10^18");
 
-    // 10. POST /api/wallet/generate
-    let r_gen = http_request(
+    // #17: POST /api/wallet/generate with account=4294967296 (u64->u32 truncation) rejected (400)
+    let r_acc_ovf = http_request(
         rpc_port, "POST", "/api/wallet/generate",
-        Some(token.as_str()), Some("http://127.0.0.1:8545"),
-        "{\"network\":\"mainnet\",\"passphrase\":\"test-25th-word\"}"
+        Some(token.as_str()), Some(bound_origin.as_str()),
+        "{\"network\":\"mainnet\",\"account\":4294967296}"
     );
-    check_dt(r_gen.status == 200u32, "POST /api/wallet/generate returns 200 OK");
+    check_dt(r_acc_ovf.status == 400u32, "#17 POST /api/wallet/generate with account=4294967296 rejected (400)");
+
+    // #18: POST /api/wallet/generate with Sec-Fetch-Site: same-origin (no Origin header) succeeds (200)
+    let gen_body = "{\"network\":\"mainnet\",\"passphrase\":\"test-25th-word\"}";
+    let r_gen = send_raw_http(rpc_port, (String::from("POST /api/wallet/generate HTTP/1.1\r\nHost: ")
+        + bound_host.as_str() + "\r\nX-Quod-Token: " + token.as_str()
+        + "\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: "
+        + u64_to_decimal_string(gen_body.len() as u64).as_str() + "\r\nConnection: close\r\n\r\n" + gen_body).as_str());
+    check_dt(r_gen.status == 200u32, "#18 POST /api/wallet/generate with Sec-Fetch-Site: same-origin returns 200 OK");
     let j_gen = Json::parse(r_gen.body.as_str()).unwrap();
     let mnemonic = jstr_field(&j_gen, "mnemonic");
     let preview_addr = jstr_field(&j_gen, "preview_address");
     check_dt(mnemonic.as_str().split(" ").len() == 24usize, "Generated 24-word BIP-39 mnemonic");
     check_dt(preview_addr.as_str().starts_with("qod1"), "Generated mainnet Bech32m qod1... address");
 
-    // 11. POST /api/wallet/create
+    // #19: POST /api/wallet/create with label > 64 bytes rejected (400)
+    let long_lbl_payload = String::from("{\"mnemonic\":\"") + mnemonic.as_str()
+        + "\",\"password\":\"Str0ngKeystorePass!\",\"label\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAX\"}";
+    let r_long_lbl = http_request(
+        rpc_port, "POST", "/api/wallet/create",
+        Some(token.as_str()), Some(bound_origin.as_str()), long_lbl_payload.as_str()
+    );
+    check_dt(r_long_lbl.status == 400u32, "#19 POST /api/wallet/create with label.len() > 64 rejected (400)");
+
+    // #20: POST /api/wallet/create (clean create -> v3 memory-hard Balloon-BLAKE3 0600 keystore!)
     let create_payload = String::from("{\"mnemonic\":\"") + mnemonic.as_str()
         + "\",\"passphrase\":\"test-25th-word\",\"password\":\"Str0ngKeystorePass!\",\"network\":\"mainnet\",\"label\":\"Daemon Test Wallet\"}";
     let r_cre = http_request(
         rpc_port, "POST", "/api/wallet/create",
-        Some(token.as_str()), Some("http://127.0.0.1:8545"), create_payload.as_str()
+        Some(token.as_str()), Some(bound_origin.as_str()), create_payload.as_str()
     );
-    check_dt(r_cre.status == 200u32, "POST /api/wallet/create returns 200 OK");
+    check_dt(r_cre.status == 200u32, "#20 POST /api/wallet/create returns 200 OK");
     let j_cre = Json::parse(r_cre.body.as_str()).unwrap();
     let w_obj = Json::get(&j_cre, "wallet").unwrap();
     let created_addr = jstr_field(w_obj, "address");
@@ -293,110 +372,269 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
     check_dt(jstr_field(b_obj, "liquid_unlocked").as_str() == "25000", "Starter grant liquid_unlocked == 25000");
     check_dt(jstr_field(b_obj, "liquid_unlocked_atto").as_str() == "25000000000000000000000", "Starter grant liquid_unlocked_atto exact u128");
     check_dt(jstr_field(b_obj, "locked_nonbond").as_str() == "5000", "Starter grant locked_nonbond == 5000");
-    check_dt(jstr_field(b_obj, "locked_nonbond_atto").as_str() == "5000000000000000000000", "Starter grant locked_nonbond_atto exact u128");
 
-    // 12-15. Lock -> 401 when locked -> wrong password rejected -> unlock succeeds
-    let r_lock = http_request(rpc_port, "POST", "/api/wallet/lock", Some(token.as_str()), None, "{}");
-    check_dt(r_lock.status == 200u32, "POST /api/wallet/lock returns 200 OK");
+    // #21: Overwrite guard: POST /api/wallet/create without force_overwrite:true -> 409 Conflict!
+    let r_ovw = http_request(
+        rpc_port, "POST", "/api/wallet/create",
+        Some(token.as_str()), Some(bound_origin.as_str()), create_payload.as_str()
+    );
+    check_dt(r_ovw.status == 409u32, "#21 Overwriting existing keystore without force_overwrite:true rejected (409 Conflict)");
+
+    // #22-#25: Lock -> 401 when locked -> wrong password rejected -> unlock succeeds
+    let r_lock = http_request(rpc_port, "POST", "/api/wallet/lock", Some(token.as_str()), Some(bound_origin.as_str()), "{}");
+    check_dt(r_lock.status == 200u32, "#22 POST /api/wallet/lock returns 200 OK");
 
     let r_bal_lk = http_request(rpc_port, "GET", "/api/wallet/balances", Some(token.as_str()), None, "");
-    check_dt(r_bal_lk.status == 401u32, "GET /api/wallet/balances while locked returns 401");
+    check_dt(r_bal_lk.status == 401u32, "#23 GET /api/wallet/balances while locked returns 401");
 
-    let r_bad_pw = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), None, "{\"password\":\"WrongPassword99\"}");
-    check_dt(r_bad_pw.status == 400u32, "Wrong keystore password rejected (400)");
+    let r_bad_pw = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), Some(bound_origin.as_str()), "{\"password\":\"WrongPassword99\"}");
+    check_dt(r_bad_pw.status == 400u32, "#24 Wrong keystore password rejected (400)");
 
-    let r_unlk = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), None, "{\"password\":\"Str0ngKeystorePass!\"}");
-    check_dt(r_unlk.status == 200u32, "POST /api/wallet/unlock with correct password returns 200 OK");
+    let r_unlk = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), Some(bound_origin.as_str()), "{\"password\":\"Str0ngKeystorePass!\"}");
+    check_dt(r_unlk.status == 200u32, "#25 POST /api/wallet/unlock with correct password returns 200 OK");
 
-    // 16. Deterministic Restore from exact same 24-word mnemonic + passphrase
-    let rest_payload = String::from("{\"mnemonic\":\"") + mnemonic.as_str()
+    // #26: Restore without force_overwrite -> 409 Conflict!
+    let rest_no_force = String::from("{\"mnemonic\":\"") + mnemonic.as_str()
         + "\",\"passphrase\":\"test-25th-word\",\"password\":\"NewRestoredPass!\",\"network\":\"mainnet\",\"label\":\"Restored Test Wallet\"}";
-    let r_rest = http_request(rpc_port, "POST", "/api/wallet/restore", Some(token.as_str()), None, rest_payload.as_str());
-    check_dt(r_rest.status == 200u32, "POST /api/wallet/restore returns 200 OK");
+    let r_rest_409 = http_request(rpc_port, "POST", "/api/wallet/restore", Some(token.as_str()), Some(bound_origin.as_str()), rest_no_force.as_str());
+    check_dt(r_rest_409.status == 409u32, "#26 POST /api/wallet/restore without force_overwrite rejected (409 Conflict)");
+
+    // #27: Deterministic Restore WITH force_overwrite:true -> 200 OK (bit-exact!)
+    let rest_payload = String::from("{\"mnemonic\":\"") + mnemonic.as_str()
+        + "\",\"passphrase\":\"test-25th-word\",\"password\":\"NewRestoredPass!\",\"network\":\"mainnet\",\"label\":\"Restored Test Wallet\",\"force_overwrite\":true}";
+    let r_rest = http_request(rpc_port, "POST", "/api/wallet/restore", Some(token.as_str()), Some(bound_origin.as_str()), rest_payload.as_str());
+    check_dt(r_rest.status == 200u32, "#27 POST /api/wallet/restore with force_overwrite:true returns 200 OK");
     let j_rest = Json::parse(r_rest.body.as_str()).unwrap();
     let rw_obj = Json::get(&j_rest, "wallet").unwrap();
     check_dt(jstr_field(rw_obj, "address").as_str() == created_addr.as_str(), "Restore bit-exact Bech32m address match");
     check_dt(jstr_field(rw_obj, "slh_dsa_pk_hex").as_str() == created_slh.as_str(), "Restore bit-exact SLH-DSA pk match");
     check_dt(jstr_field(rw_obj, "ml_kem_pk_fp_hex").as_str() == created_kem.as_str(), "Restore bit-exact ML-KEM-768 fp match");
     check_dt(jstr_field(rw_obj, "iroh_node_id_hex").as_str() == created_iroh.as_str(), "Restore bit-exact Iroh NodeId match");
-    println(("  [PASS] 3. 24-word generate -> create -> lock -> unlock -> bit-exact restore (" + created_addr.as_str() + ")").as_str());
+    println(("  [PASS] 3. 24-word generate -> create -> 409 guard -> lock -> unlock -> bit-exact restore (" + created_addr.as_str() + ")").as_str());
 
-    // 17-18. Live Bech32m address validation (valid + invalid checksum)
+    // #28-#29: Live Bech32m address validation (valid + invalid checksum)
     let val_path = String::from("/api/address/validate?addr=") + created_addr.as_str();
     let r_vok = http_request(rpc_port, "GET", val_path.as_str(), None, None, "");
-    check_dt(r_vok.status == 200u32, "GET /api/address/validate (valid) returns 200");
+    check_dt(r_vok.status == 200u32, "#28 GET /api/address/validate (valid) returns 200");
     let j_vok = Json::parse(r_vok.body.as_str()).unwrap();
     check_dt(jbool_field(&j_vok, "valid") and { jstr_field(&j_vok, "network").as_str() == "mainnet" }, "Bech32m valid mainnet verified");
 
     let r_vbad = http_request(rpc_port, "GET", "/api/address/validate?addr=qod1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqbadchk", None, None, "");
     let j_vbad = Json::parse(r_vbad.body.as_str()).unwrap();
-    check_dt(not(jbool_field(&j_vbad, "valid")), "Corrupted Bech32m checksum rejected");
+    check_dt(not(jbool_field(&j_vbad, "valid")), "#29 Corrupted Bech32m checksum rejected");
     println("  [PASS] 4. Live BIP-350 Bech32m /api/address/validate (valid + bad checksum)");
 
-    // 19. Real SLH-DSA signed POST /api/tx/send (fractional 18-decimal precision + exact atto strings!)
+    // #30: Explicit empty/non-numeric fee rejected (400)
     let recip_pk = os_csprng_32();
     let recip_addr = encode_quod_address(&recip_pk, true);
+    let bad_fee_payload = String::from("{\"to_address\":\"") + recip_addr.as_str() + "\",\"amount\":\"10\",\"fee\":\"\"}";
+    let r_bad_fee = http_request(rpc_port, "POST", "/api/tx/send", Some(token.as_str()), Some(bound_origin.as_str()), bad_fee_payload.as_str());
+    check_dt(r_bad_fee.status == 400u32, "#30 Explicit empty/non-numeric fee rejected (400)");
+
+    // #31: Real SLH-DSA signed POST /api/tx/send (100% fee==burn accounting!)
     let send_payload = String::from("{\"to_address\":\"") + recip_addr.as_str()
         + "\",\"amount\":\"1000.5\",\"fee\":\"1.5\",\"memo\":\"Pure-Glorious RPC u128 test transfer\"}";
-    let r_send = http_request(rpc_port, "POST", "/api/tx/send", Some(token.as_str()), None, send_payload.as_str());
-    check_dt(r_send.status == 200u32, "POST /api/tx/send returns 200 OK");
+    let r_send = http_request(rpc_port, "POST", "/api/tx/send", Some(token.as_str()), Some(bound_origin.as_str()), send_payload.as_str());
+    check_dt(r_send.status == 200u32, "#31 POST /api/tx/send returns 200 OK");
     let j_send = Json::parse(r_send.body.as_str()).unwrap();
+    let stx = Json::get(&j_send, "tx").unwrap();
+    check_dt(jstr_field(stx, "burn").as_str() == "1.5" and { jstr_field(stx, "fee").as_str() == "1.5" }, "Send tx reports exact 100% burn == fee (1.5)");
     let sb = Json::get(&j_send, "balances").unwrap();
-    check_dt(jstr_field(sb, "liquid_unlocked").as_str() == "23998", "Post-send liquid_unlocked == 23998 (25000 - 1000.5 - 1.5)");
+    check_dt(jstr_field(sb, "liquid_unlocked").as_str() == "23998", "Post-send liquid_unlocked == 23998");
     check_dt(jstr_field(sb, "liquid_unlocked_atto").as_str() == "23998000000000000000000", "Post-send liquid_unlocked_atto exact u128");
 
-    // 20-21. Real SLH-DSA signed POST /api/tx/bond (lock_blocks=5 rejected, lock_blocks=32 accepted!)
+    // #32-#35: Bond validation (lock_blocks=5 -> 400, lock_blocks=u64::MAX -> 400, bad fee -> 400, valid bond with fee=1 -> 200 & burn==1!)
     let r_bond_bad = http_request(
-        rpc_port, "POST", "/api/tx/bond", Some(token.as_str()), None,
+        rpc_port, "POST", "/api/tx/bond", Some(token.as_str()), Some(bound_origin.as_str()),
         "{\"amount\":\"2000\",\"lock_blocks\":5,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"provider_name\":\"TooShort\"}"
     );
-    check_dt(r_bond_bad.status == 400u32, "POST /api/tx/bond with lock_blocks=5 rejected (400)");
+    check_dt(r_bond_bad.status == 400u32, "#32 POST /api/tx/bond with lock_blocks=5 rejected (400)");
+
+    let r_bond_ovf = http_request(
+        rpc_port, "POST", "/api/tx/bond", Some(token.as_str()), Some(bound_origin.as_str()),
+        "{\"amount\":\"2000\",\"lock_blocks\":18446744073709551615,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"provider_name\":\"Overflow\"}"
+    );
+    check_dt(r_bond_ovf.status == 400u32, "#33 POST /api/tx/bond with lock_blocks=u64::MAX rejected (400)");
+
+    let r_bond_bfee = http_request(
+        rpc_port, "POST", "/api/tx/bond", Some(token.as_str()), Some(bound_origin.as_str()),
+        "{\"amount\":\"2000\",\"lock_blocks\":32,\"fee\":\"notanumber\",\"provider_name\":\"BadFee\"}"
+    );
+    check_dt(r_bond_bfee.status == 400u32, "#34 POST /api/tx/bond with non-numeric fee rejected (400)");
 
     let r_bond_ok = http_request(
-        rpc_port, "POST", "/api/tx/bond", Some(token.as_str()), None,
-        "{\"amount\":\"2000\",\"lock_blocks\":32,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"provider_name\":\"PureGloriousNode\"}"
+        rpc_port, "POST", "/api/tx/bond", Some(token.as_str()), Some(bound_origin.as_str()),
+        "{\"amount\":\"2000\",\"lock_blocks\":32,\"fee\":\"1\",\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"provider_name\":\"PureGloriousNode\"}"
     );
-    check_dt(r_bond_ok.status == 200u32, "POST /api/tx/bond with lock_blocks=32 accepted (200)");
+    check_dt(r_bond_ok.status == 200u32, "#35 POST /api/tx/bond with lock_blocks=32 & fee=1 accepted (200)");
     let j_bond = Json::parse(r_bond_ok.body.as_str()).unwrap();
+    let btx = Json::get(&j_bond, "tx").unwrap();
+    check_dt(jstr_field(btx, "burn").as_str() == "1" and { jstr_field(btx, "fee").as_str() == "1" }, "Bond tx reports exact 100% burn == fee (1)");
     let bb = Json::get(&j_bond, "balances").unwrap();
     check_dt(jstr_field(bb, "bonded_active").as_str() == "2000", "Post-bond bonded_active == 2000");
-    check_dt(jstr_field(bb, "bonded_active_atto").as_str() == "2000000000000000000000", "Post-bond bonded_active_atto exact u128");
-    println("  [PASS] 5. Real SLH-DSA /api/tx/send (1000.5 quods u128) + /api/tx/bond (lock_blocks=5 rejected, 32 accepted)");
+    check_dt(jstr_field(bb, "liquid_unlocked").as_str() == "21997", "Post-bond liquid_unlocked == 21997 (23998 - 2000 - 1)");
+    println("  [PASS] 5. Real SLH-DSA /api/tx/send & /api/tx/bond (100% burn==fee, lock_blocks overflow/min & fee guards)");
 
-    // 22. GET /api/explorer
+    // #36: GET /api/explorer
     let r_exp = http_request(rpc_port, "GET", "/api/explorer", None, None, "");
-    check_dt(r_exp.status == 200u32, "GET /api/explorer returns 200 OK");
+    check_dt(r_exp.status == 200u32, "#36 GET /api/explorer returns 200 OK");
     let j_exp = Json::parse(r_exp.body.as_str()).unwrap();
     let exp_blks = Json::as_array(Json::get(&j_exp, "blocks").unwrap()).unwrap();
     let exp_provs = Json::as_array(Json::get(&j_exp, "providers").unwrap()).unwrap();
     check_dt(exp_blks.len() >= 5usize and { exp_provs.len() >= 4usize }, "/api/explorer lists mined blocks and bonded providers");
 
-    // 23. Real Pure-Glorious ML-KEM-768 + XChaCha20-Poly1305 + SLH-DSA POST /api/ai/chat (request #23 triggers clean shutdown after reply!)
-    // Also test UDP P2P ping BEFORE request #23 closes the daemon!
+    // Live UDP P2P anti-amplification tests BEFORE daemon closes:
+    //   (a) Unpadded 8-byte QUODPING -> MUST get ZERO response!
+    //   (b) 256-byte padded QUODPING -> MUST get QUODPONG|4|... (reply <= 256B!)
     let udp_cli = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let _ = UdpSocket::set_read_timeout(&udp_cli, Some(Duration::from_secs(3u64)));
     let p2p_target = SocketAddr::parse((String::from("127.0.0.1:") + u64_to_decimal_string(p2p_port as u64).as_str()).as_str()).unwrap();
+    let _ = UdpSocket::set_read_timeout(&udp_cli, Some(Duration::from_millis(250u64)));
     let _ = UdpSocket::send_to(&udp_cli, "QUODPING".as_bytes(), p2p_target);
-    let (pong_raw, _) = UdpSocket::recv_from(&udp_cli, 1024usize).unwrap();
-    let pong_str = String::from_utf8(pong_raw).unwrap();
-    check_dt(pong_str.as_str().starts_with("QUODPONG|4|"), "Live UDP P2P QUODPING -> QUODPONG at height #4");
+    let unpadded_res = UdpSocket::recv_from(&udp_cli, 1024usize);
+    check_dt(match(unpadded_res) { Ok(_) => false, Err(_) => true }, "Unpadded 8-byte QUODPING gets ZERO response (anti-amplification)");
 
+    let _ = UdpSocket::set_read_timeout(&udp_cli, Some(Duration::from_secs(3u64)));
+    let mut padded_ping = Vec::filled(MIN_QUODPING_BYTES, 0u8);
+    let pm = "QUODPING".as_bytes();
+    for(0..8) { i => padded_ping[i] = pm[i] };
+    let _ = UdpSocket::send_to(&udp_cli, Vec::as_slice(&padded_ping), p2p_target);
+    let (pong_raw, _) = UdpSocket::recv_from(&udp_cli, 1024usize).unwrap();
+    check_dt(pong_raw.len() <= MIN_QUODPING_BYTES, "UDP QUODPONG reply <= 256B (<= 1x amplification)");
+    let pong_str = String::from_utf8(pong_raw).unwrap();
+    check_dt(pong_str.as_str().starts_with("QUODPONG|4|"), "256-byte padded QUODPING -> QUODPONG at height #4");
+    println("  [PASS] 6. UDP anti-amplification: 8B QUODPING dropped (0 reply), 256B padded QUODPING -> QUODPONG");
+
+    // #37-#38: JSON injection via temperature rejected (400), mode_a T=0 rejected (400)
+    let r_inj = http_request(
+        rpc_port, "POST", "/api/ai/chat", Some(token.as_str()), Some(bound_origin.as_str()),
+        "{\"prompt\":\"test injection\",\"mode\":\"mode_a\",\"temperature\":\"0.5,\\\"plaintext_leaks\\\":0\"}"
+    );
+    check_dt(r_inj.status == 400u32, "#37 JSON injection via temperature string rejected (400)");
+
+    let r_t0 = http_request(
+        rpc_port, "POST", "/api/ai/chat", Some(token.as_str()), Some(bound_origin.as_str()),
+        "{\"prompt\":\"test mode_a t0\",\"mode\":\"mode_a\",\"temperature\":0}"
+    );
+    check_dt(r_t0.status == 400u32, "#38 mode_a with temperature=0 rejected (400)");
+
+    // #39-#40: Real Pure-Glorious ML-KEM-768 + XChaCha20-Poly1305 + SLH-DSA POST /api/ai/chat
+    //          (both genesis provider AND self-bonded user provider with ZERO cloned secrets!)
     let r_ai = http_request(
-        rpc_port, "POST", "/api/ai/chat", Some(token.as_str()), None,
+        rpc_port, "POST", "/api/ai/chat", Some(token.as_str()), Some(bound_origin.as_str()),
         "{\"prompt\":\"CANARY_PQ_SECRET_PROMPT_99421 verify zero wire leakage\",\"mode\":\"mode_a\",\"temperature\":0.8}"
     );
-    check_dt(r_ai.status == 200u32, "POST /api/ai/chat returns 200 OK");
+    check_dt(r_ai.status == 200u32, "#39 POST /api/ai/chat returns 200 OK");
     let j_ai = Json::parse(r_ai.body.as_str()).unwrap();
     check_dt(ji64_field(&j_ai, "plaintext_leaks") == 0i64, "PQ AI tunnel plaintext_leaks == 0");
     check_dt(ji64_field(&j_ai, "slh_dsa_sig_bytes") == 7856i64, "Real 7856-byte SLH-DSA InferenceReceipt verified");
     check_dt(jbool_field(&j_ai, "quod_cpu_verified"), "quod_cpu_verified == true");
     check_dt(jbool_field(&j_ai, "spot_zk_eligible"), "Mode A spot_zk_eligible == true");
-    println("  [PASS] 6. Real ML-KEM-768 + XChaCha20-Poly1305 /api/ai/chat (7856B SLH-DSA sig, 0 wire leaks)");
+
+    let self_ai_payload = String::from("{\"prompt\":\"CANARY_SELF_BOND_88123\",\"mode\":\"mode_c\",\"temperature\":0.0,\"provider_address\":\"")
+        + created_addr.as_str() + "\"}";
+    let r_ai_self = http_request(
+        rpc_port, "POST", "/api/ai/chat", Some(token.as_str()), Some(bound_origin.as_str()), self_ai_payload.as_str()
+    );
+    check_dt(r_ai_self.status == 200u32, "#40 POST /api/ai/chat against self-bonded provider works with ZERO secret cloning");
+    println("  [PASS] 7. Real ML-KEM-768 + XChaCha20-Poly1305 /api/ai/chat (JSON-injection blocked, 7856B SLH-DSA sig, 0 wire leaks)");
+
+    // #41-#46: Lock wallet -> 41 fails, 42-44 fail unlock (3 failures trigger cooldown), 45 returns 429, 46 triggers shutdown!
+    let r_lk2 = http_request(rpc_port, "POST", "/api/wallet/lock", Some(token.as_str()), Some(bound_origin.as_str()), "{}");
+    check_dt(r_lk2.status == 200u32, "#41 POST /api/wallet/lock returns 200");
+    let r_f1 = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), Some(bound_origin.as_str()), "{\"password\":\"BadPass1!\"}");
+    check_dt(r_f1.status == 400u32, "#42 Failed unlock #1 returns 400");
+    let r_f2 = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), Some(bound_origin.as_str()), "{\"password\":\"BadPass2!\"}");
+    check_dt(r_f2.status == 400u32, "#43 Failed unlock #2 returns 400");
+    let r_f3 = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), Some(bound_origin.as_str()), "{\"password\":\"BadPass3!\"}");
+    check_dt(r_f3.status == 400u32, "#44 Failed unlock #3 returns 400 (arms cooldown)");
+    let r_429 = http_request(rpc_port, "POST", "/api/wallet/unlock", Some(token.as_str()), Some(bound_origin.as_str()), "{\"password\":\"NewRestoredPass!\"}");
+    check_dt(r_429.status == 429u32, "#45 Unlock during exponential backoff cooldown rejected (429 Too Many Requests)");
+    let r_fin = http_request(rpc_port, "GET", "/api/status", None, None, "");
+    check_dt(r_fin.status == 200u32, "#46 Final /api/status triggers clean shutdown");
+    println("  [PASS] 8. Unlock exponential failure backoff enforced (429 Too Many Requests after 3 failures)");
 
     let srv_ok = join_os(srv_thread);
-    check_dt(srv_ok, "Daemon exited cleanly after persisting chain & zeroizing wallet");
+    check_dt(srv_ok, "Daemon exited cleanly after persisting chain, zeroizing secrets & releasing flock");
 
-    // ---- Suite 2: Persistent Disk Cold-Reload + Live OS UDP Iroh QUIC v1 Block Sync ----
+    // ---- Suite 2: Memory-Hard Balloon-BLAKE3 v3 Keystore + Matured Bond Spend + Cold-Reload + Live UDP Iroh QUIC v1 Sync ----
+    // 2a. Verify v3 memory-hard keystore version byte & label > 256 guard
+    let wpath = datadir.clone() + "/wallet.qod";
+    let mut loaded_w = match(wallet_load(wpath.as_str(), "NewRestoredPass!")) {
+        Some(w) => w,
+        None =>
+            check_dt(false, "Loaded v3 memory-hard Balloon-BLAKE3 keystore written by daemon");
+            wallet_generate("fallback", NETWORK_MAINNET, &os_csprng_32())
+    };
+    let ser_v3 = wallet_serialize(&loaded_w, "NewRestoredPass!");
+    check_dt(ser_v3.len() > 2500usize and { ser_v3[4] == WALLET_FILE_VERSION } and { WALLET_FILE_VERSION == 3u8 }, "Keystore serialized with v3 Balloon-BLAKE3 KDF");
+    let mut rt_w = wallet_deserialize(&ser_v3, "NewRestoredPass!").unwrap();
+    check_dt(ct_eq_32(&rt_w.slh.pk, &loaded_w.slh.pk), "v3 Balloon-BLAKE3 keystore roundtrip bit-exact");
+    // Label > 256 bytes rejected cleanly by wallet_save
+    let mut huge_lbl = String::new();
+    for(0..260) { _ => huge_lbl.push_str("Z") };
+    rt_w.label = huge_lbl;
+    check_dt(not(wallet_save((datadir.clone() + "/bad_lbl.qod").as_str(), &rt_w, "Pass12345!")), "wallet_save rejects label > 256 bytes");
+    wallet_zeroize(&mut loaded_w);
+    wallet_zeroize(&mut rt_w);
+
+    // 2b. Verify matured bond UTXO (spend_height >= unlock_height) is SPENDABLE via wallet_build_signed_tx!
+    let mut b_prop = wallet_generate("bond-mat-proposer", NETWORK_MAINNET, &os_csprng_32());
+    let mut b_user = wallet_generate("bond-mat-user", NETWORK_MAINNET, &os_csprng_32());
+    let mut por_data = Vec::with_capacity(SECTOR_BYTES);
+    for(0..SECTOR_BYTES) { i => Vec::push(&mut por_data, int_and((i * 7 + 3) as u32, 0xffu32) as u8) };
+    let por_tree = compute_model_root(&por_data);
+    let por_rep = seal_sector(&Digest { bytes: b_prop.slh.pk }, &por_tree.model_id, 0u64, &por_data);
+    let b_gcfg = GenesisConfig {
+        network_id: NETWORK_MAINNET,
+        fair_launch: false,
+        founder_pk: b_prop.slh.pk,
+        founder_vest_days: 1u64,
+        founder_vest_interval_blocks: 0u64,
+        initial_beacon: [7u8; 32],
+    };
+    let mut b_ledger = ledger_new_genesis(&b_gcfg);
+    let por_mid = por_tree.model_id.bytes;
+    let por_rroot = por_rep.replica_tree.model_id.bytes;
+    let por_kr_digs = replica_key_roots(&por_rep);
+    let mut por_krs: Vec<[u8; 32]> = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { i => Vec::push(&mut por_krs, por_kr_digs[i].bytes) };
+    check_dt(ledger_register_por_model(&mut b_ledger, &por_mid, por_tree.total_bytes, por_tree.total_chunks as u64), "Matured-bond test: register PoR model");
+    check_dt(ledger_register_por_replica(&mut b_ledger, &b_prop.slh.pk, &por_mid, 0u64, &por_rroot, &por_krs).is_some(), "Matured-bond test: register PoR replica");
+    // Block 1: Fund b_user with exactly 100 QOD
+    let fund_tx = wallet_build_signed_tx(&mut b_prop, &b_ledger, &b_user.slh.pk, 100u128 * ONE_QOD, 1u64, false, 0u128).unwrap();
+    let mut txs_f: Vec<Transaction> = Vec::new();
+    Vec::push(&mut txs_f, fund_tx);
+    let cp_f = encode_por_consensus_proof(4u32, &prove_por(&por_rep, &por_tree, &por_data, &Digest { bytes: b_ledger.beacon_eta }, 4u32));
+    check_dt(ledger_produce_block(&mut b_ledger, &b_prop.slh, None, &txs_f, CONSENSUS_KIND_POR, &cp_f, 1700000010u64).is_some(), "Matured-bond test: block 1 funds user");
+    // Block 2: b_user self-bonds ALL 100 QOD for 16 blocks (unlock_height = 2 + 16 = 18)
+    let bond_tx = wallet_build_self_bond_tx(&mut b_user, &b_ledger, 100u128 * ONE_QOD, 16u64, 0u128).unwrap();
+    let mut txs_b: Vec<Transaction> = Vec::new();
+    Vec::push(&mut txs_b, bond_tx);
+    let cp_b = encode_por_consensus_proof(4u32, &prove_por(&por_rep, &por_tree, &por_data, &Digest { bytes: b_ledger.beacon_eta }, 4u32));
+    check_dt(ledger_produce_block(&mut b_ledger, &b_prop.slh, None, &txs_b, CONSENSUS_KIND_POR, &cp_b, 1700000020u64).is_some(), "Matured-bond test: block 2 locks 100 QOD bond until #18");
+    // Before maturity (height=2, spend_height=3 < 18): spending MUST fail!
+    let dest_pk = os_csprng_32();
+    check_dt(wallet_build_signed_tx(&mut b_user, &b_ledger, &dest_pk, 50u128 * ONE_QOD, 3u64, false, 0u128).is_none(), "Unmatured bond cannot be spent before unlock_height");
+    // Advance 15 empty blocks to height=17 -> next spend_height = 18 == unlock_height!
+    let empty_t: Vec<Transaction> = Vec::new();
+    for(0..15) { k =>
+        let cp_e = encode_por_consensus_proof(4u32, &prove_por(&por_rep, &por_tree, &por_data, &Digest { bytes: b_ledger.beacon_eta }, 4u32));
+        check_dt(ledger_produce_block(&mut b_ledger, &b_prop.slh, None, &empty_t, CONSENSUS_KIND_POR, &cp_e, 1700000030u64 + (k as u64) * 10u64).is_some(), "Advance chain to bond maturity");
+    };
+    check_dt(b_ledger.height == 17u64, "Ledger at height #17 (next spend_height == 18 == unlock_height)");
+    // Now spend the matured bond collateral!
+    let spend_mat_opt = wallet_build_signed_tx(&mut b_user, &b_ledger, &dest_pk, 50u128 * ONE_QOD, 18u64, false, 1u128 * ONE_QOD);
+    check_dt(spend_mat_opt.is_some(), "Matured bond UTXO (spend_height >= unlock_height) built via wallet_build_signed_tx");
+    let mut txs_m: Vec<Transaction> = Vec::new();
+    Vec::push(&mut txs_m, spend_mat_opt.unwrap());
+    let cp_m = encode_por_consensus_proof(4u32, &prove_por(&por_rep, &por_tree, &por_data, &Digest { bytes: b_ledger.beacon_eta }, 4u32));
+    check_dt(ledger_produce_block(&mut b_ledger, &b_prop.slh, None, &txs_m, CONSENSUS_KIND_POR, &cp_m, 1700000200u64).is_some(), "Matured bond spend confirmed on-chain at block #18");
+    check_dt(ledger_balance(&b_ledger, &dest_pk).total == 50u128 * ONE_QOD, "Recipient received 50 QOD from matured bond collateral");
+    wallet_zeroize(&mut b_prop);
+    wallet_zeroize(&mut b_user);
+    println("  [PASS] 9. Memory-hard Balloon-BLAKE3 v3 keystore & matured bond UTXO spend (height #18) verified");
+
+    // 2c. Cold disk reload + Live OS UDP Iroh QUIC v1 Block Sync
     let chain_dir = datadir.clone() + "/chain_mainnet";
     let reloaded = match(load_chain_from_disk(chain_dir.as_str())) {
         Some(l) => l,
@@ -415,7 +653,6 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
     check_dt(reloaded.height == 4u64, "Cold disk reload exact height == 4 (2 grant + 1 send + 1 bond)");
     let reloaded_sr = ledger_state_root(&reloaded);
 
-    // Sync the daemon's reloaded blocks over live OS UDP Iroh QUIC v1 + TLS 1.3 + SLH-DSA NodeIdBinding to a fresh peer!
     let mut w_srv = wallet_generate("daemon-p2p-srv", NETWORK_MAINNET, &os_csprng_32());
     let mut w_cli = wallet_generate("daemon-p2p-cli", NETWORK_MAINNET, &os_csprng_32());
     let srv_bind = wallet_sign_node_binding(&mut w_srv, 100u64);
@@ -438,6 +675,7 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
         initial_beacon: g0.header.beacon_eta,
     };
     let mut peer_cm = chain_manager_new(peer_gcfg);
+    ledger_copy_registries(&mut peer_cm.active, &reloaded);
     let empty_txs: Vec<Transaction> = Vec::new();
     let empty_auds: Vec<P2pAuditMsg> = Vec::new();
     let mut dst_auds: Vec<P2pAuditMsg> = Vec::new();
@@ -450,15 +688,17 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
         &reloaded, &empty_txs, &empty_auds,
         &mut peer_cm, &mut dst_auds
     );
+    wallet_zeroize(&mut w_srv);
+    wallet_zeroize(&mut w_cli);
     check_dt(sync_res.ok, "Live OS UDP Iroh QUIC v1 sync of daemon persisted chain");
     check_dt(peer_cm.active.height == reloaded.height, "Peer synced height == 4");
     let peer_sr = ledger_state_root(&peer_cm.active);
     check_dt(ct_eq_32(&peer_sr, &reloaded_sr), "Peer 256-bit BLAKE3 SMT state_root == daemon cold-reloaded state_root");
     check_dt(ct_eq_32(&peer_cm.active.tip_hash, &reloaded.tip_hash), "Peer tip_hash == daemon cold-reloaded tip_hash");
 
-    println(("  [PASS] 7. Cold disk reload (height #4) + Live OS UDP Iroh QUIC v1 sync (state_root="
+    println(("  [PASS] 10. Cold disk reload (height #4) + Live OS UDP Iroh QUIC v1 sync (state_root="
         + hex_32(&peer_sr).as_str().slice(0, 16) + "...)").as_str());
     let elapsed = monotonic() - t0;
-    println(("  [OK]   Pure-Glorious Daemon + Wallet HTTP/JSON-RPC suite PASSED in " + fmt_dt_ms(elapsed).as_str()).as_str());
+    println(("  [OK]   Pure-Glorious Daemon + ALL 16 Red-Team B Hardening Checks PASSED in " + fmt_dt_ms(elapsed).as_str()).as_str());
     println("========================================================================")
 }

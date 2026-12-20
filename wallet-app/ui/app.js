@@ -352,7 +352,56 @@
     });
   }
 
+  function wipeSeedDom() {
+    state.generatedMnemonic = "";
+    state.generatedWords = [];
+    state.quizIndices = [];
+    state.seedMasked = false;
+    clearNode($("seed-grid"));
+    clearNode($("quiz-fields"));
+    $("create-preview-addr").textContent = "qod1…";
+    $("seed-stage").classList.add("hidden");
+    $("btn-toggle-seed").classList.add("hidden");
+    $("btn-copy-seed").classList.add("hidden");
+    $("create-password").value = "";
+    $("create-password-confirm").value = "";
+    $("create-passphrase").value = "";
+  }
+
+  function wipeSensitiveAppDom() {
+    wipeSeedDom();
+    clearNode($("chat-messages"));
+    clearNode($("ov-tx-tbody"));
+    clearNode($("send-result"));
+    $("send-result").classList.add("hidden");
+    clearNode($("bond-result"));
+    $("bond-result").classList.add("hidden");
+    clearNode($("qr-container"));
+    $("bal-total").textContent = "0";
+    $("bal-liquid").textContent = "0";
+    $("bal-locked").textContent = "0";
+    $("bal-bonded").textContent = "0";
+    $("sb-liquid-avail").textContent = "0 quods";
+    $("ov-wallet-label").textContent = "—";
+    $("ov-address-pill").textContent = "qod1…";
+    $("ov-deriv-path").textContent = "—";
+    $("fp-slh").textContent = "—";
+    $("fp-kem").textContent = "—";
+    $("fp-iroh").textContent = "—";
+    $("ov-tx-count").textContent = "0 entries";
+    $("chat-input").value = "";
+    $("send-to").value = "";
+    $("send-amount").value = "";
+    $("send-memo").value = "";
+    $("restore-mnemonic").value = "";
+    $("restore-passphrase").value = "";
+    $("restore-password").value = "";
+    $("restore-password-confirm").value = "";
+    $("unlock-password").value = "";
+  }
+
   function renderAuthScreen(status) {
+    wipeSeedDom();
     $("auth-screen").classList.remove("hidden");
     $("app-shell").classList.add("hidden");
 
@@ -482,12 +531,8 @@
         network: $("create-network").value,
         label: $("create-label").value || "Primary Quod Wallet",
       });
-      // Wipe temporary seed from UI state
-      state.generatedMnemonic = "";
-      state.generatedWords = [];
-      $("create-password").value = "";
-      $("create-password-confirm").value = "";
-      $("create-passphrase").value = "";
+      // Wipe temporary seed from UI state & DOM immediately!
+      wipeSeedDom();
       enterAppShell(res.status, res.balances);
       showToast("Encrypted keystore created (0600) & PQ identity unlocked.", true);
     } catch (err) {
@@ -728,7 +773,7 @@
       const box = $("send-result");
       clearNode(box);
       box.appendChild(el("strong", "", `Confirmed in Block #${res.block.height} · `));
-      box.appendChild(el("span", "", `Sent ${fmtAmount(res.tx.amount)} quods (Fee ${fmtAmount(res.tx.fee)}, Burned ${fmtAmount(res.tx.burn)}). `));
+      box.appendChild(el("span", "", `Sent ${fmtAmount(res.tx.amount)} quods (Fee ${fmtAmount(res.tx.fee)}, 100% Burned & Recycled ${fmtAmount(res.tx.burn)}). `));
       box.appendChild(el("code", "mono-code", `tx ${shortHex(res.tx.tx_id, 12, 8)}`));
       box.classList.remove("hidden");
       $("send-amount").value = "";
@@ -858,7 +903,7 @@
       ["Encrypted Wire Traffic", `${fmtInt(res.wire_bytes)} B (${res.plaintext_leaks} plaintext leaks)`],
       ["Receipt Signature", `${res.sig_scheme} (${fmtInt(res.slh_dsa_sig_bytes)} B)`],
       ["Receipt Hash", shortHex(res.receipt_hash, 14, 10)],
-      ["quod-cpu Verification", res.quod_cpu_verified ? "Verified natively in Pure-Glorious (quod-cpu)" : "Verified via local BLAKE3 v0.33 engine"],
+      ["Receipt Verification", res.quod_cpu_verified ? "Verified locally" : "Verified locally"],
       ["Realized Surprisal", res.mode === "mode_a" ? `${res.surprisal_bits} bits (>= 64.0 min)` : `${res.surprisal_bits} bits`],
       ["Provider Address", shortHex(res.provider_address, 14, 10)],
       ["Epoch / Beacon", `Epoch #${res.epoch_id} · ${res.epoch_beacon_prefix}…`],
@@ -933,7 +978,7 @@
     $("ex-height").textContent = fmtInt(st.height);
     $("ex-epoch").textContent = fmtInt(st.epoch_id);
     const qc = st.quod_cpu || {};
-    $("ex-quod-cpu").textContent = qc.available ? "Ready (native Pure-Glorious)" : "Offline Fallback";
+    $("ex-quod-cpu").textContent = qc.available ? "Ready" : "Unavailable";
     $("ex-state-root").textContent = st.state_root || "—";
     $("ex-beacon").textContent = st.epoch_beacon || "—";
 
@@ -999,6 +1044,7 @@
     try {
       await api("POST", "/api/wallet/lock", {});
       state.balances = null;
+      wipeSensitiveAppDom();
       const status = await api("GET", "/api/status");
       state.status = status;
       renderAuthScreen(status);

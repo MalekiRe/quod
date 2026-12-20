@@ -73,6 +73,8 @@ pub const MAX_PEER_MSGS_PER_WINDOW: u64   = 1024u64;
 pub const MAX_BINDING_TTL: u64            = 1024u64;
 pub const MAX_PEER_TOPICS: usize          = 16usize;
 pub const MAX_DIRECT_ADDRS: usize         = 8usize;
+pub const MAX_HEADERS_PER_BATCH: usize    = 2048usize;
+pub const MAX_AUDITS_PER_SYNC: usize      = 256usize;
 
 pub const QUOD_ALPN_TAG_GOSSIP: usize     = 1;
 pub const QUOD_ALPN_TAG_POR: usize        = 2;
@@ -349,7 +351,7 @@ pub fn decode_p2p_headers(frame: &Vec<u8>) -> Option<Vec<BlockHeader>> {
     if(total < 4usize) { return(None, @decode_p2p_headers) };
     let n = read_u32_le_buf(&p, 0) as usize;
     let rem = total - 4usize;
-    if(n > 2048usize or { (rem % HEADER_SERIALIZED_BYTES) != 0usize } or { n != rem / HEADER_SERIALIZED_BYTES }) {
+    if(n > MAX_HEADERS_PER_BATCH or { (rem % HEADER_SERIALIZED_BYTES) != 0usize } or { n != rem / HEADER_SERIALIZED_BYTES }) {
         return(None, @decode_p2p_headers)
     };
     let mut cur = 4usize;
@@ -401,29 +403,39 @@ pub fn decode_p2p_tx(frame: &Vec<u8>) -> Option<Transaction> {
 
 // ---- Header-First Chain Sync Over Framed Iroh ALPN Loopback Streams ----
 
+// Verify a batch of headers forms a valid unbroken chain extending an advancing cursor
+fn verify_header_chain_cursor(
+    cur_height: &mut u64,
+    cur_hash: &mut [u8; 32],
+    cur_eta: &mut [u8; 32],
+    headers: &Vec<BlockHeader>
+) -> Bool {
+    for(0..Vec::len(headers)) { i =>
+        let h = &headers[i];
+        let exp_h = *cur_height + 1u64;
+        if(h.height != exp_h) {
+            return(false, @verify_header_chain_cursor)
+        };
+        if(not(ct_eq_32(&h.parent_hash, cur_hash))) {
+            return(false, @verify_header_chain_cursor)
+        };
+        let exp_eta = next_beacon_eta(cur_eta, exp_h, cur_hash);
+        if(not(ct_eq_32(&h.beacon_eta, &exp_eta))) {
+            return(false, @verify_header_chain_cursor)
+        };
+        *cur_height = exp_h;
+        *cur_hash = block_header_hash(h);
+        *cur_eta = exp_eta
+    };
+    true
+}
+
 // Verify a batch of headers forms a valid unbroken chain extending `dst.tip_hash` & `dst.beacon_eta`
 pub fn verify_header_chain(dst: &Ledger, headers: &Vec<BlockHeader>) -> Bool {
     let mut cur_height = dst.height;
     let mut cur_hash = dst.tip_hash;
     let mut cur_eta = dst.beacon_eta;
-    for(0..Vec::len(headers)) { i =>
-        let h = &headers[i];
-        let exp_h = cur_height + 1u64;
-        if(h.height != exp_h) {
-            return(false, @verify_header_chain)
-        };
-        if(not(ct_eq_32(&h.parent_hash, &cur_hash))) {
-            return(false, @verify_header_chain)
-        };
-        let exp_eta = next_beacon_eta(&cur_eta, exp_h, &cur_hash);
-        if(not(ct_eq_32(&h.beacon_eta, &exp_eta))) {
-            return(false, @verify_header_chain)
-        };
-        cur_height = exp_h;
-        cur_hash = block_header_hash(h);
-        cur_eta = exp_eta
-    };
-    true
+    verify_header_chain_cursor(&mut cur_height, &mut cur_hash, &mut cur_eta, headers)
 }
 
 // Full Bitcoin-style `inv` -> `getdata` -> header-first `headers` -> `block` sync
@@ -503,25 +515,50 @@ pub fn p2p_sync_blocks_framed(
         }
     };
 
-    // Step 3: Header-first! Source sends `MSG_P2P_HEADERS` batch first; dst validates full header chain
-    let mut hdrs: Vec<BlockHeader> = Vec::with_capacity(count);
+    // Step 3: Header-first! Source paginates `MSG_P2P_HEADERS` in batches of <= MAX_HEADERS_PER_BATCH (2048)
+    let mut hdr_cur_h = dst.height;
+    let mut hdr_cur_hash = dst.tip_hash;
+    let mut hdr_cur_eta = dst.beacon_eta;
+    let mut total_hdrs_ok = 0usize;
+    let mut batch: Vec<BlockHeader> = Vec::new();
     for(0..nb_src) { i =>
         let b_ref = &src.blocks[i];
         let h = b_ref.header.height;
-        if(h >= rx_gd.start_height and { Vec::len(&hdrs) < (rx_gd.max_count as usize) }) {
+        if(h >= rx_gd.start_height and { (total_hdrs_ok + Vec::len(&batch)) < (rx_gd.max_count as usize) }) {
             let ch = ledger::clone_header(&b_ref.header);
-            Vec::push(&mut hdrs, ch)
+            Vec::push(&mut batch, ch);
+            if(Vec::len(&batch) == MAX_HEADERS_PER_BATCH) {
+                loopback_write_frame(&mut s_stream, &encode_p2p_headers(&batch));
+                let rx_hdrs = match(loopback_read_frame(&mut s_stream)) {
+                    None => return(None, @p2p_sync_blocks_framed),
+                    Some(f) => match(decode_p2p_headers(&f)) {
+                        None => return(None, @p2p_sync_blocks_framed),
+                        Some(hs) => hs
+                    }
+                };
+                if(not(verify_header_chain_cursor(&mut hdr_cur_h, &mut hdr_cur_hash, &mut hdr_cur_eta, &rx_hdrs))) {
+                    return(None, @p2p_sync_blocks_framed)
+                };
+                total_hdrs_ok = total_hdrs_ok + Vec::len(&rx_hdrs);
+                batch = Vec::new()
+            };
         };
     };
-    loopback_write_frame(&mut s_stream, &encode_p2p_headers(&hdrs));
-    let rx_hdrs = match(loopback_read_frame(&mut s_stream)) {
-        None => return(None, @p2p_sync_blocks_framed),
-        Some(f) => match(decode_p2p_headers(&f)) {
+    if(Vec::len(&batch) > 0usize) {
+        loopback_write_frame(&mut s_stream, &encode_p2p_headers(&batch));
+        let rx_hdrs = match(loopback_read_frame(&mut s_stream)) {
             None => return(None, @p2p_sync_blocks_framed),
-            Some(hs) => hs
-        }
+            Some(f) => match(decode_p2p_headers(&f)) {
+                None => return(None, @p2p_sync_blocks_framed),
+                Some(hs) => hs
+            }
+        };
+        if(not(verify_header_chain_cursor(&mut hdr_cur_h, &mut hdr_cur_hash, &mut hdr_cur_eta, &rx_hdrs))) {
+            return(None, @p2p_sync_blocks_framed)
+        };
+        total_hdrs_ok = total_hdrs_ok + Vec::len(&rx_hdrs)
     };
-    if(Vec::len(&rx_hdrs) != count or { not(verify_header_chain(dst, &rx_hdrs)) }) {
+    if(total_hdrs_ok != count) {
         return(None, @p2p_sync_blocks_framed)
     };
 
@@ -1128,6 +1165,9 @@ fn run_quod_quic_sync_over_link(
     let mut cli_sent_getdata = false;
     let mut cli_fin_seen = false;
     let mut headers_ok = true;
+    let mut hdr_cur_h = dst_cm.active.height;
+    let mut hdr_cur_hash = dst_cm.active.tip_hash;
+    let mut hdr_cur_eta = dst_cm.active.beacon_eta;
     let mut blocks_synced = 0usize;
     let mut txs_synced = 0usize;
     let mut audits_synced = 0usize;
@@ -1223,18 +1263,26 @@ fn run_quod_quic_sync_over_link(
                                 return(sync_result_rejected(cli, srv, "malformed-getdata"), @run_quod_quic_sync_over_link),
                             Some(m) => m
                         };
-                        // 1) Send MSG_P2P_HEADERS first
+                        // 1) Send paginated MSG_P2P_HEADERS batches (strictly <= MAX_HEADERS_PER_BATCH = 2048 per frame)
                         let mut hdrs: Vec<BlockHeader> = Vec::new();
+                        let mut hdrs_sent_total = 0usize;
                         let nb = Vec::len(&src_ledger.blocks);
                         for(0..nb) { bi =>
                             let b_ref = &src_ledger.blocks[bi];
                             let bh = b_ref.header.height;
-                            if(bh >= rx_gd.start_height and { Vec::len(&hdrs) < (rx_gd.max_count as usize) }) {
+                            if(bh >= rx_gd.start_height and { (hdrs_sent_total + Vec::len(&hdrs)) < (rx_gd.max_count as usize) }) {
                                 let ch = ledger::clone_header(&b_ref.header);
-                                Vec::push(&mut hdrs, ch)
+                                Vec::push(&mut hdrs, ch);
+                                if(Vec::len(&hdrs) == MAX_HEADERS_PER_BATCH) {
+                                    let _ = send_quic_frame(srv, sid, &encode_p2p_headers(&hdrs), false);
+                                    hdrs_sent_total = hdrs_sent_total + Vec::len(&hdrs);
+                                    hdrs = Vec::new()
+                                };
                             };
                         };
-                        let _ = send_quic_frame(srv, sid, &encode_p2p_headers(&hdrs), false);
+                        if(Vec::len(&hdrs) > 0usize or { hdrs_sent_total == 0usize }) {
+                            let _ = send_quic_frame(srv, sid, &encode_p2p_headers(&hdrs), false);
+                        };
                         // 2) Send every full MSG_P2P_BLOCK
                         let mut sent_b = 0usize;
                         for(0..nb) { bi =>
@@ -1248,8 +1296,9 @@ fn run_quod_quic_sync_over_link(
                         for(0..Vec::len(src_txs)) { ti =>
                             let _ = send_quic_frame(srv, sid, &encode_p2p_tx(&src_txs[ti]), false);
                         };
-                        // 4) Send every MSG_P2P_AUDIT
-                        for(0..Vec::len(src_audits)) { ai =>
+                        // 4) Send MSG_P2P_AUDIT bounded by MAX_AUDITS_PER_SYNC (256)
+                        let aud_limit = if(Vec::len(src_audits) > MAX_AUDITS_PER_SYNC) { MAX_AUDITS_PER_SYNC } else { Vec::len(src_audits) };
+                        for(0..aud_limit) { ai =>
                             let _ = send_quic_frame(srv, sid, &encode_p2p_audit(&src_audits[ai]), false);
                         };
                         // 5) Finish server send side of bidi stream
@@ -1310,7 +1359,7 @@ fn run_quod_quic_sync_over_link(
                                         return(sync_result_rejected(cli, srv, "bad-headers"), @run_quod_quic_sync_over_link),
                                     Some(hs) => hs
                                 };
-                                if(Vec::len(&rx_hdrs) > 0 and { not(verify_header_chain(&dst_cm.active, &rx_hdrs)) }) {
+                                if(Vec::len(&rx_hdrs) > 0 and { not(verify_header_chain_cursor(&mut hdr_cur_h, &mut hdr_cur_hash, &mut hdr_cur_eta, &rx_hdrs)) }) {
                                     headers_ok = false;
                                     quic_close(cli, 0x422u64, "invalid-header-chain");
                                     return(sync_result_rejected(cli, srv, "invalid-header-chain"), @run_quod_quic_sync_over_link)
@@ -1340,6 +1389,10 @@ fn run_quod_quic_sync_over_link(
                                     txs_synced = txs_synced + 1
                                 };
                             } else if(mtype == MSG_P2P_AUDIT) {
+                                if(audits_synced >= MAX_AUDITS_PER_SYNC) {
+                                    quic_close(cli, 0x429u64, "too-many-audits");
+                                    return(sync_result_rejected(cli, srv, "too-many-audits"), @run_quod_quic_sync_over_link)
+                                };
                                 let rx_aud = match(decode_p2p_audit(&f)) {
                                     None =>
                                         quic_close(cli, 0x400u64, "bad-audit");
