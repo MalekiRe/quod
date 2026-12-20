@@ -19,7 +19,8 @@ use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock};
 use std::intrinsics::{int_and, int_shl, int_shr, int_xor};
 use std::vec::{Vec};
 
-use crate::ledger::{Ledger, clone_u8_vec, push_u32_le_buf};
+use crate::hash::{b3_hash, ct_eq_32};
+use crate::ledger::{Ledger, clone_u8_vec, push_u32_le_buf, push_u64_le_buf, push_bytes32};
 use crate::vrf_xmss::{ProviderKeyRegistry, EpochBeaconRegistry, arch_beacon};
 use crate::audit_rules::{
     OnChainAuditTranscriptRegistry, lookup_audit_transcript_v33,
@@ -28,14 +29,16 @@ use crate::audit_rules::{
     expected_v33_round3_proof_digest, adjudicate_targeted_private_audit_v33,
 };
 use crate::bb31::{
-    BB_P_U64, bb_from_i32, bb_to_i64_signed, blake3_u32_vec, os_csprng_u64, Transcript31,
+    BB_P_U64, bb_from_i32, bb_to_i64_signed, blake3_u32_vec, os_csprng_u64, os_csprng_seed256, Transcript31,
 };
+use crate::transcript::{digest_eq};
 use crate::bb31_pcs::{BB4PcsGpuFuncs};
 use crate::pcs::{MIN_FRI_QUERIES, gpu_vram_used_mb};
 use crate::fast_matmul::{FastMatMulGpuFuncs};
 use crate::multidtype::{
     MultiDtypeGpuFuncs, Fp8MatMulV4Proof,
-    fp8_matmul_v4_prove, fp8_matmul_v4_verify, fp8_matmul_v4_proof_bytes,
+    fp8_commit_x_block_root, fp8_matmul_v4_prove, fp8_matmul_v4_prove_with_x_seed,
+    fp8_matmul_v4_verify, fp8_matmul_v4_proof_bytes,
 };
 use crate::safetensors::{QwenWeights, safetensors_copy_u8, safetensors_copy_u32};
 use crate::qwen_engine::{
@@ -91,6 +94,8 @@ pub struct QwenAuditContext {
     pub model_id: [u8; 32],
     pub loaded_weights_digest: [u8; 32],
     pub audit_layer: usize,
+    pub audit_pos: usize,
+    pub com_kv: [u8; 32],
     pub audit_beacon: [u8; 32],
     pub round3_l1_beacon: [u8; 32],
     pub expected_r2_heads_root: [u8; 32],
@@ -114,6 +119,8 @@ pub fn bind_qwen_audit_context(
     tr.absorb_bytes32("qa_mid", &ctx.model_id);
     tr.absorb_bytes32("qa_wgt", &ctx.loaded_weights_digest);
     tr.absorb_u64("qa_lyr", ctx.audit_layer as u64);
+    tr.absorb_u64("qa_pos", ctx.audit_pos as u64);
+    tr.absorb_bytes32("qa_ckv", &ctx.com_kv);
     tr.absorb_bytes32("qa_abcn", &ctx.audit_beacon);
     tr.absorb_bytes32("qa_r3bcn", &ctx.round3_l1_beacon);
     tr.absorb_bytes32("qa_r2hdr", &ctx.expected_r2_heads_root);
@@ -123,6 +130,100 @@ pub fn bind_qwen_audit_context(
     tr.absorb_digest("qa_wsc", w_scale_digest);
     tr.absorb_digest("qa_bias", bias_digest);
     tr.absorb_u64("qa_xsc", x_scale_bits as u64)
+}
+
+// ============================================================================
+// FINAL-CRIT-2: Canonical Round-2 Layer I/O Commitment (`expected_r2_heads_root`)
+//   Cryptographically binds every projection's verified BaseFold input commitment
+//   `root_r1` (shared across Q/K/V and across gate/up!) and exact proved integer
+//   projection output `y_total_i64` into Round-2 `expected_r2_heads_root`!
+// ============================================================================
+
+pub fn compute_com_x_from_roots(roots: &Vec<Digest256>) -> [u8; 32] {
+    let dom = "QUOD-COM-X-BLOCKS-V33".as_bytes();
+    let n = roots.len();
+    let mut buf = Vec::with_capacity(dom.len() + 4 + n * 32);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u32_le_buf(&mut buf, n as u32);
+    for(0..n) { b =>
+        for(0..32) { k => Vec::push(&mut buf, roots[b].bytes[k]) }
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn compute_com_y_from_i64(y: &Vec<i64>) -> [u8; 32] {
+    let dom = "QUOD-COM-Y-I64-V33".as_bytes();
+    let n = y.len();
+    let mut buf = Vec::with_capacity(dom.len() + 4 + n * 8);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u32_le_buf(&mut buf, n as u32);
+    for(0..n) { i =>
+        let v = y[i];
+        let zz = if(v >= 0i64) {
+            (v as u64) * 2u64
+        } else {
+            (((0i64 - (v + 1i64)) as u64) * 2u64) + 1u64
+        };
+        push_u64_le_buf(&mut buf, zz)
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn is_all_zero_i64_vec(v: &Vec<i64>) -> Bool {
+    for(0..v.len()) { i =>
+        if(v[i] != 0i64) { return(false, @is_all_zero_i64_vec) };
+    };
+    true
+}
+
+pub fn compute_qwen_layer_r2_root(
+    layer_idx: usize,
+    token_pos: usize,
+    com_kv: &[u8; 32],
+    com_x_qkv: &[u8; 32],
+    com_y_q: &[u8; 32],
+    com_y_k: &[u8; 32],
+    com_y_v: &[u8; 32],
+    com_x_o: &[u8; 32],
+    com_y_o: &[u8; 32],
+    com_x_mlp: &[u8; 32],
+    com_y_gate: &[u8; 32],
+    com_y_up: &[u8; 32],
+    com_x_down: &[u8; 32],
+    com_y_down: &[u8; 32],
+) -> [u8; 32] {
+    let dom = "QUOD-R2-LAYER-IO-V33".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 16 + 12 * 32);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u64_le_buf(&mut buf, layer_idx as u64);
+    push_u64_le_buf(&mut buf, token_pos as u64);
+    push_bytes32(&mut buf, com_kv);
+    push_bytes32(&mut buf, com_x_qkv);
+    push_bytes32(&mut buf, com_y_q);
+    push_bytes32(&mut buf, com_y_k);
+    push_bytes32(&mut buf, com_y_v);
+    push_bytes32(&mut buf, com_x_o);
+    push_bytes32(&mut buf, com_y_o);
+    push_bytes32(&mut buf, com_x_mlp);
+    push_bytes32(&mut buf, com_y_gate);
+    push_bytes32(&mut buf, com_y_up);
+    push_bytes32(&mut buf, com_x_down);
+    push_bytes32(&mut buf, com_y_down);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub struct QwenLayerR2Witness {
+    pub audit_layer: usize,
+    pub audit_pos: usize,
+    pub x_qkv_seeds: Vec<Digest256>,
+    pub x_o_seeds: Vec<Digest256>,
+    pub x_mlp_seeds: Vec<Digest256>,
+    pub x_down_seeds: Vec<Digest256>,
+    pub com_x_qkv: [u8; 32],
+    pub com_x_o: [u8; 32],
+    pub com_x_mlp: [u8; 32],
+    pub com_x_down: [u8; 32],
+    pub r2_heads_root: [u8; 32],
 }
 
 pub struct QwenProjBlockProof {
@@ -144,10 +245,14 @@ pub struct QwenProjProofBundle {
 
 pub struct QwenLayerProofBundle {
     pub audit_layer: usize,
+    pub audit_pos: usize,
     pub q_queries: usize,
     pub projs: Vec<QwenProjProofBundle>,
     pub proof_bundle_bytes: Vec<u8>,
     pub provider_proof_digest: [u8; 32],
+    pub recomputed_r2_root: [u8; 32],
+    pub r2_provider_sig: Vec<u8>,
+    pub r3_provider_sig: Vec<u8>,
 }
 
 fn qwen_proj_spec(
@@ -261,6 +366,7 @@ fn append_proof_binding_bytes(buf: &mut Vec<u8>, proj_id: usize, block_idx: usiz
     push_u32_le_buf(buf, block_idx as u32);
     push_u32_le_buf(buf, x_scale_bits);
     for(0..32) { i => Vec::push(buf, p.root_r1.bytes[i]) };
+    for(0..32) { i => Vec::push(buf, p.root_ym.bytes[i]) };
     for(0..32) { i => Vec::push(buf, p.root_r2.bytes[i]) };
     push_u32_le_buf(buf, p.y_eval.c0);
     push_u32_le_buf(buf, p.y_eval.c1);
@@ -268,6 +374,109 @@ fn append_proof_binding_bytes(buf: &mut Vec<u8>, proj_id: usize, block_idx: usiz
     push_u32_le_buf(buf, p.y_eval.c3);
     push_u32_le_buf(buf, p.sc.final_a.c0);
     push_u32_le_buf(buf, p.sc.final_b.c0)
+}
+
+fn commit_x_input_blocks_r2(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    x_raw_active: &Vec<u32>,
+    dec_tbl: &Vec<i32>,
+    k_active: usize,
+) -> (Vec<Digest256>, [u8; 32]) / {Console, Process} {
+    let n_blocks = (k_active + QWEN_FP8_K_BLOCK - 1) / QWEN_FP8_K_BLOCK;
+    let mut seeds: Vec<Digest256> = Vec::with_capacity(n_blocks);
+    let mut roots: Vec<Digest256> = Vec::with_capacity(n_blocks);
+    for(0..n_blocks) { b =>
+        let col_start = b * QWEN_FP8_K_BLOCK;
+        let rem = k_active - col_start;
+        let k_blk = if(rem > QWEN_FP8_K_BLOCK) { QWEN_FP8_K_BLOCK } else { rem };
+        let (x_raw_bb, x_dec_bb, _) = prepare_padded_x_fp8_block(x_raw_active, dec_tbl, col_start, k_blk);
+        let x_seed = os_csprng_seed256();
+        let root_r1 = fp8_commit_x_block_root(ctx, pcs_funcs, &x_raw_bb, &x_dec_bb, QWEN_FP8_LOG_K_BLOCK, &x_seed);
+        Vec::push(&mut seeds, x_seed);
+        Vec::push(&mut roots, root_r1)
+    };
+    let com_x = compute_com_x_from_roots(&roots);
+    (seeds, com_x)
+}
+
+fn compute_proj_y_total_i64_cpu(
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    audit_layer: usize,
+    proj_id: usize,
+    x_raw_active: &Vec<u32>,
+    dec_tbl: &Vec<i32>,
+) -> Vec<i64> {
+    let (w_idx, _s_idx, _b_idx_opt, m_active, k_active, log_m, _name) = qwen_proj_spec(idx, audit_layer, proj_id);
+    let w_packed = safetensors_copy_u32(&w.tensors[w_idx]);
+    let n_blocks = (k_active + QWEN_FP8_K_BLOCK - 1) / QWEN_FP8_K_BLOCK;
+    let mut y_total = Vec::filled(m_active, 0i64);
+    for(0..n_blocks) { b =>
+        let col_start = b * QWEN_FP8_K_BLOCK;
+        let rem = k_active - col_start;
+        let k_blk = if(rem > QWEN_FP8_K_BLOCK) { QWEN_FP8_K_BLOCK } else { rem };
+        let w_blk = slice_fp8_w_block_u32(&w_packed, m_active, k_active, col_start, k_blk, 0xFFFFFFFFu32);
+        let (_, _, x_dec_i32) = prepare_padded_x_fp8_block(x_raw_active, dec_tbl, col_start, k_blk);
+        let (_, y_blk_i64) = compute_fp8_y_block_cpu(&w_blk, &x_dec_i32, dec_tbl, m_active, k_blk, log_m);
+        for(0..m_active) { i => y_total[i] = y_total[i] + y_blk_i64[i] }
+    };
+    y_total
+}
+
+// FINAL-CRIT-2: Compute provider's Round-2 `expected_r2_heads_root` binding the exact BaseFold
+// `root_r1` input commitments (shared across Q/K/V and gate/up) and all 7 exact `y_total_i64` outputs!
+pub fn prepare_qwen_layer_r2_commitment(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    trace: &QwenSpotAuditTrace,
+    audit_layer: usize,
+    com_kv: &[u8; 32],
+) -> QwenLayerR2Witness / {Console, Process} {
+    let dec_tbl = build_dec_i32_table();
+    let (x_qkv_seeds, com_x_qkv)   = commit_x_input_blocks_r2(ctx, pcs_funcs, &trace.x_qkv_fp8,  &dec_tbl, QWEN_HIDDEN);
+    let (x_o_seeds, com_x_o)       = commit_x_input_blocks_r2(ctx, pcs_funcs, &trace.x_o_fp8,    &dec_tbl, QWEN_HIDDEN);
+    let (x_mlp_seeds, com_x_mlp)   = commit_x_input_blocks_r2(ctx, pcs_funcs, &trace.x_mlp_fp8,  &dec_tbl, QWEN_HIDDEN);
+    let (x_down_seeds, com_x_down) = commit_x_input_blocks_r2(ctx, pcs_funcs, &trace.x_down_fp8, &dec_tbl, QWEN_INTER);
+
+    let y_q    = compute_proj_y_total_i64_cpu(w, idx, audit_layer, 0, &trace.x_qkv_fp8,  &dec_tbl);
+    let y_k    = compute_proj_y_total_i64_cpu(w, idx, audit_layer, 1, &trace.x_qkv_fp8,  &dec_tbl);
+    let y_v    = compute_proj_y_total_i64_cpu(w, idx, audit_layer, 2, &trace.x_qkv_fp8,  &dec_tbl);
+    let y_o    = compute_proj_y_total_i64_cpu(w, idx, audit_layer, 3, &trace.x_o_fp8,    &dec_tbl);
+    let y_gate = compute_proj_y_total_i64_cpu(w, idx, audit_layer, 4, &trace.x_mlp_fp8,  &dec_tbl);
+    let y_up   = compute_proj_y_total_i64_cpu(w, idx, audit_layer, 5, &trace.x_mlp_fp8,  &dec_tbl);
+    let y_down = compute_proj_y_total_i64_cpu(w, idx, audit_layer, 6, &trace.x_down_fp8, &dec_tbl);
+
+    let com_y_q    = compute_com_y_from_i64(&y_q);
+    let com_y_k    = compute_com_y_from_i64(&y_k);
+    let com_y_v    = compute_com_y_from_i64(&y_v);
+    let com_y_o    = compute_com_y_from_i64(&y_o);
+    let com_y_gate = compute_com_y_from_i64(&y_gate);
+    let com_y_up   = compute_com_y_from_i64(&y_up);
+    let com_y_down = compute_com_y_from_i64(&y_down);
+
+    let r2_root = compute_qwen_layer_r2_root(
+        audit_layer, trace.audit_pos, com_kv,
+        &com_x_qkv, &com_y_q, &com_y_k, &com_y_v,
+        &com_x_o, &com_y_o,
+        &com_x_mlp, &com_y_gate, &com_y_up,
+        &com_x_down, &com_y_down,
+    );
+    QwenLayerR2Witness {
+        audit_layer: audit_layer,
+        audit_pos: trace.audit_pos,
+        x_qkv_seeds: x_qkv_seeds,
+        x_o_seeds: x_o_seeds,
+        x_mlp_seeds: x_mlp_seeds,
+        x_down_seeds: x_down_seeds,
+        com_x_qkv: com_x_qkv,
+        com_x_o: com_x_o,
+        com_x_mlp: com_x_mlp,
+        com_x_down: com_x_down,
+        r2_heads_root: r2_root,
+    }
 }
 
 pub struct ProjAuditRes {
@@ -295,6 +504,7 @@ fn audit_one_qwen_proj(
     proj_id: usize,
     x_raw_active: &Vec<u32>,
     x_scale: f32,
+    x_block_seeds: &Vec<Digest256>,
     q_queries: usize,
     proof_bundle_bytes: &mut Vec<u8>,
 ) -> ProjAuditRes / {Console, Process, Clock} {
@@ -329,17 +539,17 @@ fn audit_one_qwen_proj(
         let d_w = check_cu_sa("alloc d_w_blk", DeviceBuf::alloc(w_blk.len() * 4));
         let _ = check_cu_sa("up d_w_blk", d_w.upload_u32(&w_blk));
 
-        // HIGH-3: Fresh OS CSPRNG (`/dev/urandom`) seed for every block!
+        // HIGH-3 & FINAL-CRIT-2: Fresh OS CSPRNG seed per block, reusing Round-2's `x_block_seeds[b]` for shared `root_r1`!
         let zk_nonce = os_csprng_u64();
 
         let tp0 = monotonic();
         let mut tr_p = Transcript31::new(tag.as_str());
         bind_qwen_audit_context(&mut tr_p, audit_ctx, proj_id, b, &w_scale_dig, &bias_dig, x_scale_bits);
-        let proof = fp8_matmul_v4_prove(
+        let proof = fp8_matmul_v4_prove_with_x_seed(
             ctx, pcs_funcs, fm_funcs, md_funcs,
             &d_w, &w_blk_dig, d_lut, gpu_lut,
             &x_raw_bb, &x_dec_bb, &y_blk_bb, packed_lut,
-            m_active, k_blk, log_m, QWEN_FP8_LOG_K_BLOCK, q_queries, zk_nonce, &mut tr_p
+            m_active, k_blk, log_m, QWEN_FP8_LOG_K_BLOCK, q_queries, &x_block_seeds[b], zk_nonce, &mut tr_p
         );
         prove_ns = prove_ns + (monotonic() - tp0);
         let cur_mb = gpu_vram_used_mb();
@@ -410,6 +620,7 @@ pub fn verify_qwen_layer_proof_bundle(
     require_all_7: Bool,
 ) -> Bool {
     if(bundle.audit_layer != audit_ctx.audit_layer
+        or { bundle.audit_pos != audit_ctx.audit_pos }
         or { bundle.audit_layer >= QWEN_LAYERS }
         or { bundle.q_queries < MIN_FRI_QUERIES }
         or { bundle.projs.len() == 0 }
@@ -418,6 +629,8 @@ pub fn verify_qwen_layer_proof_bundle(
     };
     let (gpu_lut, packed_lut) = build_qwen_fp8_binius_luts();
     let mut recomputed_bytes: Vec<u8> = Vec::new();
+    let mut proj_x_roots: Vec<Vec<Digest256>> = Vec::with_capacity(bundle.projs.len());
+    let mut proj_y_coms: Vec<[u8; 32]> = Vec::with_capacity(bundle.projs.len());
 
     for(0..bundle.projs.len()) { pi =>
         let pb = &bundle.projs[pi];
@@ -429,6 +642,10 @@ pub fn verify_qwen_layer_proof_bundle(
             or { pb.y_total_i64.len() != exp_m }) {
             return(false, @verify_qwen_layer_proof_bundle)
         };
+        // FINAL-CRIT-2: Reject trivial zero-activation substitution (`all_zero(y_total_i64)`)!
+        if(is_all_zero_i64_vec(&pb.y_total_i64)) {
+            return(false, @verify_qwen_layer_proof_bundle)
+        };
         let exp_n_blocks = (exp_k + QWEN_FP8_K_BLOCK - 1) / QWEN_FP8_K_BLOCK;
         if(pb.blocks.len() != exp_n_blocks) {
             return(false, @verify_qwen_layer_proof_bundle)
@@ -438,6 +655,7 @@ pub fn verify_qwen_layer_proof_bundle(
         let (w_scale_dig, bias_dig) = compute_scale_and_bias_digests(w, s_idx, b_idx_opt);
         let tag = String::from("QUOD_QWEN25_7B_FP8_") + name;
         let mut sum_i64 = Vec::filled(exp_m, 0i64);
+        let mut blk_r1s: Vec<Digest256> = Vec::with_capacity(exp_n_blocks);
 
         for(0..exp_n_blocks) { b =>
             let blk = &pb.blocks[b];
@@ -468,6 +686,7 @@ pub fn verify_qwen_layer_proof_bundle(
                 };
                 sum_i64[i] = sum_i64[i] + d_signed
             };
+            Vec::push(&mut blk_r1s, blk.proof.root_r1);
             append_proof_binding_bytes(&mut recomputed_bytes, pb.proj_id, b, pb.x_scale_bits, &blk.proof)
         };
 
@@ -475,7 +694,51 @@ pub fn verify_qwen_layer_proof_bundle(
             if(sum_i64[i] != pb.y_total_i64[i]) {
                 return(false, @verify_qwen_layer_proof_bundle)
             };
-        }
+        };
+        Vec::push(&mut proj_x_roots, blk_r1s);
+        Vec::push(&mut proj_y_coms, compute_com_y_from_i64(&pb.y_total_i64))
+    };
+
+    // FINAL-CRIT-2: Enforce shared-input `root_r1` equality across (q, k, v) and across (gate, up),
+    // AND cryptographically verify recomputed Round-2 `expected_r2_heads_root`!
+    if(require_all_7) {
+        // q_proj (0), k_proj (1), v_proj (2) MUST share identical `root_r1` per K-block!
+        let n_qkv = proj_x_roots[0].len();
+        if(proj_x_roots[1].len() != n_qkv or { proj_x_roots[2].len() != n_qkv }) {
+            return(false, @verify_qwen_layer_proof_bundle)
+        };
+        for(0..n_qkv) { b =>
+            if(not(digest_eq(&proj_x_roots[0][b], &proj_x_roots[1][b]))
+                or { not(digest_eq(&proj_x_roots[0][b], &proj_x_roots[2][b])) }) {
+                return(false, @verify_qwen_layer_proof_bundle)
+            };
+        };
+        // gate_proj (4) and up_proj (5) MUST share identical `root_r1` per K-block!
+        let n_mlp = proj_x_roots[4].len();
+        if(proj_x_roots[5].len() != n_mlp) {
+            return(false, @verify_qwen_layer_proof_bundle)
+        };
+        for(0..n_mlp) { b =>
+            if(not(digest_eq(&proj_x_roots[4][b], &proj_x_roots[5][b]))) {
+                return(false, @verify_qwen_layer_proof_bundle)
+            };
+        };
+
+        let com_x_qkv  = compute_com_x_from_roots(&proj_x_roots[0]);
+        let com_x_o    = compute_com_x_from_roots(&proj_x_roots[3]);
+        let com_x_mlp  = compute_com_x_from_roots(&proj_x_roots[4]);
+        let com_x_down = compute_com_x_from_roots(&proj_x_roots[6]);
+        let recomputed_r2 = compute_qwen_layer_r2_root(
+            audit_ctx.audit_layer, audit_ctx.audit_pos, &audit_ctx.com_kv,
+            &com_x_qkv, &proj_y_coms[0], &proj_y_coms[1], &proj_y_coms[2],
+            &com_x_o, &proj_y_coms[3],
+            &com_x_mlp, &proj_y_coms[4], &proj_y_coms[5],
+            &com_x_down, &proj_y_coms[6],
+        );
+        if(not(ct_eq_32(&recomputed_r2, &audit_ctx.expected_r2_heads_root))
+            or { not(ct_eq_32(&recomputed_r2, &bundle.recomputed_r2_root)) }) {
+            return(false, @verify_qwen_layer_proof_bundle)
+        };
     };
 
     if(recomputed_bytes.len() != bundle.proof_bundle_bytes.len()) {
@@ -509,6 +772,7 @@ pub fn run_phase3_qwen_spot_zk_audit(
     w: &QwenWeights,
     idx: &QwenModelIdx,
     trace: &QwenSpotAuditTrace,
+    r2_wit: &QwenLayerR2Witness,
     audit_ctx: &QwenAuditContext,
     q_queries: usize,
 ) -> LayerSpotAuditSummary / {Console, Process, Clock} {
@@ -526,19 +790,19 @@ pub fn run_phase3_qwen_spot_zk_audit(
     let mut all_ok = true;
 
     let r0 = audit_one_qwen_proj(ctx, pcs_funcs, fm_funcs, md_funcs, &d_lut, &gpu_lut, &packed_lut, &dec_tbl,
-        w, idx, audit_ctx, 0, &trace.x_qkv_fp8, trace.x_qkv_scale, q_queries, &mut bundle_bytes);
+        w, idx, audit_ctx, 0, &trace.x_qkv_fp8, trace.x_qkv_scale, &r2_wit.x_qkv_seeds, q_queries, &mut bundle_bytes);
     let r1 = audit_one_qwen_proj(ctx, pcs_funcs, fm_funcs, md_funcs, &d_lut, &gpu_lut, &packed_lut, &dec_tbl,
-        w, idx, audit_ctx, 1, &trace.x_qkv_fp8, trace.x_qkv_scale, q_queries, &mut bundle_bytes);
+        w, idx, audit_ctx, 1, &trace.x_qkv_fp8, trace.x_qkv_scale, &r2_wit.x_qkv_seeds, q_queries, &mut bundle_bytes);
     let r2 = audit_one_qwen_proj(ctx, pcs_funcs, fm_funcs, md_funcs, &d_lut, &gpu_lut, &packed_lut, &dec_tbl,
-        w, idx, audit_ctx, 2, &trace.x_qkv_fp8, trace.x_qkv_scale, q_queries, &mut bundle_bytes);
+        w, idx, audit_ctx, 2, &trace.x_qkv_fp8, trace.x_qkv_scale, &r2_wit.x_qkv_seeds, q_queries, &mut bundle_bytes);
     let r3 = audit_one_qwen_proj(ctx, pcs_funcs, fm_funcs, md_funcs, &d_lut, &gpu_lut, &packed_lut, &dec_tbl,
-        w, idx, audit_ctx, 3, &trace.x_o_fp8, trace.x_o_scale, q_queries, &mut bundle_bytes);
+        w, idx, audit_ctx, 3, &trace.x_o_fp8, trace.x_o_scale, &r2_wit.x_o_seeds, q_queries, &mut bundle_bytes);
     let r4 = audit_one_qwen_proj(ctx, pcs_funcs, fm_funcs, md_funcs, &d_lut, &gpu_lut, &packed_lut, &dec_tbl,
-        w, idx, audit_ctx, 4, &trace.x_mlp_fp8, trace.x_mlp_scale, q_queries, &mut bundle_bytes);
+        w, idx, audit_ctx, 4, &trace.x_mlp_fp8, trace.x_mlp_scale, &r2_wit.x_mlp_seeds, q_queries, &mut bundle_bytes);
     let r5 = audit_one_qwen_proj(ctx, pcs_funcs, fm_funcs, md_funcs, &d_lut, &gpu_lut, &packed_lut, &dec_tbl,
-        w, idx, audit_ctx, 5, &trace.x_mlp_fp8, trace.x_mlp_scale, q_queries, &mut bundle_bytes);
+        w, idx, audit_ctx, 5, &trace.x_mlp_fp8, trace.x_mlp_scale, &r2_wit.x_mlp_seeds, q_queries, &mut bundle_bytes);
     let r6 = audit_one_qwen_proj(ctx, pcs_funcs, fm_funcs, md_funcs, &d_lut, &gpu_lut, &packed_lut, &dec_tbl,
-        w, idx, audit_ctx, 6, &trace.x_down_fp8, trace.x_down_scale, q_queries, &mut bundle_bytes);
+        w, idx, audit_ctx, 6, &trace.x_down_fp8, trace.x_down_scale, &r2_wit.x_down_seeds, q_queries, &mut bundle_bytes);
 
     let mut projs: Vec<QwenProjProofBundle> = Vec::with_capacity(7);
     let mut rs: Vec<ProjAuditRes> = Vec::with_capacity(7);
@@ -564,6 +828,37 @@ pub fn run_phase3_qwen_spot_zk_audit(
     };
     let _ = d_lut.free();
 
+    // Recompute Round-2 `expected_r2_heads_root` strictly from the PROVED `root_r1` & `y_total_i64`!
+    let mut r1_q: Vec<Digest256> = Vec::new();
+    for(0..ordered_projs[0].blocks.len()) { b => Vec::push(&mut r1_q, ordered_projs[0].blocks[b].proof.root_r1) };
+    let mut r1_o: Vec<Digest256> = Vec::new();
+    for(0..ordered_projs[3].blocks.len()) { b => Vec::push(&mut r1_o, ordered_projs[3].blocks[b].proof.root_r1) };
+    let mut r1_m: Vec<Digest256> = Vec::new();
+    for(0..ordered_projs[4].blocks.len()) { b => Vec::push(&mut r1_m, ordered_projs[4].blocks[b].proof.root_r1) };
+    let mut r1_d: Vec<Digest256> = Vec::new();
+    for(0..ordered_projs[6].blocks.len()) { b => Vec::push(&mut r1_d, ordered_projs[6].blocks[b].proof.root_r1) };
+    let com_x_qkv_v  = compute_com_x_from_roots(&r1_q);
+    let com_y_q_v    = compute_com_y_from_i64(&ordered_projs[0].y_total_i64);
+    let com_y_k_v    = compute_com_y_from_i64(&ordered_projs[1].y_total_i64);
+    let com_y_v_v    = compute_com_y_from_i64(&ordered_projs[2].y_total_i64);
+    let com_x_o_v    = compute_com_x_from_roots(&r1_o);
+    let com_y_o_v    = compute_com_y_from_i64(&ordered_projs[3].y_total_i64);
+    let com_x_mlp_v  = compute_com_x_from_roots(&r1_m);
+    let com_y_gate_v = compute_com_y_from_i64(&ordered_projs[4].y_total_i64);
+    let com_y_up_v   = compute_com_y_from_i64(&ordered_projs[5].y_total_i64);
+    let com_x_down_v = compute_com_x_from_roots(&r1_d);
+    let com_y_down_v = compute_com_y_from_i64(&ordered_projs[6].y_total_i64);
+    let recomputed_r2 = compute_qwen_layer_r2_root(
+        audit_ctx.audit_layer, audit_ctx.audit_pos, &audit_ctx.com_kv,
+        &com_x_qkv_v, &com_y_q_v, &com_y_k_v, &com_y_v_v,
+        &com_x_o_v, &com_y_o_v,
+        &com_x_mlp_v, &com_y_gate_v, &com_y_up_v,
+        &com_x_down_v, &com_y_down_v,
+    );
+    if(not(ct_eq_32(&recomputed_r2, &audit_ctx.expected_r2_heads_root))) {
+        all_ok = false
+    };
+
     let prov_dig = expected_v33_round3_proof_digest(
         &audit_ctx.session_id,
         &audit_ctx.provider_pk,
@@ -587,12 +882,102 @@ pub fn run_phase3_qwen_spot_zk_audit(
         peak_vram_mb: peak_v,
         bundle: QwenLayerProofBundle {
             audit_layer: audit_ctx.audit_layer,
+            audit_pos: audit_ctx.audit_pos,
             q_queries: q_queries,
             projs: ordered_projs,
             proof_bundle_bytes: bundle_bytes,
             provider_proof_digest: prov_dig,
+            recomputed_r2_root: recomputed_r2,
+            r2_provider_sig: Vec::new(),
+            r3_provider_sig: Vec::new(),
         },
     }
+}
+
+// FINAL-CRIT-2 LIVE EXPLOIT HELPER: Attacker builds a REAL `fp8_matmul_v4_prove` proof for
+// ALL-ZERO activations `x = [0..0]`, `y = [0..0]` against REAL Qwen2.5-7B-FP8 weights `W`
+// under an honest `audit_ctx` — passes raw `fp8_matmul_v4_verify`, MUST BE REJECTED 100% by
+// `verify_qwen_layer_proof_bundle`!
+pub fn build_zero_activation_qwen_attack_bundle(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    audit_ctx: &QwenAuditContext,
+    q_queries: usize,
+) -> (Bool, QwenLayerProofBundle) / {Console, Process, Clock} {
+    let (gpu_lut, packed_lut) = build_qwen_fp8_binius_luts();
+    let dec_tbl = build_dec_i32_table();
+    let d_lut = check_cu_sa("alloc zero atk lut", DeviceBuf::alloc(256 * 4));
+    let _ = check_cu_sa("up zero atk lut", d_lut.upload_u32(&gpu_lut));
+
+    let zero_x_hidden = Vec::filled(QWEN_HIDDEN, 0u32);
+    let (w_idx, s_idx, b_idx_opt, m_active, k_active, log_m, name) = qwen_proj_spec(idx, audit_ctx.audit_layer, 0);
+    let w_packed = safetensors_copy_u32(&w.tensors[w_idx]);
+    let (w_scale_dig, bias_dig) = compute_scale_and_bias_digests(w, s_idx, b_idx_opt);
+    let x_scale_bits = f32::to_bits(1.0f32);
+    let tag = String::from("QUOD_QWEN25_7B_FP8_") + name;
+
+    let n_blocks = (k_active + QWEN_FP8_K_BLOCK - 1) / QWEN_FP8_K_BLOCK;
+    let mut blocks: Vec<QwenProjBlockProof> = Vec::with_capacity(n_blocks);
+    let mut atk_bytes: Vec<u8> = Vec::new();
+    let mut raw_verify_passed = true;
+
+    for(0..n_blocks) { b =>
+        let col_start = b * QWEN_FP8_K_BLOCK;
+        let rem = k_active - col_start;
+        let k_blk = if(rem > QWEN_FP8_K_BLOCK) { QWEN_FP8_K_BLOCK } else { rem };
+        let w_blk = slice_fp8_w_block_u32(&w_packed, m_active, k_active, col_start, k_blk, 0xFFFFFFFFu32);
+        let w_blk_dig = blake3_u32_vec("W_FP8", &w_blk);
+        let (x_raw_bb, x_dec_bb, x_dec_i32) = prepare_padded_x_fp8_block(&zero_x_hidden, &dec_tbl, col_start, k_blk);
+        let (y_blk_bb, _) = compute_fp8_y_block_cpu(&w_blk, &x_dec_i32, &dec_tbl, m_active, k_blk, log_m);
+
+        let d_w = check_cu_sa("alloc d_w_zero", DeviceBuf::alloc(w_blk.len() * 4));
+        let _ = check_cu_sa("up d_w_zero", d_w.upload_u32(&w_blk));
+        let mut tr_p = Transcript31::new(tag.as_str());
+        bind_qwen_audit_context(&mut tr_p, audit_ctx, 0, b, &w_scale_dig, &bias_dig, x_scale_bits);
+        let p = fp8_matmul_v4_prove(
+            ctx, pcs_funcs, fm_funcs, md_funcs,
+            &d_w, &w_blk_dig, &d_lut, &gpu_lut,
+            &x_raw_bb, &x_dec_bb, &y_blk_bb, &packed_lut,
+            m_active, k_blk, log_m, QWEN_FP8_LOG_K_BLOCK, q_queries, os_csprng_u64(), &mut tr_p
+        );
+        let _ = d_w.free();
+
+        let mut tr_v = Transcript31::new(tag.as_str());
+        bind_qwen_audit_context(&mut tr_v, audit_ctx, 0, b, &w_scale_dig, &bias_dig, x_scale_bits);
+        if(not(fp8_matmul_v4_verify(&w_blk, &gpu_lut, &y_blk_bb, &packed_lut, m_active, k_blk, log_m, QWEN_FP8_LOG_K_BLOCK, q_queries, &p, &mut tr_v))) {
+            raw_verify_passed = false
+        };
+        append_proof_binding_bytes(&mut atk_bytes, 0, b, x_scale_bits, &p);
+        Vec::push(&mut blocks, QwenProjBlockProof { block_idx: b, k_blk: k_blk, y_blk_bb: y_blk_bb, proof: p })
+    };
+    let _ = d_lut.free();
+
+    let mut projs: Vec<QwenProjProofBundle> = Vec::with_capacity(1);
+    Vec::push(&mut projs, QwenProjProofBundle {
+        proj_id: 0, m_active: m_active, k_active: k_active, log_m: log_m,
+        x_scale_bits: x_scale_bits, y_total_i64: Vec::filled(m_active, 0i64), blocks: blocks,
+    });
+    let atk_dig = expected_v33_round3_proof_digest(
+        &audit_ctx.session_id, &audit_ctx.provider_pk, &audit_ctx.model_id,
+        &audit_ctx.audit_beacon, &audit_ctx.round3_l1_beacon, &audit_ctx.expected_r2_heads_root,
+        &audit_ctx.chunk_commit_digest, &audit_ctx.io_commit,
+        audit_ctx.claimed_surprisal_millibits, audit_ctx.claimed_cone_start_t, &atk_bytes,
+    );
+    (raw_verify_passed, QwenLayerProofBundle {
+        audit_layer: audit_ctx.audit_layer,
+        audit_pos: audit_ctx.audit_pos,
+        q_queries: q_queries,
+        projs: projs,
+        proof_bundle_bytes: atk_bytes,
+        provider_proof_digest: atk_dig,
+        recomputed_r2_root: [0u8; 32],
+        r2_provider_sig: Vec::new(),
+        r3_provider_sig: Vec::new(),
+    })
 }
 
 pub struct CheatAuditSummary {
@@ -740,10 +1125,14 @@ pub fn run_phase4_provider_c_cheat_audit(
         verify_ns: verify_ns,
         forged_bundle: QwenLayerProofBundle {
             audit_layer: audit_ctx_c.audit_layer,
+            audit_pos: audit_ctx_c.audit_pos,
             q_queries: q_queries,
             projs: forged_projs,
             proof_bundle_bytes: forged_bytes,
             provider_proof_digest: forged_dig,
+            recomputed_r2_root: [0u8; 32],
+            r2_provider_sig: Vec::new(),
+            r3_provider_sig: Vec::new(),
         },
     }
 }
@@ -784,6 +1173,8 @@ pub fn adjudicate_gpu_binius_layer_audit_v33(
                         model_id: receipt.model_id,
                         loaded_weights_digest: *loaded_weights_digest,
                         audit_layer: expected_layer,
+                        audit_pos: bundle.audit_pos,
+                        com_kv: provider_comm.com_kv,
                         audit_beacon: tr.audit_beacon,
                         round3_l1_beacon: tr.round3_l1_beacon,
                         expected_r2_heads_root: tr.expected_r2_heads_root,
@@ -801,6 +1192,9 @@ pub fn adjudicate_gpu_binius_layer_audit_v33(
         binius_verified: binius_verified,
         proof_digest: bundle.provider_proof_digest,
         proof_bytes: clone_u8_vec(&bundle.proof_bundle_bytes),
+        r2_provider_sig: clone_u8_vec(&bundle.r2_provider_sig),
+        r3_provider_sig: clone_u8_vec(&bundle.r3_provider_sig),
+        r3_claimed_r2_root: bundle.recomputed_r2_root,
     };
     adjudicate_targeted_private_audit_v33(
         ledger,

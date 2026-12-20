@@ -668,12 +668,23 @@ class QuodSidecarClient:
         wallet_file: Optional[str] = None,
         wallet_pass: Optional[str] = None,
         state_dir: Optional[str] = None,
+        trusted_epoch: Optional[int] = None,
         timeout: float = 30.0,
     ) -> None:
+        if not state_dir:
+            raise ValueError(
+                "QuodSidecarClient requires an explicit private state_dir "
+                "(world-writable /tmp default is forbidden)"
+            )
+        if trusted_epoch is not None and (int(trusted_epoch) < 0 or int(trusted_epoch) > 0xFFFFFFFF):
+            raise ValueError(f"Invalid trusted_epoch={trusted_epoch!r}")
         self.quod_bin = quod_bin or _find_default_quod_binary()
         self.wallet_file = wallet_file
         self.wallet_pass = wallet_pass
-        self.state_dir = state_dir or "/tmp/quod-sidecar-state"
+        self.state_dir = str(state_dir)
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
+        self.trusted_epoch = None if trusted_epoch is None else int(trusted_epoch)
         self.timeout = float(timeout)
 
     def _build_env(self) -> Dict[str, str]:
@@ -758,17 +769,20 @@ class QuodSidecarClient:
                         raise ValueError(f"CR/LF newline injection forbidden in KV field {sk!r}")
                     tf.write(f"{sk}={sval}\n")
         try:
+            cmd = [
+                self.quod_bin,
+                "sidecar-verify",
+                "--wallet-file",
+                wallet_file,
+                "--state-dir",
+                self.state_dir,
+            ]
+            if self.trusted_epoch is not None:
+                cmd.extend(["--trusted-epoch", str(self.trusted_epoch)])
+            cmd.append(req_path)
             try:
                 proc = subprocess.run(
-                    [
-                        self.quod_bin,
-                        "sidecar-verify",
-                        "--wallet-file",
-                        wallet_file,
-                        "--state-dir",
-                        self.state_dir,
-                        req_path,
-                    ],
+                    cmd,
                     capture_output=True,
                     text=True,
                     check=False,

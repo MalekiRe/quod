@@ -37,6 +37,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Allow running directly as `python3 adapters/test_vllm_hook.py` from repo root or adapters/
@@ -552,8 +553,138 @@ def main() -> None:
             "dup-JSON-key, trailing-JSON, trailing-comma, KV-CR/LF ALL 100% REJECTED!"
         )
 
+        # --------------------------------------------------------------------
+        # Test 12: [FINAL-MED-5] Private 0700 state_dir + Concurrent 2-Process
+        #          flock Race + `--trusted-epoch` Future-Epoch Jump Guard!
+        # --------------------------------------------------------------------
+        # 12a. Omitting state_dir MUST fail closed (no world-writable /tmp default!)
+        missing_sd_raised = False
+        try:
+            QuodSidecarClient(quod_bin, wallet_file=wallet_path, wallet_pass=wallet_pass)
+        except ValueError:
+            missing_sd_raised = True
+        assert_true(missing_sd_raised, "QuodSidecarClient rejects omitted state_dir")
+        sd_mode = stat.S_IMODE(os.stat(state_dir).st_mode)
+        assert_eq(sd_mode, 0o700, "state_dir permissions are strictly 0700")
+
+        # 12b. Concurrent 2-process `sidecar-verify` race on IDENTICAL Mode A request ->
+        #      strictly 1 accepted (rc=0), 1 rejected (rc=2, reason='prefix_replay_detected')!
+        race_state_dir = os.path.join(tmpdir, "race-state")
+        race_client = QuodSidecarClient(
+            quod_bin,
+            wallet_file=wallet_path,
+            wallet_pass=wallet_pass,
+            state_dir=race_state_dir,
+            trusted_epoch=epoch_id,
+            timeout=30.0,
+        )
+        assert_eq(stat.S_IMODE(os.stat(race_state_dir).st_mode), 0o700, "race state_dir mode == 0700")
+
+        for race_round in range(3):
+            r_salt = 88000 + race_round
+            r_sampler = QuodBeaconSampler(
+                mode="mode_a",
+                epoch_beacon=epoch_beacon,
+                provider_pk=provider_pk,
+                client_salt=r_salt,
+                prefill_len=prefill_len,
+                temperature=0.8,
+            )
+            r_out = []
+            for _ in range(32):
+                tok_r, _ = r_sampler.sample_step([0.0] * 64)
+                r_out.append(tok_r)
+            assert_true(r_sampler.meets_mode_a_credit, f"race round {race_round} meets 64 bits")
+            r_tap = QuodLayerCommitmentTap(model_id.hex())
+            r_req = r_tap.build_verify_request(
+                mode="mode_a",
+                epoch_id=epoch_id,
+                epoch_beacon_hex=epoch_beacon.hex(),
+                vocab_size=vocab_size,
+                prefill_len=prefill_len,
+                tokens=prompt_tokens + r_out,
+                temp_bits_hex=f"{r_sampler.temp_bits:016x}",
+                claimed_surprisal_millibits=r_sampler.surprisal_millibits,
+                claimed_cone_start_t=r_sampler.cone_start_t,
+                zero_drift_ok=True,
+                client_salt=r_salt,
+            )
+            r_req_path = os.path.join(tmpdir, f"race_{race_round}.json")
+            with open(r_req_path, "w", encoding="utf-8") as f:
+                json.dump(r_req, f)
+
+            def _run_one(_idx: int) -> Tuple[int, Dict[str, Any]]:
+                proc = subprocess.run(
+                    [
+                        quod_bin,
+                        "sidecar-verify",
+                        "--wallet-file",
+                        wallet_path,
+                        "--state-dir",
+                        race_state_dir,
+                        "--trusted-epoch",
+                        str(epoch_id),
+                        r_req_path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                    env=env,
+                )
+                return proc.returncode, json.loads(proc.stdout.strip())
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(_run_one, 0), pool.submit(_run_one, 1)]
+                results = [f.result() for f in futs]
+
+            accepted_list = [r for r in results if r[0] == 0 and r[1].get("accepted") is True]
+            rejected_list = [r for r in results if r[0] == 2 and r[1].get("reason") == "prefix_replay_detected"]
+            assert_eq(len(accepted_list), 1, f"race round {race_round}: strictly 1 accepted (got {results})")
+            assert_eq(len(rejected_list), 1, f"race round {race_round}: strictly 1 replay_blocked (got {results})")
+
+        # 12c. Future-epoch jump (`req.epoch_id = trusted_epoch + 2`) -> REJECTED & buckets NOT wiped!
+        future_epoch = epoch_id + 2
+        fut_sampler = QuodBeaconSampler(
+            mode="mode_a",
+            epoch_beacon=epoch_beacon,
+            provider_pk=provider_pk,
+            client_salt=99100,
+            prefill_len=prefill_len,
+            temperature=0.8,
+        )
+        fut_out = [fut_sampler.sample_step([0.0] * 64)[0] for _ in range(32)]
+        fut_tap = QuodLayerCommitmentTap(model_id.hex())
+        fut_req = fut_tap.build_verify_request(
+            mode="mode_a",
+            epoch_id=future_epoch,
+            epoch_beacon_hex=epoch_beacon.hex(),
+            vocab_size=vocab_size,
+            prefill_len=prefill_len,
+            tokens=prompt_tokens + fut_out,
+            temp_bits_hex=f"{fut_sampler.temp_bits:016x}",
+            claimed_surprisal_millibits=fut_sampler.surprisal_millibits,
+            claimed_cone_start_t=fut_sampler.cone_start_t,
+            zero_drift_ok=True,
+            client_salt=99100,
+        )
+        rc_fut, res_fut = race_client.verify_request(fut_req)
+        assert_eq(rc_fut, 2, "Future-epoch jump rejected with exit code 2")
+        assert_eq(res_fut["reason"], "untrusted_epoch_out_of_window", "Future-epoch jump reason")
+
+        # Verify original epoch=100 request from race_0 is STILL replay-blocked (buckets NOT wiped!)
+        with open(os.path.join(tmpdir, "race_0.json"), "r", encoding="utf-8") as f:
+            orig_race0_req = json.load(f)
+        rc_still, res_still = race_client.verify_request(orig_race0_req)
+        assert_eq(rc_still, 2, "Original epoch-100 request STILL blocked after future-epoch jump attempt")
+        assert_eq(res_still["reason"], "prefix_replay_detected", "Buckets remained intact!")
+        print(
+            "  [PASS] 12. [FINAL-MED-5] Private 0700 state_dir + 3x concurrent 2-process flock race "
+            "(strictly 1 accepted / 1 replay_blocked) + --trusted-epoch future-jump REJECTED (buckets intact)!"
+        )
+
     print("============================================================================")
-    print("  ALL 11 CROSS-LANGUAGE PARITY + MILESTONE 5C SECURITY HARDENING TESTS PASS!")
+    print("  ALL 12 CROSS-LANGUAGE PARITY + MILESTONE 5C/5D SECURITY HARDENING TESTS PASS!")
     print("============================================================================")
 
 

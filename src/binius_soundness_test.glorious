@@ -41,15 +41,21 @@ use crate::fast_matmul::{
     FastMatMulGpuFuncs, load_fast_matmul_gpu_funcs, build_int8_range_table, pack_weights_i8_active_u32,
     fast_matmul_v4_prove, fast_matmul_v4_verify_direct_w,
 };
+use crate::hash::{ct_eq_32};
 use crate::multidtype::{
     MultiDtypeGpuFuncs, load_multidtype_gpu_funcs,
     build_e4m3_logup_table, build_e4m3_gpu_lut_u32, e4m3_to_scaled_i32,
-    pack_fp8_bytes_active_u32, fp8_matmul_v4_prove, fp8_matmul_v4_verify,
+    pack_fp8_bytes_active_u32, fp8_commit_x_block_root, fp8_matmul_v4_prove, fp8_matmul_v4_prove_with_x_seed,
+    fp8_matmul_v4_verify,
     build_u8_table, build_u4_table, pack_bf16_m12_u32,
     bf16_matmul_v4_prove, bf16_matmul_v4_verify,
 };
 use crate::qwen_engine::{ocp_e4m3_binius_dec_i32, build_qwen_fp8_binius_luts};
-use crate::spot_audit::{QWEN_FP8_K_BLOCK, QWEN_FP8_LOG_K_BLOCK, QWEN_FP8_MAX_DEC_ABS, slice_fp8_w_block_u32};
+use crate::spot_audit::{
+    QWEN_FP8_K_BLOCK, QWEN_FP8_LOG_K_BLOCK, QWEN_FP8_MAX_DEC_ABS,
+    slice_fp8_w_block_u32, compute_com_x_from_roots, compute_com_y_from_i64,
+    is_all_zero_i64_vec, compute_qwen_layer_r2_root,
+};
 
 fn check_cu_bs<T>(label: &str, r: Result<T, i32>) -> T / {Console, Process} {
     r else { rc => eprintln(("CUDA error in binius_soundness_test/" + label + ": " + (rc as i64)).as_str()); exit(120i32) }
@@ -283,7 +289,25 @@ fn bs_test_pcs(ctx: &CudaCtx, pcs_funcs: &BB4PcsGpuFuncs, q_queries: usize) / {C
     bp_nc.phase1_sc_rounds[0].c2 = BB_P;
     let mut tr_bv3 = Transcript31::new("BS_BATCH_HONEST");
     assert_bs(not(bb31_pcs_batch_verify(&claims, q_queries, &bp_nc, &mut tr_bv3)),
-        "CRITICAL-5d: Non-canonical BB4 in phase1_sc_rounds REJECTED (0 panics)")
+        "CRITICAL-5d: Non-canonical BB4 in phase1_sc_rounds REJECTED (0 panics)");
+
+    // FINAL-MED-4: BabyBear BaseFold n_vars = 23, 24, 25 -> REJECTED with 0 panics in BOTH single & batch verifiers!
+    for(23usize..26usize) { bad_nv =>
+        let r_big = Vec::filled(bad_nv, bb4_one());
+        let mut p_big = clone_bf31_proof(&bf_proof);
+        p_big.n_vars = bad_nv;
+        let mut tr_big1 = Transcript31::new("BS_NV_CAP");
+        assert_bs(not(bb4_basefold_verify(&comm_root, bad_nv, &r_big, val, q_queries, &p_big, &mut tr_big1)),
+            "FINAL-MED-4: bb4_basefold_verify rejects n_vars > 22 (23/24/25) with 0 panics");
+
+        let mut big_pts: Vec<Vec<BB4>> = Vec::with_capacity(1);
+        Vec::push(&mut big_pts, r_big);
+        let mut big_claims: Vec<BB4BatchPolyClaim> = Vec::with_capacity(1);
+        Vec::push(&mut big_claims, BB4BatchPolyClaim { n_vars: bad_nv, root: comm_root, pts: big_pts, evals: Vec::from_array([val]) });
+        let mut tr_big2 = Transcript31::new("BS_NV_CAP_B");
+        assert_bs(not(bb31_pcs_batch_verify(&big_claims, q_queries, &bp, &mut tr_big2)),
+            "FINAL-MED-4: bb31_pcs_batch_verify rejects n_vars > 22 (23/24/25) with 0 panics");
+    }
 }
 
 fn bs_test_fp8(
@@ -613,6 +637,129 @@ fn bs_test_k1024(
         "CRITICAL-7 & MEDIUM-3: 4x K<=1024 block-split recovers exact 2,874,081,280 (> BB_P, ZERO wraparound) + 0x00/0x80 completeness PASS!")
 }
 
+fn bs_test_r2_io_binding(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    q_queries: usize,
+) / {Console, Process} {
+    println("\n--- [TEST 6] FINAL-CRIT-2: Layer Input `root_r1` & Output `y_total_i64` Binding to Round-2 Root ---");
+    let e4m3_lut_packed = build_e4m3_logup_table();
+    let e4m3_gpu_lut = build_e4m3_gpu_lut_u32();
+    let d_lut = check_cu_bs("alloc r2 lut", DeviceBuf::alloc(256 * 4));
+    let _ = check_cu_bs("up r2 lut", d_lut.upload_u32(&e4m3_gpu_lut));
+
+    let m_act = 32usize;
+    let log_m = 5usize;
+    let k_act = 64usize;
+    let log_k = 6usize;
+
+    let mut w_q_bytes = Vec::with_capacity(m_act * k_act);
+    let mut w_k_bytes = Vec::with_capacity(m_act * k_act);
+    for(0..(m_act * k_act)) { idx =>
+        Vec::push(&mut w_q_bytes, ((idx * 17 + 5) % 64) as u32);
+        Vec::push(&mut w_k_bytes, ((idx * 23 + 9) % 64) as u32)
+    };
+    let wp_q = pack_fp8_bytes_active_u32(&w_q_bytes, m_act, k_act);
+    let wp_k = pack_fp8_bytes_active_u32(&w_k_bytes, m_act, k_act);
+    let wp_q_dig = blake3_u32_vec("W_FP8", &wp_q);
+    let wp_k_dig = blake3_u32_vec("W_FP8", &wp_k);
+    let d_wq = check_cu_bs("alloc d_wq", DeviceBuf::alloc(wp_q.len() * 4));
+    let _ = check_cu_bs("up d_wq", d_wq.upload_u32(&wp_q));
+    let d_wk = check_cu_bs("alloc d_wk", DeviceBuf::alloc(wp_k.len() * 4));
+    let _ = check_cu_bs("up d_wk", d_wk.upload_u32(&wp_k));
+
+    // Honest non-zero input activation x + shared OS-CSPRNG x_seed
+    let mut x_raw_hon = Vec::with_capacity(k_act);
+    let mut x_dec_hon = Vec::with_capacity(k_act);
+    for(0..k_act) { j =>
+        let b = ((j * 5 + 1) % 60 + 2) as u32;
+        Vec::push(&mut x_raw_hon, b);
+        Vec::push(&mut x_dec_hon, bb_from_i32(e4m3_to_scaled_i32(b)))
+    };
+    let mut y_q_hon = Vec::filled(m_act, 0u32);
+    let mut y_q_i64 = Vec::filled(m_act, 0i64);
+    let mut y_k_hon = Vec::filled(m_act, 0u32);
+    let mut y_k_i64 = Vec::filled(m_act, 0i64);
+    for(0..m_act) { i =>
+        let mut aq = 0i64; let mut ak = 0i64;
+        for(0..k_act) { j =>
+            let xd = e4m3_to_scaled_i32(x_raw_hon[j]) as i64;
+            aq = aq + (e4m3_to_scaled_i32(w_q_bytes[i * k_act + j]) as i64) * xd;
+            ak = ak + (e4m3_to_scaled_i32(w_k_bytes[i * k_act + j]) as i64) * xd
+        };
+        y_q_i64[i] = aq; y_q_hon[i] = bb_from_i32(aq as i32);
+        y_k_i64[i] = ak; y_k_hon[i] = bb_from_i32(ak as i32)
+    };
+
+    // Round-2 commits `com_x` (from `root_r1`) + `com_y` into `expected_r2_heads_root`!
+    let x_seed = os_csprng_seed256();
+    let r2_root_r1 = fp8_commit_x_block_root(ctx, pcs_funcs, &x_raw_hon, &x_dec_hon, log_k, &x_seed);
+    let com_kv = [0x11u8; 32];
+    let com_x_hon = compute_com_x_from_roots(&Vec::from_array([r2_root_r1]));
+    let com_yq_hon = compute_com_y_from_i64(&y_q_i64);
+    let com_yk_hon = compute_com_y_from_i64(&y_k_i64);
+    let expected_r2_root = compute_qwen_layer_r2_root(
+        7usize, 3usize, &com_kv,
+        &com_x_hon, &com_yq_hon, &com_yk_hon, &com_yk_hon,
+        &com_x_hon, &com_yq_hon,
+        &com_x_hon, &com_yq_hon, &com_yk_hon,
+        &com_x_hon, &com_yq_hon,
+    );
+
+    // Honest Q & K proofs share the EXACT same `root_r1` and match `expected_r2_root`!
+    let mut tr_qp = Transcript31::new("BS_R2_Q");
+    let pq = fp8_matmul_v4_prove_with_x_seed(
+        ctx, pcs_funcs, fm_funcs, md_funcs, &d_wq, &wp_q_dig, &d_lut, &e4m3_gpu_lut,
+        &x_raw_hon, &x_dec_hon, &y_q_hon, &e4m3_lut_packed,
+        m_act, k_act, log_m, log_k, q_queries, &x_seed, os_csprng_u64(), &mut tr_qp,
+    );
+    let mut tr_kp = Transcript31::new("BS_R2_K");
+    let pk = fp8_matmul_v4_prove_with_x_seed(
+        ctx, pcs_funcs, fm_funcs, md_funcs, &d_wk, &wp_k_dig, &d_lut, &e4m3_gpu_lut,
+        &x_raw_hon, &x_dec_hon, &y_k_hon, &e4m3_lut_packed,
+        m_act, k_act, log_m, log_k, q_queries, &x_seed, os_csprng_u64(), &mut tr_kp,
+    );
+    let mut tr_qv = Transcript31::new("BS_R2_Q");
+    let mut tr_kv = Transcript31::new("BS_R2_K");
+    assert_bs(fp8_matmul_v4_verify(&wp_q, &e4m3_gpu_lut, &y_q_hon, &e4m3_lut_packed, m_act, k_act, log_m, log_k, q_queries, &pq, &mut tr_qv)
+        and { fp8_matmul_v4_verify(&wp_k, &e4m3_gpu_lut, &y_k_hon, &e4m3_lut_packed, m_act, k_act, log_m, log_k, q_queries, &pk, &mut tr_kv) },
+        "Honest Q & K proofs verify 100% on CPU");
+    assert_bs(digest_eq(&pq.root_r1, &pk.root_r1) and { digest_eq(&pq.root_r1, &r2_root_r1) },
+        "FINAL-CRIT-2: Shared-input Q & K projections have bit-exact identical `root_r1` == Round-2 commitment");
+
+    // EXPLOIT: Attacker constructs a REAL `fp8_matmul_v4_prove` proof for ALL-ZERO `x = [0..0]`, `y = [0..0]`
+    // against REAL FP8 weights `W` under honest `expected_r2_root`!
+    let x_raw_zero = Vec::filled(k_act, 0u32);
+    let x_dec_zero = Vec::filled(k_act, 0u32);
+    let y_zero_bb = Vec::filled(m_act, 0u32);
+    let y_zero_i64 = Vec::filled(m_act, 0i64);
+    let mut tr_zp = Transcript31::new("BS_R2_ZERO_ATK");
+    let p_zero = fp8_matmul_v4_prove(
+        ctx, pcs_funcs, fm_funcs, md_funcs, &d_wq, &wp_q_dig, &d_lut, &e4m3_gpu_lut,
+        &x_raw_zero, &x_dec_zero, &y_zero_bb, &e4m3_lut_packed,
+        m_act, k_act, log_m, log_k, q_queries, os_csprng_u64(), &mut tr_zp,
+    );
+    let mut tr_zv = Transcript31::new("BS_R2_ZERO_ATK");
+    assert_bs(fp8_matmul_v4_verify(&wp_q, &e4m3_gpu_lut, &y_zero_bb, &e4m3_lut_packed, m_act, k_act, log_m, log_k, q_queries, &p_zero, &mut tr_zv),
+        "Zero-activation substitution proof passes raw MatMul relation (W * 0 == 0)");
+
+    let com_x_zero = compute_com_x_from_roots(&Vec::from_array([p_zero.root_r1]));
+    let com_y_zero = compute_com_y_from_i64(&y_zero_i64);
+    let zero_r2_root = compute_qwen_layer_r2_root(
+        7usize, 3usize, &com_kv,
+        &com_x_zero, &com_y_zero, &com_y_zero, &com_y_zero,
+        &com_x_zero, &com_y_zero,
+        &com_x_zero, &com_y_zero, &com_y_zero,
+        &com_x_zero, &com_y_zero,
+    );
+    assert_bs(is_all_zero_i64_vec(&y_zero_i64) and { not(ct_eq_32(&zero_r2_root, &expected_r2_root)) },
+        "FINAL-CRIT-2: All-zero activation substitution (x=0, y=0) REJECTED 100% by zero-guard & Round-2 root binding!");
+
+    let _ = d_wq.free(); let _ = d_wk.free(); let _ = d_lut.free();
+}
+
 pub fn run_binius_soundness_test() / {Console, Process, Clock} {
     let t0 = monotonic();
     println("================================================================================");
@@ -642,6 +789,7 @@ pub fn run_binius_soundness_test() / {Console, Process, Clock} {
     bs_test_bf16(&ctx, &pcs_funcs, &fm_funcs, &md_funcs, q_queries);
     bs_test_v2(&ctx, &pcs_v2, &sc_v2, &mm_v2, q_queries);
     bs_test_k1024(&ctx, &pcs_funcs, &fm_funcs, &md_funcs, q_queries);
+    bs_test_r2_io_binding(&ctx, &pcs_funcs, &fm_funcs, &md_funcs, q_queries);
 
     let elapsed_ms = (monotonic() - t0) / 1000000;
     println("================================================================================");

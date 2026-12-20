@@ -14,6 +14,18 @@ use std::vec::{Vec};
 use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
 use smt::{SparseMerkleTree, SmtProof, smt_insert, smt_delete, smt_root, smt_prove, smt_clone};
+use b3::{Digest};
+use merkle::{CHUNK_SIZE};
+use seal::{SEAL_LAYERS};
+use challenge::{PorProof, verify_por};
+use por_wire::{encode_por_proof, decode_por_proof};
+use vrf_xmss::{
+    VrfOpening, CheckpointPreimage, WotsSig, XmssSig,
+    ProviderKeyRegistry, ProviderKeyRecord,
+    derive_miner_pk, vrf_verify_opening_at_global_slot,
+    verify_equivocation_evidence, verify_equivocation_evidence_raw,
+    is_equivocation_slashed,
+};
 
 pub const MAX_SUPPLY: u64                 = 1000000000000u64; // 1,000,000,000,000 base units
 pub const FOUNDER_ALLOC: u64              = 1000000000u64;    // 0.1% of MAX_SUPPLY
@@ -27,6 +39,15 @@ pub const MAX_ORPHAN_HEIGHT_AHEAD: u64    = 64u64;            // Max orphan heig
 pub const MAX_CHAIN_BLOCKS: usize         = 4096usize;        // Bounded ChainManager block store
 pub const SLASH_REASON_SPOTZK: u8         = 1u8;
 pub const SLASH_REASON_EQUIVOCATION: u8   = 2u8;
+pub const CONSENSUS_KIND_GENESIS: u8      = 0u8;
+pub const CONSENSUS_KIND_POR: u8          = 1u8;
+pub const CONSENSUS_KIND_BONDED_VRF: u8   = 2u8;
+pub const MIN_PROPOSER_BOND: u64          = 25000000u64;      // 25.0 QOD minimum active slashable bond for VRF block proposals
+pub const MIN_POR_CHALLENGES: u32         = 4u32;             // Minimum DRG+Expander PoR challenges per block
+pub const MAX_CONSENSUS_PROOF_BYTES: usize = 524288usize;     // 512 KiB max block consensus eligibility proof
+pub const MAX_SLASH_EVIDENCE_BYTES: usize  = 65536usize;      // 64 KiB max self-contained SlashRecord fraud evidence
+pub const SPOTZK_FRAUD_RECEIPT_VIOLATION: u8 = 1u8;
+pub const SPOTZK_FRAUD_R2_R3_CONFLICT: u8    = 2u8;
 
 // ---- Binary Encoding Helpers ----
 
@@ -126,6 +147,7 @@ pub struct SlashRecord {
     pub slash_amount: u64,
     pub evidence_hash: [u8; 32],
     pub reason_code: u8,
+    pub evidence_bytes: Vec<u8>,
 }
 
 pub struct BlockHeader {
@@ -142,6 +164,8 @@ pub struct BlockHeader {
 pub struct Block {
     pub header: BlockHeader,
     pub proposer_sig: Vec<u8>,
+    pub consensus_kind: u8,
+    pub consensus_proof_bytes: Vec<u8>,
     pub txs: Vec<Transaction>,
     pub slashes: Vec<SlashRecord>,
 }
@@ -222,6 +246,7 @@ pub fn clone_slash_record(s: &SlashRecord) -> SlashRecord {
         slash_amount: s.slash_amount,
         evidence_hash: s.evidence_hash,
         reason_code: s.reason_code,
+        evidence_bytes: clone_u8_vec(&s.evidence_bytes),
     }
 }
 
@@ -246,6 +271,8 @@ pub fn clone_block(b: &Block) -> Block {
     Block {
         header: clone_header(&b.header),
         proposer_sig: clone_u8_vec(&b.proposer_sig),
+        consensus_kind: b.consensus_kind,
+        consensus_proof_bytes: clone_u8_vec(&b.consensus_proof_bytes),
         txs: txs,
         slashes: slashes,
     }
@@ -568,6 +595,8 @@ pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
     Vec::push(&mut ledger.blocks, Block {
         header: hdr,
         proposer_sig: Vec::new(),
+        consensus_kind: CONSENSUS_KIND_GENESIS,
+        consensus_proof_bytes: Vec::new(),
         txs: genesis_txs,
         slashes: empty_slashes,
     });
@@ -795,8 +824,816 @@ fn slash_bond_utxos_raw(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amoun
     slashed
 }
 
+// ============================================================================
+// FINAL-CRIT-1: Block Consensus Eligibility Proofs (PoR & Bonded VRF) +
+//               Self-Contained Verifiable Fraud Evidence for Every SlashRecord
+// ============================================================================
+
+fn push_ascii_tag(buf: &mut Vec<u8>, tag: &str) {
+    let bs = tag.as_bytes();
+    for(0..bs.len()) { i => Vec::push(buf, bs[i]) }
+}
+
+// ---- 1. Block Consensus Proof: `CONSENSUS_KIND_POR` (1u8) ----
+
+pub fn encode_por_consensus_proof(expected_num_challenges: u32, proof: &PorProof) -> Vec<u8> {
+    let frame = encode_por_proof(proof);
+    let flen = Vec::len(&frame);
+    let mut out = Vec::with_capacity(9 + flen);
+    // Magic "QPOR" | ver=1 | expected_num_challenges(4B) | encode_por_proof(proof)
+    Vec::push(&mut out, 81u8);
+    Vec::push(&mut out, 80u8);
+    Vec::push(&mut out, 79u8);
+    Vec::push(&mut out, 82u8);
+    Vec::push(&mut out, 1u8);
+    push_u32_le_buf(&mut out, expected_num_challenges);
+    for(0..flen) { i => Vec::push(&mut out, frame[i]) };
+    out
+}
+
+pub fn verify_por_consensus_proof(
+    prev_beacon_eta: &[u8; 32],
+    proposer_pk: &[u8; 32],
+    proof_bytes: &Vec<u8>,
+) -> Bool {
+    let total = Vec::len(proof_bytes);
+    if(total < 27usize or { total > MAX_CONSENSUS_PROOF_BYTES }) {
+        return(false, @verify_por_consensus_proof)
+    };
+    if(proof_bytes[0] != 81u8 or { proof_bytes[1] != 80u8 } or { proof_bytes[2] != 79u8 }
+        or { proof_bytes[3] != 82u8 } or { proof_bytes[4] != 1u8 }) {
+        return(false, @verify_por_consensus_proof)
+    };
+    let num_ch = read_u32_le_buf(proof_bytes, 5);
+    if(num_ch < MIN_POR_CHALLENGES or { num_ch > 256u32 }) {
+        return(false, @verify_por_consensus_proof)
+    };
+    let mut frame = Vec::with_capacity(total - 9usize);
+    for(9usize..total) { i => Vec::push(&mut frame, proof_bytes[i]) };
+    let proof = match(decode_por_proof(&frame)) {
+        Some(p) => p,
+        None => return(false, @verify_por_consensus_proof)
+    };
+    let z = bytes32_zero();
+    if(proof.total_model_bytes < (CHUNK_SIZE as u64)
+        or { Vec::len(&proof.key_roots) != SEAL_LAYERS }
+        or { ct_eq_32(&proof.model_id.bytes, &z) }
+        or { ct_eq_32(&proof.replica_root.bytes, &z) }) {
+        return(false, @verify_por_consensus_proof)
+    };
+    let d_eta = Digest { bytes: *prev_beacon_eta };
+    let d_pk  = Digest { bytes: *proposer_pk };
+    verify_por(
+        &d_eta,
+        &d_pk,
+        &proof.model_id,
+        proof.shard_idx,
+        proof.total_model_bytes,
+        &proof.replica_root,
+        &proof.key_roots,
+        num_ch,
+        &proof,
+    )
+}
+
+// ---- 2. Block Consensus Proof: `CONSENSUS_KIND_BONDED_VRF` (2u8) ----
+
+pub fn compute_vrf_proposer_pop_digest(
+    proposer_pk: &[u8; 32],
+    vrf_root: &[u8; 32],
+    vrf_num_slots: u64,
+    vrf_reg_slot: u64,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(112);
+    push_ascii_tag(&mut buf, "QUOD-VRF-PROPOSER-POP-V1");
+    push_bytes32(&mut buf, proposer_pk);
+    push_bytes32(&mut buf, vrf_root);
+    push_u64_le_buf(&mut buf, vrf_num_slots);
+    push_u64_le_buf(&mut buf, vrf_reg_slot);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn sign_vrf_proposer_pop(
+    proposer_kp: &SlhKeypair,
+    vrf_root: &[u8; 32],
+    vrf_num_slots: u64,
+    vrf_reg_slot: u64,
+    opt_rand: &[u8; 16],
+) -> Vec<u8> {
+    let d = compute_vrf_proposer_pop_digest(&proposer_kp.pk, vrf_root, vrf_num_slots, vrf_reg_slot);
+    let dv = Vec::from_array(d);
+    slh_sign(&proposer_kp.sk, Vec::as_slice(&dv), opt_rand)
+}
+
+pub fn encode_bonded_vrf_consensus_proof(
+    vrf_root: &[u8; 32],
+    vrf_num_slots: u64,
+    vrf_reg_slot: u64,
+    global_slot: u64,
+    opening: &VrfOpening,
+    pop_sig: &Vec<u8>,
+) -> Vec<u8> {
+    let br_len = Vec::len(&opening.branch);
+    let sig_len = Vec::len(pop_sig);
+    let mut out = Vec::with_capacity(145 + br_len * 32 + sig_len);
+    // Magic "QVRF" | ver=1
+    Vec::push(&mut out, 81u8);
+    Vec::push(&mut out, 86u8);
+    Vec::push(&mut out, 82u8);
+    Vec::push(&mut out, 70u8);
+    Vec::push(&mut out, 1u8);
+    push_bytes32(&mut out, vrf_root);
+    push_u64_le_buf(&mut out, vrf_num_slots);
+    push_u64_le_buf(&mut out, vrf_reg_slot);
+    push_u64_le_buf(&mut out, global_slot);
+    push_u32_le_buf(&mut out, opening.slot);
+    push_bytes32(&mut out, &opening.secret);
+    push_bytes32(&mut out, &opening.vrf_output);
+    push_u64_le_buf(&mut out, opening.score_u64);
+    push_u32_le_buf(&mut out, br_len as u32);
+    for(0..br_len) { i => push_bytes32(&mut out, &opening.branch[i]) };
+    push_u32_le_buf(&mut out, sig_len as u32);
+    for(0..sig_len) { i => Vec::push(&mut out, pop_sig[i]) };
+    out
+}
+
+pub fn verify_bonded_vrf_consensus_proof(
+    ledger: &Ledger,
+    proposer_pk: &[u8; 32],
+    expected_height: u64,
+    proof_bytes: &Vec<u8>,
+) -> Bool {
+    // 1. Proposer MUST hold active slashable bond >= MIN_PROPOSER_BOND in `ledger`!
+    if(ledger_active_bond(ledger, proposer_pk) < MIN_PROPOSER_BOND) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+    let total = Vec::len(proof_bytes);
+    if(total < 145usize or { total > MAX_CONSENSUS_PROOF_BYTES }) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+    if(proof_bytes[0] != 81u8 or { proof_bytes[1] != 86u8 } or { proof_bytes[2] != 82u8 }
+        or { proof_bytes[3] != 70u8 } or { proof_bytes[4] != 1u8 }) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+    let vrf_root      = read_bytes32_buf(proof_bytes, 5);
+    let vrf_num_slots = read_u64_le_buf(proof_bytes, 37);
+    let vrf_reg_slot  = read_u64_le_buf(proof_bytes, 45);
+    let global_slot   = read_u64_le_buf(proof_bytes, 53);
+    let op_slot       = read_u32_le_buf(proof_bytes, 61);
+    let op_secret     = read_bytes32_buf(proof_bytes, 65);
+    let op_output     = read_bytes32_buf(proof_bytes, 97);
+    let op_score      = read_u64_le_buf(proof_bytes, 129);
+    let br_len        = read_u32_le_buf(proof_bytes, 137) as usize;
+    let mut cur = 141usize;
+    if(global_slot != expected_height
+        or { vrf_num_slots == 0u64 } or { vrf_num_slots > 16777216u64 }
+        or { br_len > 24usize } or { total - cur < br_len * 32usize + 4usize }) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+    let mut branch: Vec<[u8; 32]> = Vec::with_capacity(br_len);
+    for(0..br_len) { _ =>
+        Vec::push(&mut branch, read_bytes32_buf(proof_bytes, cur));
+        cur = cur + 32usize
+    };
+    let sig_len = read_u32_le_buf(proof_bytes, cur) as usize;
+    cur = cur + 4usize;
+    if(sig_len != SLH_SIG_BYTES or { total - cur != sig_len }) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+    let mut pop_sig: Vec<u8> = Vec::with_capacity(sig_len);
+    for(0..sig_len) { i => Vec::push(&mut pop_sig, proof_bytes[cur + i]) };
+
+    // 2. Verify SLH-DSA Proof-of-Possession binding `proposer_pk` to `(vrf_root, vrf_num_slots, vrf_reg_slot)`!
+    let pop_dig = compute_vrf_proposer_pop_digest(proposer_pk, &vrf_root, vrf_num_slots, vrf_reg_slot);
+    let pop_v = Vec::from_array(pop_dig);
+    if(not(slh_verify(proposer_pk, Vec::as_slice(&pop_v), Vec::as_slice(&pop_sig)))) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+
+    // 3. Verify REAL registration-relative Merkle-VRF opening against parent `ledger.beacon_eta` & `expected_height`!
+    let miner_pk = derive_miner_pk(&vrf_root);
+    let opening = VrfOpening {
+        slot: op_slot,
+        secret: op_secret,
+        vrf_output: op_output,
+        score_u64: op_score,
+        branch: branch,
+    };
+    vrf_verify_opening_at_global_slot(
+        &vrf_root,
+        &miner_pk,
+        &ledger.beacon_eta,
+        &opening,
+        vrf_reg_slot,
+        global_slot,
+        vrf_num_slots as usize,
+    )
+}
+
+pub fn verify_block_consensus_proof(ledger: &Ledger, blk: &Block) -> Bool {
+    if(blk.header.height == 0u64) {
+        return(blk.consensus_kind == CONSENSUS_KIND_GENESIS, @verify_block_consensus_proof)
+    };
+    let plen = Vec::len(&blk.consensus_proof_bytes);
+    if(plen == 0usize or { plen > MAX_CONSENSUS_PROOF_BYTES }) {
+        return(false, @verify_block_consensus_proof)
+    };
+    let computed_hash = b3_hash(Vec::as_slice(&blk.consensus_proof_bytes));
+    if(not(ct_eq_32(&computed_hash, &blk.header.consensus_proof_hash))) {
+        return(false, @verify_block_consensus_proof)
+    };
+    if(blk.consensus_kind == CONSENSUS_KIND_POR) {
+        verify_por_consensus_proof(&ledger.beacon_eta, &blk.header.proposer_pk, &blk.consensus_proof_bytes)
+    } else if(blk.consensus_kind == CONSENSUS_KIND_BONDED_VRF) {
+        verify_bonded_vrf_consensus_proof(ledger, &blk.header.proposer_pk, blk.header.height, &blk.consensus_proof_bytes)
+    } else {
+        false
+    }
+}
+
+// ---- 3. Verifiable Fraud Evidence: `SLASH_REASON_EQUIVOCATION` (2u8) ----
+
+pub fn compute_xmss_slash_pop_digest(
+    provider_pk: &[u8; 32],
+    xmss_root: &[u8; 32],
+    pub_seed: &[u8; 32],
+    reg_epoch: u32,
+    num_leaves: u32,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(128);
+    push_ascii_tag(&mut buf, "QUOD-XMSS-POP-V1");
+    push_bytes32(&mut buf, provider_pk);
+    push_bytes32(&mut buf, xmss_root);
+    push_bytes32(&mut buf, pub_seed);
+    push_u32_le_buf(&mut buf, reg_epoch);
+    push_u32_le_buf(&mut buf, num_leaves);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn sign_xmss_slash_pop(
+    provider_kp: &SlhKeypair,
+    xmss_root: &[u8; 32],
+    pub_seed: &[u8; 32],
+    reg_epoch: u32,
+    num_leaves: u32,
+    opt_rand: &[u8; 16],
+) -> Vec<u8> {
+    let d = compute_xmss_slash_pop_digest(&provider_kp.pk, xmss_root, pub_seed, reg_epoch, num_leaves);
+    let dv = Vec::from_array(d);
+    slh_sign(&provider_kp.sk, Vec::as_slice(&dv), opt_rand)
+}
+
+fn push_ckpt_preimage(buf: &mut Vec<u8>, pre: &CheckpointPreimage) {
+    push_u32_le_buf(buf, pre.epoch);
+    push_bytes32(buf, &pre.block_hash);
+    push_bytes32(buf, &pre.state_root);
+    push_bytes32(buf, &pre.prev_ckpt_hash)
+}
+
+fn read_ckpt_preimage(buf: &Vec<u8>, off: usize) -> Option<(CheckpointPreimage, usize)> {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < 100usize }) {
+        None
+    } else {
+        Some((CheckpointPreimage {
+            epoch: read_u32_le_buf(buf, off),
+            block_hash: read_bytes32_buf(buf, off + 4),
+            state_root: read_bytes32_buf(buf, off + 36),
+            prev_ckpt_hash: read_bytes32_buf(buf, off + 68),
+        }, off + 100usize))
+    }
+}
+
+fn push_xmss_sig(buf: &mut Vec<u8>, sig: &XmssSig) {
+    push_u32_le_buf(buf, sig.leaf_idx);
+    let nc = Vec::len(&sig.wots_sig.sig_chains);
+    push_u32_le_buf(buf, nc as u32);
+    for(0..nc) { i => push_bytes32(buf, &sig.wots_sig.sig_chains[i]) };
+    let np = Vec::len(&sig.auth_path);
+    push_u32_le_buf(buf, np as u32);
+    for(0..np) { i => push_bytes32(buf, &sig.auth_path[i]) }
+}
+
+fn read_xmss_sig(buf: &Vec<u8>, off: usize) -> Option<(XmssSig, usize)> {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < 8usize }) { return(None, @read_xmss_sig) };
+    let leaf_idx = read_u32_le_buf(buf, off);
+    let nc = read_u32_le_buf(buf, off + 4) as usize;
+    let mut cur = off + 8usize;
+    if(nc != 67usize or { total - cur < nc * 32usize + 4usize }) { return(None, @read_xmss_sig) };
+    let mut chains: Vec<[u8; 32]> = Vec::with_capacity(67);
+    for(0..67) { _ => Vec::push(&mut chains, read_bytes32_buf(buf, cur)); cur = cur + 32usize };
+    let np = read_u32_le_buf(buf, cur) as usize;
+    cur = cur + 4usize;
+    if(np > 24usize or { total - cur < np * 32usize }) { return(None, @read_xmss_sig) };
+    let mut path: Vec<[u8; 32]> = Vec::with_capacity(np);
+    for(0..np) { _ => Vec::push(&mut path, read_bytes32_buf(buf, cur)); cur = cur + 32usize };
+    Some((XmssSig {
+        leaf_idx: leaf_idx,
+        wots_sig: WotsSig { sig_chains: chains },
+        auth_path: path,
+    }, cur))
+}
+
+pub fn encode_xmss_equivocation_evidence(
+    xmss_root: &[u8; 32],
+    pub_seed: &[u8; 32],
+    reg_epoch: u32,
+    num_leaves: u32,
+    pre_a: &CheckpointPreimage,
+    sig_a: &XmssSig,
+    pre_b: &CheckpointPreimage,
+    sig_b: &XmssSig,
+    pop_sig: &Vec<u8>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13000);
+    // Magic "QEQV" | ver=1
+    Vec::push(&mut out, 81u8);
+    Vec::push(&mut out, 69u8);
+    Vec::push(&mut out, 81u8);
+    Vec::push(&mut out, 86u8);
+    Vec::push(&mut out, 1u8);
+    push_bytes32(&mut out, xmss_root);
+    push_bytes32(&mut out, pub_seed);
+    push_u32_le_buf(&mut out, reg_epoch);
+    push_u32_le_buf(&mut out, num_leaves);
+    push_ckpt_preimage(&mut out, pre_a);
+    push_xmss_sig(&mut out, sig_a);
+    push_ckpt_preimage(&mut out, pre_b);
+    push_xmss_sig(&mut out, sig_b);
+    let slen = Vec::len(pop_sig);
+    push_u32_le_buf(&mut out, slen as u32);
+    for(0..slen) { i => Vec::push(&mut out, pop_sig[i]) };
+    out
+}
+
+pub fn verify_xmss_equivocation_evidence_bytes(
+    provider_pk: &[u8; 32],
+    evidence_bytes: &Vec<u8>,
+) -> Bool {
+    let total = Vec::len(evidence_bytes);
+    if(total < 285usize or { total > MAX_SLASH_EVIDENCE_BYTES }) {
+        return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    if(evidence_bytes[0] != 81u8 or { evidence_bytes[1] != 69u8 } or { evidence_bytes[2] != 81u8 }
+        or { evidence_bytes[3] != 86u8 } or { evidence_bytes[4] != 1u8 }) {
+        return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    let xmss_root  = read_bytes32_buf(evidence_bytes, 5);
+    let pub_seed   = read_bytes32_buf(evidence_bytes, 37);
+    let reg_epoch  = read_u32_le_buf(evidence_bytes, 69);
+    let num_leaves = read_u32_le_buf(evidence_bytes, 73);
+    let (pre_a, c1) = match(read_ckpt_preimage(evidence_bytes, 77)) {
+        Some(v) => v, None => return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    let (sig_a, c2) = match(read_xmss_sig(evidence_bytes, c1)) {
+        Some(v) => v, None => return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    let (pre_b, c3) = match(read_ckpt_preimage(evidence_bytes, c2)) {
+        Some(v) => v, None => return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    let (sig_b, c4) = match(read_xmss_sig(evidence_bytes, c3)) {
+        Some(v) => v, None => return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    if(total - c4 < 4usize) { return(false, @verify_xmss_equivocation_evidence_bytes) };
+    let slen = read_u32_le_buf(evidence_bytes, c4) as usize;
+    let c5 = c4 + 4usize;
+    if(slen != SLH_SIG_BYTES or { total - c5 != slen }) {
+        return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    let mut pop_sig: Vec<u8> = Vec::with_capacity(slen);
+    for(0..slen) { i => Vec::push(&mut pop_sig, evidence_bytes[c5 + i]) };
+
+    let pop_dig = compute_xmss_slash_pop_digest(provider_pk, &xmss_root, &pub_seed, reg_epoch, num_leaves);
+    let pop_v = Vec::from_array(pop_dig);
+    if(not(slh_verify(provider_pk, Vec::as_slice(&pop_v), Vec::as_slice(&pop_sig)))) {
+        return(false, @verify_xmss_equivocation_evidence_bytes)
+    };
+    verify_equivocation_evidence_raw(
+        &xmss_root, &pub_seed, reg_epoch, num_leaves as usize,
+        &pre_a, &sig_a, &pre_b, &sig_b,
+    )
+}
+
+// ---- 4. Verifiable Fraud Evidence: `SLASH_REASON_SPOTZK` (1u8) ----
+
+pub fn compute_r3_submit_digest_v33(
+    session_id: &[u8; 32],
+    epoch_id: u32,
+    model_id: &[u8; 32],
+    r3_proof_digest: &[u8; 32],
+    r3_claimed_r2_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(160);
+    push_ascii_tag(&mut buf, "QUOD-R3-SUBMIT-V33");
+    push_bytes32(&mut buf, session_id);
+    push_u32_le_buf(&mut buf, epoch_id);
+    push_bytes32(&mut buf, model_id);
+    push_bytes32(&mut buf, r3_proof_digest);
+    push_bytes32(&mut buf, r3_claimed_r2_root);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn sign_r3_submit_v33(
+    provider_kp: &SlhKeypair,
+    session_id: &[u8; 32],
+    epoch_id: u32,
+    model_id: &[u8; 32],
+    r3_proof_digest: &[u8; 32],
+    r3_claimed_r2_root: &[u8; 32],
+    opt_rand: &[u8; 16],
+) -> Vec<u8> {
+    let d = compute_r3_submit_digest_v33(session_id, epoch_id, model_id, r3_proof_digest, r3_claimed_r2_root);
+    let dv = Vec::from_array(d);
+    slh_sign(&provider_kp.sk, Vec::as_slice(&dv), opt_rand)
+}
+
+fn push_spotzk_receipt_header(
+    out: &mut Vec<u8>,
+    subtype: u8,
+    session_id: &[u8; 32],
+    provider_pk: &[u8; 32],
+    model_id: &[u8; 32],
+    epoch_id: u32,
+    fresh_mode: u32,
+    seq_len: u64,
+    prefill_len: u64,
+    sid_pos: u64,
+    temp_bits: u64,
+    active_vocab_cap: u64,
+    claimed_surprisal_millibits: u64,
+    claimed_cone_start_t: u64,
+    salt_commit: &[u8; 32],
+    io_commit: &[u8; 32],
+    token_seq_root: &[u8; 32],
+    prng_seed: &[u8; 32],
+    u0_prefix_digest: &[u8; 32],
+    chunk_commit_digest: &[u8; 32],
+    output_hash: &[u8; 32],
+    receipt_slh_sig: &Vec<u8>,
+) {
+    // Magic "QSZK" | ver=1 | subtype
+    Vec::push(out, 81u8);
+    Vec::push(out, 83u8);
+    Vec::push(out, 90u8);
+    Vec::push(out, 75u8);
+    Vec::push(out, 1u8);
+    Vec::push(out, subtype);
+    push_bytes32(out, session_id);
+    push_bytes32(out, provider_pk);
+    push_bytes32(out, model_id);
+    push_u32_le_buf(out, epoch_id);
+    push_u32_le_buf(out, fresh_mode);
+    push_u64_le_buf(out, seq_len);
+    push_u64_le_buf(out, prefill_len);
+    push_u64_le_buf(out, sid_pos);
+    push_u64_le_buf(out, temp_bits);
+    push_u64_le_buf(out, active_vocab_cap);
+    push_u64_le_buf(out, claimed_surprisal_millibits);
+    push_u64_le_buf(out, claimed_cone_start_t);
+    push_bytes32(out, salt_commit);
+    push_bytes32(out, io_commit);
+    push_bytes32(out, token_seq_root);
+    push_bytes32(out, prng_seed);
+    push_bytes32(out, u0_prefix_digest);
+    push_bytes32(out, chunk_commit_digest);
+    push_bytes32(out, output_hash);
+    let slen = Vec::len(receipt_slh_sig);
+    push_u32_le_buf(out, slen as u32);
+    for(0..slen) { i => Vec::push(out, receipt_slh_sig[i]) }
+}
+
+pub fn encode_spotzk_receipt_violation_evidence(
+    session_id: &[u8; 32],
+    provider_pk: &[u8; 32],
+    model_id: &[u8; 32],
+    epoch_id: u32,
+    fresh_mode: u32,
+    seq_len: u64,
+    prefill_len: u64,
+    sid_pos: u64,
+    temp_bits: u64,
+    active_vocab_cap: u64,
+    claimed_surprisal_millibits: u64,
+    claimed_cone_start_t: u64,
+    salt_commit: &[u8; 32],
+    io_commit: &[u8; 32],
+    token_seq_root: &[u8; 32],
+    prng_seed: &[u8; 32],
+    u0_prefix_digest: &[u8; 32],
+    chunk_commit_digest: &[u8; 32],
+    output_hash: &[u8; 32],
+    receipt_slh_sig: &Vec<u8>,
+    client_salt: u64,
+    epoch_beacon: &[u8; 32],
+    vocab_size: u32,
+    tokens: &Vec<u32>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8600);
+    push_spotzk_receipt_header(
+        &mut out, SPOTZK_FRAUD_RECEIPT_VIOLATION,
+        session_id, provider_pk, model_id, epoch_id, fresh_mode,
+        seq_len, prefill_len, sid_pos, temp_bits, active_vocab_cap,
+        claimed_surprisal_millibits, claimed_cone_start_t,
+        salt_commit, io_commit, token_seq_root, prng_seed,
+        u0_prefix_digest, chunk_commit_digest, output_hash, receipt_slh_sig,
+    );
+    push_u64_le_buf(&mut out, client_salt);
+    push_bytes32(&mut out, epoch_beacon);
+    push_u32_le_buf(&mut out, vocab_size);
+    let nt = Vec::len(tokens);
+    push_u32_le_buf(&mut out, nt as u32);
+    for(0..nt) { i => push_u32_le_buf(&mut out, tokens[i]) };
+    out
+}
+
+pub fn encode_spotzk_r2_r3_conflict_evidence(
+    session_id: &[u8; 32],
+    provider_pk: &[u8; 32],
+    model_id: &[u8; 32],
+    epoch_id: u32,
+    fresh_mode: u32,
+    seq_len: u64,
+    prefill_len: u64,
+    sid_pos: u64,
+    temp_bits: u64,
+    active_vocab_cap: u64,
+    claimed_surprisal_millibits: u64,
+    claimed_cone_start_t: u64,
+    salt_commit: &[u8; 32],
+    io_commit: &[u8; 32],
+    token_seq_root: &[u8; 32],
+    prng_seed: &[u8; 32],
+    u0_prefix_digest: &[u8; 32],
+    chunk_commit_digest: &[u8; 32],
+    output_hash: &[u8; 32],
+    receipt_slh_sig: &Vec<u8>,
+    r2_heads_root: &[u8; 32],
+    r2_provider_sig: &Vec<u8>,
+    r3_proof_digest: &[u8; 32],
+    r3_claimed_r2_root: &[u8; 32],
+    r3_provider_sig: &Vec<u8>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24200);
+    push_spotzk_receipt_header(
+        &mut out, SPOTZK_FRAUD_R2_R3_CONFLICT,
+        session_id, provider_pk, model_id, epoch_id, fresh_mode,
+        seq_len, prefill_len, sid_pos, temp_bits, active_vocab_cap,
+        claimed_surprisal_millibits, claimed_cone_start_t,
+        salt_commit, io_commit, token_seq_root, prng_seed,
+        u0_prefix_digest, chunk_commit_digest, output_hash, receipt_slh_sig,
+    );
+    push_bytes32(&mut out, r2_heads_root);
+    let r2_len = Vec::len(r2_provider_sig);
+    push_u32_le_buf(&mut out, r2_len as u32);
+    for(0..r2_len) { i => Vec::push(&mut out, r2_provider_sig[i]) };
+    push_bytes32(&mut out, r3_proof_digest);
+    push_bytes32(&mut out, r3_claimed_r2_root);
+    let r3_len = Vec::len(r3_provider_sig);
+    push_u32_le_buf(&mut out, r3_len as u32);
+    for(0..r3_len) { i => Vec::push(&mut out, r3_provider_sig[i]) };
+    out
+}
+
+pub fn verify_spotzk_fraud_evidence_bytes(
+    provider_pk: &[u8; 32],
+    evidence_bytes: &Vec<u8>,
+) -> Bool {
+    let total = Vec::len(evidence_bytes);
+    // Header fixed fields = 6 + 96 + 8 + 56 + 224 + 4 = 394 bytes + SLH_SIG_BYTES (7856) = 8250 bytes minimum
+    if(total < 394usize + SLH_SIG_BYTES or { total > MAX_SLASH_EVIDENCE_BYTES }) {
+        return(false, @verify_spotzk_fraud_evidence_bytes)
+    };
+    if(evidence_bytes[0] != 81u8 or { evidence_bytes[1] != 83u8 } or { evidence_bytes[2] != 90u8 }
+        or { evidence_bytes[3] != 75u8 } or { evidence_bytes[4] != 1u8 }) {
+        return(false, @verify_spotzk_fraud_evidence_bytes)
+    };
+    let subtype                     = evidence_bytes[5];
+    let session_id                  = read_bytes32_buf(evidence_bytes, 6);
+    let ev_provider_pk              = read_bytes32_buf(evidence_bytes, 38);
+    let model_id                    = read_bytes32_buf(evidence_bytes, 70);
+    let epoch_id                    = read_u32_le_buf(evidence_bytes, 102);
+    let fresh_mode                  = read_u32_le_buf(evidence_bytes, 106);
+    let seq_len                     = read_u64_le_buf(evidence_bytes, 110);
+    let prefill_len                 = read_u64_le_buf(evidence_bytes, 118);
+    let sid_pos                     = read_u64_le_buf(evidence_bytes, 126);
+    let temp_bits                   = read_u64_le_buf(evidence_bytes, 134);
+    let active_vocab_cap            = read_u64_le_buf(evidence_bytes, 142);
+    let claimed_surprisal_millibits = read_u64_le_buf(evidence_bytes, 150);
+    let claimed_cone_start_t        = read_u64_le_buf(evidence_bytes, 158);
+    let salt_commit                 = read_bytes32_buf(evidence_bytes, 166);
+    let io_commit                   = read_bytes32_buf(evidence_bytes, 198);
+    let token_seq_root              = read_bytes32_buf(evidence_bytes, 230);
+    let prng_seed                   = read_bytes32_buf(evidence_bytes, 262);
+    let u0_prefix_digest            = read_bytes32_buf(evidence_bytes, 294);
+    let chunk_commit_digest         = read_bytes32_buf(evidence_bytes, 326);
+    let output_hash                 = read_bytes32_buf(evidence_bytes, 358);
+    let rsig_len                    = read_u32_le_buf(evidence_bytes, 390) as usize;
+    let mut cur = 394usize;
+    if(not(ct_eq_32(&ev_provider_pk, provider_pk)) or { rsig_len != SLH_SIG_BYTES } or { total - cur < rsig_len }) {
+        return(false, @verify_spotzk_fraud_evidence_bytes)
+    };
+    let mut rsig: Vec<u8> = Vec::with_capacity(SLH_SIG_BYTES);
+    for(0..SLH_SIG_BYTES) { i => Vec::push(&mut rsig, evidence_bytes[cur + i]) };
+    cur = cur + SLH_SIG_BYTES;
+
+    // 1. ALWAYS verify provider's OWN SLH-DSA signature over the exact `V33InferenceReceipt` digest!
+    let mut rbuf = Vec::with_capacity(420);
+    push_ascii_tag(&mut rbuf, "QUOD-RECEIPT-V33");
+    push_bytes32(&mut rbuf, &session_id);
+    push_bytes32(&mut rbuf, &ev_provider_pk);
+    push_bytes32(&mut rbuf, &model_id);
+    push_u32_le_buf(&mut rbuf, epoch_id);
+    push_u32_le_buf(&mut rbuf, fresh_mode);
+    push_u64_le_buf(&mut rbuf, seq_len);
+    push_u64_le_buf(&mut rbuf, prefill_len);
+    push_u64_le_buf(&mut rbuf, sid_pos);
+    push_u64_le_buf(&mut rbuf, temp_bits);
+    push_u64_le_buf(&mut rbuf, active_vocab_cap);
+    push_u64_le_buf(&mut rbuf, claimed_surprisal_millibits);
+    push_u64_le_buf(&mut rbuf, claimed_cone_start_t);
+    push_bytes32(&mut rbuf, &salt_commit);
+    push_bytes32(&mut rbuf, &io_commit);
+    push_bytes32(&mut rbuf, &token_seq_root);
+    push_bytes32(&mut rbuf, &prng_seed);
+    push_bytes32(&mut rbuf, &u0_prefix_digest);
+    push_bytes32(&mut rbuf, &chunk_commit_digest);
+    push_bytes32(&mut rbuf, &output_hash);
+    let rdig = b3_hash(Vec::as_slice(&rbuf));
+    let mut rmsg = Vec::with_capacity(56);
+    push_ascii_tag(&mut rmsg, "QUOD-SLH-RECEIPT-V33");
+    push_bytes32(&mut rmsg, &rdig);
+    if(not(slh_verify(provider_pk, Vec::as_slice(&rmsg), Vec::as_slice(&rsig)))) {
+        return(false, @verify_spotzk_fraud_evidence_bytes)
+    };
+
+    // 2. Verify deterministic cryptographic fraud witness per subtype!
+    if(subtype == SPOTZK_FRAUD_RECEIPT_VIOLATION) {
+        if(total - cur < 48usize) { return(false, @verify_spotzk_fraud_evidence_bytes) };
+        let client_salt  = read_u64_le_buf(evidence_bytes, cur);
+        let epoch_beacon = read_bytes32_buf(evidence_bytes, cur + 8);
+        let vocab_size   = read_u32_le_buf(evidence_bytes, cur + 40);
+        let n_toks       = read_u32_le_buf(evidence_bytes, cur + 44) as usize;
+        cur = cur + 48usize;
+        if(vocab_size == 0u32 or { seq_len < 48u64 } or { seq_len > 64u64 }
+            or { (n_toks as u64) != seq_len } or { prefill_len == 0u64 } or { prefill_len > seq_len }
+            or { total - cur != n_toks * 4usize }) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+        let mut toks: Vec<u32> = Vec::with_capacity(n_toks);
+        for(0..n_toks) { _ =>
+            Vec::push(&mut toks, read_u32_le_buf(evidence_bytes, cur));
+            cur = cur + 4usize
+        };
+        // Verify witness preimages match provider's OWN signed receipt commitments!
+        let mut sb = Vec::with_capacity(72);
+        push_ascii_tag(&mut sb, "QUOD-SALT-COMMIT-V33");
+        push_bytes32(&mut sb, provider_pk);
+        push_u32_le_buf(&mut sb, epoch_id);
+        push_u32_le_buf(&mut sb, fresh_mode);
+        push_u64_le_buf(&mut sb, client_salt);
+        let exp_sc = b3_hash(Vec::as_slice(&sb));
+
+        let mut ib = Vec::with_capacity(56 + n_toks * 4);
+        push_ascii_tag(&mut ib, "QUOD-IO-V33");
+        push_u64_le_buf(&mut ib, client_salt);
+        push_u64_le_buf(&mut ib, prefill_len);
+        push_u64_le_buf(&mut ib, seq_len);
+        for(0..n_toks) { i => push_u32_le_buf(&mut ib, toks[i]) };
+        let exp_io = b3_hash(Vec::as_slice(&ib));
+
+        let mut tb = Vec::with_capacity(40 + n_toks * 4);
+        push_ascii_tag(&mut tb, "QUOD-TOK-SEQ-V33");
+        push_u64_le_buf(&mut tb, seq_len);
+        for(0..n_toks) { i => push_u32_le_buf(&mut tb, toks[i]) };
+        let exp_tr = b3_hash(Vec::as_slice(&tb));
+
+        if(not(ct_eq_32(&exp_sc, &salt_commit))
+            or { not(ct_eq_32(&exp_io, &io_commit)) }
+            or { not(ct_eq_32(&exp_tr, &token_seq_root)) }) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+        // Prompt tokens [0..prefill_len) MUST be in-vocab (client-fault OOV prompts NEVER slash!)
+        for(0..(prefill_len as usize)) { i =>
+            if(toks[i] >= vocab_size) { return(false, @verify_spotzk_fraud_evidence_bytes) };
+        };
+        // Prove deterministic provider-side fraud!
+        let mut has_oov_output = false;
+        for((prefill_len as usize)..n_toks) { i =>
+            if(toks[i] >= vocab_size) { has_oov_output = true };
+        };
+        let bad_mode_c = fresh_mode == 0u32 and { prefill_len != seq_len };
+        let bad_mode_a = fresh_mode == 1u32 and {
+            claimed_surprisal_millibits < 64000u64
+                or { claimed_cone_start_t < prefill_len }
+                or { claimed_cone_start_t >= seq_len }
+        };
+        let exp_pseed = if(fresh_mode == 1u32) {
+            let mut pb = Vec::with_capacity(144);
+            push_ascii_tag(&mut pb, "QUOD-FRESH-PRNG-V33");
+            push_bytes32(&mut pb, &epoch_beacon);
+            push_bytes32(&mut pb, provider_pk);
+            push_u64_le_buf(&mut pb, client_salt);
+            push_u32_le_buf(&mut pb, fresh_mode);
+            push_u64_le_buf(&mut pb, temp_bits);
+            push_u64_le_buf(&mut pb, active_vocab_cap);
+            push_u64_le_buf(&mut pb, prefill_len);
+            b3_hash(Vec::as_slice(&pb))
+        } else {
+            let mut nb = Vec::with_capacity(32);
+            push_ascii_tag(&mut nb, "QUOD-NO-PRNG-SEED-V33");
+            push_u32_le_buf(&mut nb, fresh_mode);
+            b3_hash(Vec::as_slice(&nb))
+        };
+        let mut ub = Vec::with_capacity(256);
+        push_ascii_tag(&mut ub, "QUOD-INPUT-U0-V33");
+        push_bytes32(&mut ub, &model_id);
+        push_u32_le_buf(&mut ub, epoch_id);
+        push_bytes32(&mut ub, provider_pk);
+        push_bytes32(&mut ub, &exp_pseed);
+        push_u32_le_buf(&mut ub, fresh_mode);
+        push_u64_le_buf(&mut ub, temp_bits);
+        push_u64_le_buf(&mut ub, active_vocab_cap);
+        push_u64_le_buf(&mut ub, prefill_len);
+        push_u64_le_buf(&mut ub, seq_len);
+        push_u64_le_buf(&mut ub, sid_pos);
+        push_bytes32(&mut ub, &io_commit);
+        push_bytes32(&mut ub, &token_seq_root);
+        let exp_u0 = b3_hash(Vec::as_slice(&ub));
+        let bad_seed_or_u0 = not(ct_eq_32(&exp_pseed, &prng_seed)) or { not(ct_eq_32(&exp_u0, &u0_prefix_digest)) };
+        has_oov_output or { bad_mode_c } or { bad_mode_a } or { bad_seed_or_u0 }
+    } else if(subtype == SPOTZK_FRAUD_R2_R3_CONFLICT) {
+        if(total - cur < 36usize + SLH_SIG_BYTES + 68usize + SLH_SIG_BYTES) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+        let r2_heads_root = read_bytes32_buf(evidence_bytes, cur);
+        let r2_slen = read_u32_le_buf(evidence_bytes, cur + 32) as usize;
+        cur = cur + 36usize;
+        if(r2_slen != SLH_SIG_BYTES or { total - cur < r2_slen + 68usize }) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+        let mut r2_sig: Vec<u8> = Vec::with_capacity(SLH_SIG_BYTES);
+        for(0..SLH_SIG_BYTES) { i => Vec::push(&mut r2_sig, evidence_bytes[cur + i]) };
+        cur = cur + SLH_SIG_BYTES;
+
+        let r3_proof_digest    = read_bytes32_buf(evidence_bytes, cur);
+        let r3_claimed_r2_root = read_bytes32_buf(evidence_bytes, cur + 32);
+        let r3_slen            = read_u32_le_buf(evidence_bytes, cur + 64) as usize;
+        cur = cur + 68usize;
+        if(r3_slen != SLH_SIG_BYTES or { total - cur != r3_slen }) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+        let mut r3_sig: Vec<u8> = Vec::with_capacity(SLH_SIG_BYTES);
+        for(0..SLH_SIG_BYTES) { i => Vec::push(&mut r3_sig, evidence_bytes[cur + i]) };
+
+        // Verify provider's OWN signed Round-2 commitment (`QUOD-R2-COMMIT-V33`)!
+        let mut r2b = Vec::with_capacity(128);
+        push_ascii_tag(&mut r2b, "QUOD-R2-COMMIT-V33");
+        push_bytes32(&mut r2b, &session_id);
+        push_u32_le_buf(&mut r2b, epoch_id);
+        push_bytes32(&mut r2b, &model_id);
+        push_bytes32(&mut r2b, &r2_heads_root);
+        let r2_dig = b3_hash(Vec::as_slice(&r2b));
+        let r2_v = Vec::from_array(r2_dig);
+        if(not(slh_verify(provider_pk, Vec::as_slice(&r2_v), Vec::as_slice(&r2_sig)))) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+
+        // Verify provider's OWN signed Round-3 submission (`QUOD-R3-SUBMIT-V33`)!
+        let r3_dig = compute_r3_submit_digest_v33(&session_id, epoch_id, &model_id, &r3_proof_digest, &r3_claimed_r2_root);
+        let r3_v = Vec::from_array(r3_dig);
+        if(not(slh_verify(provider_pk, Vec::as_slice(&r3_v), Vec::as_slice(&r3_sig)))) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+
+        // Deterministic fraud: provider's own signed Round-3 R2 root contradicts its own signed Round-2 commitment!
+        not(ct_eq_32(&r3_claimed_r2_root, &r2_heads_root))
+    } else {
+        false
+    }
+}
+
+pub fn verify_slash_record_evidence(rec: &SlashRecord) -> Bool {
+    let ev_len = Vec::len(&rec.evidence_bytes);
+    if(ev_len == 0usize or { ev_len > MAX_SLASH_EVIDENCE_BYTES }) {
+        return(false, @verify_slash_record_evidence)
+    };
+    let ev_h = b3_hash(Vec::as_slice(&rec.evidence_bytes));
+    if(not(ct_eq_32(&ev_h, &rec.evidence_hash))) {
+        return(false, @verify_slash_record_evidence)
+    };
+    if(rec.reason_code == SLASH_REASON_SPOTZK) {
+        verify_spotzk_fraud_evidence_bytes(&rec.provider_pk, &rec.evidence_bytes)
+    } else if(rec.reason_code == SLASH_REASON_EQUIVOCATION) {
+        verify_xmss_equivocation_evidence_bytes(&rec.provider_pk, &rec.evidence_bytes)
+    } else {
+        false
+    }
+}
+
 // Deterministically apply an on-chain `SlashRecord` inside block execution (updates utxos, SMT,
 // total_burned (90%), and mints the real 10% requester bounty UTXO when `requester_pk != 0`!)
+// FINAL-CRIT-1: Verifies self-contained cryptographic fraud evidence BEFORE slashing a single unit!
 pub fn ledger_apply_slash_record(
     ledger: &mut Ledger,
     rec: &SlashRecord,
@@ -810,8 +1647,13 @@ pub fn ledger_apply_slash_record(
         or { rec.reason_code != SLASH_REASON_SPOTZK and { rec.reason_code != SLASH_REASON_EQUIVOCATION } }) {
         return((false, 0u64, 0u64, 0u64), @ledger_apply_slash_record)
     };
+    // FINAL-CRIT-1: Cryptographically verify self-contained fraud proof (NO fabricated SlashRecords!)
+    if(not(verify_slash_record_evidence(rec))) {
+        return((false, 0u64, 0u64, 0u64), @ledger_apply_slash_record)
+    };
+    // Only slashes `is_bond == true` UTXOs; enforce `rec.slash_amount <= actual_slashed` strictly!
     let slashed = slash_bond_utxos_raw(ledger, &rec.provider_pk, rec.slash_amount);
-    if(slashed == 0u64) {
+    if(slashed == 0u64 or { rec.slash_amount > slashed }) {
         return((false, 0u64, 0u64, 0u64), @ledger_apply_slash_record)
     };
     let has_requester = not(ct_eq_32(&rec.requester_pk, &z));
@@ -874,13 +1716,19 @@ pub fn ledger_produce_block_with_slashes(
     coinbase_opt: Option<Transaction>,
     spend_txs: &Vec<Transaction>,
     slashes: &Vec<SlashRecord>,
-    consensus_proof_hash: &[u8; 32],
+    consensus_kind: u8,
+    consensus_proof_bytes: &Vec<u8>,
     timestamp: u64
 ) -> Option<Block> {
     if(ledger.height == 18446744073709551615u64 or { not(check_block_timestamp(ledger, timestamp)) }) {
         return(None, @ledger_produce_block_with_slashes)
     };
     let next_height = ledger.height + 1u64;
+    let cp_len = Vec::len(consensus_proof_bytes);
+    if(cp_len == 0usize or { cp_len > MAX_CONSENSUS_PROOF_BYTES }) {
+        return(None, @ledger_produce_block_with_slashes)
+    };
+    let consensus_proof_hash = b3_hash(Vec::as_slice(consensus_proof_bytes));
 
     // HIGH-5: Execute EVERY tx & slash on a scratch clone — commit to `ledger` ONLY if 100% succeed!
     let mut scratch = ledger_clone_state(ledger);
@@ -930,21 +1778,23 @@ pub fn ledger_produce_block_with_slashes(
         beacon_eta: eta,
         proposer_pk: proposer_kp.pk,
         timestamp: timestamp,
-        consensus_proof_hash: *consensus_proof_hash,
+        consensus_proof_hash: consensus_proof_hash,
     };
     let opt_rand = derive_block_sig_opt_rand(&proposer_kp.pk, next_height, &ledger.tip_hash, timestamp);
     let proposer_sig = sign_block_header(proposer_kp, &hdr, &opt_rand);
     let blk = Block {
         header: hdr,
         proposer_sig: proposer_sig,
+        consensus_kind: consensus_kind,
+        consensus_proof_bytes: clone_u8_vec(consensus_proof_bytes),
         txs: block_txs,
         slashes: block_slashes,
     };
-    if(not(verify_block_proposer_sig(&blk))) {
+    if(not(verify_block_proposer_sig(&blk)) or { not(verify_block_consensus_proof(ledger, &blk)) }) {
         return(None, @ledger_produce_block_with_slashes)
     };
 
-    // Commit atomically ONLY after all txs, slashes, and SLH-DSA block signature succeeded!
+    // Commit atomically ONLY after consensus proof, all txs, slashes, and SLH-DSA block signature succeeded!
     ledger.utxos = scratch.utxos;
     ledger.smt = scratch.smt;
     ledger.total_minted = scratch.total_minted;
@@ -962,12 +1812,13 @@ pub fn ledger_produce_block(
     proposer_kp: &SlhKeypair,
     coinbase_opt: Option<Transaction>,
     spend_txs: &Vec<Transaction>,
-    consensus_proof_hash: &[u8; 32],
+    consensus_kind: u8,
+    consensus_proof_bytes: &Vec<u8>,
     timestamp: u64
 ) -> Option<Block> {
     let empty_slashes: Vec<SlashRecord> = Vec::new();
     ledger_produce_block_with_slashes(
-        ledger, proposer_kp, coinbase_opt, spend_txs, &empty_slashes, consensus_proof_hash, timestamp
+        ledger, proposer_kp, coinbase_opt, spend_txs, &empty_slashes, consensus_kind, consensus_proof_bytes, timestamp
     )
 }
 
@@ -994,8 +1845,10 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
     if(not(ct_eq_32(&blk.header.tx_root, &expected_tx_root))) {
         return(false, @ledger_apply_block)
     };
-    // CRITICAL-1: Authenticate every non-genesis block with real SLH-DSA signature from header.proposer_pk!
-    if(not(verify_block_proposer_sig(blk))) {
+    // CRITICAL-1 & FINAL-CRIT-1: Authenticate EVERY non-genesis block with BOTH:
+    //   (a) real SLH-DSA signature from header.proposer_pk, AND
+    //   (b) real cryptographic consensus eligibility proof (PoR or Bonded VRF) bound to header.consensus_proof_hash!
+    if(not(verify_block_proposer_sig(blk)) or { not(verify_block_consensus_proof(ledger, blk)) }) {
         return(false, @ledger_apply_block)
     };
 
@@ -1160,21 +2013,25 @@ pub fn ledger_slash_bond(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amou
     slashed
 }
 
-// Atomically slash up to `slash_amount`, crediting 10% requester bounty UTXO and burning 90%!
+// Atomically slash up to `slash_amount` after verifying real cryptographic fraud evidence,
+// crediting 10% requester bounty UTXO and burning 90%!
 pub fn ledger_slash_bond_with_bounty(
     ledger: &mut Ledger,
     provider_pk: &[u8; 32],
     requester_pk: Option<[u8; 32]>,
     slash_amount: u64,
-    evidence_hash: &[u8; 32]
+    reason_code: u8,
+    evidence_bytes: &Vec<u8>
 ) -> (u64, u64, u64) {
     let req_pk = match(requester_pk) { Some(pk) => pk, None => bytes32_zero() };
+    let ev_hash = b3_hash(Vec::as_slice(evidence_bytes));
     let rec = SlashRecord {
         provider_pk: *provider_pk,
         requester_pk: req_pk,
         slash_amount: slash_amount,
-        evidence_hash: *evidence_hash,
-        reason_code: SLASH_REASON_SPOTZK,
+        evidence_hash: ev_hash,
+        reason_code: reason_code,
+        evidence_bytes: clone_u8_vec(evidence_bytes),
     };
     let (_ok, slashed, bounty, burned) = ledger_apply_slash_record(ledger, &rec, ledger.height, 0u32);
     (slashed, bounty, burned)
@@ -1488,6 +2345,15 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
     if(not(ct_eq_32(&blk.header.tx_root, &expected_tx_root))) {
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
+    if((blk.consensus_kind != CONSENSUS_KIND_POR and { blk.consensus_kind != CONSENSUS_KIND_BONDED_VRF })
+        or { Vec::len(&blk.consensus_proof_bytes) == 0usize }
+        or { Vec::len(&blk.consensus_proof_bytes) > MAX_CONSENSUS_PROOF_BYTES }) {
+        return(ChainSubmitResult::Rejected, @chain_submit_block)
+    };
+    let expected_cph = b3_hash(Vec::as_slice(&blk.consensus_proof_bytes));
+    if(not(ct_eq_32(&blk.header.consensus_proof_hash, &expected_cph))) {
+        return(ChainSubmitResult::Rejected, @chain_submit_block)
+    };
     if(not(verify_block_proposer_sig(&blk))) {
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
@@ -1541,5 +2407,29 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
             } else {
                 ChainSubmitResult::StoredFork
             }
+    }
+}
+
+// Verify equivocation evidence & atomically execute 100% bond slash via `ledger_slash_bond`
+// with replay protection tracked in `ProviderKeyRegistry`!
+pub fn enforce_equivocation_slash(
+    ledger: &mut Ledger,
+    reg: &mut ProviderKeyRegistry,
+    record: &ProviderKeyRecord,
+    pre_a: &CheckpointPreimage,
+    sig_a: &XmssSig,
+    pre_b: &CheckpointPreimage,
+    sig_b: &XmssSig,
+) -> u64 {
+    if(is_equivocation_slashed(reg, &record.slh_pk, pre_a.epoch)) {
+        return(0u64, @enforce_equivocation_slash)
+    };
+    if(verify_equivocation_evidence(record, pre_a, sig_a, pre_b, sig_b)) {
+        Vec::push(&mut reg.slashed_eq_pks, record.slh_pk);
+        Vec::push(&mut reg.slashed_eq_epochs, pre_a.epoch);
+        let bond_now = ledger_active_bond(ledger, &record.slh_pk);
+        ledger_slash_bond(ledger, &record.slh_pk, bond_now)
+    } else {
+        0u64
     }
 }

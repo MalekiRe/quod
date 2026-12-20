@@ -35,7 +35,7 @@ use crate::bb31::{
     bb_vec_is_canonical,
     bb_add, bb_sub, bb_mul, bb_from_i32, bb_reduce_u64, bb_reduce_any_u64,
     BB4, bb4_zero, bb4_one, bb4_from_bb, bb4_new, bb4_eq,
-    bb4_is_canonical, blake3_u32_vec, blake3_i32_vec,
+    bb4_is_canonical, blake3_u32_vec, blake3_i32_vec, os_csprng_seed256,
     bb4_add, bb4_sub, bb4_scale, bb4_mul, bb4_inv,
     Transcript31, bb4_eq_table, bb4_mle_eval_bb,
 };
@@ -45,7 +45,7 @@ use crate::bb31_pcs::{
     BB4PcsGpuFuncs, BB4BaseFoldCommit, BB4BatchPolyClaim, BB4BatchBaseFoldProof,
     download_bb4_vec, bb4_basefold_free,
     bb4_compute_batch_layout, bb4_map_batch_slot_point,
-    bb31_pcs_batch_commit_bb, bb31_pcs_batch_commit_bb4,
+    bb31_pcs_batch_commit_bb, bb31_pcs_batch_commit_bb_with_seed, bb31_pcs_batch_commit_bb4,
     bb31_pcs_batch_open, bb31_pcs_batch_verify, bb4_batch_proof_bytes,
 };
 use crate::fast_matmul::{
@@ -567,7 +567,8 @@ fn gpu_project_w_fp8_v4(
 pub struct Fp8MatMulV4Proof {
     pub log_m: usize,
     pub log_k: usize,
-    pub root_r1: Digest256,
+    pub root_r1: Digest256, // Standalone ZK BaseFold commitment to [x_raw, x_dec] (shareable across Q/K/V and gate/up!)
+    pub root_ym: Digest256, // Standalone ZK BaseFold commitment to [Y, m]
     pub root_r2: Digest256,
     pub zc_w: BB4Sc3ZCheckProof,
     pub zc_t: BB4Sc3ZCheckProof,
@@ -581,7 +582,7 @@ pub struct Fp8MatMulV4Proof {
 }
 
 pub fn fp8_matmul_v4_proof_bytes(p: &Fp8MatMulV4Proof) -> usize {
-    64 + 80
+    96 + 80
         + (p.zc_w.rounds.len() + p.zc_t.rounds.len() + 6) * 16
         + (p.sc.rounds.len() + 2) * 16
         + bb4_batch_proof_bytes(&p.batch_open)
@@ -712,8 +713,29 @@ fn blake3_fp8_pub_inputs(
     blake3(Vec::as_slice(&buf))
 }
 
-// Prove exact OCP FP8 (E4M3) MatMul + 256-entry Random-Beta BB4 E4M3 LogUp decoding in ONE Single-FRI proof!
-pub fn fp8_matmul_v4_prove(
+// Compute standalone ZK BaseFold input commitment `root_r1` over `[x_raw, x_dec]` using a 256-bit OS-CSPRNG seed.
+// Allows Round-2 to commit `com_x` before Round-3 AND allows Q/K/V (and gate/up) to share the EXACT same `root_r1`!
+pub fn fp8_commit_x_block_root(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    x_raw_bb: &Vec<u32>,
+    x_dec_bb: &Vec<u32>,
+    log_k: usize,
+    x_seed256: &Digest256,
+) -> Digest256 / {std::host::Console, std::host::Process} {
+    let mut x_polys: Vec<Vec<u32>> = Vec::with_capacity(2);
+    Vec::push(&mut x_polys, x_raw_bb.clone());
+    Vec::push(&mut x_polys, x_dec_bb.clone());
+    let x_vars = Vec::from_array([log_k, log_k]);
+    let (comm_x, _lay_x) = bb31_pcs_batch_commit_bb_with_seed(ctx, pcs_funcs, &x_polys, &x_vars, x_seed256, 0u64);
+    let r = comm_x.root;
+    bb4_basefold_free(comm_x);
+    r
+}
+
+// Prove exact OCP FP8 (E4M3) MatMul + 256-entry Random-Beta BB4 E4M3 LogUp decoding in ONE Single-FRI proof
+// with explicit 256-bit OS-CSPRNG `x_seed256` for shareable input commitment `root_r1`!
+pub fn fp8_matmul_v4_prove_with_x_seed(
     ctx: &CudaCtx,
     pcs_funcs: &BB4PcsGpuFuncs,
     fm_funcs: &FastMatMulGpuFuncs,
@@ -731,6 +753,7 @@ pub fn fp8_matmul_v4_prove(
     log_m: usize,
     log_k: usize,
     q_queries: usize,
+    x_seed256: &Digest256,
     zk_nonce: u64,
     tr: &mut Transcript31,
 ) -> Fp8MatMulV4Proof / {std::host::Console, std::host::Process} {
@@ -742,18 +765,26 @@ pub fn fp8_matmul_v4_prove(
     let pub_dig = blake3_fp8_pub_inputs(m_active, k_active, log_m, log_k, y_bb, w_pub_digest, lut_u32, e4m3_lut_packed);
     tr.absorb_digest("fp8_pub", &pub_dig);
 
-    // Round-1 Batched Commit: [x_raw (log_k), x_dec (log_k), Y (log_m), m (8)]
-    let mut r1_polys: Vec<Vec<u32>> = Vec::with_capacity(4);
-    Vec::push(&mut r1_polys, x_raw_bb.clone());
-    Vec::push(&mut r1_polys, x_dec_bb.clone());
-    Vec::push(&mut r1_polys, y_bb.clone());
-    Vec::push(&mut r1_polys, m_bb.clone());
-    let r1_vars = Vec::from_array([log_k, log_k, log_m, 8usize]);
-    let (comm_r1, lay_r1) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, &r1_polys, &r1_vars, zk_nonce + 1u64);
+    // FINAL-CRIT-2: Standalone Round-1 Input Commit `[x_raw (log_k), x_dec (log_k)]` -> `root_r1`
+    //               (projection-independent so Q/K/V and gate/up share bit-exact `root_r1`!)
+    let mut x_polys: Vec<Vec<u32>> = Vec::with_capacity(2);
+    Vec::push(&mut x_polys, x_raw_bb.clone());
+    Vec::push(&mut x_polys, x_dec_bb.clone());
+    let x_vars = Vec::from_array([log_k, log_k]);
+    let (comm_r1, lay_r1) = bb31_pcs_batch_commit_bb_with_seed(ctx, pcs_funcs, &x_polys, &x_vars, x_seed256, 0u64);
     let root_r1 = comm_r1.root;
     tr.absorb_digest("fp8_r1", &root_r1);
 
-    // CRITICAL-2: Squeeze FRESH random beta in BB4 AFTER absorbing root_r1!
+    // Round-1b Output + Multiplicity Commit `[Y (log_m), m (8)]` -> `root_ym`
+    let mut ym_polys: Vec<Vec<u32>> = Vec::with_capacity(2);
+    Vec::push(&mut ym_polys, y_bb.clone());
+    Vec::push(&mut ym_polys, m_bb.clone());
+    let ym_vars = Vec::from_array([log_m, 8usize]);
+    let (comm_ym, lay_ym) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, &ym_polys, &ym_vars, zk_nonce + 1u64);
+    let root_ym = comm_ym.root;
+    tr.absorb_digest("fp8_ym", &root_ym);
+
+    // CRITICAL-2: Squeeze FRESH random beta in BB4 AFTER absorbing root_r1 & root_ym!
     // Run LogUp over BB4 on (x_raw[j] + beta * x_dec[j]) vs (t_raw[b] + beta * t_dec[b])!
     let beta = tr.squeeze_bb4("fp8_beta");
     let gamma = tr.squeeze_bb4("fp8_gamma");
@@ -789,13 +820,16 @@ pub fn fp8_matmul_v4_prove(
     for(0..k_pad) { j => Vec::push(&mut x_ext, bb4_from_bb(x_dec_bb[j])) };
     let (sc, r_col) = bb4_sc2_prove_1d(&w_r, &x_ext, log_k, y_eval, tr);
 
-    let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(5);
+    let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(3);
     Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_w));
     Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_w));
     Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
-    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 2, &r_row));
-    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 3, &r_t));
-    let evs_r1 = Vec::from_array([x_raw_rw, x_dec_rw, sc.final_b, y_eval, zc_t.final_m]);
+    let evs_r1 = Vec::from_array([x_raw_rw, x_dec_rw, sc.final_b]);
+
+    let mut pts_ym: Vec<Vec<BB4>> = Vec::with_capacity(2);
+    Vec::push(&mut pts_ym, bb4_map_batch_slot_point(&lay_ym, 0, &r_row));
+    Vec::push(&mut pts_ym, bb4_map_batch_slot_point(&lay_ym, 1, &r_t));
+    let evs_ym = Vec::from_array([y_eval, zc_t.final_m]);
 
     let half_w = Vec::filled(log_k, bb4_from_bb(BB_INV2));
     let half_t = Vec::filled(8, bb4_from_bb(BB_INV2));
@@ -806,24 +840,55 @@ pub fn fp8_matmul_v4_prove(
     Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
     let evs_r2 = Vec::from_array([zc_w.final_h, hw_half, zc_t.final_h, ht_half]);
 
-    let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(2);
-    Vec::push(&mut comms, comm_r1); Vec::push(&mut comms, comm_r2);
-    let mut all_pts: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(2);
-    Vec::push(&mut all_pts, pts_r1); Vec::push(&mut all_pts, pts_r2);
-    let mut all_evs: Vec<Vec<BB4>> = Vec::with_capacity(2);
-    Vec::push(&mut all_evs, evs_r1); Vec::push(&mut all_evs, evs_r2);
+    let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(3);
+    Vec::push(&mut comms, comm_r1); Vec::push(&mut comms, comm_ym); Vec::push(&mut comms, comm_r2);
+    let mut all_pts: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(3);
+    Vec::push(&mut all_pts, pts_r1); Vec::push(&mut all_pts, pts_ym); Vec::push(&mut all_pts, pts_r2);
+    let mut all_evs: Vec<Vec<BB4>> = Vec::with_capacity(3);
+    Vec::push(&mut all_evs, evs_r1); Vec::push(&mut all_evs, evs_ym); Vec::push(&mut all_evs, evs_r2);
 
     let batch_open = bb31_pcs_batch_open(ctx, pcs_funcs, &comms, &all_pts, &all_evs, q_queries, tr);
     while({ comms.len() > 0 }) { let c = Vec::pop(&mut comms); match(c) { Some(cm) => bb4_basefold_free(cm), None => () } };
 
     Fp8MatMulV4Proof {
         log_m: log_m, log_k: log_k,
-        root_r1: root_r1, root_r2: root_r2,
+        root_r1: root_r1, root_ym: root_ym, root_r2: root_r2,
         zc_w: zc_w, zc_t: zc_t,
         hw_half: hw_half, ht_half: ht_half,
         x_raw_rw: x_raw_rw, x_dec_rw: x_dec_rw,
         y_eval: y_eval, sc: sc, batch_open: batch_open,
     }
+}
+
+// Prove exact OCP FP8 (E4M3) MatMul + 256-entry Random-Beta BB4 E4M3 LogUp decoding in ONE Single-FRI proof!
+pub fn fp8_matmul_v4_prove(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    d_w_fp8: &DeviceBuf,
+    w_pub_digest: &Digest256,
+    d_lut: &DeviceBuf,
+    lut_u32: &Vec<u32>,
+    x_raw_bb: &Vec<u32>,
+    x_dec_bb: &Vec<u32>,
+    y_bb: &Vec<u32>,
+    e4m3_lut_packed: &Vec<u32>,
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    q_queries: usize,
+    zk_nonce: u64,
+    tr: &mut Transcript31,
+) -> Fp8MatMulV4Proof / {std::host::Console, std::host::Process} {
+    let x_seed = os_csprng_seed256();
+    fp8_matmul_v4_prove_with_x_seed(
+        ctx, pcs_funcs, fm_funcs, md_funcs,
+        d_w_fp8, w_pub_digest, d_lut, lut_u32,
+        x_raw_bb, x_dec_bb, y_bb, e4m3_lut_packed,
+        m_active, k_active, log_m, log_k, q_queries, &x_seed, zk_nonce, tr
+    )
 }
 
 pub fn fp8_matmul_v4_verify(
@@ -839,9 +904,9 @@ pub fn fp8_matmul_v4_verify(
     proof: &Fp8MatMulV4Proof,
     tr: &mut Transcript31,
 ) -> Bool {
-    // HIGH-4, MEDIUM-1, MEDIUM-2, CRITICAL-3, CRITICAL-5: Strict fail-fast validation BEFORE transcript/indexing!
+    // HIGH-4, MEDIUM-1, MEDIUM-2, CRITICAL-3, CRITICAL-5, FINAL-MED-4: Strict fail-fast validation BEFORE transcript/indexing!
     if(proof.log_m != log_m or { proof.log_k != log_k }
-        or { log_m > 25 } or { log_k < 3 } or { log_k > 25 }
+        or { log_m > 21 } or { log_k < 3 } or { log_k > 21 }
         or { m_active == 0 } or { k_active == 0 } or { (k_active % 8) != 0 }
         or { q_queries < MIN_FRI_QUERIES }
         or { lut_u32.len() != 256 } or { e4m3_lut_packed.len() != 256 }) {
@@ -867,7 +932,8 @@ pub fn fp8_matmul_v4_verify(
     let (lut_ok, t_raw_bb, t_dec_bb) = unpack_e4m3_lut_pairs(e4m3_lut_packed);
     if(not(lut_ok)) { return(false, @fp8_matmul_v4_verify) };
 
-    let lay_r1 = bb4_compute_batch_layout(&Vec::from_array([log_k, log_k, log_m, 8usize]));
+    let lay_r1 = bb4_compute_batch_layout(&Vec::from_array([log_k, log_k]));
+    let lay_ym = bb4_compute_batch_layout(&Vec::from_array([log_m, 8usize]));
     let lay_r2 = bb4_compute_batch_layout(&Vec::from_array([log_k, 8usize]));
 
     // CRITICAL-3: Bind ALL public inputs BEFORE squeezing ANY challenge!
@@ -876,7 +942,8 @@ pub fn fp8_matmul_v4_verify(
     tr.absorb_digest("fp8_pub", &pub_dig);
 
     tr.absorb_digest("fp8_r1", &proof.root_r1);
-    // CRITICAL-2: Squeeze fresh random beta in BB4 AFTER absorbing root_r1!
+    tr.absorb_digest("fp8_ym", &proof.root_ym);
+    // CRITICAL-2: Squeeze fresh random beta in BB4 AFTER absorbing root_r1 & root_ym!
     let beta = tr.squeeze_bb4("fp8_beta");
     let gamma = tr.squeeze_bb4("fp8_gamma");
     tr.absorb_digest("fp8_r2", &proof.root_r2);
@@ -909,13 +976,16 @@ pub fn fp8_matmul_v4_verify(
     let exp_comb = bb4_add(proof.x_raw_rw, bb4_mul(beta, proof.x_dec_rw));
     if(not(bb4_eq(bb4_sub(gamma, proof.zc_w.final_d), exp_comb))) { return(false, @fp8_matmul_v4_verify) };
 
-    let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(5);
+    let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(3);
     Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_w));
     Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_w));
     Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
-    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 2, &r_row));
-    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 3, &r_t));
-    let evs_r1 = Vec::from_array([proof.x_raw_rw, proof.x_dec_rw, proof.sc.final_b, proof.y_eval, proof.zc_t.final_m]);
+    let evs_r1 = Vec::from_array([proof.x_raw_rw, proof.x_dec_rw, proof.sc.final_b]);
+
+    let mut pts_ym: Vec<Vec<BB4>> = Vec::with_capacity(2);
+    Vec::push(&mut pts_ym, bb4_map_batch_slot_point(&lay_ym, 0, &r_row));
+    Vec::push(&mut pts_ym, bb4_map_batch_slot_point(&lay_ym, 1, &r_t));
+    let evs_ym = Vec::from_array([proof.y_eval, proof.zc_t.final_m]);
 
     let half_w = Vec::filled(log_k, bb4_from_bb(BB_INV2));
     let half_t = Vec::filled(8, bb4_from_bb(BB_INV2));
@@ -926,8 +996,9 @@ pub fn fp8_matmul_v4_verify(
     Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
     let evs_r2 = Vec::from_array([proof.zc_w.final_h, proof.hw_half, proof.zc_t.final_h, proof.ht_half]);
 
-    let mut claims: Vec<BB4BatchPolyClaim> = Vec::with_capacity(2);
+    let mut claims: Vec<BB4BatchPolyClaim> = Vec::with_capacity(3);
     Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: lay_r1.total_vars, root: proof.root_r1, pts: pts_r1, evals: evs_r1 });
+    Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: lay_ym.total_vars, root: proof.root_ym, pts: pts_ym, evals: evs_ym });
     Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: lay_r2.total_vars, root: proof.root_r2, pts: pts_r2, evals: evs_r2 });
     if(not(bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr))) { return(false, @fp8_matmul_v4_verify) };
 

@@ -16,10 +16,19 @@ use std::vec::{Vec};
 
 use hash::{b3_hash, bytes32_zero, ct_eq_32, hex_32};
 use slh_dsa::{NETWORK_MAINNET, NETWORK_DEVNET, SlhKeypair, NodeIdBinding, sign_node_binding, verify_node_binding};
+use b3::{Digest};
+use merkle::{MerkleTree, compute_model_root};
+use seal::{SECTOR_BYTES, SealedReplica, extract_sector, seal_sector};
+use challenge::{prove_por};
+use vrf_xmss::{
+    vrf_keygen_at_slot, vrf_open_global_slot,
+    xmss_keygen_at_epoch, xmss_sign_leaf_adversarial_equivocation_test,
+    CheckpointPreimage, compute_checkpoint_digest,
+};
 use iroh_crypto::{push_be16, push_bytes, slice_bytes};
 use iroh_wire::{
     PKT_INITIAL, Frame, AckRange,
-    derive_initial_keys, protect_long_packet, encode_frame,
+    derive_initial_keys, protect_long_packet, protect_short_packet, encode_frame,
 };
 use iroh_tls::{
     HS_SERVER_HELLO, HS_CERTIFICATE, HS_FINISHED, CS_AES128_GCM,
@@ -27,21 +36,24 @@ use iroh_tls::{
     tls_client_start, tls_process_crypto, ed25519_spki_encode,
 };
 use iroh_quic::{
-    SPACE_INITIAL, SPACE_HANDSHAKE,
-    new_quic_client, new_quic_server, quic_on_datagram, quic_poll_transmit,
+    SPACE_INITIAL, SPACE_HANDSHAKE, SPACE_APP,
+    new_quic_client, new_quic_server, quic_on_datagram, quic_poll_transmit, quic_stream_recv,
 };
 use iroh_relay::{
     disco_magic, disco_open, decode_relay_frame, RELAY_SERVER_KEY,
 };
 use ledger::{
     TX_VERSION, BLOCK_MAX_SUBSIDY, COINBASE_MATURITY_BLOCKS, MIN_BOND_UNBOND_LOCK_BLOCKS,
-    MAX_BLOCK_TIME_DRIFT_SECS, SLASH_REASON_SPOTZK,
+    MAX_BLOCK_TIME_DRIFT_SECS, SLASH_REASON_SPOTZK, SLASH_REASON_EQUIVOCATION,
+    CONSENSUS_KIND_POR, CONSENSUS_KIND_BONDED_VRF,
     TxIn, TxOut, Transaction, SlashRecord, Block, BlockHeader, GenesisConfig, Ledger,
     ChainManager, ChainSubmitResult,
     ledger_new_genesis, ledger_from_genesis, ledger_state_root, ledger_balance,
     ledger_active_bond, ledger_find_bond_utxo, ledger_utxos_for_owner,
     ledger_produce_block, ledger_produce_block_with_slashes, ledger_apply_block,
     validate_spend_tx,
+    encode_por_consensus_proof, sign_vrf_proposer_pop, encode_bonded_vrf_consensus_proof,
+    sign_xmss_slash_pop, encode_xmss_equivocation_evidence,
     chain_manager_new, chain_submit_block, clone_genesis_config, clone_block, clone_tx,
     tx_id, compute_tx_root, compute_block_tx_root, block_header_hash, next_beacon_eta,
     sign_block_header, sign_transaction_all_inputs, push_u32_le_buf, push_bytes32,
@@ -127,11 +139,20 @@ fn ed_node_id_arr(ed_seed: &Vec<u8>) -> [u8; 32] {
     }
 }
 
+fn make_por_cp(rep: &SealedReplica, mtree: &MerkleTree, model_data: &Vec<u8>, prev_eta: &[u8; 32]) -> Vec<u8> {
+    let d_eta = Digest { bytes: *prev_eta };
+    let por = prove_por(rep, mtree, model_data, &d_eta, 4u32);
+    encode_por_consensus_proof(4u32, &por)
+}
+
 // Helper to synthesize a signed dummy block chained off an arbitrary parent header (for malicious fork testing)
 fn make_chained_dummy_block(
     parent_hdr: &BlockHeader,
     network_id: u64,
     proposer_kp: &SlhKeypair,
+    rep: &SealedReplica,
+    mtree: &MerkleTree,
+    model_data: &Vec<u8>,
     timestamp: u64
 ) -> Block {
     let h = parent_hdr.height + 1u64;
@@ -141,6 +162,8 @@ fn make_chained_dummy_block(
     Vec::push(&mut txs, make_coinbase_tx(network_id, &proposer_kp.pk, BLOCK_MAX_SUBSIDY, h));
     let empty_slashes: Vec<SlashRecord> = Vec::new();
     let tr = compute_block_tx_root(&txs, &empty_slashes);
+    let cp = make_por_cp(rep, mtree, model_data, &parent_hdr.beacon_eta);
+    let cph = b3_hash(Vec::as_slice(&cp));
     let hdr = BlockHeader {
         height: h,
         parent_hash: ph,
@@ -149,10 +172,10 @@ fn make_chained_dummy_block(
         beacon_eta: eta,
         proposer_pk: proposer_kp.pk,
         timestamp: timestamp,
-        consensus_proof_hash: bytes32_zero(),
+        consensus_proof_hash: cph,
     };
     let sig = sign_block_header(proposer_kp, &hdr, &p2p_seed16("m3-dummy-blk", h));
-    Block { header: hdr, proposer_sig: sig, txs: txs, slashes: empty_slashes }
+    Block { header: hdr, proposer_sig: sig, consensus_kind: CONSENSUS_KIND_POR, consensus_proof_bytes: cp, txs: txs, slashes: empty_slashes }
 }
 
 pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite, FileChange, FileMetadata} {
@@ -211,14 +234,23 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     };
 
     // Build a real 4-block sender chain: PoR coinbases (50M cap) + SLH-DSA transfer + SLH-DSA self-bond!
+    // Every single block carries a REAL `CONSENSUS_KIND_POR` (real L=4 DRG+Expander PoR proof) or `CONSENSUS_KIND_BONDED_VRF`!
+    let mut synth_model: Vec<u8> = Vec::with_capacity(SECTOR_BYTES);
+    for(0..SECTOR_BYTES) { i => Vec::push(&mut synth_model, ((i * 73 + 29) % 251) as u8) };
+    let mtree = compute_model_root(&synth_model);
+    let sector0 = extract_sector(&synth_model, 0u64);
+    let rep_a = seal_sector(&Digest { bytes: wallet_a.slh.pk }, &mtree.model_id, 0u64, &sector0);
+    let rep_b = seal_sector(&Digest { bytes: wallet_b.slh.pk }, &mtree.model_id, 0u64, &sector0);
+    let rep_c = seal_sector(&Digest { bytes: wallet_c.slh.pk }, &mtree.model_id, 0u64, &sector0);
+
     let mut src_ledger = ledger_new_genesis(&genesis);
     let empty_txs: Vec<Transaction> = Vec::new();
-    let zero_cph = bytes32_zero();
 
     // Block 1: PoR coinbase to A (50_000_000, unlock@2)
     let cb1 = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 1u64);
-    let b1_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh, Some(cb1), &empty_txs, &zero_cph, 1001u64);
-    check_p2p(b1_opt.is_some(), "Sender Block 1 produce");
+    let cp1 = make_por_cp(&rep_a, &mtree, &synth_model, &src_ledger.beacon_eta);
+    let b1_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh, Some(cb1), &empty_txs, CONSENSUS_KIND_POR, &cp1, 1001u64);
+    check_p2p(b1_opt.is_some(), "Sender Block 1 produce (real CONSENSUS_KIND_POR)");
 
     // Block 2: PoR coinbase to A + real SLH-DSA transfer (A -> C: 10_000_000)
     let tx_a_to_c = match(wallet_build_signed_tx(
@@ -230,8 +262,9 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     let mut b2_txs: Vec<Transaction> = Vec::new();
     Vec::push(&mut b2_txs, tx_a_to_c);
     let cb2 = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 2u64);
-    let b2_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh, Some(cb2), &b2_txs, &zero_cph, 1002u64);
-    check_p2p(b2_opt.is_some(), "Sender Block 2 produce");
+    let cp2 = make_por_cp(&rep_a, &mtree, &synth_model, &src_ledger.beacon_eta);
+    let b2_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh, Some(cb2), &b2_txs, CONSENSUS_KIND_POR, &cp2, 1002u64);
+    check_p2p(b2_opt.is_some(), "Sender Block 2 produce (real CONSENSUS_KIND_POR)");
 
     // Block 3: SLH-DSA self-bond tx from A (25_000_000, is_bond=true, 500 blocks lock) + coinbase
     let tx_bond_a = match(wallet_build_self_bond_tx(
@@ -243,13 +276,21 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     let mut b3_txs: Vec<Transaction> = Vec::new();
     Vec::push(&mut b3_txs, tx_bond_a);
     let cb3 = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 3u64);
-    let b3_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh, Some(cb3), &b3_txs, &zero_cph, 1003u64);
-    check_p2p(b3_opt.is_some(), "Sender Block 3 produce");
+    let cp3 = make_por_cp(&rep_a, &mtree, &synth_model, &src_ledger.beacon_eta);
+    let b3_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh, Some(cb3), &b3_txs, CONSENSUS_KIND_POR, &cp3, 1003u64);
+    check_p2p(b3_opt.is_some(), "Sender Block 3 produce (real CONSENSUS_KIND_POR)");
 
-    // Block 4: PoR coinbase to B
-    let cb4 = make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 4u64);
-    let b4_opt = ledger_produce_block(&mut src_ledger, &wallet_b.slh, Some(cb4), &empty_txs, &zero_cph, 1004u64);
-    check_p2p(b4_opt.is_some(), "Sender Block 4 produce");
+    // Block 4: Bonded VRF block from bonded A (`active_bond = 25M >= MIN_PROPOSER_BOND`)!
+    let vrf_a = vrf_keygen_at_slot(&p2p_seed32("m3-vrf-a", 1u64), 8u32, 0u64);
+    let vrf_a_pop = sign_vrf_proposer_pop(&wallet_a.slh, &vrf_a.vrf_root, vrf_a.num_slots as u64, vrf_a.reg_slot, &p2p_seed16("m3-vrf-pop", 1u64));
+    let op4 = match(vrf_open_global_slot(&vrf_a, &src_ledger.beacon_eta, 4u64)) {
+        Some(op) => op,
+        None => check_p2p(false, "VRF open slot 4"); exit(1i32)
+    };
+    let cp4 = encode_bonded_vrf_consensus_proof(&vrf_a.vrf_root, vrf_a.num_slots as u64, vrf_a.reg_slot, 4u64, &op4, &vrf_a_pop);
+    let cb4 = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 4u64);
+    let b4_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh, Some(cb4), &empty_txs, CONSENSUS_KIND_BONDED_VRF, &cp4, 1004u64);
+    check_p2p(b4_opt.is_some(), "Sender Block 4 produce (real CONSENSUS_KIND_BONDED_VRF)");
 
     // Pending SLH-DSA mempool tx (A -> C: 5_000_000) to gossip over MSG_P2P_TX
     let pending_tx = match(wallet_build_signed_tx(
@@ -503,10 +544,12 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
 
     // Build shared prefix (heights 1..2)
     let mut shared_l = ledger_from_genesis(&genesis);
-    let s1 = match(ledger_produce_block(&mut shared_l, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 1u64)), &empty_txs, &zero_cph, 2001u64)) {
+    let cp_s1 = make_por_cp(&rep_a, &mtree, &synth_model, &shared_l.beacon_eta);
+    let s1 = match(ledger_produce_block(&mut shared_l, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 1u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_s1, 2001u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: shared block 1"); clone_block(&shared_l.blocks[0])
     };
-    let s2 = match(ledger_produce_block(&mut shared_l, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 2u64)), &empty_txs, &zero_cph, 2002u64)) {
+    let cp_s2 = make_por_cp(&rep_b, &mtree, &synth_model, &shared_l.beacon_eta);
+    let s2 = match(ledger_produce_block(&mut shared_l, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 2u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_s2, 2002u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: shared block 2"); clone_block(&shared_l.blocks[0])
     };
 
@@ -520,7 +563,8 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     check_p2p(ledger_apply_block(&mut chain_a, &s1), "Suite 6: chain_a apply s1");
     check_p2p(ledger_apply_block(&mut chain_a, &s2), "Suite 6: chain_a apply s2");
 
-    let a3 = match(ledger_produce_block(&mut chain_a, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, &zero_cph, 2103u64)) {
+    let cp_a3 = make_por_cp(&rep_a, &mtree, &synth_model, &chain_a.beacon_eta);
+    let a3 = match(ledger_produce_block(&mut chain_a, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_a3, 2103u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce A-3"); clone_block(&s1)
     };
     // Build real SLH-DSA user tx spending Alice's Block 1 UTXO (sending 12_300_000 to Charlie)
@@ -545,7 +589,8 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
 
     let mut a4_txs: Vec<Transaction> = Vec::new();
     Vec::push(&mut a4_txs, clone_tx(&orphan_user_tx));
-    let a4 = match(ledger_produce_block(&mut chain_a, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &a4_txs, &zero_cph, 2104u64)) {
+    let cp_a4 = make_por_cp(&rep_a, &mtree, &synth_model, &chain_a.beacon_eta);
+    let a4 = match(ledger_produce_block(&mut chain_a, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &a4_txs, CONSENSUS_KIND_POR, &cp_a4, 2104u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce A-4"); clone_block(&s1)
     };
 
@@ -558,16 +603,20 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     let mut chain_b = ledger_from_genesis(&genesis);
     check_p2p(ledger_apply_block(&mut chain_b, &s1), "Suite 6: chain_b apply s1");
     check_p2p(ledger_apply_block(&mut chain_b, &s2), "Suite 6: chain_b apply s2");
-    let b3 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, &zero_cph, 2203u64)) {
+    let cp_b3 = make_por_cp(&rep_b, &mtree, &synth_model, &chain_b.beacon_eta);
+    let b3 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_b3, 2203u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce B-3"); clone_block(&s1)
     };
-    let b4 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &empty_txs, &zero_cph, 2204u64)) {
+    let cp_b4 = make_por_cp(&rep_b, &mtree, &synth_model, &chain_b.beacon_eta);
+    let b4 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_b4, 2204u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce B-4"); clone_block(&s1)
     };
-    let b5 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 5u64)), &empty_txs, &zero_cph, 2205u64)) {
+    let cp_b5 = make_por_cp(&rep_b, &mtree, &synth_model, &chain_b.beacon_eta);
+    let b5 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 5u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_b5, 2205u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce B-5"); clone_block(&s1)
     };
-    let b6 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 6u64)), &empty_txs, &zero_cph, 2206u64)) {
+    let cp_b6 = make_por_cp(&rep_b, &mtree, &synth_model, &chain_b.beacon_eta);
+    let b6 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 6u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_b6, 2206u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce B-6"); clone_block(&s1)
     };
 
@@ -589,25 +638,28 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     let mut chain_c = ledger_from_genesis(&genesis);
     check_p2p(ledger_apply_block(&mut chain_c, &s1), "Suite 6: chain_c apply s1");
     check_p2p(ledger_apply_block(&mut chain_c, &s2), "Suite 6: chain_c apply s2");
-    let c3 = match(ledger_produce_block(&mut chain_c, &wallet_c.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, &zero_cph, 2303u64)) {
+    let cp_c3 = make_por_cp(&rep_c, &mtree, &synth_model, &chain_c.beacon_eta);
+    let c3 = match(ledger_produce_block(&mut chain_c, &wallet_c.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_c3, 2303u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce C-3"); clone_block(&s1)
     };
-    let c4 = match(ledger_produce_block(&mut chain_c, &wallet_c.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &empty_txs, &zero_cph, 2304u64)) {
+    let cp_c4 = make_por_cp(&rep_c, &mtree, &synth_model, &chain_c.beacon_eta);
+    let c4 = match(ledger_produce_block(&mut chain_c, &wallet_c.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_c4, 2304u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce C-4"); clone_block(&s1)
     };
     // Produce valid C-5 with Alice's SLH-DSA spend tx, then flip 1 bit in the SLH-DSA signature, recompute tx_root & re-sign header!
     let mut c5_txs: Vec<Transaction> = Vec::new();
     Vec::push(&mut c5_txs, clone_tx(&orphan_user_tx));
-    let mut c5_forged = match(ledger_produce_block(&mut chain_c, &wallet_c.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 5u64)), &c5_txs, &zero_cph, 2305u64)) {
+    let cp_c5 = make_por_cp(&rep_c, &mtree, &synth_model, &chain_c.beacon_eta);
+    let mut c5_forged = match(ledger_produce_block(&mut chain_c, &wallet_c.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 5u64)), &c5_txs, CONSENSUS_KIND_POR, &cp_c5, 2305u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce C-5 base"); clone_block(&s1)
     };
     c5_forged.txs[1].inputs[0].sig[0] = int_xor(c5_forged.txs[1].inputs[0].sig[0], 0x80u8);
     c5_forged.header.tx_root = compute_block_tx_root(&c5_forged.txs, &c5_forged.slashes);
     c5_forged.proposer_sig = sign_block_header(&wallet_c.slh, &c5_forged.header, &p2p_seed16("m3-c5-resign", 5u64));
     // Extend forged C-5 out to height 8 (C-6, C-7, C-8)
-    let c6 = make_chained_dummy_block(&c5_forged.header, NETWORK_DEVNET, &wallet_c.slh, 2306u64);
-    let c7 = make_chained_dummy_block(&c6.header, NETWORK_DEVNET, &wallet_c.slh, 2307u64);
-    let c8 = make_chained_dummy_block(&c7.header, NETWORK_DEVNET, &wallet_c.slh, 2308u64);
+    let c6 = make_chained_dummy_block(&c5_forged.header, NETWORK_DEVNET, &wallet_c.slh, &rep_c, &mtree, &synth_model, 2306u64);
+    let c7 = make_chained_dummy_block(&c6.header, NETWORK_DEVNET, &wallet_c.slh, &rep_c, &mtree, &synth_model, 2307u64);
+    let c8 = make_chained_dummy_block(&c7.header, NETWORK_DEVNET, &wallet_c.slh, &rep_c, &mtree, &synth_model, 2308u64);
 
     let _ = chain_submit_block(&mut cm, c3);
     let _ = chain_submit_block(&mut cm, c4);
@@ -623,21 +675,24 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     let mut chain_d = ledger_from_genesis(&genesis);
     check_p2p(ledger_apply_block(&mut chain_d, &s1), "Suite 6: chain_d apply s1");
     check_p2p(ledger_apply_block(&mut chain_d, &s2), "Suite 6: chain_d apply s2");
-    let d3 = match(ledger_produce_block(&mut chain_d, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, &zero_cph, 2403u64)) {
+    let cp_d3 = make_por_cp(&rep_a, &mtree, &synth_model, &chain_d.beacon_eta);
+    let d3 = match(ledger_produce_block(&mut chain_d, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 3u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_d3, 2403u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce D-3"); clone_block(&s1)
     };
-    let d4 = match(ledger_produce_block(&mut chain_d, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &empty_txs, &zero_cph, 2404u64)) {
+    let cp_d4 = make_por_cp(&rep_a, &mtree, &synth_model, &chain_d.beacon_eta);
+    let d4 = match(ledger_produce_block(&mut chain_d, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 4u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_d4, 2404u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce D-4"); clone_block(&s1)
     };
-    let mut d5_bad_root = match(ledger_produce_block(&mut chain_d, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 5u64)), &empty_txs, &zero_cph, 2405u64)) {
+    let cp_d5 = make_por_cp(&rep_a, &mtree, &synth_model, &chain_d.beacon_eta);
+    let mut d5_bad_root = match(ledger_produce_block(&mut chain_d, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 5u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_d5, 2405u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 6: produce D-5 base"); clone_block(&s1)
     };
     // Flip 1 bit in D-5's state_root, re-sign header, and extend to height 8!
     d5_bad_root.header.state_root[0] = int_xor(d5_bad_root.header.state_root[0], 0x01u8);
     d5_bad_root.proposer_sig = sign_block_header(&wallet_a.slh, &d5_bad_root.header, &p2p_seed16("m3-d5-resign", 5u64));
-    let d6 = make_chained_dummy_block(&d5_bad_root.header, NETWORK_DEVNET, &wallet_a.slh, 2406u64);
-    let d7 = make_chained_dummy_block(&d6.header, NETWORK_DEVNET, &wallet_a.slh, 2407u64);
-    let d8 = make_chained_dummy_block(&d7.header, NETWORK_DEVNET, &wallet_a.slh, 2408u64);
+    let d6 = make_chained_dummy_block(&d5_bad_root.header, NETWORK_DEVNET, &wallet_a.slh, &rep_a, &mtree, &synth_model, 2406u64);
+    let d7 = make_chained_dummy_block(&d6.header, NETWORK_DEVNET, &wallet_a.slh, &rep_a, &mtree, &synth_model, 2407u64);
+    let d8 = make_chained_dummy_block(&d7.header, NETWORK_DEVNET, &wallet_a.slh, &rep_a, &mtree, &synth_model, 2408u64);
 
     // Submit D-8..D-6 first as orphans, then D-3, D-4, then corrupted D-5!
     let _ = chain_submit_block(&mut cm, d8);
@@ -649,7 +704,7 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     check_p2p(match(r_d5) { ChainSubmitResult::Rejected => true, _ => false }, "Suite 6: Malicious Chain D corrupted state_root explicitly Rejected");
 
     // Also test direct tip-extension with corrupted state_root (must NOT mutate active!)
-    let mut direct_bad = make_chained_dummy_block(&chain_b.blocks[6].header, NETWORK_DEVNET, &wallet_a.slh, 2499u64);
+    let mut direct_bad = make_chained_dummy_block(&chain_b.blocks[6].header, NETWORK_DEVNET, &wallet_a.slh, &rep_a, &mtree, &synth_model, 2499u64);
     direct_bad.header.state_root[31] = int_xor(direct_bad.header.state_root[31], 0xffu8);
     direct_bad.proposer_sig = sign_block_header(&wallet_a.slh, &direct_bad.header, &p2p_seed16("m3-dir-resign", 7u64));
     let r_direct = chain_submit_block(&mut cm, direct_bad);
@@ -680,7 +735,8 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
 
     // 7a. CRITICAL-1: Unsigned block & forged-proposer block -> 100% REJECTED!
     let mut blk_probe_l = ledger_from_genesis(&genesis);
-    let valid_b1 = match(ledger_produce_block(&mut blk_probe_l, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 1u64)), &empty_txs, &zero_cph, 3001u64)) {
+    let cp_7a = make_por_cp(&rep_a, &mtree, &synth_model, &blk_probe_l.beacon_eta);
+    let valid_b1 = match(ledger_produce_block(&mut blk_probe_l, &wallet_a.slh, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 1u64)), &empty_txs, CONSENSUS_KIND_POR, &cp_7a, 3001u64)) {
         Some(b) => b, None => check_p2p(false, "Suite 7a: produce valid b1"); clone_block(&s1)
     };
     let mut unsigned_b1 = clone_block(&valid_b1);
@@ -694,10 +750,10 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
 
     // 7b. CRITICAL-1: Over-subsidy coinbase (> BLOCK_MAX_SUBSIDY), wrong-recipient coinbase, & same-block coinbase spend -> 100% REJECTED!
     let over_cb = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY + 1u64, 1u64);
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(over_cb), &empty_txs, &zero_cph, 3001u64).is_none(),
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(over_cb), &empty_txs, CONSENSUS_KIND_POR, &cp_7a, 3001u64).is_none(),
         "Suite 7b: Over-subsidy coinbase (> 50M) 100% REJECTED");
     let wrong_rcpt_cb = make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, BLOCK_MAX_SUBSIDY, 1u64);
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(wrong_rcpt_cb), &empty_txs, &zero_cph, 3001u64).is_none(),
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(wrong_rcpt_cb), &empty_txs, CONSENSUS_KIND_POR, &cp_7a, 3001u64).is_none(),
         "Suite 7b: Coinbase paying non-proposer 100% REJECTED");
     // Same-block coinbase spend: txs[1] tries to spend txs[0] coinbase in Block 1!
     let cb_same = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 1u64);
@@ -713,20 +769,21 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     sign_transaction_all_inputs(&mut same_blk_spend, &wallet_a.slh, &p2p_seed16("m5b-same-blk", 1u64));
     let mut sb_txs: Vec<Transaction> = Vec::new();
     Vec::push(&mut sb_txs, same_blk_spend);
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(cb_same), &sb_txs, &zero_cph, 3001u64).is_none(),
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(cb_same), &sb_txs, CONSENSUS_KIND_POR, &cp_7a, 3001u64).is_none(),
         "Suite 7b: Same-block coinbase spend 100% REJECTED (atomic scratch leaves height=0)");
     check_p2p(recv_7a.height == 0u64 and { Vec::len(&recv_7a.utxos) == 0usize },
         "Suite 7b: Failed ledger_produce_block leaves ledger 100% untouched (HIGH-5 atomicity!)");
 
     // 7c. CRITICAL-1 timestamp drift & CRITICAL-4 BIP30 duplicate coinbase nonce!
     check_p2p(ledger_apply_block(&mut recv_7a, &valid_b1), "Suite 7c: Apply valid_b1");
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &empty_txs, &zero_cph, 3000u64).is_none(),
+    let cp_7c = make_por_cp(&rep_a, &mtree, &synth_model, &recv_7a.beacon_eta);
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &empty_txs, CONSENSUS_KIND_POR, &cp_7c, 3000u64).is_none(),
         "Suite 7c: Backward timestamp (< parent) 100% REJECTED");
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &empty_txs, &zero_cph, 3001u64 + MAX_BLOCK_TIME_DRIFT_SECS + 1u64).is_none(),
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &empty_txs, CONSENSUS_KIND_POR, &cp_7c, 3001u64 + MAX_BLOCK_TIME_DRIFT_SECS + 1u64).is_none(),
         "Suite 7c: Wildly future timestamp (> parent + 7200s) 100% REJECTED");
     // BIP30: attempt to reuse Block 1's coinbase (nonce = 1) at Block 2 -> REJECTED!
     let bip30_dup_cb = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, BLOCK_MAX_SUBSIDY, 1u64);
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(bip30_dup_cb), &empty_txs, &zero_cph, 3010u64).is_none(),
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, Some(bip30_dup_cb), &empty_txs, CONSENSUS_KIND_POR, &cp_7c, 3010u64).is_none(),
         "Suite 7c: BIP30 duplicate coinbase tx_id / wrong height nonce 100% REJECTED");
 
     // 7d. CRITICAL-2: Fake unlock_height=0 bond & expiring/post-vest bond (< MIN_BOND_UNBOND_LOCK_BLOCKS remaining)!
@@ -754,33 +811,47 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     sign_transaction_all_inputs(&mut real_bond_tx, &wallet_a.slh, &p2p_seed16("m5b-real-bond", 1u64));
     let mut rb_vec: Vec<Transaction> = Vec::new();
     Vec::push(&mut rb_vec, real_bond_tx);
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &rb_vec, &zero_cph, 3010u64).is_some(),
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &rb_vec, CONSENSUS_KIND_POR, &cp_7c, 3010u64).is_some(),
         "Suite 7d: Valid bond locked >= MIN_BOND_UNBOND_LOCK_BLOCKS accepted at h=2");
     check_p2p(ledger_active_bond(&recv_7a, &wallet_a.slh.pk) == BLOCK_MAX_SUBSIDY,
         "Suite 7d: Bond active at h=2 (16 blocks remaining)");
     // Advance 1 block to h=3 -> only 15 blocks remain (< 16) -> MUST NOT count as active slashable bond!
-    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &empty_txs, &zero_cph, 3020u64).is_some(),
+    let cp_7d3 = make_por_cp(&rep_a, &mtree, &synth_model, &recv_7a.beacon_eta);
+    check_p2p(ledger_produce_block(&mut recv_7a, &wallet_a.slh, None, &empty_txs, CONSENSUS_KIND_POR, &cp_7d3, 3020u64).is_some(),
         "Suite 7d: Advance to h=3");
     check_p2p(ledger_active_bond(&recv_7a, &wallet_a.slh.pk) == 0u64 and { ledger_find_bond_utxo(&recv_7a, &wallet_a.slh.pk).is_none() },
         "Suite 7d: Unbonding/expiring bond (< 16 blocks left) excluded from active bond!");
 
-    // 7e. HIGH-1: On-chain deterministic SlashRecord inside Block 4 -> real 10% bounty UTXO + 90% burn + disk reload!
+    // 7e. HIGH-1 & FINAL-CRIT-1: On-chain deterministic VERIFIABLE SlashRecord inside Block 4 (real XMSS double-sign + SLH-DSA PoP!)
+    let xmss_a = xmss_keygen_at_epoch(&p2p_seed32("m5d-xmss-a", 1u64), 4u32, 10u32);
+    let xmss_a_pop = sign_xmss_slash_pop(&wallet_a.slh, &xmss_a.xmss_root, &xmss_a.pub_seed, xmss_a.reg_epoch, xmss_a.num_leaves as u32, &p2p_seed16("m5d-xmss-pop", 1u64));
+    let ck_pre1 = CheckpointPreimage { epoch: 10u32, block_hash: p2p_seed32("ck-a", 1u64), state_root: p2p_seed32("sr-a", 1u64), prev_ckpt_hash: bytes32_zero() };
+    let ck_pre2 = CheckpointPreimage { epoch: 10u32, block_hash: p2p_seed32("ck-b", 2u64), state_root: p2p_seed32("sr-b", 2u64), prev_ckpt_hash: bytes32_zero() };
+    let eq_sig1 = match(xmss_sign_leaf_adversarial_equivocation_test(&xmss_a, 0u32, &compute_checkpoint_digest(&ck_pre1))) { Some(s) => s, None => exit(1i32) };
+    let eq_sig2 = match(xmss_sign_leaf_adversarial_equivocation_test(&xmss_a, 0u32, &compute_checkpoint_digest(&ck_pre2))) { Some(s) => s, None => exit(1i32) };
+    let eq_ev_bytes = encode_xmss_equivocation_evidence(
+        &xmss_a.xmss_root, &xmss_a.pub_seed, xmss_a.reg_epoch, xmss_a.num_leaves as u32,
+        &ck_pre1, &eq_sig1, &ck_pre2, &eq_sig2, &xmss_a_pop,
+    );
+    let eq_ev_hash = b3_hash(Vec::as_slice(&eq_ev_bytes));
     let mut slashes_b4: Vec<SlashRecord> = Vec::new();
     Vec::push(&mut slashes_b4, SlashRecord {
         provider_pk: wallet_a.slh.pk,
         requester_pk: wallet_c.slh.pk,
         slash_amount: BLOCK_MAX_SUBSIDY,
-        evidence_hash: p2p_seed32("m5b-slash-ev", 4u64),
-        reason_code: SLASH_REASON_SPOTZK,
+        evidence_hash: eq_ev_hash,
+        reason_code: SLASH_REASON_EQUIVOCATION,
+        evidence_bytes: eq_ev_bytes,
     });
-    let slash_blk = match(ledger_produce_block_with_slashes(&mut recv_7a, &wallet_b.slh, None, &empty_txs, &slashes_b4, &zero_cph, 3030u64)) {
-        Some(b) => b, None => check_p2p(false, "Suite 7e: On-chain SlashRecord block produced"); clone_block(&s1)
+    let cp_7e4 = make_por_cp(&rep_b, &mtree, &synth_model, &recv_7a.beacon_eta);
+    let slash_blk = match(ledger_produce_block_with_slashes(&mut recv_7a, &wallet_b.slh, None, &empty_txs, &slashes_b4, CONSENSUS_KIND_POR, &cp_7e4, 3030u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 7e: On-chain verifiable SlashRecord block produced"); clone_block(&s1)
     };
     let expected_bounty_7e = BLOCK_MAX_SUBSIDY / 10u64;
     let expected_burn_7e = BLOCK_MAX_SUBSIDY - expected_bounty_7e;
     let bal_c_7e = ledger_balance(&recv_7a, &wallet_c.slh.pk);
     check_p2p(bal_c_7e.total == expected_bounty_7e and { recv_7a.total_burned == expected_burn_7e },
-        "Suite 7e: On-chain SlashRecord minted real 10% requester bounty UTXO & burned 90%!");
+        "Suite 7e: On-chain verifiable XMSS SlashRecord minted real 10% requester bounty UTXO & burned 90%!");
     let slash_disk_dir = "/tmp/quod-m5b-slash-disk";
     check_p2p(save_chain_to_disk(slash_disk_dir, &recv_7a), "Suite 7e: Save post-slash chain to disk");
     let slash_reloaded = match(load_chain_from_disk(slash_disk_dir)) {
@@ -803,7 +874,7 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
         consensus_proof_hash: bytes32_zero(),
     };
     let ovf_sig1 = sign_block_header(&wallet_a.slh, &ovf_hdr1, &p2p_seed16("m5b-ovf", 1u64));
-    let ovf_blk1 = Block { header: ovf_hdr1, proposer_sig: ovf_sig1, txs: Vec::new(), slashes: Vec::new() };
+    let ovf_blk1 = Block { header: ovf_hdr1, proposer_sig: ovf_sig1, consensus_kind: CONSENSUS_KIND_POR, consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new() };
     let r_ovf1 = chain_submit_block(&mut cm_ovf, ovf_blk1);
     check_p2p(match(r_ovf1) { ChainSubmitResult::Rejected => true, _ => false },
         "Suite 7f: u64::MAX height orphan block 100% REJECTED (0 panics!)");
@@ -818,7 +889,7 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
         consensus_proof_hash: bytes32_zero(),
     };
     let far_sig = sign_block_header(&wallet_a.slh, &far_hdr, &p2p_seed16("m5b-far", 1u64));
-    let far_blk = Block { header: far_hdr, proposer_sig: far_sig, txs: Vec::new(), slashes: Vec::new() };
+    let far_blk = Block { header: far_hdr, proposer_sig: far_sig, consensus_kind: CONSENSUS_KIND_POR, consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new() };
     check_p2p(match(chain_submit_block(&mut cm_ovf, far_blk)) { ChainSubmitResult::Rejected => true, _ => false },
         "Suite 7f: Far-ahead orphan (> active.height + 64) 100% REJECTED");
 
@@ -828,7 +899,7 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     Vec::push(&mut mal_blk_blob, 66u8); // 'B'
     Vec::push(&mut mal_blk_blob, 76u8); // 'L'
     Vec::push(&mut mal_blk_blob, 75u8); // 'K'
-    Vec::push(&mut mal_blk_blob, 2u8);  // STORAGE_VERSION = 2
+    Vec::push(&mut mal_blk_blob, 3u8);  // STORAGE_VERSION = 3
     push_u32_le_buf(&mut mal_blk_blob, 4294967295u32); // n = 0xFFFFFFFF!
     let mal_chk = b3_hash(Vec::as_slice(&mal_blk_blob));
     push_bytes32(&mut mal_blk_blob, &mal_chk);
@@ -1023,7 +1094,110 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     println(("  [PASS] Suite 8: Milestone 5C Iroh TLS/QUIC/Relay/NodeIdBinding Exploit Suite (" + fmt_p2p_ms(monotonic() - t8).as_str() + ")").as_str());
     println("         rejected: dup-HS_CERT, bad-SH-ext, zero-X25519(TLS+DISCO), init-STREAM/HD, dup-PN, bad-ACK, co-sig/pq_pk-hijack, bad-hex/DERP");
 
+    // ========================================================================
+    // SUITE 9: Milestone 5D Final-Audit Live Exploit Tests (CRIT-1 & HIGH-3)
+    // ========================================================================
+    let t9 = monotonic();
+
+    // 9a. [FINAL-CRIT-1a] Unbonded attacker submitting self-signed block with fake `consensus_proof_hash`
+    //     OR real VRF opening with zero bond -> 100% REJECTED!
+    let mut cm_9a = chain_manager_new(clone_genesis_config(&genesis));
+    let mut fake_cp = Vec::from_array([81u8, 80u8, 79u8, 82u8, 1u8, 4u8, 0u8, 0u8, 0u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]);
+    let cb_atk = make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 1u64);
+    check_p2p(ledger_produce_block(&mut cm_9a.active, &wallet_c.slh, Some(cb_atk), &empty_txs, CONSENSUS_KIND_POR, &fake_cp, 4001u64).is_none(),
+        "Suite 9a: Fake PoR consensus_proof_bytes rejected in ledger_produce_block");
+    // Manually craft a self-signed block with fake consensus_proof_hash and submit via `chain_submit_block`!
+    let mut fake_blk_9a = clone_block(&valid_b1);
+    fake_blk_9a.consensus_proof_bytes = fake_cp;
+    fake_blk_9a.header.consensus_proof_hash = b3_hash(Vec::as_slice(&fake_blk_9a.consensus_proof_bytes));
+    fake_blk_9a.proposer_sig = sign_block_header(&wallet_a.slh, &fake_blk_9a.header, &p2p_seed16("m5d-fake-cp", 1u64));
+    check_p2p(match(chain_submit_block(&mut cm_9a, fake_blk_9a)) { ChainSubmitResult::Rejected => true, _ => false },
+        "Suite 9a: Self-signed block with fake PoR proof 100% REJECTED by chain_submit_block!");
+    // Real VRF opening by UNBONDED wallet_c (bond == 0 < MIN_PROPOSER_BOND) -> 100% REJECTED!
+    let vrf_c_unb = vrf_keygen_at_slot(&p2p_seed32("m5d-vrf-c-unb", 1u64), 8u32, 0u64);
+    let vrf_c_pop = sign_vrf_proposer_pop(&wallet_c.slh, &vrf_c_unb.vrf_root, vrf_c_unb.num_slots as u64, vrf_c_unb.reg_slot, &p2p_seed16("m5d-vrf-c-pop", 1u64));
+    let op_c1 = match(vrf_open_global_slot(&vrf_c_unb, &cm_9a.active.beacon_eta, 1u64)) { Some(op) => op, None => exit(1i32) };
+    let cp_c_unb = encode_bonded_vrf_consensus_proof(&vrf_c_unb.vrf_root, vrf_c_unb.num_slots as u64, vrf_c_unb.reg_slot, 1u64, &op_c1, &vrf_c_pop);
+    let cb_c1 = make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, BLOCK_MAX_SUBSIDY, 1u64);
+    check_p2p(ledger_produce_block(&mut cm_9a.active, &wallet_c.slh, Some(cb_c1), &empty_txs, CONSENSUS_KIND_BONDED_VRF, &cp_c_unb, 4001u64).is_none(),
+        "Suite 9a: Unbonded proposer with real VRF opening (bond == 0) 100% REJECTED!");
+
+    // 9b. [FINAL-CRIT-1b] Attacker inserting fabricated `SlashRecord` (no real provider-signed fraud evidence /
+    //     no XMSS double-sign) to steal 10% bounty from bonded Node A -> 100% REJECTED!
+    let mut slash_atk_l = ledger_from_genesis(&genesis);
+    for(1usize..5usize) { bi =>
+        check_p2p(ledger_apply_block(&mut slash_atk_l, &src_ledger.blocks[bi]), "Suite 9b: sync bonded chain")
+    };
+    check_p2p(ledger_active_bond(&slash_atk_l, &wallet_a.slh.pk) == 25000000u64, "Suite 9b: Victim Node A has 25M active bond");
+    let fake_ev = Vec::from_array([0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]);
+    let mut fabricated_slashes: Vec<SlashRecord> = Vec::new();
+    Vec::push(&mut fabricated_slashes, SlashRecord {
+        provider_pk: wallet_a.slh.pk,
+        requester_pk: wallet_c.slh.pk,
+        slash_amount: 25000000u64,
+        evidence_hash: b3_hash(Vec::as_slice(&fake_ev)),
+        reason_code: SLASH_REASON_SPOTZK,
+        evidence_bytes: fake_ev,
+    });
+    let cp_9b = make_por_cp(&rep_c, &mtree, &synth_model, &slash_atk_l.beacon_eta);
+    check_p2p(ledger_produce_block_with_slashes(&mut slash_atk_l, &wallet_c.slh, None, &empty_txs, &fabricated_slashes, CONSENSUS_KIND_POR, &cp_9b, 1010u64).is_none(),
+        "Suite 9b: Fabricated Spot-ZK SlashRecord (no provider-signed fraud proof) 100% REJECTED!");
+    // Also try fabricated XMSS SlashRecord with identical checkpoint messages (NOT an equivocation!) -> REJECTED!
+    let fake_eq_ev = encode_xmss_equivocation_evidence(
+        &xmss_a.xmss_root, &xmss_a.pub_seed, xmss_a.reg_epoch, xmss_a.num_leaves as u32,
+        &ck_pre1, &eq_sig1, &ck_pre1, &eq_sig1, &xmss_a_pop,
+    );
+    let mut fabricated_eq_slashes: Vec<SlashRecord> = Vec::new();
+    Vec::push(&mut fabricated_eq_slashes, SlashRecord {
+        provider_pk: wallet_a.slh.pk,
+        requester_pk: wallet_c.slh.pk,
+        slash_amount: 25000000u64,
+        evidence_hash: b3_hash(Vec::as_slice(&fake_eq_ev)),
+        reason_code: SLASH_REASON_EQUIVOCATION,
+        evidence_bytes: fake_eq_ev,
+    });
+    check_p2p(ledger_produce_block_with_slashes(&mut slash_atk_l, &wallet_c.slh, None, &empty_txs, &fabricated_eq_slashes, CONSENSUS_KIND_POR, &cp_9b, 1010u64).is_none(),
+        "Suite 9b: Fabricated XMSS SlashRecord (same checkpoint msg twice) 100% REJECTED!");
+    check_p2p(ledger_active_bond(&slash_atk_l, &wallet_a.slh.pk) == 25000000u64,
+        "Suite 9b: Honest Node A bond 100% untouched after both fabricated slash attacks!");
+
+    // 9c. [FINAL-HIGH-3] Unauthenticated client completes ClientHello/ServerHello + receives Server Handshake flight,
+    //     then IMMEDIATELY sends PKT_1RTT carrying Frame::Stream BEFORE Client Certificate/CertificateVerify/Finished!
+    let mut alpns_9c: Vec<String> = Vec::new();
+    Vec::push(&mut alpns_9c, String::from(quod_alpn_gossip()));
+    let mut qcli_9c = new_quic_client(
+        &cli_ed_seed, &derive_seed("9c-cx"), &derive_seed("9c-cr"),
+        &cid_c8, &cid_s8, quod_alpn_gossip()
+    );
+    let mut qsrv_9c = new_quic_server(
+        &srv_ed_seed, &derive_seed("9c-sx"), &derive_seed("9c-sr"),
+        &cid_s8, &cid_s8, &cid_c8, alpns_9c
+    );
+    // 1. Client -> Server: ClientHello (Initial)
+    let c_flight1 = quic_poll_transmit(&mut qcli_9c, 100i64);
+    for(0..c_flight1.len()) { i => let _ = quic_on_datagram(&mut qsrv_9c, &c_flight1[i], 101i64); };
+    // Server MUST be in stage == 2 (not established!) and MUST NOT have 1-RTT app_recv_keys yet!
+    check_p2p(qsrv_9c.tls.stage == 2 and { not(qsrv_9c.established) } and { qsrv_9c.spaces[SPACE_APP].recv_keys.is_none() },
+        "Suite 9c: Server stage==2 has NO app_recv_keys before client Certificate/CertificateVerify/Finished!");
+    // 2. Server -> Client: ServerHello + EncryptedExtensions + CertReq + Cert + CertVerify + Finished
+    let s_flight1 = quic_poll_transmit(&mut qsrv_9c, 102i64);
+    for(0..s_flight1.len()) { i => let _ = quic_on_datagram(&mut qcli_9c, &s_flight1[i], 103i64); };
+    // Client now has `app_send_keys` (derived after Server Finished), but we DO NOT deliver Client's Handshake flight to Server!
+    let mut preauth_pl: Vec<u8> = Vec::new();
+    encode_frame(&mut preauth_pl, &Frame::Stream(0u64, 0u64, true, Vec::from_array([0x50u8, 0x52u8, 0x45u8, 0x41u8, 0x55u8, 0x54u8, 0x48u8])));
+    let preauth_1rtt_pkt = match(&qcli_9c.spaces[SPACE_APP].send_keys) {
+        Some(k) => protect_short_packet(&qsrv_9c.local_cid, 0u64, &preauth_pl, k),
+        None => check_p2p(false, "Suite 9c: Client derived app_send_keys"); Vec::new()
+    };
+    let ok_preauth_1rtt = quic_on_datagram(&mut qsrv_9c, &preauth_1rtt_pkt, 104i64);
+    let (preauth_rx, _) = quic_stream_recv(&mut qsrv_9c, 0u64);
+    check_p2p(not(ok_preauth_1rtt) and { preauth_rx.len() == 0usize } and { not(qsrv_9c.established) },
+        "Suite 9c: Pre-auth PKT_1RTT Frame::Stream 100% REJECTED by server (0 bytes buffered)!");
+
+    println(("  [PASS] Suite 9: Milestone 5D Final-Audit Exploit Suite (" + fmt_p2p_ms(monotonic() - t9).as_str() + ")").as_str());
+    println("         rejected: fake-PoR-block, unbonded-VRF-block, fabricated-SpotZK/XMSS-SlashRecord, pre-auth-1RTT-STREAM!");
+
     println("============================================================================");
-    println(("  ALL 8 QUOD P2P, FORK-CHOICE & MILESTONE 5B/5C HARDENING SUITES PASSED (" + fmt_p2p_ms(monotonic() - t_all).as_str() + ")").as_str());
+    println(("  ALL 9 QUOD P2P, FORK-CHOICE & MILESTONE 5B/5C/5D HARDENING SUITES PASSED (" + fmt_p2p_ms(monotonic() - t_all).as_str() + ")").as_str());
     println("============================================================================")
 }
