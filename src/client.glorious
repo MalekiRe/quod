@@ -12,10 +12,10 @@
 // ============================================================================
 
 use std::vec::{Vec};
-use hash::{b3_hash, bytes32_zero, ct_eq_32};
+use hash::{b3_hash, bytes32_zero, ct_eq_32, zeroize_32, zeroize_24};
 use ml_kem::{MLKEM_EK_BYTES, validate_ek, ml_kem_encaps_internal};
 use aead::{xchacha20_poly1305_seal, xchacha20_poly1305_open, pq_derive_stream_keys};
-use slh_dsa::{NodeIdBinding, verify_node_binding};
+use slh_dsa::{NodeIdBinding, verify_node_binding, verify_binding_kem_ek};
 use smt::{SmtProof, smt_verify_proof};
 use por_wire::{
     alpn_infer, default_spotzk_router, alpn_router_resolve, ALPN_TAG_INFER,
@@ -29,7 +29,7 @@ use ledger::{
 use p2p::{P2pPeerTable, p2p_topic_infer, p2p_peers_for_topic};
 use wallet::{Wallet};
 use sidecar::{
-    BackendConfig, PqInferRequest, EncryptedTokenFrame, InferenceReceipt, SidecarResponse,
+    BackendConfig, SidecarState, PqInferRequest, EncryptedTokenFrame, InferenceReceipt, SidecarResponse,
     build_c2p_aad, build_p2c_token_aad, derive_token_nonce,
     sidecar_handle_pq_request, verify_inference_receipt,
     encode_infer_request, decode_infer_request,
@@ -93,7 +93,8 @@ pub fn verify_provider_bond_in_smt(
     smt_verify_proof(state_root, smt_proof)
 }
 
-// Verify a candidate provider's SLH-DSA NodeIdBinding + ML-KEM-768 ek + on-chain SMT bond UTXO!
+// Verify a candidate provider's NodeIdBinding v3 (SLH-DSA + Ed25519 co-sig + kem_ek_digest)
+// + FIPS 203 ML-KEM-768 ek + on-chain SMT bond UTXO!
 pub fn verify_provider_eligibility(
     ledger: &Ledger,
     binding: &NodeIdBinding,
@@ -102,12 +103,13 @@ pub fn verify_provider_eligibility(
     current_epoch: u64,
     min_bond: u64
 ) -> Option<VerifiedProviderCandidate> {
-    // 1. Verify SLH-DSA NodeIdBinding (signature, network_id, expiry)
+    // 1. Verify NodeIdBinding v3 (SLH-DSA sig, Ed25519 co-sig, network_id, expiry)
     if(not(verify_node_binding(binding, expected_network_id, current_epoch))) {
         return(None, @verify_provider_eligibility)
     };
-    // 2. Verify FIPS 203 ML-KEM-768 encapsulation key
-    if(not(validate_ek(Vec::as_slice(provider_kem_ek)))) {
+    // 2. Verify FIPS 203 ML-KEM-768 encapsulation key AND verify kem_ek_digest == b3_hash(kem_ek)!
+    if(not(validate_ek(Vec::as_slice(provider_kem_ek)))
+        or { not(verify_binding_kem_ek(binding, Vec::as_slice(provider_kem_ek))) }) {
         return(None, @verify_provider_eligibility)
     };
     // 3. Locate provider's active bond UTXO & verify SMT inclusion proof against canonical state_root!
@@ -181,12 +183,14 @@ pub fn client_open_pq_tunnel(
         None => return(None, @client_open_pq_tunnel),
         Some(e) => e
     };
+    let mut enc_ss = enc.ss;
     let (k_c2p, k_p2c) = pq_derive_stream_keys(
-        &enc.ss,
+        &enc_ss,
         Vec::as_slice(&enc.ct),
         Vec::as_slice(&provider.kem_ek)
     );
-    let c2p_aad = build_c2p_aad(session_id, model_id, &client_wallet.slh.pk, &enc.ct);
+    zeroize_32(&mut enc_ss);
+    let c2p_aad = build_c2p_aad(session_id, model_id, &client_wallet.slh.pk, &enc.ct, c2p_nonce, p2c_nonce_base);
     let boxed = xchacha20_poly1305_seal(&k_c2p, c2p_nonce, Vec::as_slice(&c2p_aad), secret_prompt);
 
     let req = PqInferRequest {
@@ -210,6 +214,15 @@ pub fn client_open_pq_tunnel(
         p2c_nonce_base: *p2c_nonce_base,
         request: req,
     })
+}
+
+// Zeroize sensitive session key material inside `ClientTunnelSession` on teardown!
+pub fn client_tunnel_zeroize(sess: &mut ClientTunnelSession) {
+    zeroize_32(&mut sess.k_c2p);
+    zeroize_32(&mut sess.k_p2c);
+    zeroize_24(&mut sess.p2c_nonce_base);
+    zeroize_32(&mut sess.prompt_hash);
+    zeroize_32(&mut sess.session_id)
 }
 
 // ---- 3. Decrypt Streamed Token Frames & Verify SLH-DSA InferenceReceipt ----
@@ -277,9 +290,10 @@ pub fn client_decrypt_and_verify_response(
     Some(output_plain)
 }
 
-// ---- 4. Full End-to-End Framed `/spotzk/infer/1` Private Inference Exchange ----
+// ---- 4. Full End-to-End Framed `/quod/infer/1` Private Inference Exchange ----
 
 pub fn client_execute_private_inference(
+    sidecar_state: &mut SidecarState,
     client_wallet: &Wallet,
     provider_wallet: &mut Wallet,
     provider_cand: &VerifiedProviderCandidate,
@@ -299,7 +313,7 @@ pub fn client_execute_private_inference(
     };
     if(not(alpn_ok)) { return(None, @client_execute_private_inference) };
 
-    let sess = match(client_open_pq_tunnel(
+    let mut sess = match(client_open_pq_tunnel(
         client_wallet, provider_cand, model_id, session_id,
         secret_prompt, encaps_rand, c2p_nonce, p2c_nonce_base
     )) {
@@ -310,23 +324,23 @@ pub fn client_execute_private_inference(
     let mut wire_stream = loopback_open(alpn_infer());
     let mut wire_transcript: Vec<u8> = Vec::new();
 
-    // Client writes framed PQ-encrypted prompt onto `/spotzk/infer/1`
+    // Client writes framed PQ-encrypted prompt onto `/quod/infer/1`
     let f_req = encode_infer_request(&sess.request);
     for(0..Vec::len(&f_req)) { i => Vec::push(&mut wire_transcript, f_req[i]) };
     loopback_write_frame(&mut wire_stream, &f_req);
 
     // Sidecar reads framed request, decrypts in memory, infers, stream-encrypts tokens + signs receipt
     let rx_req = match(loopback_read_frame(&mut wire_stream)) {
-        None => return(None, @client_execute_private_inference),
+        None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
         Some(f) => match(decode_infer_request(&f)) {
-            None => return(None, @client_execute_private_inference),
+            None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
             Some(r) => r
         }
     };
     let sresp = match(sidecar_handle_pq_request(
-        provider_wallet, backend_cfg, model_id, current_height, &rx_req
+        sidecar_state, provider_wallet, backend_cfg, model_id, current_height, &rx_req
     )) {
-        None => return(None, @client_execute_private_inference),
+        None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
         Some(r) => r
     };
 
@@ -345,26 +359,27 @@ pub fn client_execute_private_inference(
     let mut rx_frames: Vec<EncryptedTokenFrame> = Vec::with_capacity(n_tok);
     for(0..n_tok) { _ =>
         let tf = match(loopback_read_frame(&mut wire_stream)) {
-            None => return(None, @client_execute_private_inference),
+            None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
             Some(f) => match(decode_token_frame(&f)) {
-                None => return(None, @client_execute_private_inference),
+                None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
                 Some(t) => t
             }
         };
         Vec::push(&mut rx_frames, tf)
     };
     let rx_receipt = match(loopback_read_frame(&mut wire_stream)) {
-        None => return(None, @client_execute_private_inference),
+        None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
         Some(f) => match(decode_inference_receipt(&f)) {
-            None => return(None, @client_execute_private_inference),
+            None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
             Some(r) => r
         }
     };
 
     let decrypted = match(client_decrypt_and_verify_response(&sess, &rx_frames, &rx_receipt)) {
-        None => return(None, @client_execute_private_inference),
+        None => client_tunnel_zeroize(&mut sess); return(None, @client_execute_private_inference),
         Some(pt) => pt
     };
+    client_tunnel_zeroize(&mut sess);
 
     let tcnt = rx_receipt.token_count;
     Some(PrivateInferenceResult {

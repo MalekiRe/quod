@@ -1,25 +1,33 @@
 // ============================================================================
 // Pure-Glorious Serving-Engine Sidecar Bridge (`sidecar-verify` CLI)
-//   - Bridges vLLM / SGLang / OpenAI-compatible serving hooks directly into
-//     the exact Pure-Glorious Quod v0.33 consensus & audit engine:
-//       1) `validate_canonical_request_inputs_v33(..., true)`
-//       2) Honest issuers (`issue_mode_c_commitment_v33`,
-//          `issue_mode_a_commitment_v33`, `issue_unsubsidized_commitment_v33`)
-//       3) Real SLH-DSA-BLAKE3-128s receipt signing (`issue_v33_receipt` -> 7856 B)
-//       4) `client_verify_receipt_v33`
-//       5) Input-only `PrefixWindowRegistryV33` registration & replay check
-//   - Accepts canonical `key=value` line format OR flat JSON `{...}`.
+//   Hardened Production Version (Milestone 5C):
+//     - Loads signing keys STRICTLY from an encrypted 0600 wallet file
+//       (`--wallet-file <path>` + `--key-pass <pass>` or `QUOD_WALLET_PASS`).
+//       ZERO hardcoded/default signing keys; REJECTS `provider_seed_hex` in
+//       request files AND CLI `argv`!
+//     - Persists 2-epoch `PrefixWindowRegistryV33` atomically across CLI
+//       invocations (`--state-dir <dir>/prefix_registry_v33.bin`), blocking
+//       cross-process Mode C and Mode A replays 100%!
+//     - Strict JSON & KV parsers: rejects duplicate keys, `\r`/`\n` injection,
+//       trailing commas in `tokens_csv`, unescaped control chars, invalid JSON
+//       escapes, and trailing garbage after `}`!
 //   - Emits machine-readable JSON on stdout:
 //       exit code 0 -> accepted with verified 7,856-byte SLH-DSA receipt
-//       exit code 2 -> rejected invalid request
+//       exit code 2 -> rejected invalid / replayed / unauthorized request
 // ============================================================================
 
-use std::fs::{read};
-use std::host::{println, exit, Console, Process, FileRead};
+use std::env::{var};
+use std::fs::{create_dir_all, path_exists, read, write_file_atomic};
+use std::host::{
+    println, exit, Console, Process, ProcessEnvironment,
+    FileRead, FileWrite, FileChange, FileMetadata,
+};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr};
 use std::vec::{Vec};
 
 use hash::{b3_hash, bytes32_zero, hex_32};
-use slh_dsa::{SlhKeypair, slh_keygen};
+use slh_dsa::{SlhKeypair};
+use wallet::{wallet_load};
 use ledger::{push_u32_le_buf, push_u64_le_buf, push_bytes32};
 use genesis_config::{hex_decode_32, hex_decode_u64, hex_decode_vec, parse_u64_strict};
 use audit_rules::{
@@ -31,6 +39,7 @@ use audit_rules::{
     issue_mode_c_commitment_v33, issue_mode_a_commitment_v33, issue_unsubsidized_commitment_v33,
     issue_v33_receipt, compute_v33_receipt_digest, client_verify_receipt_v33,
     prefix_registry_v33_new, prefix_registry_v33_try_register,
+    prefix_registry_v33_serialize, prefix_registry_v33_deserialize,
 };
 
 fn seed16_from(tag: &str, seed32: &[u8; 32]) -> [u8; 16] {
@@ -44,17 +53,6 @@ fn seed16_from(tag: &str, seed32: &[u8; 32]) -> [u8; 16] {
     out
 }
 
-pub fn sidecar_default_provider_seed() -> [u8; 32] {
-    b3_hash("QUOD-SIDECAR-DEFAULT-PROVIDER-V33".as_bytes())
-}
-
-pub fn sidecar_derive_provider_kp(provider_seed: &[u8; 32]) -> SlhKeypair {
-    let sk_seed = seed16_from("QUOD-SIDECAR-SK-SEED-V33", provider_seed);
-    let sk_prf  = seed16_from("QUOD-SIDECAR-SK-PRF-V33",  provider_seed);
-    let pk_seed = seed16_from("QUOD-SIDECAR-PK-SEED-V33", provider_seed);
-    slh_keygen(&sk_seed, &sk_prf, &pk_seed)
-}
-
 fn trim_ascii(bs: &[u8], start: usize, end: usize) -> (usize, usize) {
     let mut s = start;
     let mut e = end;
@@ -62,6 +60,18 @@ fn trim_ascii(bs: &[u8], start: usize, end: usize) -> (usize, usize) {
         s = s + 1usize
     };
     while({ e > s and { bs[e - 1] == 32u8 or { bs[e - 1] == 9u8 } or { bs[e - 1] == 10u8 } or { bs[e - 1] == 13u8 } } }) {
+        e = e - 1usize
+    };
+    (s, e)
+}
+
+fn trim_spaces_tabs(bs: &[u8], start: usize, end: usize) -> (usize, usize) {
+    let mut s = start;
+    let mut e = end;
+    while({ s < e and { bs[s] == 32u8 or { bs[s] == 9u8 } } }) {
+        s = s + 1usize
+    };
+    while({ e > s and { bs[e - 1] == 32u8 or { bs[e - 1] == 9u8 } } }) {
         e = e - 1usize
     };
     (s, e)
@@ -78,6 +88,86 @@ fn slice_to_string(bs: &[u8], start: usize, end: usize) -> Option<String> {
             Err(_) => None
         }
     }
+}
+
+fn contains_cr_or_lf(s: &str) -> Bool {
+    let bs = s.as_bytes();
+    for(0..bs.len()) { i =>
+        if(bs[i] == 10u8 or { bs[i] == 13u8 }) {
+            return(true, @contains_cr_or_lf)
+        };
+    };
+    false
+}
+
+fn hex_val_u8(c: u8) -> Option<u32> {
+    if(c >= 48u8 and { c <= 57u8 }) { Some((c - 48u8) as u32) }
+    else if(c >= 97u8 and { c <= 102u8 }) { Some((c - 87u8) as u32) }
+    else if(c >= 65u8 and { c <= 70u8 }) { Some((c - 55u8) as u32) }
+    else { None }
+}
+
+// Strict RFC 8259 JSON string parser with proper unescaping (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
+// Rejects unescaped control characters (< 0x20), invalid escape sequences, and surrogates.
+fn parse_json_string(bs: &[u8], start: usize) -> Option<(String, usize)> {
+    let n = bs.len();
+    if(start >= n or { bs[start] != 34u8 }) {
+        return(None, @parse_json_string)
+    };
+    let mut p = start + 1usize;
+    let mut out: Vec<u8> = Vec::new();
+    while({ p < n }) {
+        let c = bs[p];
+        if(c == 34u8) {
+            let st = match(String::from_utf8(out)) {
+                Ok(s) => s,
+                Err(_) => return(None, @parse_json_string)
+            };
+            return(Some((st, p + 1usize)), @parse_json_string)
+        } else if(c == 92u8) {
+            p = p + 1usize;
+            if(p >= n) { return(None, @parse_json_string) };
+            let esc = bs[p];
+            if(esc == 34u8) { Vec::push(&mut out, 34u8); p = p + 1usize }
+            else if(esc == 92u8) { Vec::push(&mut out, 92u8); p = p + 1usize }
+            else if(esc == 47u8) { Vec::push(&mut out, 47u8); p = p + 1usize }
+            else if(esc == 98u8) { Vec::push(&mut out, 8u8); p = p + 1usize }
+            else if(esc == 102u8) { Vec::push(&mut out, 12u8); p = p + 1usize }
+            else if(esc == 110u8) { Vec::push(&mut out, 10u8); p = p + 1usize }
+            else if(esc == 114u8) { Vec::push(&mut out, 13u8); p = p + 1usize }
+            else if(esc == 116u8) { Vec::push(&mut out, 9u8); p = p + 1usize }
+            else if(esc == 117u8) {
+                if(p + 5usize > n) { return(None, @parse_json_string) };
+                let h0 = match(hex_val_u8(bs[p + 1])) { Some(v) => v, None => return(None, @parse_json_string) };
+                let h1 = match(hex_val_u8(bs[p + 2])) { Some(v) => v, None => return(None, @parse_json_string) };
+                let h2 = match(hex_val_u8(bs[p + 3])) { Some(v) => v, None => return(None, @parse_json_string) };
+                let h3 = match(hex_val_u8(bs[p + 4])) { Some(v) => v, None => return(None, @parse_json_string) };
+                let cp = int_or(int_or(int_shl(h0, 12u32), int_shl(h1, 8u32)), int_or(int_shl(h2, 4u32), h3));
+                if(cp >= 0xd800u32 and { cp <= 0xdfffu32 }) {
+                    return(None, @parse_json_string)
+                };
+                if(cp < 0x80u32) {
+                    Vec::push(&mut out, cp as u8)
+                } else if(cp < 0x800u32) {
+                    Vec::push(&mut out, int_or(0xc0u32, int_shr(cp, 6u32)) as u8);
+                    Vec::push(&mut out, int_or(0x80u32, int_and(cp, 0x3fu32)) as u8)
+                } else {
+                    Vec::push(&mut out, int_or(0xe0u32, int_shr(cp, 12u32)) as u8);
+                    Vec::push(&mut out, int_or(0x80u32, int_and(int_shr(cp, 6u32), 0x3fu32)) as u8);
+                    Vec::push(&mut out, int_or(0x80u32, int_and(cp, 0x3fu32)) as u8)
+                };
+                p = p + 5usize
+            } else {
+                return(None, @parse_json_string)
+            }
+        } else if(c < 32u8) {
+            return(None, @parse_json_string)
+        } else {
+            Vec::push(&mut out, c);
+            p = p + 1usize
+        }
+    };
+    None
 }
 
 struct SidecarVerifyRequest {
@@ -99,7 +189,6 @@ struct SidecarVerifyRequest {
     model_id: [u8; 32],
     client_salt: u64,
     active_vocab_cap: usize,
-    provider_seed: [u8; 32],
     session_id: [u8; 32],
     has_session_id: Bool,
     output_hash: [u8; 32],
@@ -113,6 +202,10 @@ fn parse_tokens_csv(s: &str) -> Option<Vec<u32>> {
     if(s0 == e0) {
         return(Some(Vec::new()), @parse_tokens_csv)
     };
+    // Explicitly reject leading or trailing comma!
+    if(bs[s0] == 44u8 or { bs[e0 - 1] == 44u8 }) {
+        return(None, @parse_tokens_csv)
+    };
     let mut toks: Vec<u32> = Vec::new();
     let mut cur = s0;
     while({ cur < e0 }) {
@@ -124,6 +217,9 @@ fn parse_tokens_csv(s: &str) -> Option<Vec<u32>> {
             sep = sep + 1usize
         };
         let (ts, te) = trim_ascii(bs, cur, sep);
+        if(ts >= te) {
+            return(None, @parse_tokens_csv)
+        };
         let tok_s = match(slice_to_string(bs, ts, te)) {
             Some(st) => st,
             None => return(None, @parse_tokens_csv)
@@ -158,24 +254,42 @@ fn parse_bool_val(s: &str) -> Option<Bool> {
 fn apply_kv_field(
     req: &mut SidecarVerifyRequest,
     seen_mask: &mut u32,
+    seen_keys: &mut Vec<String>,
     k: &str,
     v: &str,
 ) -> Bool {
+    // Reject CR/LF injection in any key or value!
+    if(contains_cr_or_lf(k) or { contains_cr_or_lf(v) }) {
+        return(false, @apply_kv_field)
+    };
+    // Explicitly REJECT `provider_seed_hex` in request files (CRITICAL-6)!
+    if(k == "provider_seed_hex" or { k == "provider_seed" }) {
+        return(false, @apply_kv_field)
+    };
+    // Canonicalize alias `req_salt` -> `client_salt` for duplicate detection!
+    let canon_k = if(k == "req_salt") { "client_salt" } else { k };
+    for(0..Vec::len(seen_keys)) { i =>
+        if(seen_keys[i].as_str() == canon_k) {
+            return(false, @apply_kv_field)
+        };
+    };
+    Vec::push(seen_keys, String::from(canon_k));
+
     if(k == "mode") {
         if(v == "mode_c" or { v == "0" }) {
             req.mode = MODE_C_PREFILL;
             req.mode_name = String::from("mode_c");
-            *seen_mask = std::intrinsics::int_or(*seen_mask, 1u32);
+            *seen_mask = int_or(*seen_mask, 1u32);
             true
         } else if(v == "mode_a" or { v == "1" }) {
             req.mode = MODE_A_CONE;
             req.mode_name = String::from("mode_a");
-            *seen_mask = std::intrinsics::int_or(*seen_mask, 1u32);
+            *seen_mask = int_or(*seen_mask, 1u32);
             true
         } else if(v == "unsub" or { v == "unsubsidized" } or { v == "2" }) {
             req.mode = MODE_UNSUBSIDIZED;
             req.mode_name = String::from("unsub");
-            *seen_mask = std::intrinsics::int_or(*seen_mask, 1u32);
+            *seen_mask = int_or(*seen_mask, 1u32);
             true
         } else {
             false
@@ -184,72 +298,72 @@ fn apply_kv_field(
         match(parse_u64_strict(v)) {
             Some(x) =>
                 if(x > 4294967295u64) { false }
-                else { req.epoch_id = x as u32; *seen_mask = std::intrinsics::int_or(*seen_mask, 2u32); true },
+                else { req.epoch_id = x as u32; *seen_mask = int_or(*seen_mask, 2u32); true },
             None => false
         }
     } else if(k == "epoch_beacon_hex") {
         match(hex_decode_32(v)) {
-            Some(h) => req.epoch_beacon = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 4u32); true,
+            Some(h) => req.epoch_beacon = h; *seen_mask = int_or(*seen_mask, 4u32); true,
             None => false
         }
     } else if(k == "vocab_size") {
         match(parse_u64_strict(v)) {
-            Some(x) => req.vocab_size = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 8u32); true,
+            Some(x) => req.vocab_size = x as usize; *seen_mask = int_or(*seen_mask, 8u32); true,
             None => false
         }
     } else if(k == "prefill_len") {
         match(parse_u64_strict(v)) {
-            Some(x) => req.prefill_len = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 16u32); true,
+            Some(x) => req.prefill_len = x as usize; *seen_mask = int_or(*seen_mask, 16u32); true,
             None => false
         }
     } else if(k == "seq_len") {
         match(parse_u64_strict(v)) {
-            Some(x) => req.seq_len = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 32u32); true,
+            Some(x) => req.seq_len = x as usize; *seen_mask = int_or(*seen_mask, 32u32); true,
             None => false
         }
     } else if(k == "sid_pos") {
         match(parse_u64_strict(v)) {
-            Some(x) => req.sid_pos = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 64u32); true,
+            Some(x) => req.sid_pos = x as usize; *seen_mask = int_or(*seen_mask, 64u32); true,
             None => false
         }
     } else if(k == "temp_bits_hex") {
         match(hex_decode_u64(v)) {
-            Some(x) => req.temp_bits = x; *seen_mask = std::intrinsics::int_or(*seen_mask, 128u32); true,
+            Some(x) => req.temp_bits = x; *seen_mask = int_or(*seen_mask, 128u32); true,
             None => false
         }
     } else if(k == "claimed_surprisal_millibits") {
         match(parse_u64_strict(v)) {
-            Some(x) => req.claimed_surprisal_millibits = x; *seen_mask = std::intrinsics::int_or(*seen_mask, 256u32); true,
+            Some(x) => req.claimed_surprisal_millibits = x; *seen_mask = int_or(*seen_mask, 256u32); true,
             None => false
         }
     } else if(k == "claimed_cone_start_t") {
         match(parse_u64_strict(v)) {
-            Some(x) => req.claimed_cone_start_t = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 512u32); true,
+            Some(x) => req.claimed_cone_start_t = x as usize; *seen_mask = int_or(*seen_mask, 512u32); true,
             None => false
         }
     } else if(k == "zero_drift_ok") {
         match(parse_bool_val(v)) {
-            Some(b) => req.zero_drift_ok = b; *seen_mask = std::intrinsics::int_or(*seen_mask, 1024u32); true,
+            Some(b) => req.zero_drift_ok = b; *seen_mask = int_or(*seen_mask, 1024u32); true,
             None => false
         }
     } else if(k == "tokens_csv") {
         match(parse_tokens_csv(v)) {
-            Some(ts) => req.tokens = ts; *seen_mask = std::intrinsics::int_or(*seen_mask, 2048u32); true,
+            Some(ts) => req.tokens = ts; *seen_mask = int_or(*seen_mask, 2048u32); true,
             None => false
         }
     } else if(k == "com_r_heads_hex") {
         match(hex_decode_32(v)) {
-            Some(h) => req.com_r_heads = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 4096u32); true,
+            Some(h) => req.com_r_heads = h; *seen_mask = int_or(*seen_mask, 4096u32); true,
             None => false
         }
     } else if(k == "com_kv_hex") {
         match(hex_decode_32(v)) {
-            Some(h) => req.com_kv = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 8192u32); true,
+            Some(h) => req.com_kv = h; *seen_mask = int_or(*seen_mask, 8192u32); true,
             None => false
         }
     } else if(k == "model_id_hex") {
         match(hex_decode_32(v)) {
-            Some(h) => req.model_id = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 16384u32); true,
+            Some(h) => req.model_id = h; *seen_mask = int_or(*seen_mask, 16384u32); true,
             None => false
         }
     } else if(k == "client_salt" or { k == "req_salt" }) {
@@ -260,11 +374,6 @@ fn apply_kv_field(
     } else if(k == "active_vocab_cap") {
         match(parse_u64_strict(v)) {
             Some(x) => req.active_vocab_cap = x as usize; true,
-            None => false
-        }
-    } else if(k == "provider_seed_hex") {
-        match(hex_decode_32(v)) {
-            Some(h) => req.provider_seed = h; true,
             None => false
         }
     } else if(k == "session_id_hex") {
@@ -278,7 +387,7 @@ fn apply_kv_field(
             None => false
         }
     } else {
-        // Ignore unknown forward-compatible keys cleanly
+        // Ignore unknown forward-compatible keys cleanly (duplicate check already enforced above)
         true
     }
 }
@@ -303,7 +412,6 @@ fn new_empty_request() -> SidecarVerifyRequest {
         model_id: bytes32_zero(),
         client_salt: 0u64,
         active_vocab_cap: 0usize,
-        provider_seed: sidecar_default_provider_seed(),
         session_id: bytes32_zero(),
         has_session_id: false,
         output_hash: bytes32_zero(),
@@ -311,7 +419,8 @@ fn new_empty_request() -> SidecarVerifyRequest {
     }
 }
 
-// Parse flat JSON object (`{"key": value, ...}`) safely with strict bounds checks
+// Parse flat JSON object (`{"key": value, ...}`) safely with strict RFC 8259 string unescaping,
+// duplicate-key rejection, and trailing-whitespace-only check after `}`!
 fn parse_flat_json_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
     let n = bs.len();
     let mut p = 0usize;
@@ -323,6 +432,7 @@ fn parse_flat_json_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
 
     let mut req = new_empty_request();
     let mut seen_mask = 0u32;
+    let mut seen_keys: Vec<String> = Vec::new();
 
     while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
         p = p + 1usize
@@ -337,16 +447,11 @@ fn parse_flat_json_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
         while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
             p = p + 1usize
         };
-        if(p >= n or { bs[p] != 34u8 }) { return(None, @parse_flat_json_request) };
-        p = p + 1usize;
-        let k_start = p;
-        while({ p < n and { bs[p] != 34u8 } }) { p = p + 1usize };
-        if(p >= n) { return(None, @parse_flat_json_request) };
-        let key = match(slice_to_string(bs, k_start, p)) {
-            Some(s) => s,
+        let (key, p_after_k) = match(parse_json_string(bs, p)) {
+            Some(pair) => pair,
             None => return(None, @parse_flat_json_request)
         };
-        p = p + 1usize;
+        p = p_after_k;
         while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
             p = p + 1usize
         };
@@ -358,22 +463,22 @@ fn parse_flat_json_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
         if(p >= n) { return(None, @parse_flat_json_request) };
 
         let val_s = if(bs[p] == 34u8) {
-            p = p + 1usize;
-            let vs = p;
-            while({ p < n and { bs[p] != 34u8 } }) { p = p + 1usize };
-            if(p >= n) { return(None, @parse_flat_json_request) };
-            let st = match(slice_to_string(bs, vs, p)) { Some(x) => x, None => return(None, @parse_flat_json_request) };
-            p = p + 1usize;
+            let (st, p_after_v) = match(parse_json_string(bs, p)) {
+                Some(pair) => pair,
+                None => return(None, @parse_flat_json_request)
+            };
+            p = p_after_v;
             st
         } else {
             let vs = p;
             while({ p < n and { bs[p] != 44u8 and { bs[p] != 125u8 } and { bs[p] != 32u8 } and { bs[p] != 10u8 } and { bs[p] != 13u8 } and { bs[p] != 9u8 } } }) {
                 p = p + 1usize
             };
+            if(p == vs) { return(None, @parse_flat_json_request) };
             match(slice_to_string(bs, vs, p)) { Some(x) => x, None => return(None, @parse_flat_json_request) }
         };
 
-        if(not(apply_kv_field(&mut req, &mut seen_mask, key.as_str(), val_s.as_str()))) {
+        if(not(apply_kv_field(&mut req, &mut seen_mask, &mut seen_keys, key.as_str(), val_s.as_str()))) {
             return(None, @parse_flat_json_request)
         };
 
@@ -391,6 +496,14 @@ fn parse_flat_json_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
         }
     };
 
+    // Enforce trailing-whitespace-only after closing `}`!
+    while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
+        p = p + 1usize
+    };
+    if(p != n) {
+        return(None, @parse_flat_json_request)
+    };
+
     // Require all 15 mandatory fields (bits 0..14 -> 0x7fff = 32767)
     if(seen_mask != 32767u32) {
         None
@@ -399,27 +512,34 @@ fn parse_flat_json_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
     }
 }
 
-// Parse canonical `key=value` line format safely
+// Parse canonical `key=value` line format safely (rejects CR injection, duplicate keys, provider_seed_hex)
 fn parse_kv_lines_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
     let n = bs.len();
     let mut req = new_empty_request();
     let mut seen_mask = 0u32;
+    let mut seen_keys: Vec<String> = Vec::new();
     let mut pos = 0usize;
     while({ pos < n }) {
         let mut eol = pos;
         while({ eol < n and { bs[eol] != 10u8 } }) { eol = eol + 1usize };
-        let (ls, le) = trim_ascii(bs, pos, eol);
+        // Explicitly reject any `\r` in KV lines (blocks CRLF / CR injection!)
+        for(pos..eol) { ci =>
+            if(bs[ci] == 13u8) {
+                return(None, @parse_kv_lines_request)
+            };
+        };
+        let (ls, le) = trim_spaces_tabs(bs, pos, eol);
         if(ls < le and { bs[ls] != 35u8 }) { // skip blank lines and '#' comments
             let mut eq = ls;
             while({ eq < le and { bs[eq] != 61u8 } }) { eq = eq + 1usize };
             if(eq >= le) {
                 return(None, @parse_kv_lines_request)
             };
-            let (ks, ke) = trim_ascii(bs, ls, eq);
-            let (vs, ve) = trim_ascii(bs, eq + 1usize, le);
+            let (ks, ke) = trim_spaces_tabs(bs, ls, eq);
+            let (vs, ve) = trim_spaces_tabs(bs, eq + 1usize, le);
             let key = match(slice_to_string(bs, ks, ke)) { Some(x) => x, None => return(None, @parse_kv_lines_request) };
             let val = match(slice_to_string(bs, vs, ve)) { Some(x) => x, None => return(None, @parse_kv_lines_request) };
-            if(not(apply_kv_field(&mut req, &mut seen_mask, key.as_str(), val.as_str()))) {
+            if(not(apply_kv_field(&mut req, &mut seen_mask, &mut seen_keys, key.as_str(), val.as_str()))) {
                 return(None, @parse_kv_lines_request)
             };
         };
@@ -488,29 +608,22 @@ fn diagnose_canonical_rejection(req: &SidecarVerifyRequest, provider_pk: &[u8; 3
     }
 }
 
-pub fn cli_sidecar_info(seed_hex_opt: Option<&str>) / {Console, Process} {
-    let seed = match(seed_hex_opt) {
-        Some(h) =>
-            match(hex_decode_32(h)) {
-                Some(s) => s,
-                None =>
-                    println("{\"error\": \"invalid_provider_seed_hex\"}");
-                    exit(2i32)
-            },
-        None => sidecar_default_provider_seed()
-    };
-    let kp = sidecar_derive_provider_kp(&seed);
-    let b3_empty = b3_hash("".as_bytes());
-    let b3_quod  = b3_hash("quod-v0.33-sidecar-blake3-parity".as_bytes());
-    let mut pat: Vec<u8> = Vec::with_capacity(1025);
-    for(0usize..1025usize) { i => Vec::push(&mut pat, (i % 251usize) as u8) };
-    let b3_1025 = b3_hash(Vec::as_slice(&pat));
-    println(("{\"provider_seed\": \"" + hex_32(&seed).as_str()
-        + "\", \"provider_pk\": \"" + hex_32(&kp.pk).as_str()
-        + "\", \"b3_empty\": \"" + hex_32(&b3_empty).as_str()
-        + "\", \"b3_quod\": \"" + hex_32(&b3_quod).as_str()
-        + "\", \"b3_1025\": \"" + hex_32(&b3_1025).as_str()
-        + "\"}").as_str())
+fn resolve_wallet_pass(key_pass_opt: Option<String>) -> Option<String> / {ProcessEnvironment} {
+    match(key_pass_opt) {
+        Some(p) => if(p.len() > 0usize) { Some(p) } else { None },
+        None =>
+            match(var("QUOD_WALLET_PASS")) {
+                Ok(p) => if(p.len() > 0usize) { Some(p) } else { None },
+                Err(_) => None
+            }
+    }
+}
+
+fn load_wallet_slh_kp(wallet_path: &str, pass: &str) -> Option<SlhKeypair> / {FileRead} {
+    match(wallet_load(wallet_path, pass)) {
+        Some(w) => Some(w.slh),
+        None => None
+    }
 }
 
 pub fn cli_sidecar_blake3_hex(payload_hex: &str) / {Console, Process} {
@@ -524,7 +637,54 @@ pub fn cli_sidecar_blake3_hex(payload_hex: &str) / {Console, Process} {
     println(("{\"blake3\": \"" + hex_32(&d).as_str() + "\"}").as_str())
 }
 
-pub fn cli_sidecar_verify(req_path: &str) / {Console, Process, FileRead} {
+pub fn cli_sidecar_info(
+    wallet_path_opt: Option<&str>,
+    key_pass_opt: Option<String>,
+) / {Console, Process, ProcessEnvironment, FileRead} {
+    let wpath = match(wallet_path_opt) {
+        Some(p) => p,
+        None => emit_reject("missing_wallet_file", 0u64); ""
+    };
+    let pass = match(resolve_wallet_pass(key_pass_opt)) {
+        Some(p) => p,
+        None => emit_reject("missing_wallet_passphrase", 0u64); String::new()
+    };
+    let kp = match(load_wallet_slh_kp(wpath, pass.as_str())) {
+        Some(k) => k,
+        None => emit_reject("invalid_or_unreadable_wallet_file", 0u64); exit(2i32)
+    };
+    let b3_empty = b3_hash("".as_bytes());
+    let b3_quod  = b3_hash("quod-v0.33-sidecar-blake3-parity".as_bytes());
+    let mut pat: Vec<u8> = Vec::with_capacity(1025);
+    for(0usize..1025usize) { i => Vec::push(&mut pat, (i % 251usize) as u8) };
+    let b3_1025 = b3_hash(Vec::as_slice(&pat));
+    println(("{\"provider_pk\": \"" + hex_32(&kp.pk).as_str()
+        + "\", \"b3_empty\": \"" + hex_32(&b3_empty).as_str()
+        + "\", \"b3_quod\": \"" + hex_32(&b3_quod).as_str()
+        + "\", \"b3_1025\": \"" + hex_32(&b3_1025).as_str()
+        + "\"}").as_str())
+}
+
+pub fn cli_sidecar_verify(
+    req_path: &str,
+    wallet_path_opt: Option<&str>,
+    key_pass_opt: Option<String>,
+    state_dir: &str,
+) / {Console, Process, ProcessEnvironment, FileRead, FileWrite, FileChange, FileMetadata} {
+    // 0. Fail closed unless a real encrypted wallet file & passphrase are supplied!
+    let wpath = match(wallet_path_opt) {
+        Some(p) => p,
+        None => emit_reject("missing_wallet_file", 0u64); ""
+    };
+    let pass = match(resolve_wallet_pass(key_pass_opt)) {
+        Some(p) => p,
+        None => emit_reject("missing_wallet_passphrase", 0u64); String::new()
+    };
+    let slh_kp = match(load_wallet_slh_kp(wpath, pass.as_str())) {
+        Some(k) => k,
+        None => emit_reject("invalid_or_unreadable_wallet_file", 0u64); exit(2i32)
+    };
+
     let raw = match(read(req_path)) {
         Ok(b) => b,
         Err(_) => emit_reject("unreadable_request_file", 0u64); Vec::new()
@@ -533,9 +693,6 @@ pub fn cli_sidecar_verify(req_path: &str) / {Console, Process, FileRead} {
         Some(r) => r,
         None => emit_reject("malformed_request_file", 0u64); new_empty_request()
     };
-
-    // Derive deterministic provider SLH-DSA-BLAKE3-128s keypair
-    let slh_kp = sidecar_derive_provider_kp(&req.provider_seed);
 
     // 1. Exact Pure-Glorious `validate_canonical_request_inputs_v33(..., true)`
     let canon_ok = validate_canonical_request_inputs_v33(
@@ -619,20 +776,45 @@ pub fn cli_sidecar_verify(req_path: &str) / {Console, Process, FileRead} {
 
     let comm = match(comm_opt) {
         Some(c) => c,
-        None => emit_reject("honest_issuer_rejected", req.claimed_surprisal_millibits);
-            // unreachable after exit(2)
-            match(issue_unsubsidized_commitment_v33(
-                session_id, req.model_id, 1usize, 0u32, &req.epoch_beacon,
-                slh_kp.pk, 0u64, 1usize, 0u64, 0usize, &req.tokens,
-                req.com_kv, req.com_r_heads, output_hash, true,
-            )) { Some(c2) => c2, None => exit(2i32) }
+        None => emit_reject("honest_issuer_rejected", req.claimed_surprisal_millibits); exit(2i32)
     };
 
-    // 3. Real SLH-DSA-BLAKE3-128s Receipt Signing (7,856-byte PQ signature!)
+    // 3. Persistent 2-Epoch `PrefixWindowRegistryV33` (CRITICAL-5: blocks cross-invocation replays!)
+    match(create_dir_all(state_dir)) {
+        Ok(_) => (),
+        Err(_) => emit_reject("state_dir_create_failed", req.claimed_surprisal_millibits)
+    };
+    let reg_path = String::from(state_dir) + "/prefix_registry_v33.bin";
+    let mut pfx_reg = if(path_exists(reg_path.as_str())) {
+        match(read(reg_path.as_str())) {
+            Ok(blob) =>
+                match(prefix_registry_v33_deserialize(&blob)) {
+                    Some(r) => r,
+                    None => emit_reject("corrupt_prefix_registry_state", req.claimed_surprisal_millibits); prefix_registry_v33_new(req.epoch_id)
+                },
+            Err(_) => emit_reject("unreadable_prefix_registry_state", req.claimed_surprisal_millibits); prefix_registry_v33_new(req.epoch_id)
+        }
+    } else {
+        prefix_registry_v33_new(req.epoch_id)
+    };
+
+    let first_reg = prefix_registry_v33_try_register(&mut pfx_reg, req.epoch_id, &comm);
+    if(req.mode != MODE_UNSUBSIDIZED) {
+        if(not(first_reg)) {
+            emit_reject("prefix_replay_detected", req.claimed_surprisal_millibits)
+        };
+        let reg_bytes = prefix_registry_v33_serialize(&pfx_reg);
+        match(write_file_atomic(reg_path, reg_bytes)) {
+            Ok(_) => (),
+            Err(_) => emit_reject("prefix_registry_persist_failed", req.claimed_surprisal_millibits)
+        }
+    };
+
+    // 4. Real SLH-DSA-BLAKE3-128s Receipt Signing (7,856-byte PQ signature!)
     let opt_rand = seed16_from("QUOD-SIDECAR-SIGN-OPT-V33", &session_id);
     let receipt = issue_v33_receipt(&slh_kp, &comm, &opt_rand);
 
-    // 4. Exact Pure-Glorious `client_verify_receipt_v33`
+    // 5. Exact Pure-Glorious `client_verify_receipt_v33`
     let mut sent_prompt: Vec<u32> = Vec::with_capacity(req.prefill_len);
     for(0..req.prefill_len) { i => Vec::push(&mut sent_prompt, req.tokens[i]) };
     let mut recv_out: Vec<u32> = Vec::with_capacity(req.seq_len - req.prefill_len);
@@ -645,19 +827,6 @@ pub fn cli_sidecar_verify(req_path: &str) / {Console, Process, FileRead} {
     );
     if(not(client_ok)) {
         emit_reject("client_verify_receipt_failed", req.claimed_surprisal_millibits)
-    };
-
-    // 5. Exact Input-Only `PrefixWindowRegistryV33` check (first insert succeeds & replay blocked for Mode A/C)
-    let mut pfx_reg = prefix_registry_v33_new(req.epoch_id);
-    let first_reg = prefix_registry_v33_try_register(&mut pfx_reg, req.epoch_id, &comm);
-    let replay_reg = prefix_registry_v33_try_register(&mut pfx_reg, req.epoch_id, &comm);
-    let pfx_ok = if(req.mode == MODE_UNSUBSIDIZED) {
-        not(first_reg) and { not(replay_reg) }
-    } else {
-        first_reg and { not(replay_reg) }
-    };
-    if(not(pfx_ok)) {
-        emit_reject("prefix_window_registry_error", req.claimed_surprisal_millibits)
     };
 
     let receipt_hash = compute_v33_receipt_digest(
@@ -682,6 +851,79 @@ pub fn cli_sidecar_verify(req_path: &str) / {Console, Process, FileRead} {
         + ", \"surprisal_millibits\": " + (receipt.claimed_surprisal_millibits as i64)
         + ", \"cone_start_t\": " + (receipt.claimed_cone_start_t as i64)
         + ", \"prefix_registered\": " + (if(first_reg) { "true" } else { "false" })
-        + ", \"replay_blocked\": " + (if(not(replay_reg)) { "true" } else { "false" })
+        + ", \"replay_blocked\": true"
         + "}").as_str())
+}
+
+// Unified CLI flag dispatcher for `quod sidecar-verify ...` / `quod-cpu sidecar-verify ...`
+// Rejects any `provider_seed_hex` argument in CLI `argv` (CRITICAL-6)!
+pub fn cli_sidecar_dispatch(
+    argv: &Vec<String>
+) / {Console, Process, ProcessEnvironment, FileRead, FileWrite, FileChange, FileMetadata} {
+    let argc = Vec::len(argv);
+    if(argc < 3usize) {
+        emit_reject("missing_sidecar_args", 0u64)
+    };
+    if(argv[2].as_str() == "--b3") {
+        if(argc != 4usize) {
+            emit_reject("invalid_b3_args", 0u64)
+        };
+        cli_sidecar_blake3_hex(argv[3].as_str());
+        return((), @cli_sidecar_dispatch)
+    };
+
+    let mut is_info = false;
+    let mut wallet_path: Option<String> = None;
+    let mut key_pass: Option<String> = None;
+    let mut state_dir = String::from("/tmp/quod-sidecar-state");
+    let mut req_path: Option<String> = None;
+
+    let mut i = 2usize;
+    while({ i < argc }) {
+        let arg = argv[i].as_str();
+        if(arg == "--info") {
+            is_info = true;
+            i = i + 1usize
+        } else if(arg == "--wallet-file") {
+            if(i + 1usize >= argc) { emit_reject("missing_wallet_file_arg", 0u64) };
+            wallet_path = Some(String::from(argv[i + 1usize].as_str()));
+            i = i + 2usize
+        } else if(arg == "--key-pass") {
+            if(i + 1usize >= argc) { emit_reject("missing_key_pass_arg", 0u64) };
+            key_pass = Some(String::from(argv[i + 1usize].as_str()));
+            i = i + 2usize
+        } else if(arg == "--state-dir") {
+            if(i + 1usize >= argc) { emit_reject("missing_state_dir_arg", 0u64) };
+            state_dir = String::from(argv[i + 1usize].as_str());
+            i = i + 2usize
+        } else if(arg == "--provider-seed" or { arg == "--provider-seed-hex" } or { arg == "provider_seed_hex" }
+            or { arg.starts_with("--provider-seed=") } or { arg.starts_with("provider_seed_hex=") }) {
+            emit_reject("provider_seed_hex_forbidden_in_cli", 0u64)
+        } else if(arg.starts_with("--")) {
+            emit_reject("unknown_sidecar_flag", 0u64)
+        } else {
+            if(is_info) {
+                // Reject legacy positional provider_seed_hex passed after `--info`!
+                emit_reject("provider_seed_hex_forbidden_in_cli", 0u64)
+            };
+            match(&req_path) {
+                Some(_) => emit_reject("unexpected_extra_positional_arg", 0u64),
+                None => req_path = Some(String::from(arg))
+            };
+            i = i + 1usize
+        }
+    };
+
+    let wp_opt = match(&wallet_path) {
+        Some(s) => Some(s.as_str()),
+        None => None
+    };
+    if(is_info) {
+        cli_sidecar_info(wp_opt, key_pass)
+    } else {
+        match(&req_path) {
+            Some(rp) => cli_sidecar_verify(rp.as_str(), wp_opt, key_pass, state_dir.as_str()),
+            None => emit_reject("missing_request_file", 0u64)
+        }
+    }
 }

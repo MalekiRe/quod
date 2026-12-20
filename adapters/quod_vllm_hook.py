@@ -1,18 +1,23 @@
 """
 Quod v0.33 Drop-In vLLM / SGLang / OpenAI-Compatible Serving-Engine Sidecar Hook.
 
-Zero required third-party dependencies (pure Python 3 stdlib, with automatic
-optional interop for ``numpy``, ``torch``, ``vllm``, and ``sglang``).
-
-5-Line vLLM / SGLang Integration Example::
-
-    from adapters.quod_vllm_hook import QuodSidecarClient, vllm_openai_middleware
-
-    sidecar = QuodSidecarClient("./target/quod-cpu")
-    hook = vllm_openai_middleware(sidecar, model_id_hex=MODEL_ID_HEX, vocab_size=152064)
-    # 1) Pass `hook.logits_processor` into vLLM `SamplingParams(logits_processors=[...])`
-    # 2) Attach `hook.layer_tap.register_torch_hooks(llm_model)` (optional for hidden/KV tap)
-    # 3) Call `receipt = hook.finalize_request(prompt_tokens, output_tokens)` -> 7,856-byte SLH-DSA receipt!
+Hardened Production Version (Milestone 5C):
+  - Zero required third-party dependencies (pure Python 3 stdlib, with automatic
+    optional interop for ``numpy``, ``torch``, ``vllm``, and ``sglang``).
+  - Enforces exact ``active_vocab_cap`` masking before softmax/sampling.
+  - Fails closed (raises ``ValueError`` + sets ``zero_drift_ok = False``) on
+    non-finite logits (``NaN``/``Inf``) or ``p_tok <= 0.0`` (NEVER falls back
+    to uniform or fabricates ``step_mb = 64000``).
+  - Hashes raw ``bf16``/``fp8`` PyTorch tensor bytes directly via
+    ``t.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()``
+    (zero float32 cast!).
+  - Isolates a fresh ``QuodLayerCommitmentTap`` per ``request_id`` inside
+    ``VllmOpenAIMiddleware`` (zero cross-request mutable state sharing).
+  - Defaults ``QuodSidecarClient`` to strict JSON, requires ``--wallet-file``
+    and ``--state-dir``, passes passphrase via ``QUOD_WALLET_PASS`` env var,
+    explicitly rejects ``provider_seed_hex`` in request dicts & CLI ``argv``,
+    enforces ``timeout=30`` on all subprocess calls, and catches
+    ``TimeoutExpired`` / ``JSONDecodeError`` cleanly.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 # ============================================================================
 # Quod v0.33 Protocol Constants (Exact Match to `src/audit_rules.glorious`)
@@ -303,16 +308,19 @@ def sample_token_from_prng_v33(probs: Sequence[float], u: float) -> int:
       - Uses strict `probs[v] > 0.0 and cdf > u`
       - Tracks `last_pos` fallback so zero-prob tokens are NEVER sampled at
         `u == 0.0` OR at floating-point rounding tails (`sum(probs) <= u`).
+      - Raises ValueError if all probabilities are <= 0.0 or any prob is non-finite.
     """
     v_len = len(probs)
     if v_len == 0:
-        return 0
+        raise ValueError("probs must be non-empty")
     cdf = 0.0
-    last_pos = 0
-    picked = 0
+    last_pos = -1
+    picked = -1
     found = False
     for v in range(v_len):
         p = float(probs[v])
+        if not math.isfinite(p) or p < 0.0:
+            raise ValueError(f"Invalid probability {p!r} at index {v}")
         if p > 0.0:
             last_pos = v
         if not found:
@@ -320,7 +328,11 @@ def sample_token_from_prng_v33(probs: Sequence[float], u: float) -> int:
             if p > 0.0 and cdf > u:
                 picked = v
                 found = True
-    return picked if found else last_pos
+    if found:
+        return picked
+    if last_pos < 0:
+        raise ValueError("No positive-probability token available")
+    return last_pos
 
 
 def compute_salt_commit_v33(
@@ -447,22 +459,35 @@ def _logits_to_list(logits: Any) -> List[float]:
     return [float(x) for x in logits]
 
 
+def _validate_finite_logits(logits: Sequence[float]) -> None:
+    if len(logits) == 0:
+        raise ValueError("logits must be non-empty")
+    for idx, x in enumerate(logits):
+        if not math.isfinite(x):
+            raise ValueError(f"Non-finite logit {x!r} at index {idx} (fail-closed)")
+
+
 def _softmax_with_temperature(logits: Sequence[float], temperature: float) -> List[float]:
+    _validate_finite_logits(logits)
     inv_t = 1.0 / temperature
     scaled = [float(x) * inv_t for x in logits]
+    for idx, x in enumerate(scaled):
+        if not math.isfinite(x):
+            raise ValueError(f"Non-finite scaled logit {x!r} at index {idx} (fail-closed)")
     m = max(scaled)
-    exps = [math.exp(x - m) if math.isfinite(x) else 0.0 for x in scaled]
+    exps = [math.exp(x - m) for x in scaled]
     s = sum(exps)
     if not math.isfinite(s) or s <= 0.0:
-        return [1.0 / len(logits)] * len(logits)
+        raise ValueError(f"Invalid softmax normalizer {s!r} (fail-closed)")
     return [e / s for e in exps]
 
 
 def _argmax_deterministic(logits: Sequence[float]) -> int:
+    _validate_finite_logits(logits)
     best_i = 0
-    best_v = float("-inf")
-    for i, val in enumerate(logits):
-        fv = float(val)
+    best_v = logits[0]
+    for i in range(1, len(logits)):
+        fv = logits[i]
         if fv > best_v:
             best_v = fv
             best_i = i
@@ -475,9 +500,11 @@ class QuodBeaconSampler:
 
     Supports:
       - ``mode="mode_a"``: Mode A temperature in ``[1e-6, 1e6]``, exact Quod v0.33
-        BLAKE3 PRNG uniform draws, zero-prob-safe ``cdf > u`` sampling, exact
-        integer realized surprisal in millibits (``S_cum >= 64000`` for Mode A
-        PoVI credit), and automatic ``cone_start_t`` tracking.
+        BLAKE3 PRNG uniform draws, exact ``active_vocab_cap`` masking before
+        softmax/sampling, zero-prob-safe ``cdf > u`` sampling, exact integer
+        realized surprisal in millibits (``S_cum >= 64000`` for Mode A PoVI
+        credit), automatic ``cone_start_t`` tracking, and strict fail-closed
+        handling of ``NaN``/``Inf`` logits or ``p_tok <= 0.0``.
       - ``mode="unsub"``: Unsubsidized strict ``+0.0`` (``temp_bits == 0``)
         deterministic argmax (explicitly rejects ``-0.0``).
     """
@@ -496,6 +523,8 @@ class QuodBeaconSampler:
     ) -> None:
         if mode not in ("mode_a", "unsub"):
             raise ValueError(f"QuodBeaconSampler supports mode='mode_a' or 'unsub', got {mode!r}")
+        if int(active_vocab_cap) < 0 or int(active_vocab_cap) > SPOTZK_MAX_ACTIVE_VOCAB_CAP:
+            raise ValueError(f"Invalid active_vocab_cap={active_vocab_cap}")
         self.mode = mode
         self.fresh_mode = MODE_A_CONE if mode == "mode_a" else MODE_UNSUBSIDIZED
         self.epoch_beacon = epoch_beacon
@@ -522,6 +551,7 @@ class QuodBeaconSampler:
         self.step_count: int = 0
         self.surprisal_millibits: int = 0
         self.cone_start_t: int = 0
+        self.zero_drift_ok: bool = True
         self.sampled_tokens: List[int] = []
         self.step_surprisals_millibits: List[int] = []
 
@@ -534,9 +564,12 @@ class QuodBeaconSampler:
     def sample_step(self, logits: Any, step_k: Optional[int] = None) -> Tuple[int, int]:
         """
         Sample one token from ``logits`` and return ``(token_id, step_surprisal_millibits)``.
-        Updates cumulative ``surprisal_millibits`` and ``cone_start_t``.
+        Applies exact ``active_vocab_cap`` masking before softmax/argmax, and fails closed
+        (sets ``self.zero_drift_ok = False`` and raises ``ValueError``) on any non-finite
+        logit or ``p_tok <= 0.0``.
         """
         if not self.is_temperature_valid():
+            self.zero_drift_ok = False
             raise ValueError(
                 f"Invalid temperature for {self.mode}: temp={self.temperature!r}, "
                 f"temp_bits=0x{self.temp_bits:016x}"
@@ -544,20 +577,31 @@ class QuodBeaconSampler:
         k = self.step_count if step_k is None else int(step_k)
         vals = _logits_to_list(logits)
         if len(vals) == 0:
+            self.zero_drift_ok = False
             raise ValueError("logits must be non-empty")
 
-        if self.fresh_mode == MODE_UNSUBSIDIZED:
-            tok = _argmax_deterministic(vals)
-            step_mb = 0
+        # Apply exact active_vocab_cap masking before softmax/sampling:
+        # restrict active distribution strictly to indices [0, active_vocab_cap).
+        if self.active_vocab_cap > 0 and self.active_vocab_cap < len(vals):
+            active_vals = vals[: self.active_vocab_cap]
         else:
-            probs = _softmax_with_temperature(vals, self.temperature)
-            u = prng_step_uniform_f64(self.prng_seed, k)
-            tok = sample_token_from_prng_v33(probs, u)
-            p_tok = probs[tok]
-            if p_tok <= 0.0:
-                step_mb = 64000
+            active_vals = vals
+
+        try:
+            if self.fresh_mode == MODE_UNSUBSIDIZED:
+                tok = _argmax_deterministic(active_vals)
+                step_mb = 0
             else:
+                probs = _softmax_with_temperature(active_vals, self.temperature)
+                u = prng_step_uniform_f64(self.prng_seed, k)
+                tok = sample_token_from_prng_v33(probs, u)
+                p_tok = probs[tok]
+                if not math.isfinite(p_tok) or p_tok <= 0.0:
+                    raise ValueError(f"Sampled token {tok} has non-positive probability p_tok={p_tok!r}")
                 step_mb = max(0, int(round(-math.log2(p_tok) * 1000.0)))
+        except ValueError:
+            self.zero_drift_ok = False
+            raise
 
         self.sampled_tokens.append(tok)
         self.step_surprisals_millibits.append(step_mb)
@@ -569,7 +613,7 @@ class QuodBeaconSampler:
 
     @property
     def meets_mode_a_credit(self) -> bool:
-        return self.fresh_mode == MODE_A_CONE and self.surprisal_millibits >= SPOTZK_MIN_SURPRISAL_MILLIBITS
+        return self.zero_drift_ok and self.fresh_mode == MODE_A_CONE and self.surprisal_millibits >= SPOTZK_MIN_SURPRISAL_MILLIBITS
 
     def __call__(self, past_tokens: Sequence[int], logits: Any) -> Any:
         """
@@ -578,7 +622,6 @@ class QuodBeaconSampler:
         logits to ``-inf`` so the serving engine emits the exact committed token.
         """
         tok, _ = self.sample_step(logits)
-        # Support PyTorch Tensor, NumPy ndarray, or plain Python list cleanly
         if hasattr(logits, "new_full"):  # PyTorch Tensor
             masked = logits.new_full(logits.shape, float("-inf"))
             masked[tok] = 0.0
@@ -594,7 +637,7 @@ class QuodBeaconSampler:
 
 
 # ============================================================================
-# 3. `QuodSidecarClient`: Live Bridge to `./target/quod-cpu sidecar-verify`
+# 3. `QuodSidecarClient`: Hardened Live Bridge to `./target/quod-cpu sidecar-verify`
 # ============================================================================
 
 def _find_default_quod_binary() -> str:
@@ -609,42 +652,99 @@ def _find_default_quod_binary() -> str:
 
 class QuodSidecarClient:
     """
-    Subprocess client bridging Python serving engines into the Pure-Glorious
+    Hardened subprocess client bridging Python serving engines into the Pure-Glorious
     `quod-cpu sidecar-verify` consensus verifier & SLH-DSA receipt signer.
+
+    Requires an encrypted 0600 wallet file (``wallet_file``) and persistent
+    state directory (``state_dir``) for 2-epoch ``PrefixWindowRegistryV33``.
+    Passes wallet passphrase strictly via ``QUOD_WALLET_PASS`` environment variable
+    (NEVER via request files or CLI ``argv``!).
     """
 
-    def __init__(self, quod_bin: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        quod_bin: Optional[str] = None,
+        *,
+        wallet_file: Optional[str] = None,
+        wallet_pass: Optional[str] = None,
+        state_dir: Optional[str] = None,
+        timeout: float = 30.0,
+    ) -> None:
         self.quod_bin = quod_bin or _find_default_quod_binary()
+        self.wallet_file = wallet_file
+        self.wallet_pass = wallet_pass
+        self.state_dir = state_dir or "/tmp/quod-sidecar-state"
+        self.timeout = float(timeout)
 
-    def get_info(self, provider_seed_hex: Optional[str] = None) -> Dict[str, Any]:
-        cmd = [self.quod_bin, "sidecar-verify", "--info"]
-        if provider_seed_hex is not None:
-            cmd.append(provider_seed_hex)
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return json.loads(proc.stdout.strip())
+    def _build_env(self) -> Dict[str, str]:
+        env = dict(os.environ)
+        if self.wallet_pass is not None:
+            env["QUOD_WALLET_PASS"] = self.wallet_pass
+        return env
+
+    def _require_wallet_file(self) -> str:
+        if not self.wallet_file:
+            raise ValueError("QuodSidecarClient requires wallet_file (no default/hardcoded signing key allowed)")
+        return self.wallet_file
+
+    def get_info(self) -> Dict[str, Any]:
+        wallet_file = self._require_wallet_file()
+        cmd = [self.quod_bin, "sidecar-verify", "--info", "--wallet-file", wallet_file]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.timeout,
+                env=self._build_env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"quod sidecar-verify --info timed out after {self.timeout}s") from exc
+        if proc.returncode != 0:
+            raise RuntimeError(f"quod sidecar-verify --info failed (rc={proc.returncode}): {proc.stdout.strip()} {proc.stderr.strip()}")
+        try:
+            return json.loads(proc.stdout.strip())
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid JSON from sidecar-verify --info: {proc.stdout!r}") from exc
 
     def blake3_via_cli(self, data: bytes) -> str:
-        proc = subprocess.run(
-            [self.quod_bin, "sidecar-verify", "--b3", data.hex()],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return json.loads(proc.stdout.strip())["blake3"]
+        try:
+            proc = subprocess.run(
+                [self.quod_bin, "sidecar-verify", "--b3", data.hex()],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"quod sidecar-verify --b3 timed out after {self.timeout}s") from exc
+        if proc.returncode != 0:
+            raise RuntimeError(f"quod sidecar-verify --b3 failed (rc={proc.returncode}): {proc.stdout.strip()}")
+        try:
+            return json.loads(proc.stdout.strip())["blake3"]
+        except (json.JSONDecodeError, KeyError) as exc:
+            raise RuntimeError(f"Invalid JSON from sidecar-verify --b3: {proc.stdout!r}") from exc
 
     def verify_request(
         self,
         request: Dict[str, Any],
         *,
-        file_format: str = "kv",
+        file_format: str = "json",
     ) -> Tuple[int, Dict[str, Any]]:
         """
-        Serialize ``request`` into a canonical ``key=value`` (or ``json``) file,
-        invoke ``quod-cpu sidecar-verify <request_file>``, and return
-        ``(exit_code, parsed_json)``.
+        Serialize ``request`` into strict JSON (default) or safe ``key=value``,
+        invoke ``quod-cpu sidecar-verify --wallet-file <w> --state-dir <d> <req>``,
+        and return ``(exit_code, parsed_json)``.
           - exit_code == 0 -> accepted with verified 7,856-byte SLH-DSA receipt
-          - exit_code == 2 -> rejected invalid request
+          - exit_code == 2 -> rejected invalid / replayed / unauthorized request
         """
+        wallet_file = self._require_wallet_file()
+        if "provider_seed_hex" in request or "provider_seed" in request:
+            raise ValueError("provider_seed_hex is forbidden in sidecar requests (use --wallet-file)")
+        if file_format not in ("json", "kv"):
+            raise ValueError(f"Unsupported file_format={file_format!r}; expected 'json' or 'kv'")
+
         suffix = ".json" if file_format == "json" else ".req"
         with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8") as tf:
             req_path = tf.name
@@ -652,20 +752,39 @@ class QuodSidecarClient:
                 json.dump(request, tf, indent=2)
             else:
                 for k, v in request.items():
-                    if isinstance(v, bool):
-                        sval = "true" if v else "false"
-                    else:
-                        sval = str(v)
-                    tf.write(f"{k}={sval}\n")
+                    sk = str(k)
+                    sval = ("true" if v else "false") if isinstance(v, bool) else str(v)
+                    if "\r" in sk or "\n" in sk or "\r" in sval or "\n" in sval:
+                        raise ValueError(f"CR/LF newline injection forbidden in KV field {sk!r}")
+                    tf.write(f"{sk}={sval}\n")
         try:
-            proc = subprocess.run(
-                [self.quod_bin, "sidecar-verify", req_path],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [
+                        self.quod_bin,
+                        "sidecar-verify",
+                        "--wallet-file",
+                        wallet_file,
+                        "--state-dir",
+                        self.state_dir,
+                        req_path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self.timeout,
+                    env=self._build_env(),
+                )
+            except subprocess.TimeoutExpired:
+                return 124, {"accepted": False, "reason": "sidecar_timeout"}
+
             out = proc.stdout.strip()
-            parsed = json.loads(out) if out else {"accepted": False, "reason": f"empty_output_rc_{proc.returncode}"}
+            if not out:
+                return proc.returncode, {"accepted": False, "reason": f"empty_output_rc_{proc.returncode}"}
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError:
+                return 2, {"accepted": False, "reason": "invalid_sidecar_json", "raw": out[:256]}
             return proc.returncode, parsed
         finally:
             try:
@@ -679,16 +798,17 @@ class QuodSidecarClient:
 # ============================================================================
 
 def _tensor_to_canonical_bytes(x: Any) -> bytes:
-    """Convert a PyTorch Tensor, NumPy ndarray, bytes, or Python sequence to deterministic bytes."""
+    """
+    Convert a PyTorch Tensor, NumPy ndarray, bytes, or Python sequence to deterministic bytes.
+    For PyTorch tensors (including ``bfloat16`` and ``float8_e4m3fn`` / ``float8_e5m2``),
+    hashes the exact raw device/host memory bytes via ``view(torch.uint8)`` with ZERO float32 cast!
+    """
     if isinstance(x, (bytes, bytearray, memoryview)):
         return bytes(x)
     if hasattr(x, "detach"):  # PyTorch Tensor
-        t = x.detach().cpu().contiguous()
-        try:
-            return t.numpy().tobytes()
-        except Exception:
-            flat = t.reshape(-1).tolist()
-            return struct.pack(f"<{len(flat)}f", *[float(v) for v in flat])
+        import torch  # type: ignore
+        t = x.detach().contiguous()
+        return t.reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
     if hasattr(x, "tobytes"):  # NumPy ndarray
         return x.tobytes()
     if isinstance(x, (list, tuple)):
@@ -765,7 +885,6 @@ class QuodLayerCommitmentTap:
         """
         self.remove_hooks()
         if layer_modules is None:
-            # Auto-discover standard Llama/Qwen/Mistral `model.layers` or `transformer.h`
             inner = getattr(model, "model", model)
             layer_modules = getattr(inner, "layers", None) or getattr(inner, "h", [])
         count = 0
@@ -808,9 +927,8 @@ class QuodLayerCommitmentTap:
         zero_drift_ok: bool = True,
         client_salt: int = 0,
         active_vocab_cap: int = 0,
-        provider_seed_hex: Optional[str] = None,
     ) -> Dict[str, Any]:
-        req: Dict[str, Any] = {
+        return {
             "mode": mode,
             "epoch_id": int(epoch_id),
             "epoch_beacon_hex": epoch_beacon_hex,
@@ -829,15 +947,12 @@ class QuodLayerCommitmentTap:
             "client_salt": int(client_salt),
             "active_vocab_cap": int(active_vocab_cap),
         }
-        if provider_seed_hex is not None:
-            req["provider_seed_hex"] = provider_seed_hex
-        return req
 
     def finalize_and_verify(
         self,
         client: QuodSidecarClient,
         *,
-        file_format: str = "kv",
+        file_format: str = "json",
         **kwargs: Any,
     ) -> Tuple[int, Dict[str, Any]]:
         req = self.build_verify_request(**kwargs)
@@ -845,15 +960,15 @@ class QuodLayerCommitmentTap:
 
 
 # ============================================================================
-# 5. Drop-In `vllm_openai_middleware` Helper
+# 5. Drop-In `vllm_openai_middleware` Helper (Per-Request Isolated Taps!)
 # ============================================================================
 
 @dataclass
 class VllmOpenAIMiddleware:
     """
     Lightweight OpenAI-compatible serving middleware for vLLM / SGLang.
-    Wires `QuodBeaconSampler`, `QuodModeCHeader`, `QuodLayerCommitmentTap`,
-    and `QuodSidecarClient` into a 5-line drop-in integration.
+    Isolates a fresh `QuodLayerCommitmentTap` per `request_id` so concurrent
+    or sequential requests NEVER share or corrupt mutable commitment state!
     """
     sidecar: QuodSidecarClient
     model_id_hex: str
@@ -861,11 +976,29 @@ class VllmOpenAIMiddleware:
     epoch_id: int
     epoch_beacon_hex: str
     provider_pk_hex: str
-    provider_seed_hex: Optional[str] = None
-    layer_tap: QuodLayerCommitmentTap = field(init=False)
+    _request_taps: Dict[str, QuodLayerCommitmentTap] = field(default_factory=dict, init=False)
 
-    def __post_init__(self) -> None:
-        self.layer_tap = QuodLayerCommitmentTap(self.model_id_hex)
+    def begin_request(self, request_id: str) -> QuodLayerCommitmentTap:
+        """Create and register a fresh isolated `QuodLayerCommitmentTap` for `request_id`."""
+        if not request_id:
+            raise ValueError("request_id must be non-empty")
+        if request_id in self._request_taps:
+            raise ValueError(f"Request tap already active for request_id={request_id!r}")
+        tap = QuodLayerCommitmentTap(self.model_id_hex)
+        self._request_taps[request_id] = tap
+        return tap
+
+    def get_request_tap(self, request_id: str) -> QuodLayerCommitmentTap:
+        """Retrieve the isolated `QuodLayerCommitmentTap` for an active `request_id`."""
+        if request_id not in self._request_taps:
+            raise KeyError(f"No active request tap for request_id={request_id!r}")
+        return self._request_taps[request_id]
+
+    def discard_request(self, request_id: str) -> None:
+        """Cleanly remove hooks and drop state for an aborted `request_id`."""
+        tap = self._request_taps.pop(request_id, None)
+        if tap is not None:
+            tap.remove_hooks()
 
     def make_sampler(
         self,
@@ -902,43 +1035,57 @@ class VllmOpenAIMiddleware:
         mode: str,
         tokens: Sequence[int],
         prefill_len: int,
+        request_id: Optional[str] = None,
+        layer_tap: Optional[QuodLayerCommitmentTap] = None,
         sampler: Optional[QuodBeaconSampler] = None,
         sid_pos: int = 0,
         client_salt: int = 0,
         zero_drift_ok: bool = True,
-        file_format: str = "kv",
+        file_format: str = "json",
     ) -> Tuple[int, Dict[str, Any]]:
+        if layer_tap is not None:
+            tap = layer_tap
+        elif request_id is not None:
+            tap = self._request_taps.pop(request_id, None) or QuodLayerCommitmentTap(self.model_id_hex)
+        else:
+            # Always use a fresh isolated tap if no request_id/tap was supplied
+            tap = QuodLayerCommitmentTap(self.model_id_hex)
+
         if sampler is not None:
             temp_bits_hex = f"{sampler.temp_bits:016x}"
             surprisal_mb = sampler.surprisal_millibits
             cone_start = sampler.cone_start_t
             salt = sampler.client_salt
             vocab_cap = sampler.active_vocab_cap
+            effective_zero_drift = bool(zero_drift_ok) and bool(sampler.zero_drift_ok)
         else:
             temp_bits_hex = "0000000000000000"
             surprisal_mb = 0
             cone_start = 0
             salt = client_salt
             vocab_cap = 0
+            effective_zero_drift = bool(zero_drift_ok)
 
-        return self.layer_tap.finalize_and_verify(
-            self.sidecar,
-            file_format=file_format,
-            mode=mode,
-            epoch_id=self.epoch_id,
-            epoch_beacon_hex=self.epoch_beacon_hex,
-            vocab_size=self.vocab_size,
-            prefill_len=prefill_len,
-            tokens=tokens,
-            sid_pos=sid_pos,
-            temp_bits_hex=temp_bits_hex,
-            claimed_surprisal_millibits=surprisal_mb,
-            claimed_cone_start_t=cone_start,
-            zero_drift_ok=zero_drift_ok,
-            client_salt=salt,
-            active_vocab_cap=vocab_cap,
-            provider_seed_hex=self.provider_seed_hex,
-        )
+        try:
+            return tap.finalize_and_verify(
+                self.sidecar,
+                file_format=file_format,
+                mode=mode,
+                epoch_id=self.epoch_id,
+                epoch_beacon_hex=self.epoch_beacon_hex,
+                vocab_size=self.vocab_size,
+                prefill_len=prefill_len,
+                tokens=tokens,
+                sid_pos=sid_pos,
+                temp_bits_hex=temp_bits_hex,
+                claimed_surprisal_millibits=surprisal_mb,
+                claimed_cone_start_t=cone_start,
+                zero_drift_ok=effective_zero_drift,
+                client_salt=salt,
+                active_vocab_cap=vocab_cap,
+            )
+        finally:
+            tap.remove_hooks()
 
 
 def vllm_openai_middleware(
@@ -948,10 +1095,9 @@ def vllm_openai_middleware(
     vocab_size: int = 152064,
     epoch_id: int = 100,
     epoch_beacon_hex: Optional[str] = None,
-    provider_seed_hex: Optional[str] = None,
 ) -> VllmOpenAIMiddleware:
-    """Create a ready-to-use `VllmOpenAIMiddleware` bound to a live `QuodSidecarClient`."""
-    info = sidecar.get_info(provider_seed_hex)
+    """Create a ready-to-use `VllmOpenAIMiddleware` bound to a live authenticated `QuodSidecarClient`."""
+    info = sidecar.get_info()
     beacon_hex = epoch_beacon_hex or blake3_hex(b"QUOD-EPOCH-BEACON-V33:" + str(epoch_id).encode("utf-8"))
     return VllmOpenAIMiddleware(
         sidecar=sidecar,
@@ -960,5 +1106,4 @@ def vllm_openai_middleware(
         epoch_id=epoch_id,
         epoch_beacon_hex=beacon_hex,
         provider_pk_hex=info["provider_pk"],
-        provider_seed_hex=provider_seed_hex,
     )

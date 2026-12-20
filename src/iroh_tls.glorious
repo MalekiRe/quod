@@ -3,6 +3,7 @@
 
 use std::intrinsics::{int_or};
 use std::vec::{Vec};
+use hash::{is_all_zero_vec32, zeroize_vec};
 use iroh_crypto::{
     shl16, shr16, shl32, shr32, push_be16, push_bytes, slice_bytes, ct_eq, from_hex,
     sha256, hmac_sha256, hkdf_extract, hkdf_expand_label, tls_derive_secret,
@@ -12,6 +13,8 @@ use iroh_wire::{
     QuicKeys, CIPHER_AES128_GCM, CIPHER_CHACHA20, derive_quic_keys,
     encode_varint, decode_varint
 };
+
+pub const MAX_TLS_CRYPTO_BUF: usize = 65536usize;
 
 // TLS 1.3 handshake message types (RFC 8446 §4)
 pub const HS_CLIENT_HELLO: u8         = 1u8;
@@ -240,6 +243,7 @@ pub struct TlsState {
     pub peer_tp: Option<TransportParams>,
     pub negotiated_alpn: String,
     pub stage: usize, // 0=init, 1=sent_ch/sh, 2=hs_keys_ready, 3=done
+    pub hs_substage: usize, // strict RFC 8446 §2 handshake message order state machine
     pub init_rx_buf: Vec<u8>,
     pub hs_rx_buf: Vec<u8>
 }
@@ -269,7 +273,7 @@ pub fn new_tls_client(
         client_app_secret: Vec::new(), server_app_secret: Vec::new(),
         peer_node_id: Vec::new(), peer_cert_verified: false,
         peer_tp: None, negotiated_alpn: String::new(),
-        stage: 0, init_rx_buf: Vec::new(), hs_rx_buf: Vec::new()
+        stage: 0, hs_substage: 0, init_rx_buf: Vec::new(), hs_rx_buf: Vec::new()
     }
 }
 
@@ -296,7 +300,7 @@ pub fn new_tls_server(
         client_app_secret: Vec::new(), server_app_secret: Vec::new(),
         peer_node_id: Vec::new(), peer_cert_verified: false,
         peer_tp: None, negotiated_alpn: String::new(),
-        stage: 0, init_rx_buf: Vec::new(), hs_rx_buf: Vec::new()
+        stage: 0, hs_substage: 0, init_rx_buf: Vec::new(), hs_rx_buf: Vec::new()
     }
 }
 
@@ -447,8 +451,25 @@ fn parse_alpn_list(ext: &Vec<u8>) -> Vec<String> {
 // Process incoming CRYPTO bytes (level: 0 = Initial, 2 = Handshake)
 pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOutput {
     let mut out = empty_tls_output();
-    if(level == 0u8) { push_bytes(&mut st.init_rx_buf, data) }
-    else { push_bytes(&mut st.hs_rx_buf, data) };
+    if(level == 0u8) {
+        if(st.stage >= 2) {
+            return(tls_err("unexpected Initial CRYPTO after handshake stage"), @tls_process_crypto)
+        } else { () };
+        if(st.init_rx_buf.len() + data.len() > MAX_TLS_CRYPTO_BUF) {
+            return(tls_err("Initial CRYPTO buffer overflow"), @tls_process_crypto)
+        } else { () };
+        push_bytes(&mut st.init_rx_buf, data)
+    } else if(level == 2u8) {
+        if(st.stage < 2 or { st.stage >= 3 }) {
+            return(tls_err("unexpected_message"), @tls_process_crypto)
+        } else { () };
+        if(st.hs_rx_buf.len() + data.len() > MAX_TLS_CRYPTO_BUF) {
+            return(tls_err("Handshake CRYPTO buffer overflow"), @tls_process_crypto)
+        } else { () };
+        push_bytes(&mut st.hs_rx_buf, data)
+    } else {
+        return(tls_err("unsupported TLS encryption level"), @tls_process_crypto)
+    };
 
     if(st.is_server) {
         // Server: read ClientHello from Initial CRYPTO
@@ -459,13 +480,23 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                 let mut p = 35 + sid_len;
                 if(p + 2 > body.len()) { return(tls_err("truncated ClientHello suites"), @tls_process_crypto) } else { () };
                 let cs_len = load_be16(&body, p) as usize; p = p + 2;
-                let mut picked_cs = CS_AES128_GCM;
+                if(cs_len < 2 or { (cs_len % 2) != 0 } or { p + cs_len > body.len() }) {
+                    return(tls_err("invalid ClientHello cipher suites"), @tls_process_crypto)
+                } else { () };
+                let mut has_aes128 = false;
+                let mut has_chacha20 = false;
                 let mut i = 0usize;
-                while({ i + 2 <= cs_len and { p + i + 2 <= body.len() } }) {
+                while({ i + 2 <= cs_len }) {
                     let cs = load_be16(&body, p + i);
-                    if(cs == CS_CHACHA20 and { picked_cs != CS_AES128_GCM }) { picked_cs = CS_CHACHA20 } else { () };
+                    if(cs == CS_AES128_GCM) { has_aes128 = true }
+                    else if(cs == CS_CHACHA20) { has_chacha20 = true }
+                    else { () };
                     i = i + 2
                 };
+                if(not(has_aes128) and { not(has_chacha20) }) {
+                    return(tls_err("no common cipher suite"), @tls_process_crypto)
+                } else { () };
+                let picked_cs = if(has_aes128) { CS_AES128_GCM } else { CS_CHACHA20 };
                 p = p + cs_len;
                 if(p >= body.len()) { return(tls_err("truncated ClientHello comp"), @tls_process_crypto) } else { () };
                 let comp_len = body[p] as usize; p = p + 1 + comp_len;
@@ -489,7 +520,8 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                             let grp = load_be16(&eb, kp);
                             let kl = load_be16(&eb, kp + 2) as usize;
                             kp = kp + 4;
-                            if(grp == 0x001du16 and { kl == 32 } and { kp + 32 <= eb.len() }) {
+                            if(kp + kl > eb.len()) { return(tls_err("bad ClientHello key_share"), @tls_process_crypto) } else { () };
+                            if(grp == 0x001du16 and { kl == 32 }) {
                                 peer_x25519 = slice_bytes(&eb, kp, 32)
                             } else { () };
                             kp = kp + kl
@@ -517,6 +549,13 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                 } else { () };
                 st.negotiated_alpn = matched_alpn;
                 st.cipher = if(picked_cs == CS_CHACHA20) { CIPHER_CHACHA20 } else { CIPHER_AES128_GCM };
+
+                // Derive Handshake traffic secrets (RFC 7748 §6.1: MUST reject all-zero shared secret!)
+                let mut shared = x25519(&st.x25519_sk, &peer_x25519);
+                if(is_all_zero_vec32(&shared)) {
+                    zeroize_vec(&mut shared);
+                    return(tls_err("invalid x25519 shared secret (all-zero)"), @tls_process_crypto)
+                } else { () };
                 push_bytes(&mut st.transcript, &raw);
 
                 // Emit ServerHello (Initial CRYPTO)
@@ -538,9 +577,8 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                 push_bytes(&mut st.transcript, &sh_msg);
                 out.initial_crypto = sh_msg;
 
-                // Derive Handshake traffic secrets
-                let shared = x25519(&st.x25519_sk, &peer_x25519);
                 derive_hs_schedule(st, &shared);
+                zeroize_vec(&mut shared);
                 out.hs_send_keys = Some(derive_quic_keys(&st.server_hs_secret, st.cipher));
                 out.hs_recv_keys = Some(derive_quic_keys(&st.client_hs_secret, st.cipher));
 
@@ -589,25 +627,38 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                 push_bytes(&mut out.handshake_crypto, &cert_msg);
                 push_bytes(&mut out.handshake_crypto, &cv_msg);
                 push_bytes(&mut out.handshake_crypto, &fin_msg);
-                st.stage = 2
+                st.stage = 2;
+                st.hs_substage = 0
             ; ()}, None => () }
         } else { () };
 
-        // Server: read Client Certificate + CertificateVerify + Finished from Handshake CRYPTO
+        // Server: strictly enforce Client Certificate (0) -> CertificateVerify (1) -> Finished (2)
         if(st.stage == 2) {
             let mut keep = true;
             while({ keep }) {
                 match(pop_hs_message(&mut st.hs_rx_buf)) {
                     None => keep = false,
                     Some((mtype, body, raw)) =>
-                        if(mtype == HS_CERTIFICATE) {
+                        if(st.hs_substage == 0 and { mtype == HS_CERTIFICATE }) {
+                            if(st.peer_cert_verified or { st.peer_node_id.len() != 0 }) {
+                                return(tls_err("unexpected_message"), @tls_process_crypto)
+                            } else { () };
                             match(ed25519_spki_extract(&body)) {
-                                Some(pk) => st.peer_node_id = pk,
+                                Some(pk) =>
+                                    if(pk.len() != 32) {
+                                        return(tls_err("invalid client Ed25519 cert"), @tls_process_crypto)
+                                    } else {
+                                        st.peer_node_id = pk
+                                    },
                                 None => return(tls_err("invalid client Ed25519 cert"), @tls_process_crypto)
                             };
-                            push_bytes(&mut st.transcript, &raw)
-                        } else if(mtype == HS_CERTIFICATE_VERIFY) {
-                            if(body.len() < 68 or { load_be16(&body, 0) != 0x0807u16 }) {
+                            push_bytes(&mut st.transcript, &raw);
+                            st.hs_substage = 1
+                        } else if(st.hs_substage == 1 and { mtype == HS_CERTIFICATE_VERIFY }) {
+                            if(st.peer_cert_verified or { st.peer_node_id.len() != 32 }) {
+                                return(tls_err("unexpected_message"), @tls_process_crypto)
+                            } else { () };
+                            if(body.len() != 68 or { load_be16(&body, 0) != 0x0807u16 } or { load_be16(&body, 2) != 64u16 }) {
                                 return(tls_err("unsupported client CertificateVerify alg"), @tls_process_crypto)
                             } else { () };
                             let sig = slice_bytes(&body, 4, 64);
@@ -616,17 +667,22 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                                 return(tls_err("client Ed25519 CertificateVerify failed"), @tls_process_crypto)
                             } else { () };
                             st.peer_cert_verified = true;
-                            push_bytes(&mut st.transcript, &raw)
-                        } else if(mtype == HS_FINISHED) {
+                            push_bytes(&mut st.transcript, &raw);
+                            st.hs_substage = 2
+                        } else if(st.hs_substage == 2 and { mtype == HS_FINISHED }) {
+                            if(not(st.peer_cert_verified) or { st.peer_node_id.len() != 32 }) {
+                                return(tls_err("client did not authenticate NodeId"), @tls_process_crypto)
+                            } else { () };
                             let exp_mac = finish_mac(&st.client_hs_secret, &sha256(&st.transcript));
                             if(not(ct_eq(&body, &exp_mac))) {
                                 return(tls_err("client Finished MAC mismatch"), @tls_process_crypto)
                             } else { () };
-                            if(not(st.peer_cert_verified)) {
-                                return(tls_err("client did not authenticate NodeId"), @tls_process_crypto)
-                            } else { () };
                             push_bytes(&mut st.transcript, &raw);
+                            st.hs_substage = 3;
                             st.stage = 3;
+                            if(st.hs_rx_buf.len() > 0) {
+                                return(tls_err("unexpected_message"), @tls_process_crypto)
+                            } else { () };
                             out.handshake_complete = true;
                             out.peer_node_id = Some(slice_bytes(&st.peer_node_id, 0, 32));
                             out.negotiated_alpn = String::from(st.negotiated_alpn.as_str());
@@ -636,7 +692,7 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                             };
                             keep = false
                         } else {
-                            return(tls_err("unexpected client handshake message"), @tls_process_crypto)
+                            return(tls_err("unexpected_message"), @tls_process_crypto)
                         }
                 }
             }
@@ -650,6 +706,9 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                 let mut p = 35 + sid_len;
                 if(p + 5 > body.len()) { return(tls_err("truncated ServerHello"), @tls_process_crypto) } else { () };
                 let cs = load_be16(&body, p); p = p + 3; // cs(2) + comp(1)
+                if(cs != CS_AES128_GCM and { cs != CS_CHACHA20 }) {
+                    return(tls_err("unsupported ServerHello cipher suite"), @tls_process_crypto)
+                } else { () };
                 let exts_len = load_be16(&body, p) as usize; p = p + 2;
                 let exts_end = p + exts_len;
                 if(exts_end > body.len()) { return(tls_err("ServerHello exts overflow"), @tls_process_crypto) } else { () };
@@ -658,61 +717,105 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                     let et = load_be16(&body, p);
                     let el = load_be16(&body, p + 2) as usize;
                     p = p + 4;
+                    if(p + el > exts_end) { return(tls_err("bad ServerHello ext"), @tls_process_crypto) } else { () };
                     let eb = slice_bytes(&body, p, el); p = p + el;
                     if(et == EXT_KEY_SHARE and { eb.len() >= 36 } and { load_be16(&eb, 0) == 0x001du16 }) {
                         srv_x25519 = slice_bytes(&eb, 4, 32)
                     } else { () }
                 };
                 if(srv_x25519.len() != 32) { return(tls_err("missing server x25519 key_share"), @tls_process_crypto) } else { () };
+                let mut shared = x25519(&st.x25519_sk, &srv_x25519);
+                if(is_all_zero_vec32(&shared)) {
+                    zeroize_vec(&mut shared);
+                    return(tls_err("invalid x25519 shared secret (all-zero)"), @tls_process_crypto)
+                } else { () };
                 st.cipher = if(cs == CS_CHACHA20) { CIPHER_CHACHA20 } else { CIPHER_AES128_GCM };
                 push_bytes(&mut st.transcript, &raw);
-                let shared = x25519(&st.x25519_sk, &srv_x25519);
                 derive_hs_schedule(st, &shared);
+                zeroize_vec(&mut shared);
                 out.hs_send_keys = Some(derive_quic_keys(&st.client_hs_secret, st.cipher));
                 out.hs_recv_keys = Some(derive_quic_keys(&st.server_hs_secret, st.cipher));
-                st.stage = 2
+                st.stage = 2;
+                st.hs_substage = 0
             ; ()}, None => () }
         } else { () };
 
-        // Client: read EncryptedExtensions + CertificateRequest + Certificate + CertificateVerify + Finished
+        // Client: strictly enforce EncryptedExtensions (0) -> CertificateRequest (1) -> Certificate (2) -> CertificateVerify (3) -> Finished (4)
         if(st.stage == 2) {
             let mut keep = true;
             while({ keep }) {
                 match(pop_hs_message(&mut st.hs_rx_buf)) {
                     None => keep = false,
                     Some((mtype, body, raw)) =>
-                        if(mtype == HS_ENCRYPTED_EXTENSIONS) {
-                            if(body.len() >= 2) {
-                                let elen = load_be16(&body, 0) as usize;
-                                let mut p = 2usize;
-                                let end = if(2 + elen <= body.len()) { 2 + elen } else { body.len() };
-                                while({ p + 4 <= end }) {
-                                    let et = load_be16(&body, p);
-                                    let l = load_be16(&body, p + 2) as usize;
-                                    p = p + 4;
-                                    if(p + l <= end) {
-                                        let eb = slice_bytes(&body, p, l);
-                                        if(et == EXT_ALPN) {
-                                            let ls = parse_alpn_list(&eb);
-                                            if(ls.len() > 0) { st.negotiated_alpn = String::from(ls[0].as_str()) } else { () }
-                                        } else if(et == EXT_QUIC_TP) {
-                                            st.peer_tp = decode_transport_params(&eb)
-                                        } else { () }
-                                    } else { () };
-                                    p = p + l
-                                }
+                        if(st.hs_substage == 0 and { mtype == HS_ENCRYPTED_EXTENSIONS }) {
+                            if(body.len() < 2) {
+                                return(tls_err("truncated EncryptedExtensions"), @tls_process_crypto)
                             } else { () };
-                            push_bytes(&mut st.transcript, &raw)
-                        } else if(mtype == HS_CERTIFICATE_REQUEST) {
-                            push_bytes(&mut st.transcript, &raw)
-                        } else if(mtype == HS_CERTIFICATE) {
+                            let elen = load_be16(&body, 0) as usize;
+                            let end = 2 + elen;
+                            if(end > body.len()) {
+                                return(tls_err("EncryptedExtensions overflow"), @tls_process_crypto)
+                            } else { () };
+                            let mut p = 2usize;
+                            while({ p + 4 <= end }) {
+                                let et = load_be16(&body, p);
+                                let l = load_be16(&body, p + 2) as usize;
+                                p = p + 4;
+                                if(p + l > end) {
+                                    return(tls_err("bad EncryptedExtensions ext"), @tls_process_crypto)
+                                } else { () };
+                                let eb = slice_bytes(&body, p, l);
+                                if(et == EXT_ALPN) {
+                                    let ls = parse_alpn_list(&eb);
+                                    if(ls.len() != 1) {
+                                        return(tls_err("invalid server ALPN extension"), @tls_process_crypto)
+                                    } else {
+                                        st.negotiated_alpn = String::from(ls[0].as_str())
+                                    }
+                                } else if(et == EXT_QUIC_TP) {
+                                    st.peer_tp = decode_transport_params(&eb)
+                                } else { () };
+                                p = p + l
+                            };
+                            // LOW-1: Validate server-selected ALPN is in client's offered st.alpns!
+                            if(st.alpns.len() > 0) {
+                                let mut alpn_matched = false;
+                                for(0..st.alpns.len()) { ai =>
+                                    if(st.alpns[ai].as_str() == st.negotiated_alpn.as_str()) {
+                                        alpn_matched = true
+                                    } else { () }
+                                };
+                                if(st.negotiated_alpn.is_empty() or { not(alpn_matched) }) {
+                                    return(tls_err("unoffered server ALPN"), @tls_process_crypto)
+                                } else { () }
+                            } else if(not(st.negotiated_alpn.is_empty())) {
+                                return(tls_err("unexpected server ALPN"), @tls_process_crypto)
+                            } else { () };
+                            push_bytes(&mut st.transcript, &raw);
+                            st.hs_substage = 1
+                        } else if(st.hs_substage == 1 and { mtype == HS_CERTIFICATE_REQUEST }) {
+                            push_bytes(&mut st.transcript, &raw);
+                            st.hs_substage = 2
+                        } else if(st.hs_substage == 2 and { mtype == HS_CERTIFICATE }) {
+                            if(st.peer_cert_verified or { st.peer_node_id.len() != 0 }) {
+                                return(tls_err("unexpected_message"), @tls_process_crypto)
+                            } else { () };
                             match(ed25519_spki_extract(&body)) {
-                                Some(pk) => st.peer_node_id = pk,
+                                Some(pk) =>
+                                    if(pk.len() != 32) {
+                                        return(tls_err("invalid server Ed25519 cert"), @tls_process_crypto)
+                                    } else {
+                                        st.peer_node_id = pk
+                                    },
                                 None => return(tls_err("invalid server Ed25519 cert"), @tls_process_crypto)
                             };
-                            push_bytes(&mut st.transcript, &raw)
-                        } else if(mtype == HS_CERTIFICATE_VERIFY) {
-                            if(body.len() < 68 or { load_be16(&body, 0) != 0x0807u16 }) {
+                            push_bytes(&mut st.transcript, &raw);
+                            st.hs_substage = 3
+                        } else if(st.hs_substage == 3 and { mtype == HS_CERTIFICATE_VERIFY }) {
+                            if(st.peer_cert_verified or { st.peer_node_id.len() != 32 }) {
+                                return(tls_err("unexpected_message"), @tls_process_crypto)
+                            } else { () };
+                            if(body.len() != 68 or { load_be16(&body, 0) != 0x0807u16 } or { load_be16(&body, 2) != 64u16 }) {
                                 return(tls_err("unsupported server CertificateVerify alg"), @tls_process_crypto)
                             } else { () };
                             let sig = slice_bytes(&body, 4, 64);
@@ -721,16 +824,20 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                                 return(tls_err("server Ed25519 CertificateVerify failed"), @tls_process_crypto)
                             } else { () };
                             st.peer_cert_verified = true;
-                            push_bytes(&mut st.transcript, &raw)
-                        } else if(mtype == HS_FINISHED) {
+                            push_bytes(&mut st.transcript, &raw);
+                            st.hs_substage = 4
+                        } else if(st.hs_substage == 4 and { mtype == HS_FINISHED }) {
+                            if(not(st.peer_cert_verified) or { st.peer_node_id.len() != 32 }) {
+                                return(tls_err("server did not authenticate NodeId"), @tls_process_crypto)
+                            } else { () };
                             let exp_mac = finish_mac(&st.server_hs_secret, &sha256(&st.transcript));
                             if(not(ct_eq(&body, &exp_mac))) {
                                 return(tls_err("server Finished MAC mismatch"), @tls_process_crypto)
                             } else { () };
-                            if(not(st.peer_cert_verified)) {
-                                return(tls_err("server did not authenticate NodeId"), @tls_process_crypto)
-                            } else { () };
                             push_bytes(&mut st.transcript, &raw);
+                            if(st.hs_rx_buf.len() > 0) {
+                                return(tls_err("unexpected_message"), @tls_process_crypto)
+                            } else { () };
                             // Derive Application 1-RTT traffic secrets right after Server Finished
                             derive_app_schedule(st);
                             out.app_send_keys = Some(derive_quic_keys(&st.client_app_secret, st.cipher));
@@ -747,6 +854,7 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                             push_bytes(&mut out.handshake_crypto, &c_cert);
                             push_bytes(&mut out.handshake_crypto, &c_cv);
                             push_bytes(&mut out.handshake_crypto, &c_fin);
+                            st.hs_substage = 5;
                             st.stage = 3;
                             out.handshake_complete = true;
                             out.peer_node_id = Some(slice_bytes(&st.peer_node_id, 0, 32));
@@ -757,7 +865,7 @@ pub fn tls_process_crypto(st: &mut TlsState, level: u8, data: &Vec<u8>) -> TlsOu
                             };
                             keep = false
                         } else {
-                            return(tls_err("unexpected server handshake message"), @tls_process_crypto)
+                            return(tls_err("unexpected_message"), @tls_process_crypto)
                         }
                 }
             }

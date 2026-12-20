@@ -10,9 +10,9 @@
 
 use std::vec::{Vec};
 use std::net::{Net};
-use hash::{ct_eq_32};
+use hash::{ct_eq_32, os_csprng_bytes};
 use ml_kem::{MLKEM_EK_BYTES, validate_ek};
-use slh_dsa::{NodeIdBinding, verify_node_binding};
+use slh_dsa::{NodeIdBinding, verify_node_binding, verify_binding_kem_ek};
 use b3::{Digest, digest_copy, digest_eq};
 use por_wire::{
     alpn_gossip, alpn_por, alpn_infer, default_spotzk_router, alpn_router_resolve,
@@ -70,6 +70,9 @@ pub const INV_KIND_AUDIT: u8   = 4u8;
 pub const MAX_P2P_FRAME_BYTES: usize      = 1048576usize; // 1 MiB max wire frame
 pub const MAX_PEERS: usize                = 128usize;
 pub const MAX_PEER_MSGS_PER_WINDOW: u64   = 1024u64;
+pub const MAX_BINDING_TTL: u64            = 1024u64;
+pub const MAX_PEER_TOPICS: usize          = 16usize;
+pub const MAX_DIRECT_ADDRS: usize         = 8usize;
 
 pub const QUOD_ALPN_TAG_GOSSIP: usize     = 1;
 pub const QUOD_ALPN_TAG_POR: usize        = 2;
@@ -133,8 +136,20 @@ fn find_peer_by_iroh_id(table: &P2pPeerTable, iroh_node_id: &[u8; 32]) -> Option
     None
 }
 
-// Authenticate & admit a peer strictly via SLH-DSA NodeIdBinding + network_id + expiry check!
-// Unbound, expired, wrong-network, or forged peers are 100% rejected.
+fn p2p_evict_expired(table: &mut P2pPeerTable, current_epoch: u64) {
+    let mut i = 0usize;
+    while({ i < Vec::len(&table.peers) }) {
+        if(current_epoch > table.peers[i].expiry_epoch) {
+            Vec::swap_remove(&mut table.peers, i);
+            ()
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// Authenticate & admit a peer strictly via NodeIdBinding v3 (SLH-DSA + Ed25519 co-sig + kem_ek_digest)
+// + network_id + bounded TTL + MAX_PEERS + active pq_pk immutability!
 pub fn p2p_admit_peer(
     table: &mut P2pPeerTable,
     binding: &NodeIdBinding,
@@ -144,10 +159,14 @@ pub fn p2p_admit_peer(
     if(not(verify_node_binding(binding, table.network_id, current_epoch))) {
         return(false, @p2p_admit_peer)
     };
+    // Cap binding TTL to <= current_epoch + MAX_BINDING_TTL (overflow-safe subtraction since expiry >= current)
+    if((binding.expiry_epoch - current_epoch) > MAX_BINDING_TTL) {
+        return(false, @p2p_admit_peer)
+    };
     let kem_ek = match(kem_ek_opt) {
         None => Vec::new(),
         Some(ek) =>
-            if(not(validate_ek(Vec::as_slice(&ek)))) {
+            if(not(validate_ek(Vec::as_slice(&ek))) or { not(verify_binding_kem_ek(binding, Vec::as_slice(&ek))) }) {
                 return(false, @p2p_admit_peer)
             };
             ek
@@ -157,6 +176,11 @@ pub fn p2p_admit_peer(
 
     match(find_peer_by_iroh_id(table, &binding.iroh_node_id)) {
         Some(idx) =>
+            // Disallow overwriting pq_pk on an active non-expired iroh_node_id entry!
+            if(current_epoch <= table.peers[idx].expiry_epoch
+                and { not(ct_eq_32(&table.peers[idx].pq_pk, &binding.pq_pk)) }) {
+                return(false, @p2p_admit_peer)
+            };
             table.peers[idx].pq_pk = binding.pq_pk;
             table.peers[idx].expiry_epoch = binding.expiry_epoch;
             if(Vec::len(&kem_ek) == MLKEM_EK_BYTES) {
@@ -164,6 +188,12 @@ pub fn p2p_admit_peer(
             };
             true,
         None =>
+            if(Vec::len(&table.peers) >= MAX_PEERS) {
+                p2p_evict_expired(table, current_epoch);
+                if(Vec::len(&table.peers) >= MAX_PEERS) {
+                    return(false, @p2p_admit_peer)
+                };
+            };
             Vec::push(&mut table.peers, VerifiedPeer {
                 pq_pk: binding.pq_pk,
                 iroh_node_id: binding.iroh_node_id,
@@ -200,6 +230,9 @@ pub fn p2p_subscribe_topic(
         if(ct_eq_32(&table.peers[idx].topics[t], topic_id)) {
             return(true, @p2p_subscribe_topic)
         };
+    };
+    if(Vec::len(&table.peers[idx].topics) >= MAX_PEER_TOPICS) {
+        return(false, @p2p_subscribe_topic)
     };
     Vec::push(&mut table.peers[idx].topics, *topic_id);
     true
@@ -568,9 +601,11 @@ pub fn clone_node_binding(b: &NodeIdBinding) -> NodeIdBinding {
     NodeIdBinding {
         pq_pk: b.pq_pk,
         iroh_node_id: b.iroh_node_id,
+        kem_ek_digest: b.kem_ek_digest,
         network_id: b.network_id,
         expiry_epoch: b.expiry_epoch,
         slh_dsa_sig: clone_u8_vec(&b.slh_dsa_sig),
+        ed25519_co_sig: clone_u8_vec(&b.ed25519_co_sig),
     }
 }
 
@@ -635,15 +670,19 @@ pub struct P2pAuditMsg {
 
 pub fn encode_p2p_hello(msg: &P2pHelloMsg) -> Vec<u8> {
     let slen = Vec::len(&msg.binding.slh_dsa_sig);
+    let elen = Vec::len(&msg.binding.ed25519_co_sig);
     let tb = msg.node_ticket.as_bytes();
     let tlen = tb.len();
-    let mut p = Vec::with_capacity(128 + slen + tlen);
+    let mut p = Vec::with_capacity(164 + slen + elen + tlen);
     push_bytes32(&mut p, &msg.binding.pq_pk);
     push_bytes32(&mut p, &msg.binding.iroh_node_id);
+    push_bytes32(&mut p, &msg.binding.kem_ek_digest);
     push_u64_le_buf(&mut p, msg.binding.network_id);
     push_u64_le_buf(&mut p, msg.binding.expiry_epoch);
     push_u32_le_buf(&mut p, slen as u32);
     for(0..slen) { i => Vec::push(&mut p, msg.binding.slh_dsa_sig[i]) };
+    push_u32_le_buf(&mut p, elen as u32);
+    for(0..elen) { i => Vec::push(&mut p, msg.binding.ed25519_co_sig[i]) };
     push_u64_le_buf(&mut p, msg.chain_height);
     push_bytes32(&mut p, &msg.tip_hash);
     push_u32_le_buf(&mut p, tlen as u32);
@@ -660,19 +699,28 @@ pub fn decode_p2p_hello(frame: &Vec<u8>) -> Option<P2pHelloMsg> {
         Some(v) => v
     };
     let total = Vec::len(&p);
-    if(total < 84) { return(None, @decode_p2p_hello) };
+    if(total < 120) { return(None, @decode_p2p_hello) };
     let pq_pk = read_bytes32_buf(&p, 0);
     let iroh_node_id = read_bytes32_buf(&p, 32);
-    let network_id = read_u64_le_buf(&p, 64);
-    let expiry_epoch = read_u64_le_buf(&p, 72);
-    let slen = read_u32_le_buf(&p, 80) as usize;
-    let mut cur = 84usize;
-    if(slen > 16384 or { cur + slen + 44 > total }) {
+    let kem_ek_digest = read_bytes32_buf(&p, 64);
+    let network_id = read_u64_le_buf(&p, 96);
+    let expiry_epoch = read_u64_le_buf(&p, 104);
+    let slen = read_u32_le_buf(&p, 112) as usize;
+    let mut cur = 116usize;
+    if(slen > 16384 or { cur + slen + 4 > total }) {
         return(None, @decode_p2p_hello)
     };
     let mut sig = Vec::with_capacity(slen);
     for(0..slen) { i => Vec::push(&mut sig, p[cur + i]) };
     cur = cur + slen;
+    let elen = read_u32_le_buf(&p, cur) as usize;
+    cur = cur + 4;
+    if(elen > 128 or { cur + elen + 44 > total }) {
+        return(None, @decode_p2p_hello)
+    };
+    let mut ed_sig = Vec::with_capacity(elen);
+    for(0..elen) { i => Vec::push(&mut ed_sig, p[cur + i]) };
+    cur = cur + elen;
     let chain_height = read_u64_le_buf(&p, cur);
     let tip_hash = read_bytes32_buf(&p, cur + 8);
     let tlen = read_u32_le_buf(&p, cur + 40) as usize;
@@ -690,9 +738,11 @@ pub fn decode_p2p_hello(frame: &Vec<u8>) -> Option<P2pHelloMsg> {
         binding: NodeIdBinding {
             pq_pk: pq_pk,
             iroh_node_id: iroh_node_id,
+            kem_ek_digest: kem_ek_digest,
             network_id: network_id,
             expiry_epoch: expiry_epoch,
             slh_dsa_sig: sig,
+            ed25519_co_sig: ed_sig,
         },
         chain_height: chain_height,
         tip_hash: tip_hash,
@@ -830,7 +880,8 @@ fn tt_evict_expired(tt: &mut TopicTracker, current_epoch: u64) {
 }
 
 // Announce a peer's `NodeTicket` (`iroh1:...`) and topics to the distributed tracker.
-// Enforces SLH-DSA `NodeIdBinding` + `ticket.node_id == binding.iroh_node_id` + `MAX_PEERS` bound!
+// Enforces NodeIdBinding v3 (SLH-DSA + Ed25519 co-sig), bounded TTL, `ticket.node_id == binding.iroh_node_id`,
+// `MAX_PEERS`, `MAX_PEER_TOPICS`, `MAX_DIRECT_ADDRS`, and disallows active `pq_pk` hijack!
 pub fn topic_tracker_announce(
     tt: &mut TopicTracker,
     binding: &NodeIdBinding,
@@ -841,9 +892,15 @@ pub fn topic_tracker_announce(
     if(not(verify_node_binding(binding, tt.network_id, current_epoch))) {
         return(false, @topic_tracker_announce)
     };
+    if((binding.expiry_epoch - current_epoch) > MAX_BINDING_TTL) {
+        return(false, @topic_tracker_announce)
+    };
     let addr = match(decode_node_ticket(ticket)) {
         None => return(false, @topic_tracker_announce),
         Some(a) => a
+    };
+    if(Vec::len(&addr.direct_addrs) > MAX_DIRECT_ADDRS) {
+        return(false, @topic_tracker_announce)
     };
     let ticket_nid = match(vec_to_bytes32(&addr.node_id.bytes)) {
         None => return(false, @topic_tracker_announce),
@@ -861,11 +918,21 @@ pub fn topic_tracker_announce(
         for(0..Vec::len(&topics)) { j =>
             if(ct_eq_32(&topics[j], &tid)) { exists = true };
         };
-        if(not(exists)) { Vec::push(&mut topics, tid) };
+        if(not(exists)) {
+            if(Vec::len(&topics) >= MAX_PEER_TOPICS) {
+                return(false, @topic_tracker_announce)
+            };
+            Vec::push(&mut topics, tid)
+        };
     };
 
     match(tt_find_peer(tt, &binding.iroh_node_id)) {
         Some(idx) =>
+            // Disallow overwriting pq_pk on an active non-expired iroh_node_id entry!
+            if(current_epoch <= tt.records[idx].expiry_epoch
+                and { not(ct_eq_32(&tt.records[idx].pq_pk, &binding.pq_pk)) }) {
+                return(false, @topic_tracker_announce)
+            };
             tt.records[idx].pq_pk = binding.pq_pk;
             tt.records[idx].expiry_epoch = binding.expiry_epoch;
             tt.records[idx].node_ticket = String::from(ticket);
@@ -877,7 +944,12 @@ pub fn topic_tracker_announce(
                 for(0..Vec::len(&tt.records[idx].topics)) { j =>
                     if(ct_eq_32(&tt.records[idx].topics[j], &tid)) { has = true };
                 };
-                if(not(has)) { Vec::push(&mut tt.records[idx].topics, tid) };
+                if(not(has)) {
+                    if(Vec::len(&tt.records[idx].topics) >= MAX_PEER_TOPICS) {
+                        return(false, @topic_tracker_announce)
+                    };
+                    Vec::push(&mut tt.records[idx].topics, tid)
+                };
             };
             true,
         None =>
@@ -1022,7 +1094,7 @@ fn run_quod_quic_sync_over_link(
     };
 
     if(do_path_challenge) {
-        let tok8 = slice_bytes(&derive_seed("quod-quic-path-chal"), 0, 8);
+        let tok8 = os_csprng_bytes(8);
         quic_start_path_challenge(cli, &tok8)
     };
 
@@ -1066,10 +1138,24 @@ fn run_quod_quic_sync_over_link(
             pump_once(cli, srv);
 
             let (d_srv, _) = quic_stream_recv(srv, sid);
-            if(Vec::len(&d_srv) > 0) { push_bytes(&mut srv_rx_buf, &d_srv) };
+            if(Vec::len(&d_srv) > 0) {
+                if(Vec::len(&srv_rx_buf) + Vec::len(&d_srv) > MAX_P2P_FRAME_BYTES + 4usize) {
+                    quic_close(srv, 0x413u64, "oversized-p2p-rx-buf");
+                    for(0..6) { _ => pump_once(cli, srv) };
+                    return(sync_result_rejected(cli, srv, "oversized-p2p-rx-buf"), @run_quod_quic_sync_over_link)
+                };
+                push_bytes(&mut srv_rx_buf, &d_srv)
+            };
 
             let (d_cli, f_cli) = quic_stream_recv(cli, sid);
-            if(Vec::len(&d_cli) > 0) { push_bytes(&mut cli_rx_buf, &d_cli) };
+            if(Vec::len(&d_cli) > 0) {
+                if(Vec::len(&cli_rx_buf) + Vec::len(&d_cli) > MAX_P2P_FRAME_BYTES + 4usize) {
+                    quic_close(cli, 0x413u64, "oversized-p2p-rx-buf");
+                    for(0..6) { _ => pump_once(cli, srv) };
+                    return(sync_result_rejected(cli, srv, "oversized-p2p-rx-buf"), @run_quod_quic_sync_over_link)
+                };
+                push_bytes(&mut cli_rx_buf, &d_cli)
+            };
             if(f_cli) { cli_fin_seen = true };
 
             // ---- Server side processing ----
@@ -1093,6 +1179,12 @@ fn run_quod_quic_sync_over_link(
                             quic_close(srv, 0x403u64, "client-dual-layer-auth-rejected");
                             for(0..6) { _ => pump_once(cli, srv) };
                             return(sync_result_rejected(cli, srv, "client-dual-layer-auth-rejected"), @run_quod_quic_sync_over_link)
+                        };
+                        // Checked rx_h.chain_height + 1 (prevents u64::MAX wraparound!)
+                        if(rx_h.chain_height == 18446744073709551615u64) {
+                            quic_close(srv, 0x400u64, "invalid-chain-height");
+                            for(0..6) { _ => pump_once(cli, srv) };
+                            return(sync_result_rejected(cli, srv, "invalid-chain-height"), @run_quod_quic_sync_over_link)
                         };
                         srv_authed = true;
 
@@ -1307,22 +1399,22 @@ pub fn iroh_live_udp_sync_chain(
     dst_audits: &mut Vec<P2pAuditMsg>
 ) -> IrohSyncResult / {Net} {
     let router = default_quod_iroh_router();
-    let local_cid = from_hex("1122334455667788");
-    let init_dcid = from_hex("2233445566778899");
-    let srv_cid   = from_hex("33445566778899aa");
+    let local_cid = os_csprng_bytes(8);
+    let init_dcid = os_csprng_bytes(8);
+    let srv_cid   = os_csprng_bytes(8);
 
     let mut cli = new_quic_client(
         cli_ed_seed,
-        &derive_seed("quod-live-cli-x25519"),
-        &derive_seed("quod-live-cli-rand"),
+        &os_csprng_bytes(32),
+        &os_csprng_bytes(32),
         &local_cid,
         &init_dcid,
         quod_alpn_gossip()
     );
     let mut srv = new_quic_server(
         srv_ed_seed,
-        &derive_seed("quod-live-srv-x25519"),
-        &derive_seed("quod-live-srv-rand"),
+        &os_csprng_bytes(32),
+        &os_csprng_bytes(32),
         &srv_cid,
         &init_dcid,
         &local_cid,
@@ -1354,22 +1446,22 @@ pub fn iroh_live_udp_test_oversized_frame(
     srv_ed_seed: &Vec<u8>
 ) -> (Bool, Bool, u64) / {Net} {
     let router = default_quod_iroh_router();
-    let local_cid = from_hex("aa11223344556677");
-    let init_dcid = from_hex("bb11223344556677");
-    let srv_cid   = from_hex("cc11223344556677");
+    let local_cid = os_csprng_bytes(8);
+    let init_dcid = os_csprng_bytes(8);
+    let srv_cid   = os_csprng_bytes(8);
 
     let mut cli = new_quic_client(
         cli_ed_seed,
-        &derive_seed("quod-dos-cli-x25519"),
-        &derive_seed("quod-dos-cli-rand"),
+        &os_csprng_bytes(32),
+        &os_csprng_bytes(32),
         &local_cid,
         &init_dcid,
         quod_alpn_gossip()
     );
     let mut srv = new_quic_server(
         srv_ed_seed,
-        &derive_seed("quod-dos-srv-x25519"),
-        &derive_seed("quod-dos-srv-rand"),
+        &os_csprng_bytes(32),
+        &os_csprng_bytes(32),
         &srv_cid,
         &init_dcid,
         &local_cid,
@@ -1444,7 +1536,7 @@ pub fn iroh_sim_wan_sync_chain(
     let mut stun_ok = false;
     let mut disco_ok = false;
     if(nat_blocked) {
-        let stun_tx = slice_bytes(&derive_seed("quod-stun-tx-12"), 0, 12);
+        let stun_tx = os_csprng_bytes(12);
         let stun_req = stun_encode_request(&stun_tx);
         let cli_pub_ip = Vec::from_array([198u8, 51u8, 100u8, 42u8]);
         let srv_pub_ip = Vec::from_array([203u8, 0u8, 113u8, 77u8]);
@@ -1457,8 +1549,8 @@ pub fn iroh_sim_wan_sync_chain(
             }
         };
         disco_ok = perform_disco_hole_punch(
-            &derive_seed("quod-disco-cli-x25519"),
-            &derive_seed("quod-disco-srv-x25519"),
+            &os_csprng_bytes(32),
+            &os_csprng_bytes(32),
             &cli_nid.bytes,
             &cli_pub_ip,
             51820u16,
@@ -1468,22 +1560,22 @@ pub fn iroh_sim_wan_sync_chain(
     };
 
     let router = default_quod_iroh_router();
-    let local_cid = from_hex("d1d2d3d4d5d6d7d8");
-    let init_dcid = from_hex("e1e2e3e4e5e6e7e8");
-    let srv_cid   = from_hex("f1f2f3f4f5f6f7f8");
+    let local_cid = os_csprng_bytes(8);
+    let init_dcid = os_csprng_bytes(8);
+    let srv_cid   = os_csprng_bytes(8);
 
     let mut cli = new_quic_client(
         cli_ed_seed,
-        &derive_seed("quod-wan-cli-x25519"),
-        &derive_seed("quod-wan-cli-rand"),
+        &os_csprng_bytes(32),
+        &os_csprng_bytes(32),
         &local_cid,
         &init_dcid,
         quod_alpn_gossip()
     );
     let mut srv = new_quic_server(
         srv_ed_seed,
-        &derive_seed("quod-wan-srv-x25519"),
-        &derive_seed("quod-wan-srv-rand"),
+        &os_csprng_bytes(32),
+        &os_csprng_bytes(32),
         &srv_cid,
         &init_dcid,
         &local_cid,

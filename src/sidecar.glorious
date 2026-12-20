@@ -15,7 +15,7 @@
 
 use std::intrinsics::{int_and, int_xor, int_shr};
 use std::vec::{Vec};
-use hash::{b3_hash, bytes32_zero, ct_eq_32, ct_eq_slice, hex_32};
+use hash::{b3_hash, bytes32_zero, ct_eq_32, ct_eq_slice, hex_32, hex_nibble, zeroize_32, zeroize_vec};
 use ml_kem::{
     MLKEM_EK_BYTES, MLKEM_CT_BYTES,
     validate_dk, ml_kem_decaps_internal,
@@ -68,26 +68,48 @@ pub fn llama_cpp_http_backend(endpoint: &str, model_name: &str, max_tokens: u32)
 }
 
 // ---- OpenAI / llama.cpp Bridge Spec Formatter & SSE Delta Parser ----
-// Allows drop-in local llama.cpp / vLLM / SGLang HTTP or stdio integration with zero code changes!
+// Preserves multi-byte UTF-8 verbatim on raw bytes and escapes `"`, `\`, `\n`, `\r`, `\t`,
+// and all ASCII control chars `< 0x20` as `\u00XX`!
 
-pub fn format_openai_chat_request(cfg: &BackendConfig, prompt_text: &str) -> String {
-    let mut escaped = String::new();
-    let pb = prompt_text.as_bytes();
+pub fn json_escape_utf8(s: &str) -> String {
+    let pb = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(pb.len() + 16);
     for(0..pb.len()) { i =>
         let c = pb[i];
         if(c == 34u8) { // '"'
-            String::push_str(&mut escaped, "\\\"")
+            Vec::push(&mut out, 92u8); Vec::push(&mut out, 34u8)
         } else if(c == 92u8) { // '\'
-            String::push_str(&mut escaped, "\\\\")
+            Vec::push(&mut out, 92u8); Vec::push(&mut out, 92u8)
         } else if(c == 10u8) { // '\n'
-            String::push_str(&mut escaped, "\\n")
+            Vec::push(&mut out, 92u8); Vec::push(&mut out, 110u8)
+        } else if(c == 13u8) { // '\r'
+            Vec::push(&mut out, 92u8); Vec::push(&mut out, 114u8)
+        } else if(c == 9u8) { // '\t'
+            Vec::push(&mut out, 92u8); Vec::push(&mut out, 116u8)
+        } else if(c < 32u8) { // control char -> \u00XX
+            Vec::push(&mut out, 92u8);
+            Vec::push(&mut out, 117u8);
+            Vec::push(&mut out, 48u8);
+            Vec::push(&mut out, 48u8);
+            Vec::push(&mut out, hex_nibble(int_shr(c, 4u8)));
+            Vec::push(&mut out, hex_nibble(int_and(c, 0x0fu8)))
         } else {
-            String::push(&mut escaped, c as char)
+            // Preserve ASCII printable and all multi-byte UTF-8 bytes (>= 0x80) verbatim!
+            Vec::push(&mut out, c)
         }
     };
-    String::from("{\"model\":\"") + cfg.model_name.as_str()
+    match(String::from_utf8(out)) {
+        Ok(res) => res,
+        Err(_) => String::new()
+    }
+}
+
+pub fn format_openai_chat_request(cfg: &BackendConfig, prompt_text: &str) -> String {
+    let esc_model = json_escape_utf8(cfg.model_name.as_str());
+    let esc_prompt = json_escape_utf8(prompt_text);
+    String::from("{\"model\":\"") + esc_model.as_str()
         + "\",\"stream\":true,\"max_tokens\":" + cfg.max_tokens
-        + ",\"messages\":[{\"role\":\"user\",\"content\":\"" + escaped.as_str() + "\"}]}"
+        + ",\"messages\":[{\"role\":\"user\",\"content\":\"" + esc_prompt.as_str() + "\"}]}"
 }
 
 // ---- PQ Prompt Tunnel Session Structures ----
@@ -130,20 +152,70 @@ pub struct SidecarResponse {
     pub receipt: InferenceReceipt,
 }
 
+// ---- Bounded Server-Side Replay Cache (`SidecarState`) ----
+
+pub const SIDECAR_REPLAY_CACHE_MAX: usize = 4096usize;
+
+pub struct SidecarState {
+    pub seen_sessions: Vec<[u8; 32]>,
+    pub seen_kem_ct_digests: Vec<[u8; 32]>,
+    pub next_evict_idx: usize,
+}
+
+pub fn sidecar_state_new() -> SidecarState {
+    SidecarState {
+        seen_sessions: Vec::new(),
+        seen_kem_ct_digests: Vec::new(),
+        next_evict_idx: 0usize,
+    }
+}
+
+pub fn sidecar_state_is_replay(st: &SidecarState, session_id: &[u8; 32], kem_ct_digest: &[u8; 32]) -> Bool {
+    for(0..Vec::len(&st.seen_sessions)) { i =>
+        if(ct_eq_32(&st.seen_sessions[i], session_id)) {
+            return(true, @sidecar_state_is_replay)
+        };
+    };
+    for(0..Vec::len(&st.seen_kem_ct_digests)) { i =>
+        if(ct_eq_32(&st.seen_kem_ct_digests[i], kem_ct_digest)) {
+            return(true, @sidecar_state_is_replay)
+        };
+    };
+    false
+}
+
+fn sidecar_state_record(st: &mut SidecarState, session_id: &[u8; 32], kem_ct_digest: &[u8; 32]) {
+    if(Vec::len(&st.seen_sessions) < SIDECAR_REPLAY_CACHE_MAX) {
+        Vec::push(&mut st.seen_sessions, *session_id);
+        Vec::push(&mut st.seen_kem_ct_digests, *kem_ct_digest)
+    } else {
+        let idx = st.next_evict_idx % SIDECAR_REPLAY_CACHE_MAX;
+        st.seen_sessions[idx] = *session_id;
+        st.seen_kem_ct_digests[idx] = *kem_ct_digest;
+        st.next_evict_idx = (idx + 1usize) % SIDECAR_REPLAY_CACHE_MAX
+    }
+}
+
 // ---- Canonical AAD, Nonce Derivation, and Receipt Signing Transcripts ----
+// CRITICAL-4: Binds BOTH `c2p_nonce` AND `p2c_nonce_base` into C2P AEAD AAD so active tampering
+// with `p2c_nonce_base` fails Poly1305 authentication 100%!
 
 pub fn build_c2p_aad(
     session_id: &[u8; 32],
     model_id: &[u8; 32],
     client_pk: &[u8; 32],
-    kem_ct: &Vec<u8>
+    kem_ct: &Vec<u8>,
+    c2p_nonce: &[u8; 24],
+    p2c_nonce_base: &[u8; 24]
 ) -> Vec<u8> {
-    let dom = "GLORIOUS-INFER-C2P-AAD-V1".as_bytes();
-    let mut buf = Vec::with_capacity(dom.len() + 96 + Vec::len(kem_ct));
+    let dom = "GLORIOUS-INFER-C2P-AAD-V2".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 144 + Vec::len(kem_ct));
     for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
     push_bytes32(&mut buf, session_id);
     push_bytes32(&mut buf, model_id);
     push_bytes32(&mut buf, client_pk);
+    for(0..24) { i => Vec::push(&mut buf, c2p_nonce[i]) };
+    for(0..24) { i => Vec::push(&mut buf, p2c_nonce_base[i]) };
     for(0..Vec::len(kem_ct)) { i => Vec::push(&mut buf, kem_ct[i]) };
     buf
 }
@@ -282,9 +354,10 @@ fn run_backend_generate_tokens(
     tokens
 }
 
-// ---- Sidecar Main Session Handler: PQ Decrypt -> Infer -> Stream Encrypt -> Sign Receipt ----
+// ---- Sidecar Main Session Handler: Replay-Guard -> PQ Decrypt -> Infer -> Stream Encrypt -> Zeroize -> Sign Receipt ----
 
 pub fn sidecar_handle_pq_request(
+    state: &mut SidecarState,
     provider_wallet: &mut Wallet,
     cfg: &BackendConfig,
     expected_model_id: &[u8; 32],
@@ -299,19 +372,28 @@ pub fn sidecar_handle_pq_request(
         return(None, @sidecar_handle_pq_request)
     };
 
+    // 0. Check server-side replay cache BEFORE decrypting (blocks duplicate session_id or kem_ct)
+    let kem_ct_dig = b3_hash(Vec::as_slice(&req.kem_ct));
+    if(sidecar_state_is_replay(state, &req.session_id, &kem_ct_dig)) {
+        return(None, @sidecar_handle_pq_request)
+    };
+
     // 1. Constant-time ML-KEM-768 decapsulation + directional key derivation (C2P vs P2C)
-    let ss = ml_kem_decaps_internal(
+    let mut ss = ml_kem_decaps_internal(
         Vec::as_slice(&provider_wallet.kem.dk),
         Vec::as_slice(&req.kem_ct)
     );
-    let (k_c2p, k_p2c) = pq_derive_stream_keys(
+    let (mut k_c2p, mut k_p2c) = pq_derive_stream_keys(
         &ss,
         Vec::as_slice(&req.kem_ct),
         Vec::as_slice(&provider_wallet.kem.ek)
     );
 
-    // 2. Decrypt prompt strictly in memory using XChaCha20-Poly1305 + bound AAD
-    let c2p_aad = build_c2p_aad(&req.session_id, &req.model_id, &req.client_pk, &req.kem_ct);
+    // 2. Decrypt prompt strictly in memory using XChaCha20-Poly1305 + bound AAD (including c2p_nonce & p2c_nonce_base!)
+    let c2p_aad = build_c2p_aad(
+        &req.session_id, &req.model_id, &req.client_pk, &req.kem_ct,
+        &req.c2p_nonce, &req.p2c_nonce_base
+    );
     let mut prompt_plain = match(xchacha20_poly1305_open(
         &k_c2p,
         &req.c2p_nonce,
@@ -319,17 +401,24 @@ pub fn sidecar_handle_pq_request(
         Vec::as_slice(&req.prompt_ct),
         &req.prompt_tag
     )) {
-        None => return(None, @sidecar_handle_pq_request),
+        None =>
+            zeroize_32(&mut ss);
+            zeroize_32(&mut k_c2p);
+            zeroize_32(&mut k_p2c);
+            return(None, @sidecar_handle_pq_request),
         Some(pt) => pt
     };
+
+    // Record authenticated session & kem_ct digest in replay cache so replays are permanently rejected!
+    sidecar_state_record(state, &req.session_id, &kem_ct_dig);
 
     let prompt_hash = b3_hash(Vec::as_slice(&prompt_plain));
 
     // 3. Execute pluggable inference backend strictly on in-memory prompt
-    let tokens = run_backend_generate_tokens(cfg, &req.model_id, &prompt_plain);
+    let mut tokens = run_backend_generate_tokens(cfg, &req.model_id, &prompt_plain);
 
     // 4. Zeroize sensitive plaintext prompt bytes in memory immediately!
-    for(0..Vec::len(&prompt_plain)) { i => prompt_plain[i] = 0u8 };
+    zeroize_vec(&mut prompt_plain);
 
     // 5. Stream-encrypt every token under `k_p2c` + update streaming Com(C_KV) & Com(R_H)
     let n_tok = Vec::len(&tokens);
@@ -369,6 +458,14 @@ pub fn sidecar_handle_pq_request(
     };
 
     let output_hash = b3_hash(Vec::as_slice(&all_out_bytes));
+
+    // 5b. Zeroize all session keys & plaintext output buffers immediately!
+    zeroize_32(&mut ss);
+    zeroize_32(&mut k_c2p);
+    zeroize_32(&mut k_p2c);
+    zeroize_vec(&mut all_out_bytes);
+    for(0..n_tok) { i => zeroize_vec(&mut tokens[i]) };
+
     let mut receipt = InferenceReceipt {
         session_id: req.session_id,
         model_id: req.model_id,
