@@ -1,6 +1,13 @@
-# Quod
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.svg" />
+    <img src="docs/logo-light.svg" alt="Quod" width="52" height="52" />
+  </picture>
+</p>
 
-*quod erat demonstrandum*
+<h1 align="center">Quod</h1>
+<p align="center"><em>quod erat demonstrandum</em></p>
 
 Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference instead of wasted hashing. GPU providers earn consensus weight by serving real models, storage nodes earn rewards by hosting open weights, and random zero-knowledge spot audits catch cheating without exposing user prompts to the chain.
 
