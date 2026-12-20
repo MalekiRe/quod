@@ -1,8 +1,10 @@
-# Quod (`QOD`)
+# Quod
 
 *quod erat demonstrandum*
 
 Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference instead of wasted hashing. GPU providers earn consensus weight by serving real models, storage nodes earn rewards by hosting open weights, and random zero-knowledge spot audits catch cheating without exposing user prompts to the chain.
+
+Quod is practical infrastructure, not an investment vehicle. There is no ticker, no passive yield, and no way to profit from the network except by serving real users or hosting open weights.
 
 - [Whitepaper](docs/whitepaper.pdf) ([Typst](docs/whitepaper.typ))
 - [Formal Specification](docs/spec.pdf) ([Typst](docs/spec.typ))
@@ -19,7 +21,7 @@ Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference ins
 1. **Encrypted Serving:** A user picks a bonded GPU provider, sends a prompt over a post-quantum encrypted tunnel, and receives the reply along with a signed commitment. Nothing about the prompt or completion touches the blockchain.
 2. **Proving Fresh Work:** Token sampling is seeded from the chain's latest public randomness. Once the generated reply accumulates enough genuine randomness, the computation could not have been precomputed — turning ordinary LLM traffic into unforgeable consensus work without touching the user's prompt.
 3. **Zero-Knowledge Spot Audits:** After an epoch closes, public randomness selects a single transformer layer and token position to audit. The provider proves that layer's matrix multiplications in zero knowledge on its GPU, and any CPU node can verify the proof without ever seeing the prompt.
-4. **Bonds & Slashing:** Providers lock a `QOD` bond covering both consensus weight and daily serving volume. If an audit catches degraded weights, a swapped model, or an unanswered challenge, the chain slashes the bond automatically — making honest inference strictly more profitable than cheating.
+4. **Bonds & Slashing:** Providers lock a refundable coin bond covering both consensus weight and daily serving volume. If an audit catches degraded weights, a swapped model, or an unanswered challenge, the chain slashes the bond automatically — making honest inference strictly more profitable than cheating.
 5. **Storage & Zero-Capital Start:** Storage nodes earn block rewards by proving they hold canonical open-weight shards via Proof-of-Replication. This keeps open models permanently available and lets new operators mint their initial bond from Block 1 without buying in first.
 
 ## Quickstart
@@ -40,6 +42,6 @@ Run `./target/quod help` for the full CLI (`keygen`, `genesis`, `sidecar-verify`
 | `src/` | Node, post-quantum cryptography, Proof-of-Replication, zero-knowledge (Binius) prover & verifier, consensus, and QUIC networking |
 | `wallet-app/` | Offline-first GUI wallet, 24-word recovery phrases, `qod1...` addresses, and local RPC daemon |
 | `adapters/` | Drop-in `vLLM` / `SGLang` adapter and tests |
-| `genesis/` | Mainnet (`QOD1`) and fair-launch testnet (`QODT`) genesis manifests |
+| `genesis/` | Mainnet and fair-launch testnet genesis manifests |
 | `docs/` | Whitepaper and formal specification |
 | `proofs/` | Machine-checked Lean 4 proofs |
