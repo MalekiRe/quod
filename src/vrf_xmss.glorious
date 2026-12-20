@@ -1,0 +1,1265 @@
+// ============================================================================
+// Quod v0.33 Post-Quantum Hash-Only VRF, Epoch-Indexed XMSS History,
+// Zero-Downtime `pending_xmss` Rotation, Equivocation Slashing, & PQ Beacon
+//   - 100% CPU-only (usable by BOTH `quod` and `quod-cpu`, zero CUDA)
+//   - Registration-relative non-wrapping Merkle-VRF (`reg_slot`, `open_slot -> Option`,
+//     `open_global_slot`, `vrf_verify_opening_at_global_slot`, `select_verified_vrf_leader`)
+//   - Overflow-free `xmss_expected_depth` (caps `num_leaves <= u32::MAX` BEFORE doubling)
+//   - Epoch-indexed depth-8 XMSS history + `+6`-epoch `pending_xmss` zero-downtime rotation
+//   - Historical preimage-verified equivocation slashing wired directly to `ledger_slash_bond`
+//   - PQ committee commit-reveal beacon (with deterministic withholding fallback) &
+//     on-chain `EpochBeaconRegistry` (`arch_beacon(epoch_id)`)
+// ============================================================================
+
+use std::fingerprint::{blake3, Digest256};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use std::vec::{Vec};
+
+use hash::{bytes32_zero, ct_eq_32};
+use ledger::{
+    Ledger, ledger_active_bond, ledger_slash_bond,
+    push_u32_le_buf, push_u64_le_buf, push_bytes32,
+};
+
+#[link(name = "m")]
+extern "C" {
+    fn log(x: f64) -> f64;
+}
+
+pub const VRF_DEFAULT_DEPTH: u32 = 16u32;          // 65,536 slots >= full bond lifetime
+pub const XMSS_DEFAULT_DEPTH: u32 = 8u32;          // 256 one-time epoch leaves (> 123-ep lease)
+pub const XMSS_ROTATION_DELAY_EPOCHS: u32 = 6u32;  // +6-epoch activation lead time
+
+// ---- Fast BLAKE3 & Canonical Byte Helpers ----
+
+pub fn fast_b3<'a>(data: &'a [u8]) -> [u8; 32] {
+    let d = blake3(data);
+    let bs = Digest256::as_bytes(&d);
+    let mut out: [u8; 32] = [0u8; 32];
+    for(0..32) { i => out[i] = bs[i] };
+    out
+}
+
+pub fn push_str_bytes(buf: &mut Vec<u8>, s: &str) {
+    let bs = s.as_bytes();
+    for(0..bs.len()) { i => Vec::push(buf, bs[i]) }
+}
+
+fn write_u32_le_at(buf: &mut Vec<u8>, off: usize, v: u32) {
+    buf[off]     = int_and(v, 255u32) as u8;
+    buf[off + 1] = int_and(int_shr(v, 8u32), 255u32) as u8;
+    buf[off + 2] = int_and(int_shr(v, 16u32), 255u32) as u8;
+    buf[off + 3] = int_and(int_shr(v, 24u32), 255u32) as u8
+}
+
+fn write_bytes32_at(buf: &mut Vec<u8>, off: usize, d: &[u8; 32]) {
+    for(0..32) { i => buf[off + i] = d[i] }
+}
+
+// Overflow-safe 8-byte LE read from a 32-byte digest (`offset > 24` -> `0u64`)
+pub fn digest_u64_le(d: &[u8; 32], offset: usize) -> u64 {
+    if(offset > 24usize) {
+        0u64
+    } else {
+        let mut out = 0u64;
+        for(0..8) { i =>
+            out = int_or(out, int_shl(d[offset + i] as u64, (i * 8) as u64))
+        };
+        out
+    }
+}
+
+// Canonical lexicographic byte-order comparator for [u8; 32]
+pub fn bytes32_lt(a: &[u8; 32], b: &[u8; 32]) -> Bool {
+    let mut decided = false;
+    let mut res = false;
+    for(0..32) { i =>
+        if(not(decided)) {
+            if(a[i] < b[i]) {
+                res = true;
+                decided = true
+            } else if(a[i] > b[i]) {
+                res = false;
+                decided = true
+            } else { () };
+        };
+    };
+    res
+}
+
+pub fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(68);
+    push_str_bytes(&mut buf, "NODE");
+    push_bytes32(&mut buf, left);
+    push_bytes32(&mut buf, right);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn hash_leaf(slot: u32, secret: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(40);
+    push_str_bytes(&mut buf, "LEAF");
+    push_u32_le_buf(&mut buf, slot);
+    push_bytes32(&mut buf, secret);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+// Overflow-safe exact power-of-2 check and Merkle depth `log2(num_leaves)`:
+//   Caps `num_leaves == 0 || num_leaves > u32::MAX` strictly BEFORE doubling (zero hang/overflow on usize::MAX!)
+pub fn xmss_expected_depth(num_leaves: usize) -> (usize, Bool) {
+    if(num_leaves == 0usize or { num_leaves > 4294967295usize }) {
+        (0usize, false)
+    } else {
+        let mut p = 1usize;
+        let mut d = 0usize;
+        while({ p < num_leaves }) {
+            p = p * 2usize;
+            d = d + 1usize
+        };
+        (d, p == num_leaves)
+    }
+}
+
+// ============================================================================
+// 1. Registration-Relative Non-Wrapping Merkle-VRF (v0.33 L-1 + L-2)
+// ============================================================================
+
+pub struct VrfKeypair {
+    pub miner_pk: [u8; 32],
+    pub vrf_root: [u8; 32],
+    pub reg_slot: u64,
+    pub depth: u32,
+    pub num_slots: usize,
+    secrets: Vec<[u8; 32]>,
+    tree: Vec<[u8; 32]>, // 1-indexed complete binary tree (size 2 * num_slots)
+}
+
+pub struct VrfOpening {
+    pub slot: u32,
+    pub secret: [u8; 32],
+    pub vrf_output: [u8; 32],
+    pub score_u64: u64,
+    pub branch: Vec<[u8; 32]>,
+}
+
+pub fn clone_vrf_opening(op: &VrfOpening) -> VrfOpening {
+    let mut br: Vec<[u8; 32]> = Vec::with_capacity(Vec::len(&op.branch));
+    for(0..Vec::len(&op.branch)) { i => Vec::push(&mut br, op.branch[i]) };
+    VrfOpening {
+        slot: op.slot,
+        secret: op.secret,
+        vrf_output: op.vrf_output,
+        score_u64: op.score_u64,
+        branch: br,
+    }
+}
+
+pub fn vrf_keygen_at_slot(secret_seed: &[u8; 32], depth: u32, reg_slot: u64) -> VrfKeypair {
+    let mut num_slots = 1usize;
+    for(0u32..depth) { _ => num_slots = num_slots * 2usize };
+
+    let zero = bytes32_zero();
+    let mut secrets: Vec<[u8; 32]> = Vec::with_capacity(num_slots);
+    let mut tree: Vec<[u8; 32]> = Vec::filled(num_slots * 2usize, zero);
+
+    let mut sec_buf = Vec::with_capacity(52);
+    push_str_bytes(&mut sec_buf, "QUOD-VRF-SEC-V25"); // 16 B
+    push_bytes32(&mut sec_buf, secret_seed);          // 32 B (off=16..48)
+    push_u32_le_buf(&mut sec_buf, 0u32);              // 4 B  (off=48..52)
+
+    let mut leaf_buf = Vec::with_capacity(40);
+    push_str_bytes(&mut leaf_buf, "LEAF");            // 4 B
+    push_u32_le_buf(&mut leaf_buf, 0u32);             // 4 B  (off=4..8)
+    push_bytes32(&mut leaf_buf, &zero);               // 32 B (off=8..40)
+
+    for(0..num_slots) { s =>
+        write_u32_le_at(&mut sec_buf, 48usize, s as u32);
+        let sec = fast_b3(Vec::as_slice(&sec_buf));
+        write_u32_le_at(&mut leaf_buf, 4usize, s as u32);
+        write_bytes32_at(&mut leaf_buf, 8usize, &sec);
+        tree[num_slots + s] = fast_b3(Vec::as_slice(&leaf_buf));
+        Vec::push(&mut secrets, sec)
+    };
+
+    let mut node_buf = Vec::with_capacity(68);
+    push_str_bytes(&mut node_buf, "NODE");            // 4 B
+    push_bytes32(&mut node_buf, &zero);               // 32 B (off=4..36)
+    push_bytes32(&mut node_buf, &zero);               // 32 B (off=36..68)
+
+    let mut idx = num_slots - 1usize;
+    while({ idx >= 1usize }) {
+        write_bytes32_at(&mut node_buf, 4usize, &tree[idx * 2usize]);
+        write_bytes32_at(&mut node_buf, 36usize, &tree[idx * 2usize + 1usize]);
+        tree[idx] = fast_b3(Vec::as_slice(&node_buf));
+        idx = idx - 1usize
+    };
+    let vrf_root = tree[1];
+
+    let mut pk_buf = Vec::with_capacity(56);
+    push_str_bytes(&mut pk_buf, "QUOD-MINER-PK-V25");
+    push_bytes32(&mut pk_buf, &vrf_root);
+    let miner_pk = fast_b3(Vec::as_slice(&pk_buf));
+
+    VrfKeypair {
+        miner_pk: miner_pk,
+        vrf_root: vrf_root,
+        reg_slot: reg_slot,
+        depth: depth,
+        num_slots: num_slots,
+        secrets: secrets,
+        tree: tree,
+    }
+}
+
+// Non-wrapping relative-slot VRF opening: NEVER wraps `slot % num_slots`!
+// Returns `None` if `(slot as usize) >= kp.num_slots`.
+pub fn vrf_open_slot(kp: &VrfKeypair, epoch_beacon: &[u8; 32], slot: u32) -> Option<VrfOpening> {
+    if((slot as usize) >= kp.num_slots) {
+        None
+    } else {
+        let s = slot as usize;
+        let sec = kp.secrets[s];
+
+        let mut vb = Vec::with_capacity(112);
+        push_str_bytes(&mut vb, "VRF-OUT");
+        push_bytes32(&mut vb, epoch_beacon);
+        push_bytes32(&mut vb, &kp.miner_pk);
+        push_u32_le_buf(&mut vb, slot);
+        push_bytes32(&mut vb, &sec);
+        let vrf_output = fast_b3(Vec::as_slice(&vb));
+        let score_u64 = digest_u64_le(&vrf_output, 0usize);
+
+        let mut branch: Vec<[u8; 32]> = Vec::with_capacity(kp.depth as usize);
+        let mut cur = kp.num_slots + s;
+        for(0u32..kp.depth) { _ =>
+            let sib = if((cur % 2usize) == 0usize) { cur + 1usize } else { cur - 1usize };
+            Vec::push(&mut branch, kp.tree[sib]);
+            cur = cur / 2usize
+        };
+
+        Some(VrfOpening {
+            slot: slot,
+            secret: sec,
+            vrf_output: vrf_output,
+            score_u64: score_u64,
+            branch: branch,
+        })
+    }
+}
+
+// Underflow-safe registration-relative global slot opening (`rel = global_slot - reg_slot`)
+pub fn vrf_open_global_slot(kp: &VrfKeypair, epoch_beacon: &[u8; 32], global_slot: u64) -> Option<VrfOpening> {
+    if(global_slot < kp.reg_slot) {
+        None
+    } else {
+        let rel = global_slot - kp.reg_slot;
+        if(rel >= (kp.num_slots as u64) or { rel > 4294967295u64 }) {
+            None
+        } else {
+            vrf_open_slot(kp, epoch_beacon, rel as u32)
+        }
+    }
+}
+
+// Hardened VRF Opening Verification:
+//   - exact power-of-2 `num_slots` (`1 <= num_slots <= u32::MAX`)
+//   - `opening.branch.len() == expected_depth`
+//   - non-wrapping `(opening.slot as usize) < num_slots`
+//   - Merkle root == `registered_vrf_root`
+//   - `vrf_output` recomputed & `opening.score_u64 == digest_u64_le(&opening.vrf_output, 0)`
+pub fn vrf_verify_opening(
+    registered_vrf_root: &[u8; 32],
+    miner_pk: &[u8; 32],
+    epoch_beacon: &[u8; 32],
+    opening: &VrfOpening,
+    num_slots: usize,
+) -> Bool {
+    let (expected_depth, pow2_ok) = xmss_expected_depth(num_slots);
+    if(not(pow2_ok)
+        or { Vec::len(&opening.branch) != expected_depth }
+        or { (opening.slot as usize) >= num_slots }) {
+        false
+    } else {
+        let s = opening.slot as usize;
+        let mut cur_hash = hash_leaf(opening.slot, &opening.secret);
+        let mut cur_idx = num_slots + s;
+        for(0..Vec::len(&opening.branch)) { i =>
+            let sib = &opening.branch[i];
+            cur_hash = if((cur_idx % 2usize) == 0usize) {
+                hash_pair(&cur_hash, sib)
+            } else {
+                hash_pair(sib, &cur_hash)
+            };
+            cur_idx = cur_idx / 2usize
+        };
+        if(not(ct_eq_32(&cur_hash, registered_vrf_root))) {
+            false
+        } else {
+            let mut vb = Vec::with_capacity(112);
+            push_str_bytes(&mut vb, "VRF-OUT");
+            push_bytes32(&mut vb, epoch_beacon);
+            push_bytes32(&mut vb, miner_pk);
+            push_u32_le_buf(&mut vb, opening.slot);
+            push_bytes32(&mut vb, &opening.secret);
+            let exp = fast_b3(Vec::as_slice(&vb));
+            ct_eq_32(&exp, &opening.vrf_output)
+                and { opening.score_u64 == digest_u64_le(&opening.vrf_output, 0usize) }
+        }
+    }
+}
+
+// Underflow-safe registration-relative global slot VRF verification
+pub fn vrf_verify_opening_at_global_slot(
+    registered_vrf_root: &[u8; 32],
+    miner_pk: &[u8; 32],
+    epoch_beacon: &[u8; 32],
+    opening: &VrfOpening,
+    vrf_reg_slot: u64,
+    global_slot: u64,
+    num_slots: usize,
+) -> Bool {
+    if(global_slot < vrf_reg_slot) {
+        false
+    } else {
+        let rel = global_slot - vrf_reg_slot;
+        rel < (num_slots as u64)
+            and { rel <= 4294967295u64 }
+            and { opening.slot == (rel as u32) }
+            and { vrf_verify_opening(registered_vrf_root, miner_pk, epoch_beacon, opening, num_slots) }
+    }
+}
+
+// ============================================================================
+// 2. Depth-8 XMSS / WOTS+ (w = 16) + Append-Only History + `+6`-Epoch Rotation
+// ============================================================================
+
+pub struct WotsSig {
+    pub sig_chains: Vec<[u8; 32]>, // 67 chain points
+}
+
+pub struct XmssSig {
+    pub leaf_idx: u32,
+    pub wots_sig: WotsSig,
+    pub auth_path: Vec<[u8; 32]>,
+}
+
+pub struct XmssHistoryEntry {
+    pub xmss_root: [u8; 32],
+    pub pub_seed: [u8; 32],
+    pub num_leaves: u32,
+    pub start_epoch: u32,
+    pub end_epoch: u32, // inclusive (sealed to `activation_epoch - 1` on rotation)
+}
+
+pub struct PendingXmssRotation {
+    pub new_xmss_root: [u8; 32],
+    pub new_pub_seed: [u8; 32],
+    pub new_num_leaves: u32,
+    pub scheduled_at_epoch: u32,
+    pub activation_epoch: u32, // strictly >= scheduled_at_epoch + 6
+}
+
+pub struct XmssKeypair {
+    pub xmss_root: [u8; 32],
+    pub pub_seed: [u8; 32],
+    pub depth: u32,
+    pub num_leaves: usize,
+    pub reg_epoch: u32,
+    pub has_signed: Bool,
+    pub last_signed_epoch: u32,
+    used_leaves: Vec<Bool>,
+    secret_seed: [u8; 32],
+    tree: Vec<[u8; 32]>, // 1-indexed complete binary tree (size 2 * num_leaves)
+}
+
+// Zero-downtime private XMSS signer holding current active key + scheduled pending keys
+pub struct ProviderXmssSigner {
+    pub active_xmss: XmssKeypair,
+    pub pending_xmss: Vec<XmssKeypair>,
+}
+
+// On-chain Provider Key Record (unique primary key: `slh_pk`)
+pub struct ProviderKeyRecord {
+    pub slh_pk: [u8; 32],
+    pub miner_pk: [u8; 32],
+    pub vrf_root: [u8; 32],
+    pub vrf_num_slots: usize,
+    pub vrf_reg_slot: u64,
+    pub xmss_root: [u8; 32],
+    pub xmss_pub_seed: [u8; 32],
+    pub xmss_reg_epoch: u32,
+    pub xmss_num_leaves: usize,
+    pub xmss_has_signed: Bool,
+    pub xmss_last_signed_epoch: u32,
+    pub xmss_history: Vec<XmssHistoryEntry>,
+    pub pending_xmss: Option<PendingXmssRotation>,
+}
+
+pub struct ProviderKeyRegistry {
+    pub records: Vec<ProviderKeyRecord>,
+}
+
+pub fn xmss_interval_end_epoch(start_epoch: u32, num_leaves: u32) -> u32 {
+    if(num_leaves == 0u32) {
+        start_epoch
+    } else {
+        let span = num_leaves - 1u32;
+        if(start_epoch <= 4294967295u32 - span) {
+            start_epoch + span
+        } else {
+            4294967295u32
+        }
+    }
+}
+
+pub fn clone_xmss_history_entry(e: &XmssHistoryEntry) -> XmssHistoryEntry {
+    XmssHistoryEntry {
+        xmss_root: e.xmss_root,
+        pub_seed: e.pub_seed,
+        num_leaves: e.num_leaves,
+        start_epoch: e.start_epoch,
+        end_epoch: e.end_epoch,
+    }
+}
+
+pub fn clone_provider_key_record(r: &ProviderKeyRecord) -> ProviderKeyRecord {
+    let mut hist: Vec<XmssHistoryEntry> = Vec::with_capacity(Vec::len(&r.xmss_history));
+    for(0..Vec::len(&r.xmss_history)) { i =>
+        Vec::push(&mut hist, clone_xmss_history_entry(&r.xmss_history[i]))
+    };
+    let pend = match(&r.pending_xmss) {
+        Some(p) => Some(PendingXmssRotation {
+            new_xmss_root: p.new_xmss_root,
+            new_pub_seed: p.new_pub_seed,
+            new_num_leaves: p.new_num_leaves,
+            scheduled_at_epoch: p.scheduled_at_epoch,
+            activation_epoch: p.activation_epoch,
+        }),
+        None => None,
+    };
+    ProviderKeyRecord {
+        slh_pk: r.slh_pk,
+        miner_pk: r.miner_pk,
+        vrf_root: r.vrf_root,
+        vrf_num_slots: r.vrf_num_slots,
+        vrf_reg_slot: r.vrf_reg_slot,
+        xmss_root: r.xmss_root,
+        xmss_pub_seed: r.xmss_pub_seed,
+        xmss_reg_epoch: r.xmss_reg_epoch,
+        xmss_num_leaves: r.xmss_num_leaves,
+        xmss_has_signed: r.xmss_has_signed,
+        xmss_last_signed_epoch: r.xmss_last_signed_epoch,
+        xmss_history: hist,
+        pending_xmss: pend,
+    }
+}
+
+pub fn provider_key_registry_new() -> ProviderKeyRegistry {
+    ProviderKeyRegistry { records: Vec::new() }
+}
+
+// Unique primary-key registration on `slh_pk` (rejects duplicates cleanly!)
+pub fn register_provider_key(reg: &mut ProviderKeyRegistry, rec: ProviderKeyRecord) -> Bool {
+    for(0..Vec::len(&reg.records)) { i =>
+        if(ct_eq_32(&reg.records[i].slh_pk, &rec.slh_pk)) {
+            return(false, @register_provider_key)
+        };
+    };
+    Vec::push(&mut reg.records, rec);
+    true
+}
+
+pub fn find_provider_key_idx(reg: &ProviderKeyRegistry, slh_pk: &[u8; 32]) -> Option<usize> {
+    let mut found_count = 0usize;
+    let mut found_idx = 0usize;
+    for(0..Vec::len(&reg.records)) { i =>
+        if(ct_eq_32(&reg.records[i].slh_pk, slh_pk)) {
+            found_count = found_count + 1usize;
+            found_idx = i
+        };
+    };
+    if(found_count == 1usize) { Some(found_idx) } else { None }
+}
+
+pub fn lookup_provider_key(reg: &ProviderKeyRegistry, slh_pk: &[u8; 32]) -> Option<ProviderKeyRecord> {
+    match(find_provider_key_idx(reg, slh_pk)) {
+        Some(i) => Some(clone_provider_key_record(&reg.records[i])),
+        None => None,
+    }
+}
+
+// Build initial on-chain `ProviderKeyRecord` + private `ProviderXmssSigner`
+pub fn create_provider_key_record(
+    slh_pk: [u8; 32],
+    vrf: &VrfKeypair,
+    xmss: XmssKeypair,
+) -> (ProviderKeyRecord, ProviderXmssSigner) {
+    let nl_u32 = xmss.num_leaves as u32;
+    let mut hist: Vec<XmssHistoryEntry> = Vec::with_capacity(4);
+    Vec::push(&mut hist, XmssHistoryEntry {
+        xmss_root: xmss.xmss_root,
+        pub_seed: xmss.pub_seed,
+        num_leaves: nl_u32,
+        start_epoch: xmss.reg_epoch,
+        end_epoch: xmss_interval_end_epoch(xmss.reg_epoch, nl_u32),
+    });
+    let rec = ProviderKeyRecord {
+        slh_pk: slh_pk,
+        miner_pk: vrf.miner_pk,
+        vrf_root: vrf.vrf_root,
+        vrf_num_slots: vrf.num_slots,
+        vrf_reg_slot: vrf.reg_slot,
+        xmss_root: xmss.xmss_root,
+        xmss_pub_seed: xmss.pub_seed,
+        xmss_reg_epoch: xmss.reg_epoch,
+        xmss_num_leaves: xmss.num_leaves,
+        xmss_has_signed: xmss.has_signed,
+        xmss_last_signed_epoch: xmss.last_signed_epoch,
+        xmss_history: hist,
+        pending_xmss: None,
+    };
+    let signer = ProviderXmssSigner {
+        active_xmss: xmss,
+        pending_xmss: Vec::new(),
+    };
+    (rec, signer)
+}
+
+// ---- Verified Per-Candidate VRF Leader Selection (v0.33 L-1 + L-2) ----
+// Verifies EVERY candidate's VRF opening strictly BEFORE inspecting `score_u64`,
+// so forged `score_u64 = 0` or `999999999` (or invalid proof) is skipped cleanly!
+pub fn select_verified_vrf_leader(
+    records: &Vec<ProviderKeyRecord>,
+    weights: &Vec<f64>,
+    candidates: &Vec<Option<VrfOpening>>,
+    vrf_beacon: &[u8; 32],
+    global_slot: u64,
+) -> Option<(usize, VrfOpening)> {
+    let n = Vec::len(records);
+    let mut best_i = 0usize;
+    let mut best_val = 1000000000000.0;
+    let mut found = false;
+    let mut win_op: Option<VrfOpening> = None;
+
+    for(0..n) { i =>
+        if(i < Vec::len(weights) and { i < Vec::len(candidates) } and { weights[i] > 0.0 }) {
+            match(&candidates[i]) {
+                Some(op) => {
+                    if(vrf_verify_opening_at_global_slot(
+                        &records[i].vrf_root,
+                        &records[i].miner_pk,
+                        vrf_beacon,
+                        op,
+                        records[i].vrf_reg_slot,
+                        global_slot,
+                        records[i].vrf_num_slots,
+                    )) {
+                        let u = ((op.score_u64 % 1000000000u64) as f64 + 0.5) / 1000000000.0;
+                        let ln_u = unsafe { log(u) };
+                        let norm = (0.0 - ln_u) / weights[i];
+                        if(not(found) or { norm < best_val }) {
+                            best_val = norm;
+                            best_i = i;
+                            found = true;
+                            win_op = Some(clone_vrf_opening(op))
+                        };
+                    };
+                },
+                None => {},
+            }
+        };
+    };
+
+    if(found) {
+        match(win_op) {
+            Some(op) => Some((best_i, op)),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+// ---- WOTS+ & XMSS Core ----
+
+fn wots_chain_step_buf(buf: &mut Vec<u8>, x: &[u8; 32], chain_idx: u32, step: u32) -> [u8; 32] {
+    // buf layout: "WOTS" (0..4) || salt (4..36) || chain_idx (36..40) || step (40..44) || x (44..76)
+    write_u32_le_at(buf, 36usize, chain_idx);
+    write_u32_le_at(buf, 40usize, step);
+    write_bytes32_at(buf, 44usize, x);
+    fast_b3(Vec::as_slice(buf))
+}
+
+fn wots_chain_advance_buf(
+    buf: &mut Vec<u8>,
+    start: &[u8; 32],
+    chain_idx: u32,
+    from_step: u32,
+    steps: u32,
+) -> [u8; 32] {
+    let mut cur = *start;
+    for(0u32..steps) { k =>
+        cur = wots_chain_step_buf(buf, &cur, chain_idx, from_step + k)
+    };
+    cur
+}
+
+fn msg_to_wots_digits(msg_hash: &[u8; 32]) -> Vec<u32> {
+    let mut digits: Vec<u32> = Vec::with_capacity(67);
+    let mut csum = 0u32;
+    for(0..32) { i =>
+        let b = msg_hash[i] as u32;
+        let hi = int_and(int_shr(b, 4u32), 15u32);
+        let lo = int_and(b, 15u32);
+        Vec::push(&mut digits, hi);
+        Vec::push(&mut digits, lo);
+        csum = csum + (15u32 - hi) + (15u32 - lo)
+    };
+    Vec::push(&mut digits, int_and(int_shr(csum, 8u32), 15u32));
+    Vec::push(&mut digits, int_and(int_shr(csum, 4u32), 15u32));
+    Vec::push(&mut digits, int_and(csum, 15u32));
+    digits
+}
+
+fn xmss_leaf_salt(pub_seed: &[u8; 32], leaf_idx: u32) -> [u8; 32] {
+    let mut sb = Vec::with_capacity(56);
+    push_str_bytes(&mut sb, "QUOD-XMSS-SALT-V25");
+    push_bytes32(&mut sb, pub_seed);
+    push_u32_le_buf(&mut sb, leaf_idx);
+    fast_b3(Vec::as_slice(&sb))
+}
+
+fn hash_xmss_leaf(leaf_idx: u32, pk_leaf: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(48);
+    push_str_bytes(&mut buf, "XMSS-LEAF");
+    push_u32_le_buf(&mut buf, leaf_idx);
+    push_bytes32(&mut buf, pk_leaf);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+fn derive_wots_sk_chain(secret_seed: &[u8; 32], leaf_idx: u32, chain_idx: u32) -> [u8; 32] {
+    let mut kb = Vec::with_capacity(56);
+    push_str_bytes(&mut kb, "QUOD-WOTS-SK-V25");
+    push_bytes32(&mut kb, secret_seed);
+    push_u32_le_buf(&mut kb, leaf_idx);
+    push_u32_le_buf(&mut kb, chain_idx);
+    fast_b3(Vec::as_slice(&kb))
+}
+
+pub fn xmss_keygen_at_epoch(secret_seed: &[u8; 32], depth: u32, reg_epoch: u32) -> XmssKeypair {
+    let mut num_leaves = 1usize;
+    for(0u32..depth) { _ => num_leaves = num_leaves * 2usize };
+
+    let mut psb = Vec::with_capacity(56);
+    push_str_bytes(&mut psb, "QUOD-XMSS-PUBSEED-V25");
+    push_bytes32(&mut psb, secret_seed);
+    let pub_seed = fast_b3(Vec::as_slice(&psb));
+
+    let zero = bytes32_zero();
+    let mut tree: Vec<[u8; 32]> = Vec::filled(num_leaves * 2usize, zero);
+
+    let mut cbuf = Vec::with_capacity(76);
+    push_str_bytes(&mut cbuf, "WOTS");
+    push_bytes32(&mut cbuf, &zero);
+    push_u32_le_buf(&mut cbuf, 0u32);
+    push_u32_le_buf(&mut cbuf, 0u32);
+    push_bytes32(&mut cbuf, &zero);
+
+    for(0..num_leaves) { li =>
+        let leaf_u32 = li as u32;
+        let salt = xmss_leaf_salt(&pub_seed, leaf_u32);
+        write_bytes32_at(&mut cbuf, 4usize, &salt);
+
+        let mut pk_buf = Vec::with_capacity(67 * 32 + 16);
+        push_str_bytes(&mut pk_buf, "QUOD-WOTS-PK-V25");
+        for(0u32..67u32) { c =>
+            let sk = derive_wots_sk_chain(secret_seed, leaf_u32, c);
+            let pk_tip = wots_chain_advance_buf(&mut cbuf, &sk, c, 0u32, 15u32);
+            push_bytes32(&mut pk_buf, &pk_tip)
+        };
+        let pk_leaf = fast_b3(Vec::as_slice(&pk_buf));
+        tree[num_leaves + li] = hash_xmss_leaf(leaf_u32, &pk_leaf)
+    };
+
+    let mut idx = num_leaves - 1usize;
+    while({ idx >= 1usize }) {
+        tree[idx] = hash_pair(&tree[idx * 2usize], &tree[idx * 2usize + 1usize]);
+        idx = idx - 1usize
+    };
+    let xmss_root = tree[1];
+
+    XmssKeypair {
+        xmss_root: xmss_root,
+        pub_seed: pub_seed,
+        depth: depth,
+        num_leaves: num_leaves,
+        reg_epoch: reg_epoch,
+        has_signed: false,
+        last_signed_epoch: reg_epoch,
+        used_leaves: Vec::filled(num_leaves, false),
+        secret_seed: *secret_seed,
+        tree: tree,
+    }
+}
+
+fn xmss_sign_leaf_raw(kp: &XmssKeypair, leaf_idx: u32, msg_hash: &[u8; 32]) -> XmssSig {
+    let li = leaf_idx as usize;
+    let salt = xmss_leaf_salt(&kp.pub_seed, leaf_idx);
+    let digits = msg_to_wots_digits(msg_hash);
+    let zero = bytes32_zero();
+
+    let mut cbuf = Vec::with_capacity(76);
+    push_str_bytes(&mut cbuf, "WOTS");
+    push_bytes32(&mut cbuf, &salt);
+    push_u32_le_buf(&mut cbuf, 0u32);
+    push_u32_le_buf(&mut cbuf, 0u32);
+    push_bytes32(&mut cbuf, &zero);
+
+    let mut sig_chains: Vec<[u8; 32]> = Vec::with_capacity(67);
+    for(0u32..67u32) { c =>
+        let d = digits[c as usize];
+        let sk = derive_wots_sk_chain(&kp.secret_seed, leaf_idx, c);
+        let pt = wots_chain_advance_buf(&mut cbuf, &sk, c, 0u32, d);
+        Vec::push(&mut sig_chains, pt)
+    };
+
+    let mut auth_path: Vec<[u8; 32]> = Vec::with_capacity(kp.depth as usize);
+    let mut cur = kp.num_leaves + li;
+    for(0u32..kp.depth) { _ =>
+        let sib = if((cur % 2usize) == 0usize) { cur + 1usize } else { cur - 1usize };
+        Vec::push(&mut auth_path, kp.tree[sib]);
+        cur = cur / 2usize
+    };
+
+    XmssSig {
+        leaf_idx: leaf_idx,
+        wots_sig: WotsSig { sig_chains: sig_chains },
+        auth_path: auth_path,
+    }
+}
+
+// Non-wrapping stateful XMSS leaf signer (refuses out-of-range or reused leaf)
+pub fn xmss_sign_leaf(kp: &mut XmssKeypair, leaf_idx: u32, msg_hash: &[u8; 32]) -> Option<XmssSig> {
+    let li = leaf_idx as usize;
+    if(li >= kp.num_leaves or { kp.used_leaves[li] }) {
+        None
+    } else {
+        kp.used_leaves[li] = true;
+        let signed_ep = if(kp.reg_epoch <= 4294967295u32 - leaf_idx) {
+            kp.reg_epoch + leaf_idx
+        } else {
+            4294967295u32
+        };
+        if(not(kp.has_signed) or { signed_ep > kp.last_signed_epoch }) {
+            kp.has_signed = true;
+            kp.last_signed_epoch = signed_ep
+        };
+        Some(xmss_sign_leaf_raw(kp, leaf_idx, msg_hash))
+    }
+}
+
+// Adversarial test helper ONLY: bypasses local `used_leaves` check to produce equivocation evidence
+pub fn xmss_sign_leaf_adversarial_equivocation_test(
+    kp: &XmssKeypair,
+    leaf_idx: u32,
+    msg_hash: &[u8; 32],
+) -> Option<XmssSig> {
+    if((leaf_idx as usize) >= kp.num_leaves) {
+        None
+    } else {
+        Some(xmss_sign_leaf_raw(kp, leaf_idx, msg_hash))
+    }
+}
+
+pub fn xmss_verify(
+    registered_xmss_root: &[u8; 32],
+    registered_pub_seed: &[u8; 32],
+    msg_hash: &[u8; 32],
+    sig: &XmssSig,
+    num_leaves: usize,
+) -> Bool {
+    let (expected_depth, pow2_ok) = xmss_expected_depth(num_leaves);
+    if(not(pow2_ok)
+        or { Vec::len(&sig.auth_path) != expected_depth }
+        or { Vec::len(&sig.wots_sig.sig_chains) != 67usize }
+        or { (sig.leaf_idx as usize) >= num_leaves }) {
+        false
+    } else {
+        let salt = xmss_leaf_salt(registered_pub_seed, sig.leaf_idx);
+        let digits = msg_to_wots_digits(msg_hash);
+        let zero = bytes32_zero();
+
+        let mut cbuf = Vec::with_capacity(76);
+        push_str_bytes(&mut cbuf, "WOTS");
+        push_bytes32(&mut cbuf, &salt);
+        push_u32_le_buf(&mut cbuf, 0u32);
+        push_u32_le_buf(&mut cbuf, 0u32);
+        push_bytes32(&mut cbuf, &zero);
+
+        let mut pk_buf = Vec::with_capacity(67 * 32 + 16);
+        push_str_bytes(&mut pk_buf, "QUOD-WOTS-PK-V25");
+        for(0u32..67u32) { c =>
+            let d = digits[c as usize];
+            let rem = 15u32 - d;
+            let pk_tip = wots_chain_advance_buf(&mut cbuf, &sig.wots_sig.sig_chains[c as usize], c, d, rem);
+            push_bytes32(&mut pk_buf, &pk_tip)
+        };
+        let pk_leaf = fast_b3(Vec::as_slice(&pk_buf));
+        let mut cur_hash = hash_xmss_leaf(sig.leaf_idx, &pk_leaf);
+        let mut cur_idx = num_leaves + (sig.leaf_idx as usize);
+        for(0..Vec::len(&sig.auth_path)) { i =>
+            let sib = &sig.auth_path[i];
+            cur_hash = if((cur_idx % 2usize) == 0usize) {
+                hash_pair(&cur_hash, sib)
+            } else {
+                hash_pair(sib, &cur_hash)
+            };
+            cur_idx = cur_idx / 2usize
+        };
+        ct_eq_32(&cur_hash, registered_xmss_root)
+    }
+}
+
+// ---- Epoch-Indexed XMSS History Lookup & Verification ----
+
+pub fn lookup_xmss_history_for_epoch(
+    history: &Vec<XmssHistoryEntry>,
+    epoch: u32,
+) -> Option<XmssHistoryEntry> {
+    let mut found_count = 0usize;
+    let mut found_idx = 0usize;
+    for(0..Vec::len(history)) { i =>
+        let iv = &history[i];
+        if(iv.start_epoch <= epoch and { epoch <= iv.end_epoch }) {
+            found_count = found_count + 1usize;
+            found_idx = i
+        };
+    };
+    if(found_count == 1usize) {
+        Some(clone_xmss_history_entry(&history[found_idx]))
+    } else {
+        None
+    }
+}
+
+// Looks up the unique historical `XmssHistoryEntry` covering `epoch` — NEVER rejects
+// valid historical proofs after key rotation!
+pub fn verify_xmss_for_epoch(
+    record: &ProviderKeyRecord,
+    epoch: u32,
+    msg_hash: &[u8; 32],
+    sig: &XmssSig,
+) -> Bool {
+    match(lookup_xmss_history_for_epoch(&record.xmss_history, epoch)) {
+        None => false,
+        Some(iv) => {
+            let exp_leaf = epoch - iv.start_epoch;
+            sig.leaf_idx == exp_leaf
+                and { xmss_verify(&iv.xmss_root, &iv.pub_seed, msg_hash, sig, iv.num_leaves as usize) }
+        },
+    }
+}
+
+// ---- Zero-Downtime `+6`-Epoch Activation-Delayed `pending_xmss` Rotation ----
+
+pub fn schedule_pending_xmss_rotation(
+    record: &mut ProviderKeyRecord,
+    signer: &mut ProviderXmssSigner,
+    new_secret_seed: &[u8; 32],
+    depth: u32,
+    curr_epoch: u32,
+    activation_epoch: u32,
+) -> Bool {
+    if(Vec::len(&record.xmss_history) == 0usize) {
+        return(false, @schedule_pending_xmss_rotation)
+    };
+    let last_idx = Vec::len(&record.xmss_history) - 1usize;
+    let old_start = record.xmss_history[last_idx].start_epoch;
+    let delay_ok = activation_epoch >= curr_epoch
+        and { (activation_epoch - curr_epoch) >= XMSS_ROTATION_DELAY_EPOCHS };
+    let non_overlap = activation_epoch > old_start
+        and { not(record.xmss_has_signed) or { activation_epoch > record.xmss_last_signed_epoch } };
+    if(not(delay_ok) or { not(non_overlap) }) {
+        return(false, @schedule_pending_xmss_rotation)
+    };
+
+    let new_kp = xmss_keygen_at_epoch(new_secret_seed, depth, activation_epoch);
+    let sealed_end = activation_epoch - 1u32;
+    if(record.xmss_history[last_idx].end_epoch > sealed_end) {
+        record.xmss_history[last_idx].end_epoch = sealed_end
+    };
+    let new_nl_u32 = new_kp.num_leaves as u32;
+    Vec::push(&mut record.xmss_history, XmssHistoryEntry {
+        xmss_root: new_kp.xmss_root,
+        pub_seed: new_kp.pub_seed,
+        num_leaves: new_nl_u32,
+        start_epoch: activation_epoch,
+        end_epoch: xmss_interval_end_epoch(activation_epoch, new_nl_u32),
+    });
+    record.pending_xmss = Some(PendingXmssRotation {
+        new_xmss_root: new_kp.xmss_root,
+        new_pub_seed: new_kp.pub_seed,
+        new_num_leaves: new_nl_u32,
+        scheduled_at_epoch: curr_epoch,
+        activation_epoch: activation_epoch,
+    });
+    Vec::push(&mut signer.pending_xmss, new_kp);
+    true
+}
+
+pub fn activate_pending_xmss_if_ready(record: &mut ProviderKeyRecord, curr_epoch: u32) -> Bool {
+    match(&record.pending_xmss) {
+        None => false,
+        Some(p) => {
+            if(curr_epoch >= p.activation_epoch) {
+                record.xmss_root = p.new_xmss_root;
+                record.xmss_pub_seed = p.new_pub_seed;
+                record.xmss_reg_epoch = p.activation_epoch;
+                record.xmss_num_leaves = p.new_num_leaves as usize;
+                record.pending_xmss = None;
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
+// ============================================================================
+// 3. Fork-Binding Checkpoint Preimage & Historical Equivocation Slashing
+// ============================================================================
+
+pub struct CheckpointPreimage {
+    pub epoch: u32,
+    pub block_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub prev_ckpt_hash: [u8; 32],
+}
+
+pub fn compute_checkpoint_digest(pre: &CheckpointPreimage) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(116);
+    push_str_bytes(&mut buf, "QUOD-CKPT-V27");
+    push_u32_le_buf(&mut buf, pre.epoch);
+    push_bytes32(&mut buf, &pre.block_hash);
+    push_bytes32(&mut buf, &pre.state_root);
+    push_bytes32(&mut buf, &pre.prev_ckpt_hash);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn xmss_sign_checkpoint(kp: &mut XmssKeypair, pre: &CheckpointPreimage) -> Option<XmssSig> {
+    if(pre.epoch < kp.reg_epoch) {
+        None
+    } else {
+        let leaf_idx = pre.epoch - kp.reg_epoch;
+        let ck = compute_checkpoint_digest(pre);
+        xmss_sign_leaf(kp, leaf_idx, &ck)
+    }
+}
+
+// Zero-downtime checkpoint signing across `+6`-epoch activation-delayed rotations:
+//   Selects the unique active or pending signer whose non-overlapping interval covers `pre.epoch`!
+pub fn signer_sign_checkpoint_zero_downtime(
+    signer: &mut ProviderXmssSigner,
+    record: &mut ProviderKeyRecord,
+    pre: &CheckpointPreimage,
+) -> Option<XmssSig> {
+    let epoch = pre.epoch;
+    let np = Vec::len(&signer.pending_xmss);
+    let mut chosen_pending = np;
+    for(0..np) { i =>
+        if(signer.pending_xmss[i].reg_epoch <= epoch) {
+            chosen_pending = i
+        };
+    };
+    let sig_opt = if(chosen_pending < np) {
+        let before_next = chosen_pending + 1usize == np
+            or { epoch < signer.pending_xmss[chosen_pending + 1usize].reg_epoch };
+        if(before_next) {
+            xmss_sign_checkpoint(&mut signer.pending_xmss[chosen_pending], pre)
+        } else {
+            None
+        }
+    } else {
+        let before_first = np == 0usize or { epoch < signer.pending_xmss[0].reg_epoch };
+        if(before_first) {
+            xmss_sign_checkpoint(&mut signer.active_xmss, pre)
+        } else {
+            None
+        }
+    };
+    match(sig_opt) {
+        Some(sig) => {
+            if(not(record.xmss_has_signed) or { epoch > record.xmss_last_signed_epoch }) {
+                record.xmss_has_signed = true;
+                record.xmss_last_signed_epoch = epoch
+            };
+            Some(sig)
+        },
+        None => None,
+    }
+}
+
+pub fn verify_equivocation_evidence_raw(
+    registered_xmss_root: &[u8; 32],
+    registered_pub_seed: &[u8; 32],
+    reg_epoch: u32,
+    num_leaves: usize,
+    pre_a: &CheckpointPreimage,
+    sig_a: &XmssSig,
+    pre_b: &CheckpointPreimage,
+    sig_b: &XmssSig,
+) -> Bool {
+    let (_d, pow2_ok) = xmss_expected_depth(num_leaves);
+    if(not(pow2_ok) or { pre_a.epoch != pre_b.epoch } or { pre_a.epoch < reg_epoch }) {
+        false
+    } else {
+        let exp_leaf = pre_a.epoch - reg_epoch;
+        if((exp_leaf as usize) >= num_leaves
+            or { sig_a.leaf_idx != exp_leaf }
+            or { sig_b.leaf_idx != exp_leaf }) {
+            false
+        } else {
+            let ck_a = compute_checkpoint_digest(pre_a);
+            let ck_b = compute_checkpoint_digest(pre_b);
+            if(ct_eq_32(&ck_a, &ck_b)) {
+                false
+            } else {
+                xmss_verify(registered_xmss_root, registered_pub_seed, &ck_a, sig_a, num_leaves)
+                    and { xmss_verify(registered_xmss_root, registered_pub_seed, &ck_b, sig_b, num_leaves) }
+            }
+        }
+    }
+}
+
+// Historical preimage-verified equivocation check:
+//   Looks up the unique historical `XmssHistoryEntry` covering `pre_a.epoch`, so rotating to a
+//   new XMSS key NEVER escapes 100% bond slashing!
+pub fn verify_equivocation_evidence(
+    record: &ProviderKeyRecord,
+    pre_a: &CheckpointPreimage,
+    sig_a: &XmssSig,
+    pre_b: &CheckpointPreimage,
+    sig_b: &XmssSig,
+) -> Bool {
+    if(pre_a.epoch != pre_b.epoch) {
+        false
+    } else {
+        match(lookup_xmss_history_for_epoch(&record.xmss_history, pre_a.epoch)) {
+            None => false,
+            Some(iv) => verify_equivocation_evidence_raw(
+                &iv.xmss_root,
+                &iv.pub_seed,
+                iv.start_epoch,
+                iv.num_leaves as usize,
+                pre_a, sig_a, pre_b, sig_b,
+            ),
+        }
+    }
+}
+
+// Verify equivocation evidence & atomically execute 100% bond slash via `ledger_slash_bond`!
+pub fn enforce_equivocation_slash(
+    ledger: &mut Ledger,
+    record: &ProviderKeyRecord,
+    pre_a: &CheckpointPreimage,
+    sig_a: &XmssSig,
+    pre_b: &CheckpointPreimage,
+    sig_b: &XmssSig,
+) -> u64 {
+    if(verify_equivocation_evidence(record, pre_a, sig_a, pre_b, sig_b)) {
+        let bond_now = ledger_active_bond(ledger, &record.slh_pk);
+        ledger_slash_bond(ledger, &record.slh_pk, bond_now)
+    } else {
+        0u64
+    }
+}
+
+// ============================================================================
+// 4. PQ Committee Commit-Reveal Beacon & Archived Epoch Registry
+// ============================================================================
+
+pub struct CommitteeMemberReveal {
+    pub provider_pk: [u8; 32],
+    pub commit: [u8; 32],
+    pub reveal: Option<[u8; 32]>,
+}
+
+pub struct CommitteeBeaconRound {
+    pub epoch_id: u32,
+    pub phase: u32,
+    pub domain_tag: String,
+    pub prev_beacon: [u8; 32],
+    pub context_root: [u8; 32],
+    pub members: Vec<CommitteeMemberReveal>,
+    pub delay_iters: u32,
+}
+
+pub struct CommitteeBeaconOutcome {
+    pub beacon: [u8; 32],
+    pub valid_reveals: usize,
+    pub withheld_pks: Vec<[u8; 32]>,
+    pub used_fallback: Bool,
+}
+
+pub fn beacon_derive_secret_reveal(
+    actor_secret_seed: &[u8; 32],
+    epoch_id: u32,
+    phase: u32,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(64);
+    push_str_bytes(&mut buf, "QUOD-BEACON-SEC-V25");
+    push_bytes32(&mut buf, actor_secret_seed);
+    push_u32_le_buf(&mut buf, epoch_id);
+    push_u32_le_buf(&mut buf, phase);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn beacon_commit_reveal(
+    provider_pk: &[u8; 32],
+    epoch_id: u32,
+    phase: u32,
+    reveal: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(96);
+    push_str_bytes(&mut buf, "QUOD-BEACON-COMM-V25");
+    push_bytes32(&mut buf, provider_pk);
+    push_u32_le_buf(&mut buf, epoch_id);
+    push_u32_le_buf(&mut buf, phase);
+    push_bytes32(&mut buf, reveal);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn verify_beacon_reveal(
+    provider_pk: &[u8; 32],
+    epoch_id: u32,
+    phase: u32,
+    commit: &[u8; 32],
+    reveal: &[u8; 32],
+) -> Bool {
+    let exp = beacon_commit_reveal(provider_pk, epoch_id, phase, reveal);
+    ct_eq_32(&exp, commit)
+}
+
+// Run one PQ committee commit-reveal beacon round with deterministic fallback if any
+// (or all) committee members withhold or submit invalid reveals, plus PQ iterated hash delay.
+pub fn run_pq_committee_beacon_round(round: &CommitteeBeaconRound) -> CommitteeBeaconOutcome {
+    let m_len = Vec::len(&round.members);
+    let mut rev_pks: Vec<[u8; 32]> = Vec::with_capacity(m_len);
+    let mut reveals: Vec<[u8; 32]> = Vec::with_capacity(m_len);
+    let mut withheld: Vec<[u8; 32]> = Vec::new();
+
+    for(0..m_len) { i =>
+        let mem = &round.members[i];
+        match(&mem.reveal) {
+            Some(r) => {
+                if(verify_beacon_reveal(&mem.provider_pk, round.epoch_id, round.phase, &mem.commit, r)) {
+                    Vec::push(&mut rev_pks, mem.provider_pk);
+                    Vec::push(&mut reveals, *r)
+                } else {
+                    Vec::push(&mut withheld, mem.provider_pk)
+                }
+            },
+            None => Vec::push(&mut withheld, mem.provider_pk),
+        }
+    };
+
+    let n = Vec::len(&rev_pks);
+    let mut idx: Vec<usize> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut idx, i) };
+
+    // Canonical lexicographic sort by provider_pk (100% invariant to network arrival order!)
+    for(1..n) { i =>
+        let ki = idx[i];
+        let kpk = rev_pks[ki];
+        let mut j = i;
+        while({ j > 0usize and { bytes32_lt(&kpk, &rev_pks[idx[j - 1usize]]) } }) {
+            idx[j] = idx[j - 1usize];
+            j = j - 1usize
+        };
+        idx[j] = ki
+    };
+
+    let used_fallback = Vec::len(&withheld) > 0usize or { n == 0usize };
+    let mut seed_buf = Vec::with_capacity(128 + n * 64);
+    if(n == 0usize) {
+        // Total-withholding deterministic fallback anchored strictly to prev_beacon + context_root
+        push_str_bytes(&mut seed_buf, "QUOD-BEACON-FALLBACK-V33");
+    } else {
+        push_str_bytes(&mut seed_buf, round.domain_tag.as_str());
+    };
+    push_bytes32(&mut seed_buf, &round.prev_beacon);
+    push_u32_le_buf(&mut seed_buf, round.epoch_id);
+    push_u32_le_buf(&mut seed_buf, round.phase);
+    push_bytes32(&mut seed_buf, &round.context_root);
+    for(0..n) { k =>
+        let pi = idx[k];
+        push_bytes32(&mut seed_buf, &rev_pks[pi]);
+        push_bytes32(&mut seed_buf, &reveals[pi])
+    };
+    let mut cur = fast_b3(Vec::as_slice(&seed_buf));
+
+    // Sequential PQ iterated hash delay (`T_delay >> t_slot`)
+    let mut dbuf = Vec::with_capacity(56);
+    push_str_bytes(&mut dbuf, "QUOD-PQ-DELAY-V25"); // 17 B
+    push_u32_le_buf(&mut dbuf, 0u32);                // off=17..21
+    push_bytes32(&mut dbuf, &cur);                   // off=21..53
+    for(0u32..round.delay_iters) { step =>
+        write_u32_le_at(&mut dbuf, 17usize, step);
+        write_bytes32_at(&mut dbuf, 21usize, &cur);
+        cur = fast_b3(Vec::as_slice(&dbuf))
+    };
+
+    CommitteeBeaconOutcome {
+        beacon: cur,
+        valid_reveals: n,
+        withheld_pks: withheld,
+        used_fallback: used_fallback,
+    }
+}
+
+// ---- On-Chain Archived Epoch Beacon Registry (`arch_beacon(epoch_id)`) ----
+
+pub struct EpochBeaconEntry {
+    pub epoch_id: u32,
+    pub beacon: [u8; 32],
+}
+
+pub struct EpochBeaconRegistry {
+    pub entries: Vec<EpochBeaconEntry>,
+}
+
+pub fn epoch_beacon_registry_new() -> EpochBeaconRegistry {
+    EpochBeaconRegistry { entries: Vec::new() }
+}
+
+pub fn epoch_beacon_archive(
+    reg: &mut EpochBeaconRegistry,
+    epoch_id: u32,
+    beacon: [u8; 32],
+) -> Bool {
+    for(0..Vec::len(&reg.entries)) { i =>
+        if(reg.entries[i].epoch_id == epoch_id) {
+            return(false, @epoch_beacon_archive)
+        };
+    };
+    Vec::push(&mut reg.entries, EpochBeaconEntry {
+        epoch_id: epoch_id,
+        beacon: beacon,
+    });
+    true
+}
+
+pub fn arch_beacon(reg: &EpochBeaconRegistry, epoch_id: u32) -> Option<[u8; 32]> {
+    let mut found_count = 0usize;
+    let mut found_idx = 0usize;
+    for(0..Vec::len(&reg.entries)) { i =>
+        if(reg.entries[i].epoch_id == epoch_id) {
+            found_count = found_count + 1usize;
+            found_idx = i
+        };
+    };
+    if(found_count == 1usize) {
+        Some(reg.entries[found_idx].beacon)
+    } else {
+        None
+    }
+}
