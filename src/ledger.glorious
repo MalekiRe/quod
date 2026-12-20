@@ -13,7 +13,7 @@ use std::intrinsics::{int_and, int_or, int_shl, int_shr};
 use std::vec::{Vec};
 use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
-use smt::{SparseMerkleTree, SmtProof, smt_insert, smt_delete, smt_root, smt_prove};
+use smt::{SparseMerkleTree, SmtProof, smt_insert, smt_delete, smt_root, smt_prove, smt_clone};
 
 pub const MAX_SUPPLY: u64       = 1000000000000u64; // 1,000,000,000,000 base units
 pub const FOUNDER_ALLOC: u64    = 1000000000u64;    // 0.1% of MAX_SUPPLY
@@ -207,6 +207,40 @@ pub fn clone_block(b: &Block) -> Block {
     Block {
         header: clone_header(&b.header),
         txs: txs,
+    }
+}
+
+pub fn clone_genesis_config(cfg: &GenesisConfig) -> GenesisConfig {
+    GenesisConfig {
+        network_id: cfg.network_id,
+        fair_launch: cfg.fair_launch,
+        founder_pk: cfg.founder_pk,
+        founder_unlock_height: cfg.founder_unlock_height,
+        initial_beacon: cfg.initial_beacon,
+    }
+}
+
+pub fn ledger_clone_state(ledger: &Ledger) -> Ledger {
+    let n_u = Vec::len(&ledger.utxos);
+    let mut utxos: Vec<UtxoEntry> = Vec::with_capacity(n_u);
+    for(0..n_u) { i =>
+        let e = &ledger.utxos[i];
+        Vec::push(&mut utxos, UtxoEntry {
+            txid: e.txid,
+            vout: e.vout,
+            out: clone_txout(&e.out),
+        })
+    };
+    Ledger {
+        network_id: ledger.network_id,
+        height: ledger.height,
+        tip_hash: ledger.tip_hash,
+        beacon_eta: ledger.beacon_eta,
+        total_minted: ledger.total_minted,
+        total_burned: ledger.total_burned,
+        utxos: utxos,
+        smt: smt_clone(&ledger.smt),
+        blocks: Vec::new(),
     }
 }
 
@@ -442,6 +476,10 @@ pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
     ledger
 }
 
+pub fn ledger_from_genesis(cfg: &GenesisConfig) -> Ledger {
+    ledger_new_genesis(cfg)
+}
+
 pub fn ledger_state_root(ledger: &Ledger) -> [u8; 32] {
     smt_root(&ledger.smt)
 }
@@ -646,29 +684,35 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
         return(false, @ledger_apply_block)
     };
 
-    // Validate all transactions before mutating (at most 1 coinbase at index 0)
+    // Validate & apply all transactions on a scratch clone BEFORE mutating `ledger` (100% atomic!)
+    let mut scratch = ledger_clone_state(ledger);
     let n_tx = Vec::len(&blk.txs);
     for(0..n_tx) { i =>
         let tx = &blk.txs[i];
         if(tx.is_coinbase) {
-            if(i != 0 or { not(validate_coinbase_tx(ledger, tx)) }) {
+            if(i != 0 or { not(validate_coinbase_tx(&scratch, tx)) }) {
                 return(false, @ledger_apply_block)
             };
         } else {
-            if(not(validate_spend_tx(ledger, tx, expected_height))) {
+            if(not(validate_spend_tx(&scratch, tx, expected_height))) {
                 return(false, @ledger_apply_block)
             };
         };
-        if(not(apply_validated_tx(ledger, tx))) {
+        if(not(apply_validated_tx(&mut scratch, tx))) {
             return(false, @ledger_apply_block)
         };
     };
 
-    let computed_state_root = smt_root(&ledger.smt);
+    let computed_state_root = smt_root(&scratch.smt);
     if(not(ct_eq_32(&computed_state_root, &blk.header.state_root))) {
         return(false, @ledger_apply_block)
     };
 
+    // Commit atomically only after every tx, SLH-DSA sig, timelock, and SMT state_root passed!
+    ledger.utxos = scratch.utxos;
+    ledger.smt = scratch.smt;
+    ledger.total_minted = scratch.total_minted;
+    ledger.total_burned = scratch.total_burned;
     ledger.height = expected_height;
     ledger.tip_hash = block_header_hash(&blk.header);
     ledger.beacon_eta = expected_eta;
@@ -817,4 +861,319 @@ pub fn ledger_slash_bond(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amou
     };
     ledger.total_burned = ledger.total_burned + slashed;
     slashed
+}
+
+// ============================================================================
+// Longest-Valid-Chain Fork Choice & Atomic Reorg Engine (`ChainManager`)
+//   - Deduplicates known blocks by 32-byte header hash
+//   - Fast path: extends active tip atomically via `ledger_apply_block`
+//   - Fork/orphan path: stores competing blocks, traces lineage to genesis,
+//     validates EVERY block on the candidate branch from genesis on a fresh
+//     scratch `Ledger` BEFORE touching `cm.active`!
+//   - Tie-break at equal height: lexicographically smaller tip hash wins
+//   - Atomic reorg swaps `cm.active`, updates `reorg_count`/`max_reorg_depth`,
+//     and re-admits non-coinbase txs from orphaned blocks into `cm.mempool`
+//     if still valid on the new canonical tip!
+// ============================================================================
+
+pub enum ChainSubmitResult {
+    Applied,
+    Duplicate,
+    StoredFork,
+    Reorged(u64),
+    Rejected,
+}
+
+pub struct ChainManager {
+    pub genesis: GenesisConfig,
+    pub active: Ledger,
+    pub all_blocks: Vec<Block>,
+    pub all_hashes: Vec<[u8; 32]>,
+    pub mempool: Mempool,
+    pub reorg_count: u64,
+    pub max_reorg_depth: u64,
+}
+
+// Deterministic lexicographical tie-break: true iff `a < b` byte-by-byte
+pub fn hash_lt_32(a: &[u8; 32], b: &[u8; 32]) -> Bool {
+    for(0..32) { i =>
+        if(a[i] < b[i]) {
+            return(true, @hash_lt_32)
+        } else if(a[i] > b[i]) {
+            return(false, @hash_lt_32)
+        };
+    };
+    false
+}
+
+pub fn chain_manager_new(genesis: GenesisConfig) -> ChainManager {
+    let active = ledger_from_genesis(&genesis);
+    let mut all_blocks: Vec<Block> = Vec::new();
+    let mut all_hashes: Vec<[u8; 32]> = Vec::new();
+    let gen_blk = clone_block(&active.blocks[0]);
+    let gen_hash = active.tip_hash;
+    Vec::push(&mut all_blocks, gen_blk);
+    Vec::push(&mut all_hashes, gen_hash);
+    ChainManager {
+        genesis: genesis,
+        active: active,
+        all_blocks: all_blocks,
+        all_hashes: all_hashes,
+        mempool: mempool_new(),
+        reorg_count: 0u64,
+        max_reorg_depth: 0u64,
+    }
+}
+
+fn cm_find_block_idx(cm: &ChainManager, hash: &[u8; 32]) -> Option<usize> {
+    for(0..Vec::len(&cm.all_hashes)) { i =>
+        if(ct_eq_32(&cm.all_hashes[i], hash)) {
+            return(Some(i), @cm_find_block_idx)
+        };
+    };
+    None
+}
+
+fn cm_has_children(cm: &ChainManager, parent_hash: &[u8; 32]) -> Bool {
+    for(0..Vec::len(&cm.all_blocks)) { i =>
+        if(cm.all_blocks[i].header.height > 0u64 and { ct_eq_32(&cm.all_blocks[i].header.parent_hash, parent_hash) }) {
+            return(true, @cm_has_children)
+        };
+    };
+    false
+}
+
+enum LineageTrace {
+    ReachedGenesis(Vec<Block>),
+    Orphan,
+    Broken,
+}
+
+// Trace lineage from `blk` (height >= 1) backwards through `cm.all_blocks` to genesis (height == 0).
+// Returns ascending blocks `[height 1 ..= blk.header.height]` if genesis is reached!
+fn trace_lineage_to_genesis(cm: &ChainManager, blk: &Block) -> LineageTrace {
+    if(blk.header.height == 0u64) {
+        return(LineageTrace::Broken, @trace_lineage_to_genesis)
+    };
+    let mut rev: Vec<Block> = Vec::new();
+    Vec::push(&mut rev, clone_block(blk));
+    let mut cur_parent = blk.header.parent_hash;
+    let mut cur_height = blk.header.height;
+    let max_hops = Vec::len(&cm.all_blocks) + 2;
+    let mut hops = 0usize;
+
+    while({ cur_height > 0u64 }) {
+        hops = hops + 1;
+        if(hops > max_hops) {
+            return(LineageTrace::Broken, @trace_lineage_to_genesis)
+        };
+        let pidx = match(cm_find_block_idx(cm, &cur_parent)) {
+            None => return(LineageTrace::Orphan, @trace_lineage_to_genesis),
+            Some(idx) => idx
+        };
+        let p_height = cm.all_blocks[pidx].header.height;
+        if(p_height + 1u64 != cur_height) {
+            return(LineageTrace::Broken, @trace_lineage_to_genesis)
+        };
+        if(p_height == 0u64) {
+            // Must terminate at our exact genesis block hash!
+            if(not(ct_eq_32(&cm.all_hashes[pidx], &cm.all_hashes[0]))) {
+                return(LineageTrace::Broken, @trace_lineage_to_genesis)
+            };
+            cur_height = 0u64
+        } else {
+            Vec::push(&mut rev, clone_block(&cm.all_blocks[pidx]));
+            cur_parent = cm.all_blocks[pidx].header.parent_hash;
+            cur_height = p_height
+        }
+    };
+
+    // Reverse into ascending height order: 1, 2, ..., blk.header.height
+    let n = Vec::len(&rev);
+    let mut asc: Vec<Block> = Vec::with_capacity(n);
+    for(0..n) { i =>
+        let idx = n - 1 - i;
+        Vec::push(&mut asc, clone_block(&rev[idx]))
+    };
+    LineageTrace::ReachedGenesis(asc)
+}
+
+fn validate_branch_from_genesis(genesis: &GenesisConfig, branch: &Vec<Block>) -> Option<Ledger> {
+    let mut scratch = ledger_from_genesis(genesis);
+    for(0..Vec::len(branch)) { i =>
+        if(not(ledger_apply_block(&mut scratch, &branch[i]))) {
+            return(None, @validate_branch_from_genesis)
+        };
+    };
+    Some(scratch)
+}
+
+fn is_candidate_better(cand_height: u64, cand_tip: &[u8; 32], active_height: u64, active_tip: &[u8; 32]) -> Bool {
+    if(cand_height > active_height) {
+        true
+    } else if(cand_height == active_height) {
+        hash_lt_32(cand_tip, active_tip)
+    } else {
+        false
+    }
+}
+
+fn prune_mempool_for_active(cm: &mut ChainManager) {
+    let old_txs = mempool_drain(&mut cm.mempool);
+    for(0..Vec::len(&old_txs)) { i =>
+        let _ = mempool_add_tx(&mut cm.mempool, &cm.active, &old_txs[i]);
+    }
+}
+
+fn commit_atomic_reorg(cm: &mut ChainManager, new_active: Ledger) -> u64 {
+    // 1. Find common ancestor height between old canonical chain and new canonical chain
+    let old_len = Vec::len(&cm.active.blocks);
+    let new_len = Vec::len(&new_active.blocks);
+    let min_len = if(old_len < new_len) { old_len } else { new_len };
+    let mut fork_height = 0u64;
+    let mut still_same = true;
+    for(0..min_len) { i =>
+        if(still_same) {
+            let h_old = block_header_hash(&cm.active.blocks[i].header);
+            let h_new = block_header_hash(&new_active.blocks[i].header);
+            if(ct_eq_32(&h_old, &h_new)) {
+                fork_height = cm.active.blocks[i].header.height
+            } else {
+                still_same = false
+            }
+        };
+    };
+
+    let reorg_depth = if(cm.active.height >= fork_height) { cm.active.height - fork_height } else { 0u64 };
+
+    // 2. Collect non-coinbase transactions from orphaned blocks on the old canonical branch
+    let mut orphan_txs: Vec<Transaction> = Vec::new();
+    let start_idx = (fork_height as usize) + 1;
+    for(start_idx..old_len) { bi =>
+        let b = &cm.active.blocks[bi];
+        for(0..Vec::len(&b.txs)) { ti =>
+            if(not(b.txs[ti].is_coinbase)) {
+                Vec::push(&mut orphan_txs, clone_tx(&b.txs[ti]))
+            };
+        };
+    };
+
+    // 3. Collect existing queued mempool transactions before swap
+    let prev_mp_txs = mempool_drain(&mut cm.mempool);
+
+    // 4. Atomically swap canonical active ledger & record reorg telemetry
+    cm.active = new_active;
+    cm.reorg_count = cm.reorg_count + 1u64;
+    if(reorg_depth > cm.max_reorg_depth) {
+        cm.max_reorg_depth = reorg_depth
+    };
+
+    // 5. Re-admit orphaned non-coinbase txs (and prior mempool txs) if still valid on new tip!
+    for(0..Vec::len(&orphan_txs)) { i =>
+        let _ = mempool_add_tx(&mut cm.mempool, &cm.active, &orphan_txs[i]);
+    };
+    for(0..Vec::len(&prev_mp_txs)) { i =>
+        let _ = mempool_add_tx(&mut cm.mempool, &cm.active, &prev_mp_txs[i]);
+    };
+
+    reorg_depth
+}
+
+// Re-evaluate stored orphan tips after a new valid block connects to genesis
+fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
+    let mut best_ledger_opt: Option<Ledger> = None;
+    let mut best_height = cm.active.height;
+    let mut best_tip = cm.active.tip_hash;
+
+    for(1..Vec::len(&cm.all_blocks)) { i =>
+        let cand_h = cm.all_blocks[i].header.height;
+        let cand_hash = cm.all_hashes[i];
+        if(is_candidate_better(cand_h, &cand_hash, best_height, &best_tip)) {
+            let blk_copy = clone_block(&cm.all_blocks[i]);
+            match(trace_lineage_to_genesis(cm, &blk_copy)) {
+                LineageTrace::ReachedGenesis(branch) =>
+                    match(validate_branch_from_genesis(&cm.genesis, &branch)) {
+                        Some(scratch) =>
+                            best_height = scratch.height;
+                            best_tip = scratch.tip_hash;
+                            best_ledger_opt = Some(scratch),
+                        None => ()
+                    },
+                _ => ()
+            }
+        };
+    };
+
+    match(best_ledger_opt) {
+        Some(best_ledger) => Some(commit_atomic_reorg(cm, best_ledger)),
+        None => None
+    }
+}
+
+pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResult {
+    let blk_hash = block_header_hash(&blk.header);
+
+    // 1. Deduplicate already-known blocks cleanly
+    match(cm_find_block_idx(cm, &blk_hash)) {
+        Some(_) => return(ChainSubmitResult::Duplicate, @chain_submit_block),
+        None => ()
+    };
+
+    // 2. Basic structural sanity (height > 0 and valid tx_root)
+    if(blk.header.height == 0u64) {
+        return(ChainSubmitResult::Rejected, @chain_submit_block)
+    };
+    let expected_tx_root = compute_tx_root(&blk.txs);
+    if(not(ct_eq_32(&blk.header.tx_root, &expected_tx_root))) {
+        return(ChainSubmitResult::Rejected, @chain_submit_block)
+    };
+
+    // 3. Fast path: directly extends current active tip
+    if(blk.header.height == cm.active.height + 1u64 and { ct_eq_32(&blk.header.parent_hash, &cm.active.tip_hash) }) {
+        if(not(ledger_apply_block(&mut cm.active, &blk))) {
+            return(ChainSubmitResult::Rejected, @chain_submit_block)
+        };
+        Vec::push(&mut cm.all_blocks, blk);
+        Vec::push(&mut cm.all_hashes, blk_hash);
+        prune_mempool_for_active(cm);
+        if(cm_has_children(cm, &blk_hash)) {
+            let _ = cm_try_promote_best_valid_tip(cm);
+        };
+        return(ChainSubmitResult::Applied, @chain_submit_block)
+    };
+
+    // 4. Fork / Competing Branch / Orphan path
+    match(trace_lineage_to_genesis(cm, &blk)) {
+        LineageTrace::Broken => ChainSubmitResult::Rejected,
+        LineageTrace::Orphan =>
+            // Store orphan block without touching cm.active; will be validated from genesis if parent arrives
+            Vec::push(&mut cm.all_blocks, blk);
+            Vec::push(&mut cm.all_hashes, blk_hash);
+            ChainSubmitResult::StoredFork,
+        LineageTrace::ReachedGenesis(branch) =>
+            // Validate EVERY block on the candidate branch from genesis on a fresh scratch Ledger BEFORE touching cm.active!
+            let scratch = match(validate_branch_from_genesis(&cm.genesis, &branch)) {
+                None => return(ChainSubmitResult::Rejected, @chain_submit_block),
+                Some(l) => l
+            };
+            // Valid block on a valid branch from genesis -> record it in all_blocks
+            Vec::push(&mut cm.all_blocks, blk);
+            Vec::push(&mut cm.all_hashes, blk_hash);
+
+            // Check if any stored orphan children now form an even longer valid branch
+            if(cm_has_children(cm, &blk_hash)) {
+                match(cm_try_promote_best_valid_tip(cm)) {
+                    Some(depth) => return(ChainSubmitResult::Reorged(depth), @chain_submit_block),
+                    None => ()
+                }
+            };
+
+            // Check if this validated candidate branch beats cm.active (strictly longer, or equal height with smaller tip hash)
+            if(is_candidate_better(scratch.height, &scratch.tip_hash, cm.active.height, &cm.active.tip_hash)) {
+                let depth = commit_atomic_reorg(cm, scratch);
+                ChainSubmitResult::Reorged(depth)
+            } else {
+                ChainSubmitResult::StoredFork
+            }
+    }
 }

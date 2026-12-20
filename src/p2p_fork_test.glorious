@@ -1,0 +1,645 @@
+// ============================================================================
+// Quod v1.0-dev Milestone 3: Real Iroh QUIC v1 WAN P2P, Topic Tracker &
+// Longest-Valid-Chain Fork-Choice / Atomic Reorg Comprehensive Test Suite
+//   Suite 1: Live OS UDP QUIC v1 + TLS 1.3 + SLH-DSA NodeIdBinding Multi-Block/Tx/Audit Sync
+//   Suite 2: Hostile Peer Rejection over Live QUIC (MITM hijack, expired, cross-network, DoS frame)
+//   Suite 3: Distributed Topic Tracker + NodeTicket (`iroh1:...`) Round-Trip + Caps/Rate-Limit
+//   Suite 4: WAN 20% Packet Loss + Out-of-Order QUIC Block Sync (RFC 9002 Retransmit)
+//   Suite 5: NAT-Blocked Iroh Relay + RFC 5389 STUN + Encrypted DISCO Hole-Punching Sync
+//   Suite 6: Competing Fork Choice, Atomic Reorg, Invalid-Fork Rejection & Cold Disk Reload
+// ============================================================================
+
+use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock, FileRead, FileWrite, FileChange, FileMetadata};
+use std::intrinsics::{int_and, int_shr, int_xor};
+use std::net::{Net};
+use std::vec::{Vec};
+
+use hash::{b3_hash, bytes32_zero, ct_eq_32, hex_32};
+use slh_dsa::{NETWORK_MAINNET, NETWORK_DEVNET, NodeIdBinding, sign_node_binding};
+use ledger::{
+    TX_VERSION, TxIn, TxOut, Transaction, Block, BlockHeader, GenesisConfig, Ledger,
+    ChainManager, ChainSubmitResult,
+    ledger_new_genesis, ledger_from_genesis, ledger_state_root, ledger_balance,
+    ledger_active_bond, ledger_utxos_for_owner, ledger_produce_block,
+    chain_manager_new, chain_submit_block, clone_genesis_config, clone_block, clone_tx,
+    tx_id, compute_tx_root, block_header_hash, next_beacon_eta,
+    sign_transaction_all_inputs,
+};
+use storage::{save_chain_to_disk, load_chain_from_disk};
+use wallet::{Wallet, wallet_generate, wallet_build_signed_tx, wallet_build_self_bond_tx};
+use iroh_endpoint::{
+    secret_from_seed, secret_node_id, node_id_hex, decode_node_ticket, derive_seed,
+    router_resolve,
+};
+use p2p::{
+    MAX_P2P_FRAME_BYTES,
+    quod_alpn_gossip, quod_alpn_por, quod_alpn_infer,
+    QUOD_ALPN_TAG_GOSSIP, QUOD_ALPN_TAG_POR, QUOD_ALPN_TAG_INFER,
+    default_quod_iroh_router,
+    P2pAuditMsg, TopicTracker,
+    vec_to_bytes32, make_node_ticket,
+    p2p_topic_mainnet, p2p_topic_infer, p2p_topic_por,
+    topic_tracker_new, topic_tracker_with_limits,
+    topic_tracker_announce, topic_tracker_query,
+    topic_tracker_check_rate_limit,
+    iroh_live_udp_sync_chain, iroh_live_udp_test_oversized_frame,
+    iroh_sim_wan_sync_chain,
+};
+
+fn p2p_seed32(tag: &str, ctr: u64) -> [u8; 32] {
+    let tb = tag.as_bytes();
+    let mut buf = Vec::with_capacity(tb.len() + 8);
+    for(0..tb.len()) { i => Vec::push(&mut buf, tb[i]) };
+    for(0u32..8u32) { i =>
+        Vec::push(&mut buf, int_and(int_shr(ctr, (i * 8u32) as u64), 0xffu64) as u8)
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+fn p2p_seed16(tag: &str, ctr: u64) -> [u8; 16] {
+    let d = p2p_seed32(tag, ctr);
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = d[i] };
+    out
+}
+
+fn check_p2p(cond: Bool, label: &str) / {Console, Process} {
+    if(not(cond)) {
+        eprintln(("[quod:p2p-test FAIL] " + label).as_str());
+        exit(1i32)
+    };
+}
+
+fn fmt_p2p_ms(ns: i64) -> String {
+    let whole = ns / 1000000i64;
+    let frac = (ns / 10000i64) % 100i64;
+    let pad = if(frac < 10i64) { "0" } else { "" };
+    String::from("") + whole + "." + pad + frac + " ms"
+}
+
+fn make_coinbase_tx(network_id: u64, owner_pk: &[u8; 32], amount: u64, nonce: u64) -> Transaction {
+    let mut outs: Vec<TxOut> = Vec::new();
+    Vec::push(&mut outs, TxOut {
+        amount: amount,
+        owner_pk: *owner_pk,
+        unlock_height: 0u64,
+        is_bond: false,
+    });
+    Transaction {
+        version: TX_VERSION,
+        network_id: network_id,
+        is_coinbase: true,
+        inputs: Vec::new(),
+        outputs: outs,
+        burn: 0u64,
+        nonce: nonce,
+    }
+}
+
+fn ed_node_id_arr(ed_seed: &Vec<u8>) -> [u8; 32] {
+    let sk = secret_from_seed(ed_seed);
+    let nid = secret_node_id(&sk);
+    match(vec_to_bytes32(&nid.bytes)) {
+        Some(a) => a,
+        None => bytes32_zero()
+    }
+}
+
+// Helper to synthesize a dummy block chained off an arbitrary parent header (for malicious fork testing)
+fn make_chained_dummy_block(
+    parent_hdr: &BlockHeader,
+    network_id: u64,
+    proposer_pk: &[u8; 32],
+    nonce: u64,
+    timestamp: u64
+) -> Block {
+    let h = parent_hdr.height + 1u64;
+    let ph = block_header_hash(parent_hdr);
+    let eta = next_beacon_eta(&parent_hdr.beacon_eta, h, &ph);
+    let mut txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut txs, make_coinbase_tx(network_id, proposer_pk, 500000000u64, nonce));
+    let tr = compute_tx_root(&txs);
+    let hdr = BlockHeader {
+        height: h,
+        parent_hash: ph,
+        state_root: parent_hdr.state_root,
+        tx_root: tr,
+        beacon_eta: eta,
+        proposer_pk: *proposer_pk,
+        timestamp: timestamp,
+    };
+    Block { header: hdr, txs: txs }
+}
+
+pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite, FileChange, FileMetadata} {
+    let t_all = monotonic();
+    println("============================================================================");
+    println("  QUOD v1.0-dev MILESTONE 3: REAL IROH QUIC v1 WAN P2P & FORK-CHOICE SUITE");
+    println("============================================================================");
+
+    let current_epoch = 10u64;
+    let expiry_ok = 100u64;
+
+    // Generate PQ wallets (real SLH-DSA-BLAKE3-128s keys)
+    let mut wallet_a = wallet_generate("quod-node-a", NETWORK_DEVNET, &p2p_seed32("m3-wallet-a", 1u64));
+    let wallet_b = wallet_generate("quod-node-b", NETWORK_DEVNET, &p2p_seed32("m3-wallet-b", 2u64));
+    let wallet_c = wallet_generate("quod-node-c", NETWORK_DEVNET, &p2p_seed32("m3-wallet-c", 3u64));
+
+    // Real Ed25519 Iroh transport identities
+    let srv_ed_seed = derive_seed("quod-m3-server-ed25519-v1");
+    let cli_ed_seed = derive_seed("quod-m3-client-ed25519-v1");
+    let evil_ed_seed = derive_seed("quod-m3-attacker-ed25519-v1");
+    let p3_ed_seed = derive_seed("quod-m3-peer3-ed25519-v1");
+
+    let srv_nid_arr = ed_node_id_arr(&srv_ed_seed);
+    let cli_nid_arr = ed_node_id_arr(&cli_ed_seed);
+    let evil_nid_arr = ed_node_id_arr(&evil_ed_seed);
+    let p3_nid_arr = ed_node_id_arr(&p3_ed_seed);
+
+    // Real SLH-DSA NodeIdBindings tying each peer's PQ PK to its real Ed25519 Iroh NodeId!
+    let srv_binding = sign_node_binding(&wallet_a.slh, &srv_nid_arr, NETWORK_DEVNET, expiry_ok, &p2p_seed16("m3-bind-srv", 1u64));
+    let cli_binding = sign_node_binding(&wallet_b.slh, &cli_nid_arr, NETWORK_DEVNET, expiry_ok, &p2p_seed16("m3-bind-cli", 2u64));
+    let p3_binding  = sign_node_binding(&wallet_c.slh, &p3_nid_arr,  NETWORK_DEVNET, expiry_ok, &p2p_seed16("m3-bind-p3",  3u64));
+
+    let mut srv_addrs: Vec<String> = Vec::new();
+    Vec::push(&mut srv_addrs, String::from("127.0.0.1:4433"));
+    let mut cli_addrs: Vec<String> = Vec::new();
+    Vec::push(&mut cli_addrs, String::from("127.0.0.1:4434"));
+    let mut p3_addrs: Vec<String> = Vec::new();
+    Vec::push(&mut p3_addrs, String::from("203.0.113.9:4435"));
+
+    let srv_ticket = make_node_ticket(&srv_nid_arr, "https://relay.quod.network", &srv_addrs);
+    let cli_ticket = make_node_ticket(&cli_nid_arr, "https://relay.quod.network", &cli_addrs);
+    let p3_ticket  = make_node_ticket(&p3_nid_arr,  "https://relay2.quod.network", &p3_addrs);
+
+    let genesis = GenesisConfig {
+        network_id: NETWORK_DEVNET,
+        fair_launch: true,
+        founder_pk: wallet_a.slh.pk,
+        founder_unlock_height: 0u64,
+        initial_beacon: p2p_seed32("quod-m3-genesis-beacon", 0u64),
+    };
+
+    // Build a real 4-block sender chain: PoR coinbases + SLH-DSA transfer + SLH-DSA self-bond!
+    let mut src_ledger = ledger_new_genesis(&genesis);
+    let empty_txs: Vec<Transaction> = Vec::new();
+
+    // Block 1: PoR coinbase to A (500_000_000)
+    let cb1 = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 1u64);
+    let b1_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh.pk, Some(cb1), &empty_txs, 1001u64);
+    check_p2p(b1_opt.is_some(), "Sender Block 1 produce");
+
+    // Block 2: PoR coinbase to A + real SLH-DSA transfer (A -> C: 100_000_000)
+    let tx_a_to_c = match(wallet_build_signed_tx(
+        &mut wallet_a, &src_ledger, &wallet_c.slh.pk, 100000000u64, 0u64, false, 1000u64
+    )) {
+        Some(t) => t,
+        None => check_p2p(false, "Build SLH-DSA transfer tx A->C"); make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 1u64, 0u64)
+    };
+    let mut b2_txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut b2_txs, tx_a_to_c);
+    let cb2 = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 2u64);
+    let b2_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh.pk, Some(cb2), &b2_txs, 1002u64);
+    check_p2p(b2_opt.is_some(), "Sender Block 2 produce");
+
+    // Block 3: SLH-DSA self-bond tx from A (250_000_000, is_bond=true) + coinbase
+    let tx_bond_a = match(wallet_build_self_bond_tx(
+        &mut wallet_a, &src_ledger, 250000000u64, 500u64
+    )) {
+        Some(t) => t,
+        None => check_p2p(false, "Build SLH-DSA self-bond tx"); make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 1u64, 0u64)
+    };
+    let mut b3_txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut b3_txs, tx_bond_a);
+    let cb3 = make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 3u64);
+    let b3_opt = ledger_produce_block(&mut src_ledger, &wallet_a.slh.pk, Some(cb3), &b3_txs, 1003u64);
+    check_p2p(b3_opt.is_some(), "Sender Block 3 produce");
+
+    // Block 4: PoR coinbase to B
+    let cb4 = make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, 500000000u64, 4u64);
+    let b4_opt = ledger_produce_block(&mut src_ledger, &wallet_b.slh.pk, Some(cb4), &empty_txs, 1004u64);
+    check_p2p(b4_opt.is_some(), "Sender Block 4 produce");
+
+    // Pending SLH-DSA mempool tx (A -> C: 25_000_000) to gossip over MSG_P2P_TX
+    let pending_tx = match(wallet_build_signed_tx(
+        &mut wallet_a, &src_ledger, &wallet_c.slh.pk, 25000000u64, 0u64, false, 500u64
+    )) {
+        Some(t) => t,
+        None => check_p2p(false, "Build pending mempool SLH-DSA tx"); make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 1u64, 0u64)
+    };
+    let pending_txid = tx_id(&pending_tx);
+    let mut src_mempool_txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut src_mempool_txs, pending_tx);
+
+    // Audit announcement to gossip over MSG_P2P_AUDIT
+    let model_id = p2p_seed32("quod-qwen25-7b-fp8-model-id", 7u64);
+    let audit_msg = P2pAuditMsg {
+        session_id: p2p_seed32("quod-audit-sess-1", 1u64),
+        model_id: model_id,
+        provider_pk: wallet_a.slh.pk,
+        audit_root: p2p_seed32("quod-audit-r2-heads", 1u64),
+        commit_height: 4u64,
+        kind: 2u8,
+    };
+    let mut src_audits: Vec<P2pAuditMsg> = Vec::new();
+    Vec::push(&mut src_audits, P2pAuditMsg {
+        session_id: audit_msg.session_id,
+        model_id: audit_msg.model_id,
+        provider_pk: audit_msg.provider_pk,
+        audit_root: audit_msg.audit_root,
+        commit_height: audit_msg.commit_height,
+        kind: audit_msg.kind,
+    });
+
+    let src_state_root = ledger_state_root(&src_ledger);
+    let src_tip_hash = src_ledger.tip_hash;
+
+    // ========================================================================
+    // SUITE 1: Live OS UDP QUIC v1 + TLS 1.3 + SLH-DSA NodeIdBinding Sync
+    // ========================================================================
+    let t1 = monotonic();
+    let quod_router = default_quod_iroh_router();
+    check_p2p(match(router_resolve(&quod_router, quod_alpn_gossip())) { Some(t) => t == QUOD_ALPN_TAG_GOSSIP, None => false }, "Suite 1: ALPN router /quod/gossip/1");
+    check_p2p(match(router_resolve(&quod_router, quod_alpn_por()))    { Some(t) => t == QUOD_ALPN_TAG_POR,    None => false }, "Suite 1: ALPN router /quod/por/1");
+    check_p2p(match(router_resolve(&quod_router, quod_alpn_infer()))  { Some(t) => t == QUOD_ALPN_TAG_INFER,  None => false }, "Suite 1: ALPN router /quod/infer/1");
+    let mut cm_live = chain_manager_new(clone_genesis_config(&genesis));
+    let mut rx_audits_live: Vec<P2pAuditMsg> = Vec::new();
+
+    let live_res = iroh_live_udp_sync_chain(
+        &cli_ed_seed, &srv_ed_seed,
+        &cli_binding, cli_ticket.as_str(),
+        &srv_binding, srv_ticket.as_str(),
+        NETWORK_DEVNET, current_epoch,
+        &src_ledger, &src_mempool_txs, &src_audits,
+        &mut cm_live, &mut rx_audits_live
+    );
+    check_p2p(live_res.ok, "Suite 1: Live OS UDP QUIC v1 sync completed");
+    check_p2p(live_res.negotiated_alpn.as_str() == quod_alpn_gossip(), "Suite 1: Negotiated ALPN /quod/gossip/1");
+    check_p2p(live_res.blocks_synced == 4, "Suite 1: Synced all 4 blocks");
+    check_p2p(live_res.txs_synced == 1, "Suite 1: Synced 1 SLH-DSA mempool tx");
+    check_p2p(live_res.audits_synced == 1, "Suite 1: Synced 1 audit announcement");
+    check_p2p(cm_live.active.height == 4u64, "Suite 1: Receiver height == 4");
+    check_p2p(ct_eq_32(&cm_live.active.tip_hash, &src_tip_hash), "Suite 1: Receiver tip_hash bit-exact");
+    check_p2p(ct_eq_32(&ledger_state_root(&cm_live.active), &src_state_root), "Suite 1: Receiver SMT state_root bit-exact");
+    check_p2p(ledger_active_bond(&cm_live.active, &wallet_a.slh.pk) == 250000000u64, "Suite 1: Bond UTXO replicated");
+    check_p2p(ledger_balance(&cm_live.active, &wallet_c.slh.pk).liquid_unlocked == 100000000u64, "Suite 1: SLH-DSA transfer balance replicated");
+    check_p2p(Vec::len(&cm_live.mempool.txs) == 1 and { ct_eq_32(&tx_id(&cm_live.mempool.txs[0]), &pending_txid) }, "Suite 1: Relayed SLH-DSA mempool tx verified");
+    check_p2p(Vec::len(&rx_audits_live) == 1 and { ct_eq_32(&rx_audits_live[0].audit_root, &audit_msg.audit_root) }, "Suite 1: Relayed audit msg bit-exact");
+
+    println(("  [PASS] Suite 1: Live OS UDP QUIC v1 + TLS 1.3 + SLH-DSA Sync (" + fmt_p2p_ms(monotonic() - t1).as_str() + ")").as_str());
+    println(("         alpn=" + live_res.negotiated_alpn.as_str() + " blocks=" + live_res.blocks_synced + " txs=" + live_res.txs_synced + " audits=" + live_res.audits_synced + " tx_pkts=" + (live_res.cli_tx_pkts + live_res.srv_tx_pkts)).as_str());
+    println(("         state_root=" + hex_32(&ledger_state_root(&cm_live.active)).as_str()).as_str());
+
+    // ========================================================================
+    // SUITE 2: Hostile Peer Rejection over Live QUIC
+    // ========================================================================
+    let t2 = monotonic();
+
+    // (2a) MITM / NodeId hijack: attacker connects with evil_ed_seed, replays honest cli_binding (bound to cli_nid_arr!)
+    let mut cm_h1 = chain_manager_new(clone_genesis_config(&genesis));
+    let mut aud_h1: Vec<P2pAuditMsg> = Vec::new();
+    let mitm_res = iroh_live_udp_sync_chain(
+        &evil_ed_seed, &srv_ed_seed,
+        &cli_binding, cli_ticket.as_str(),
+        &srv_binding, srv_ticket.as_str(),
+        NETWORK_DEVNET, current_epoch,
+        &src_ledger, &src_mempool_txs, &src_audits,
+        &mut cm_h1, &mut aud_h1
+    );
+    check_p2p(not(mitm_res.ok) and { mitm_res.peer_rejected } and { cm_h1.active.height == 0u64 }, "Suite 2a: Reject MITM NodeId mismatch over live QUIC");
+
+    // (2b) Expired binding (expiry_epoch = 5 < current_epoch = 10)
+    let expired_binding = sign_node_binding(&wallet_b.slh, &cli_nid_arr, NETWORK_DEVNET, 5u64, &p2p_seed16("m3-bind-exp", 20u64));
+    let mut cm_h2 = chain_manager_new(clone_genesis_config(&genesis));
+    let mut aud_h2: Vec<P2pAuditMsg> = Vec::new();
+    let exp_res = iroh_live_udp_sync_chain(
+        &cli_ed_seed, &srv_ed_seed,
+        &expired_binding, cli_ticket.as_str(),
+        &srv_binding, srv_ticket.as_str(),
+        NETWORK_DEVNET, current_epoch,
+        &src_ledger, &src_mempool_txs, &src_audits,
+        &mut cm_h2, &mut aud_h2
+    );
+    check_p2p(not(exp_res.ok) and { exp_res.peer_rejected } and { cm_h2.active.height == 0u64 }, "Suite 2b: Reject expired SLH-DSA NodeIdBinding over live QUIC");
+
+    // (2c) Cross-network binding (signed for NETWORK_MAINNET, node is NETWORK_DEVNET)
+    let xnet_binding = sign_node_binding(&wallet_b.slh, &cli_nid_arr, NETWORK_MAINNET, expiry_ok, &p2p_seed16("m3-bind-xnet", 21u64));
+    let mut cm_h3 = chain_manager_new(clone_genesis_config(&genesis));
+    let mut aud_h3: Vec<P2pAuditMsg> = Vec::new();
+    let xnet_res = iroh_live_udp_sync_chain(
+        &cli_ed_seed, &srv_ed_seed,
+        &xnet_binding, cli_ticket.as_str(),
+        &srv_binding, srv_ticket.as_str(),
+        NETWORK_DEVNET, current_epoch,
+        &src_ledger, &src_mempool_txs, &src_audits,
+        &mut cm_h3, &mut aud_h3
+    );
+    check_p2p(not(xnet_res.ok) and { xnet_res.peer_rejected } and { cm_h3.active.height == 0u64 }, "Suite 2c: Reject cross-network SLH-DSA NodeIdBinding over live QUIC");
+
+    // (2d) Oversized DoS frame (> MAX_P2P_FRAME_BYTES) over live OS UDP QUIC
+    let (dos_rejected, dos_cli_closed, dos_err) = iroh_live_udp_test_oversized_frame(&cli_ed_seed, &srv_ed_seed);
+    check_p2p(dos_rejected and { dos_cli_closed } and { dos_err == 0x413u64 }, "Suite 2d: Reject oversized DoS frame (> MAX_P2P_FRAME_BYTES) & close QUIC");
+
+    println(("  [PASS] Suite 2: Hostile Peer Rejection over Live QUIC (" + fmt_p2p_ms(monotonic() - t2).as_str() + ")").as_str());
+    println(("         rejected: MITM-hijack=true expired=true cross-net=true oversized-DoS(>" + MAX_P2P_FRAME_BYTES + "B,err=0x413)=true").as_str());
+
+    // ========================================================================
+    // SUITE 3: Distributed Topic Tracker + `NodeTicket` (`iroh1:...`) Round-Trip
+    // ========================================================================
+    let t3 = monotonic();
+    let mut tracker = topic_tracker_new(NETWORK_DEVNET);
+    let t_main  = p2p_topic_mainnet();
+    let t_infer = p2p_topic_infer(&model_id);
+    let t_por   = p2p_topic_por(&model_id);
+
+    let mut topics_srv: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_srv, t_infer);
+    Vec::push(&mut topics_srv, t_por);
+
+    let mut topics_cli: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_cli, t_infer);
+
+    let mut topics_p3: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_p3, t_por);
+
+    check_p2p(topic_tracker_announce(&mut tracker, &srv_binding, srv_ticket.as_str(), &topics_srv, current_epoch), "Suite 3: Announce srv NodeTicket");
+    check_p2p(topic_tracker_announce(&mut tracker, &cli_binding, cli_ticket.as_str(), &topics_cli, current_epoch), "Suite 3: Announce cli NodeTicket");
+    check_p2p(topic_tracker_announce(&mut tracker, &p3_binding,  p3_ticket.as_str(),  &topics_p3,  current_epoch), "Suite 3: Announce p3 NodeTicket");
+
+    // Hostile announcements MUST be rejected
+    let evil_ticket = make_node_ticket(&evil_nid_arr, "https://evil.relay", &cli_addrs);
+    check_p2p(not(topic_tracker_announce(&mut tracker, &cli_binding, evil_ticket.as_str(), &topics_cli, current_epoch)), "Suite 3: Reject ticket NodeId != binding NodeId");
+    check_p2p(not(topic_tracker_announce(&mut tracker, &expired_binding, cli_ticket.as_str(), &topics_cli, current_epoch)), "Suite 3: Reject expired binding in topic tracker");
+    let mut forged_bind = sign_node_binding(&wallet_c.slh, &evil_nid_arr, NETWORK_DEVNET, expiry_ok, &p2p_seed16("m3-forged-tt", 30u64));
+    forged_bind.slh_dsa_sig[0] = int_xor(forged_bind.slh_dsa_sig[0], 0x01u8);
+    check_p2p(not(topic_tracker_announce(&mut tracker, &forged_bind, evil_ticket.as_str(), &topics_cli, current_epoch)), "Suite 3: Reject forged SLH-DSA sig in topic tracker");
+
+    let q_main  = topic_tracker_query(&tracker, &t_main, current_epoch);
+    let q_infer = topic_tracker_query(&tracker, &t_infer, current_epoch);
+    let q_por   = topic_tracker_query(&tracker, &t_por, current_epoch);
+    check_p2p(Vec::len(&q_main) == 3, "Suite 3: topic_mainnet returns 3 verified NodeTickets");
+    check_p2p(Vec::len(&q_infer) == 2, "Suite 3: topic_infer(model_id) returns 2 verified NodeTickets");
+    check_p2p(Vec::len(&q_por) == 2, "Suite 3: topic_por(model_id) returns 2 verified NodeTickets");
+
+    // Round-trip decode `iroh1:...` ticket and verify NodeId + relay + direct addr
+    check_p2p(q_main[0].as_str().starts_with("iroh1:"), "Suite 3: Ticket carries iroh1: prefix");
+    let decoded_srv = match(decode_node_ticket(q_main[0].as_str())) {
+        Some(na) =>
+            let nid_ok = match(vec_to_bytes32(&na.node_id.bytes)) {
+                Some(arr) => ct_eq_32(&arr, &srv_nid_arr),
+                None => false
+            };
+            nid_ok and { na.relay_url.as_str() == "https://relay.quod.network" }
+                and { Vec::len(&na.direct_addrs) == 1 }
+                and { na.direct_addrs[0].as_str() == "127.0.0.1:4433" },
+        None => false
+    };
+    check_p2p(decoded_srv, "Suite 3: NodeTicket iroh1:... round-trip decode bit-exact");
+
+    // Bounded MAX_PEERS cap & per-peer rate-limit enforcement
+    let mut small_tt = topic_tracker_with_limits(NETWORK_DEVNET, 2usize, 3u64);
+    check_p2p(topic_tracker_announce(&mut small_tt, &srv_binding, srv_ticket.as_str(), &topics_srv, current_epoch), "Suite 3: Bounded tracker slot 1");
+    check_p2p(topic_tracker_announce(&mut small_tt, &cli_binding, cli_ticket.as_str(), &topics_cli, current_epoch), "Suite 3: Bounded tracker slot 2");
+    check_p2p(not(topic_tracker_announce(&mut small_tt, &p3_binding, p3_ticket.as_str(), &topics_p3, current_epoch)), "Suite 3: Bounded tracker rejects 3rd peer when full");
+    check_p2p(topic_tracker_check_rate_limit(&mut small_tt, &srv_nid_arr), "Suite 3: Rate-limit msg 1 allowed");
+    check_p2p(topic_tracker_check_rate_limit(&mut small_tt, &srv_nid_arr), "Suite 3: Rate-limit msg 2 allowed");
+    check_p2p(topic_tracker_check_rate_limit(&mut small_tt, &srv_nid_arr), "Suite 3: Rate-limit msg 3 allowed");
+    check_p2p(not(topic_tracker_check_rate_limit(&mut small_tt, &srv_nid_arr)), "Suite 3: Rate-limit msg 4 dropped");
+    check_p2p(small_tt.records[0].rate_limited_drops == 1u64, "Suite 3: Rate-limit drop counter incremented");
+
+    println(("  [PASS] Suite 3: Distributed Topic Tracker + iroh1:... NodeTicket (" + fmt_p2p_ms(monotonic() - t3).as_str() + ")").as_str());
+    println(("         topics: mainnet=" + Vec::len(&q_main) + " infer=" + Vec::len(&q_infer) + " por=" + Vec::len(&q_por) + " | MAX_PEERS & rate-limit verified").as_str());
+
+    // ========================================================================
+    // SUITE 4: WAN 20% Packet Loss + Out-of-Order QUIC Block Sync
+    // ========================================================================
+    let t4 = monotonic();
+    let mut cm_lossy = chain_manager_new(clone_genesis_config(&genesis));
+    let mut rx_audits_lossy: Vec<P2pAuditMsg> = Vec::new();
+
+    let (lossy_res, lossy_stats) = iroh_sim_wan_sync_chain(
+        &cli_ed_seed, &srv_ed_seed,
+        &cli_binding, cli_ticket.as_str(),
+        &srv_binding, srv_ticket.as_str(),
+        NETWORK_DEVNET, current_epoch,
+        &src_ledger, &src_mempool_txs, &src_audits,
+        &mut cm_lossy, &mut rx_audits_lossy,
+        5usize, false
+    );
+    check_p2p(lossy_stats.dropped_pkts > 0, "Suite 4: 20% packet drops occurred");
+    check_p2p(lossy_res.retransmits > 0, "Suite 4: RFC 9002 retransmissions fired");
+    check_p2p(lossy_res.ok, "Suite 4: Lossy WAN QUIC sync succeeded");
+    check_p2p(lossy_res.blocks_synced == 4 and { lossy_res.txs_synced == 1 } and { lossy_res.audits_synced == 1 }, "Suite 4: All blocks/txs/audits delivered under 20% loss");
+    check_p2p(ct_eq_32(&cm_lossy.active.tip_hash, &src_tip_hash), "Suite 4: Lossy WAN tip_hash bit-exact");
+    check_p2p(ct_eq_32(&ledger_state_root(&cm_lossy.active), &src_state_root), "Suite 4: Lossy WAN SMT state_root bit-exact");
+
+    println(("  [PASS] Suite 4: WAN 20% Loss + Out-of-Order QUIC Block Sync (" + fmt_p2p_ms(monotonic() - t4).as_str() + ")").as_str());
+    println(("         dropped=" + lossy_stats.dropped_pkts + " reordered=" + lossy_stats.reordered_pkts + " retransmits=" + lossy_res.retransmits + " state_root=BIT-EXACT").as_str());
+
+    // ========================================================================
+    // SUITE 5: NAT-Blocked Iroh Relay + STUN + Encrypted DISCO Hole-Punching Sync
+    // ========================================================================
+    let t5 = monotonic();
+    let mut cm_nat = chain_manager_new(clone_genesis_config(&genesis));
+    let mut rx_audits_nat: Vec<P2pAuditMsg> = Vec::new();
+
+    let (nat_res, nat_stats) = iroh_sim_wan_sync_chain(
+        &cli_ed_seed, &srv_ed_seed,
+        &cli_binding, cli_ticket.as_str(),
+        &srv_binding, srv_ticket.as_str(),
+        NETWORK_DEVNET, current_epoch,
+        &src_ledger, &src_mempool_txs, &src_audits,
+        &mut cm_nat, &mut rx_audits_nat,
+        0usize, true
+    );
+    check_p2p(nat_stats.delivered_via_relay > 0 and { nat_stats.delivered_direct == 0 }, "Suite 5: Traffic traversed Iroh RelayServer under NAT block");
+    check_p2p(nat_res.stun_ok, "Suite 5: RFC 5389 STUN XOR-MAPPED-ADDRESS verified");
+    check_p2p(nat_res.disco_ok, "Suite 5: Encrypted DISCO CallMeMaybe/Ping/Pong hole-punch verified");
+    check_p2p(nat_res.path_validated, "Suite 5: QUIC PATH_CHALLENGE/PATH_RESPONSE validated");
+    check_p2p(nat_res.ok, "Suite 5: NAT/Relay QUIC block sync succeeded");
+    check_p2p(nat_res.blocks_synced == 4 and { nat_res.txs_synced == 1 } and { nat_res.audits_synced == 1 }, "Suite 5: All blocks/txs/audits delivered via Relay");
+    check_p2p(ct_eq_32(&cm_nat.active.tip_hash, &src_tip_hash), "Suite 5: NAT/Relay tip_hash bit-exact");
+    check_p2p(ct_eq_32(&ledger_state_root(&cm_nat.active), &src_state_root), "Suite 5: NAT/Relay SMT state_root bit-exact");
+
+    println(("  [PASS] Suite 5: NAT-Blocked Iroh Relay + STUN + DISCO Hole-Punch Sync (" + fmt_p2p_ms(monotonic() - t5).as_str() + ")").as_str());
+    println(("         relayed_pkts=" + nat_stats.delivered_via_relay + " stun=OK disco=OK path_challenge=OK state_root=BIT-EXACT").as_str());
+
+    // ========================================================================
+    // SUITE 6: Competing Fork Choice, Atomic Reorg, Invalid-Fork Rejection & Disk Reload
+    // ========================================================================
+    let t6 = monotonic();
+    let mut cm = chain_manager_new(clone_genesis_config(&genesis));
+
+    // Build shared prefix (heights 1..2)
+    let mut shared_l = ledger_from_genesis(&genesis);
+    let s1 = match(ledger_produce_block(&mut shared_l, &wallet_a.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 101u64)), &empty_txs, 2001u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: shared block 1"); clone_block(&shared_l.blocks[0])
+    };
+    let s2 = match(ledger_produce_block(&mut shared_l, &wallet_b.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, 500000000u64, 102u64)), &empty_txs, 2002u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: shared block 2"); clone_block(&shared_l.blocks[0])
+    };
+
+    let r_s1 = chain_submit_block(&mut cm, clone_block(&s1));
+    let r_s2 = chain_submit_block(&mut cm, clone_block(&s2));
+    check_p2p(match(r_s1) { ChainSubmitResult::Applied => true, _ => false }, "Suite 6: Apply shared block 1");
+    check_p2p(match(r_s2) { ChainSubmitResult::Applied => true, _ => false }, "Suite 6: Apply shared block 2");
+
+    // ---- Build Chain A (heights 3..4), with SLH-DSA user tx on A-4 ----
+    let mut chain_a = ledger_from_genesis(&genesis);
+    check_p2p(ledger::ledger_apply_block(&mut chain_a, &s1), "Suite 6: chain_a apply s1");
+    check_p2p(ledger::ledger_apply_block(&mut chain_a, &s2), "Suite 6: chain_a apply s2");
+
+    let a3 = match(ledger_produce_block(&mut chain_a, &wallet_a.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 203u64)), &empty_txs, 2103u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce A-3"); clone_block(&s1)
+    };
+    // Build real SLH-DSA user tx spending Alice's Block 1 UTXO (sending 123_000_000 to Charlie)
+    // Explicitly spend s1's coinbase output so this tx remains valid after reorg to Chain B!
+    let s1_cb_txid = tx_id(&s1.txs[0]);
+    let mut orphan_ins: Vec<TxIn> = Vec::new();
+    Vec::push(&mut orphan_ins, TxIn { prev_txid: s1_cb_txid, prev_vout: 0u32, sig: Vec::new() });
+    let mut orphan_outs: Vec<TxOut> = Vec::new();
+    Vec::push(&mut orphan_outs, TxOut { amount: 123000000u64, owner_pk: wallet_c.slh.pk, unlock_height: 0u64, is_bond: false });
+    Vec::push(&mut orphan_outs, TxOut { amount: 376999000u64, owner_pk: wallet_a.slh.pk, unlock_height: 0u64, is_bond: false });
+    let mut orphan_user_tx = Transaction {
+        version: TX_VERSION,
+        network_id: NETWORK_DEVNET,
+        is_coinbase: false,
+        inputs: orphan_ins,
+        outputs: orphan_outs,
+        burn: 1000u64,
+        nonce: 777u64,
+    };
+    sign_transaction_all_inputs(&mut orphan_user_tx, &wallet_a.slh, &p2p_seed16("m3-orphan-tx", 77u64));
+    let orphan_txid = tx_id(&orphan_user_tx);
+
+    let mut a4_txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut a4_txs, clone_tx(&orphan_user_tx));
+    let a4 = match(ledger_produce_block(&mut chain_a, &wallet_a.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 204u64)), &a4_txs, 2104u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce A-4"); clone_block(&s1)
+    };
+
+    check_p2p(match(chain_submit_block(&mut cm, clone_block(&a3))) { ChainSubmitResult::Applied => true, _ => false }, "Suite 6: Apply A-3");
+    check_p2p(match(chain_submit_block(&mut cm, clone_block(&a4))) { ChainSubmitResult::Applied => true, _ => false }, "Suite 6: Apply A-4");
+    check_p2p(match(chain_submit_block(&mut cm, clone_block(&a4))) { ChainSubmitResult::Duplicate => true, _ => false }, "Suite 6: Deduplicate repeated A-4");
+    check_p2p(cm.active.height == 4u64 and { ledger_balance(&cm.active, &wallet_c.slh.pk).liquid_unlocked == 123000000u64 }, "Suite 6: Chain A active at height 4 with user tx");
+
+    // ---- Build competing Chain B (forked from height 2 -> heights 3..6) ----
+    let mut chain_b = ledger_from_genesis(&genesis);
+    check_p2p(ledger::ledger_apply_block(&mut chain_b, &s1), "Suite 6: chain_b apply s1");
+    check_p2p(ledger::ledger_apply_block(&mut chain_b, &s2), "Suite 6: chain_b apply s2");
+    let b3 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, 500000000u64, 303u64)), &empty_txs, 2203u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce B-3"); clone_block(&s1)
+    };
+    let b4 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, 500000000u64, 304u64)), &empty_txs, 2204u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce B-4"); clone_block(&s1)
+    };
+    let b5 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, 500000000u64, 305u64)), &empty_txs, 2205u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce B-5"); clone_block(&s1)
+    };
+    let b6 = match(ledger_produce_block(&mut chain_b, &wallet_b.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_b.slh.pk, 500000000u64, 306u64)), &empty_txs, 2206u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce B-6"); clone_block(&s1)
+    };
+
+    let _ = chain_submit_block(&mut cm, clone_block(&b3));
+    let _ = chain_submit_block(&mut cm, clone_block(&b4));
+    let _ = chain_submit_block(&mut cm, clone_block(&b5));
+    let _ = chain_submit_block(&mut cm, clone_block(&b6));
+
+    let tip_b = chain_b.tip_hash;
+    let root_b = ledger_state_root(&chain_b);
+    check_p2p(cm.active.height == 6u64, "Suite 6: Atomic reorg switched active chain to height 6");
+    check_p2p(cm.reorg_count == 1u64, "Suite 6: reorg_count == 1");
+    check_p2p(cm.max_reorg_depth == 2u64, "Suite 6: max_reorg_depth == 2 (fork at height 2)");
+    check_p2p(ct_eq_32(&cm.active.tip_hash, &tip_b), "Suite 6: Post-reorg tip_hash == Chain B tip");
+    check_p2p(ct_eq_32(&ledger_state_root(&cm.active), &root_b), "Suite 6: Post-reorg SMT state_root bit-exact with Chain B");
+    check_p2p(Vec::len(&cm.mempool.txs) == 1 and { ct_eq_32(&tx_id(&cm.mempool.txs[0]), &orphan_txid) }, "Suite 6: Orphaned A-4 SLH-DSA tx re-admitted into mempool!");
+
+    // ---- Malicious Longer Chain C (height 8) containing forged SLH-DSA signature ----
+    let mut chain_c = ledger_from_genesis(&genesis);
+    check_p2p(ledger::ledger_apply_block(&mut chain_c, &s1), "Suite 6: chain_c apply s1");
+    check_p2p(ledger::ledger_apply_block(&mut chain_c, &s2), "Suite 6: chain_c apply s2");
+    let c3 = match(ledger_produce_block(&mut chain_c, &wallet_c.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, 500000000u64, 403u64)), &empty_txs, 2303u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce C-3"); clone_block(&s1)
+    };
+    let c4 = match(ledger_produce_block(&mut chain_c, &wallet_c.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, 500000000u64, 404u64)), &empty_txs, 2304u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce C-4"); clone_block(&s1)
+    };
+    // Produce valid C-5 with Alice's SLH-DSA spend tx, then flip 1 bit in the SLH-DSA signature & recompute tx_root!
+    let mut c5_txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut c5_txs, clone_tx(&orphan_user_tx));
+    let mut c5_forged = match(ledger_produce_block(&mut chain_c, &wallet_c.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_c.slh.pk, 500000000u64, 405u64)), &c5_txs, 2305u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce C-5 base"); clone_block(&s1)
+    };
+    c5_forged.txs[1].inputs[0].sig[0] = int_xor(c5_forged.txs[1].inputs[0].sig[0], 0x80u8);
+    c5_forged.header.tx_root = compute_tx_root(&c5_forged.txs);
+    // Extend forged C-5 out to height 8 (C-6, C-7, C-8)
+    let c6 = make_chained_dummy_block(&c5_forged.header, NETWORK_DEVNET, &wallet_c.slh.pk, 406u64, 2306u64);
+    let c7 = make_chained_dummy_block(&c6.header, NETWORK_DEVNET, &wallet_c.slh.pk, 407u64, 2307u64);
+    let c8 = make_chained_dummy_block(&c7.header, NETWORK_DEVNET, &wallet_c.slh.pk, 408u64, 2308u64);
+
+    let _ = chain_submit_block(&mut cm, c3);
+    let _ = chain_submit_block(&mut cm, c4);
+    let r_c5 = chain_submit_block(&mut cm, c5_forged);
+    let _ = chain_submit_block(&mut cm, c6);
+    let _ = chain_submit_block(&mut cm, c7);
+    let _ = chain_submit_block(&mut cm, c8);
+    check_p2p(match(r_c5) { ChainSubmitResult::Rejected => true, _ => false }, "Suite 6: Malicious Chain C forged SLH-DSA block explicitly Rejected");
+    check_p2p(cm.active.height == 6u64 and { cm.reorg_count == 1u64 } and { ct_eq_32(&cm.active.tip_hash, &tip_b) } and { ct_eq_32(&ledger_state_root(&cm.active), &root_b) },
+        "Suite 6: Canonical tip B 100% untouched after malicious Chain C (height 8, forged SLH-DSA sig)");
+
+    // ---- Malicious Longer Chain D (height 8) with corrupted `state_root` ----
+    let mut chain_d = ledger_from_genesis(&genesis);
+    check_p2p(ledger::ledger_apply_block(&mut chain_d, &s1), "Suite 6: chain_d apply s1");
+    check_p2p(ledger::ledger_apply_block(&mut chain_d, &s2), "Suite 6: chain_d apply s2");
+    let d3 = match(ledger_produce_block(&mut chain_d, &wallet_a.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 503u64)), &empty_txs, 2403u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce D-3"); clone_block(&s1)
+    };
+    let d4 = match(ledger_produce_block(&mut chain_d, &wallet_a.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 504u64)), &empty_txs, 2404u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce D-4"); clone_block(&s1)
+    };
+    let mut d5_bad_root = match(ledger_produce_block(&mut chain_d, &wallet_a.slh.pk, Some(make_coinbase_tx(NETWORK_DEVNET, &wallet_a.slh.pk, 500000000u64, 505u64)), &empty_txs, 2405u64)) {
+        Some(b) => b, None => check_p2p(false, "Suite 6: produce D-5 base"); clone_block(&s1)
+    };
+    // Flip 1 bit in D-5's state_root and extend to height 8!
+    d5_bad_root.header.state_root[0] = int_xor(d5_bad_root.header.state_root[0], 0x01u8);
+    let d6 = make_chained_dummy_block(&d5_bad_root.header, NETWORK_DEVNET, &wallet_a.slh.pk, 506u64, 2406u64);
+    let d7 = make_chained_dummy_block(&d6.header, NETWORK_DEVNET, &wallet_a.slh.pk, 507u64, 2407u64);
+    let d8 = make_chained_dummy_block(&d7.header, NETWORK_DEVNET, &wallet_a.slh.pk, 508u64, 2408u64);
+
+    // Submit D-8..D-6 first as orphans, then D-3, D-4, then corrupted D-5!
+    let _ = chain_submit_block(&mut cm, d8);
+    let _ = chain_submit_block(&mut cm, d7);
+    let _ = chain_submit_block(&mut cm, d6);
+    let _ = chain_submit_block(&mut cm, d3);
+    let _ = chain_submit_block(&mut cm, d4);
+    let r_d5 = chain_submit_block(&mut cm, d5_bad_root);
+    check_p2p(match(r_d5) { ChainSubmitResult::Rejected => true, _ => false }, "Suite 6: Malicious Chain D corrupted state_root explicitly Rejected");
+
+    // Also test direct tip-extension with corrupted state_root (must NOT mutate active!)
+    let mut direct_bad = make_chained_dummy_block(&chain_b.blocks[6].header, NETWORK_DEVNET, &wallet_a.slh.pk, 599u64, 2499u64);
+    direct_bad.header.state_root[31] = int_xor(direct_bad.header.state_root[31], 0xffu8);
+    let r_direct = chain_submit_block(&mut cm, direct_bad);
+    check_p2p(match(r_direct) { ChainSubmitResult::Rejected => true, _ => false }, "Suite 6: Direct tip-extension with corrupted state_root Rejected");
+    check_p2p(cm.active.height == 6u64 and { cm.reorg_count == 1u64 } and { ct_eq_32(&cm.active.tip_hash, &tip_b) } and { ct_eq_32(&ledger_state_root(&cm.active), &root_b) },
+        "Suite 6: Canonical tip B 100% untouched after malicious Chain D & direct bad-root attack");
+
+    // ---- Cold Disk Persistence & Bit-Exact Reload of Post-Reorg Canonical Chain B ----
+    let disk_dir = "/tmp/quod-p2p-reorg-test";
+    check_p2p(save_chain_to_disk(disk_dir, &cm.active), "Suite 6: save_chain_to_disk post-reorg Chain B");
+    let reloaded = match(load_chain_from_disk(disk_dir)) {
+        Some(l) => l,
+        None => check_p2p(false, "Suite 6: load_chain_from_disk post-reorg Chain B"); ledger_from_genesis(&genesis)
+    };
+    check_p2p(reloaded.height == 6u64, "Suite 6: Cold-reloaded height == 6");
+    check_p2p(ct_eq_32(&reloaded.tip_hash, &tip_b), "Suite 6: Cold-reloaded tip_hash bit-exact");
+    check_p2p(ct_eq_32(&ledger_state_root(&reloaded), &root_b), "Suite 6: Cold-reloaded SMT state_root bit-exact");
+
+    println(("  [PASS] Suite 6: Fork Choice, Atomic Reorg, Malicious Rejection & Disk Reload (" + fmt_p2p_ms(monotonic() - t6).as_str() + ")").as_str());
+    println(("         reorg_count=" + cm.reorg_count + " max_reorg_depth=" + cm.max_reorg_depth + " orphan_tx_readmitted=1 | Chains C & D REJECTED | Disk Reload=BIT-EXACT").as_str());
+    println(("         canonical_tip=" + hex_32(&tip_b).as_str()).as_str());
+    println(("         canonical_smt=" + hex_32(&root_b).as_str()).as_str());
+
+    println("============================================================================");
+    println(("  ALL 6 QUOD MILESTONE 3 IROH WAN P2P & FORK-CHOICE SUITES PASSED (" + fmt_p2p_ms(monotonic() - t_all).as_str() + ")").as_str());
+    println("============================================================================")
+}
