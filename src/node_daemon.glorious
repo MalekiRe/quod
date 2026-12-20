@@ -4,24 +4,29 @@
 //       node [--p2p 127.0.0.1:4001] [--rpc 127.0.0.1:8545] [--datadir <dir>]
 //            [--network mainnet|testnet] [--bootstrap <iroh1:...>]
 //            [--ui-dir <dir>] [--max-requests <N>]
-//   - Binds persistent OS `UdpSocket` (Iroh QUIC v1 P2P + `ChainManager` +
-//     `TopicTracker` + `storage` disk cold-reload) AND persistent OS
-//     `TcpListener` (`wallet_rpc.glorious` serving GUI Wallet + JSON-RPC API)
-//   - Multiplexed on Linux `epoll` (`std::reactor::Epoll`) with zero spin!
+//   - Linux XDG Auto-Discovery:
+//       * --datadir omitted -> $XDG_DATA_HOME/quod -> $HOME/.local/share/quod (fail closed!)
+//       * --ui-dir omitted  -> ./wallet-app/ui -> ../wallet-app/ui -> XDG/HOME ui
+//       * Enforces 0700 datadir permissions & exclusive POSIX flock (<datadir>/.lock)
+//   - Anti-amplification UDP P2P (`QUODPING` >= 256B padded, <= 1x reply, rate-limited)
+//   - Hardened Linux `epoll` loop with EPOLLERR/EPOLLHUP handling & clean SIGINT/SIGTERM
+//     graceful shutdown (`signalfd` -> zeroize secrets, persist chain, release lock)
 // ============================================================================
 
 use std::env::{var};
+use std::fs::{create_dir_all, is_file};
 use std::host::{
-    println, eprintln, exit,
+    println, eprintln, exit, monotonic,
     Console, Process, ProcessEnvironment, Clock,
     FileRead, FileWrite, FileChange, FileMetadata
 };
+use std::intrinsics::{int_and, int_or, ptr_address, ptr_const};
 use std::net::{TcpListener, TcpStream, UdpSocket, SocketAddr, Net};
-use std::reactor::{Epoll, EPOLLIN, set_nonblocking};
+use std::reactor::{Epoll, EPOLLIN, EPOLLERR, EPOLLHUP, set_nonblocking};
 use std::thread::{AtomicInt, store};
 use std::vec::{Vec};
 
-use hash::{hex_32};
+use hash::{hex_32, chmod_0700, file_lock_exclusive, file_unlock};
 use ledger::{ledger_state_root};
 use genesis_config::{parse_u64_strict, u64_to_decimal_string};
 use wallet::{wallet_sign_node_binding};
@@ -35,6 +40,20 @@ use wallet_rpc::{
     handle_http_client, wallet_rpc_shutdown,
 };
 
+extern "C" {
+    fn sigemptyset(set: usize) -> i32;
+    fn sigaddset(set: usize, signum: i32) -> i32;
+    fn sigprocmask(how: i32, set: usize, oldset: usize) -> i32;
+    fn signalfd(fd: i32, mask: usize, flags: i32) -> i32;
+    fn read(fd: i32, buf: usize, count: usize) -> i64;
+    fn close(fd: i32) -> i32;
+}
+
+pub const MIN_QUODPING_BYTES: usize     = 256usize;
+pub const UDP_RATE_WINDOW_NS: i64       = 1000000000i64; // 1 second window
+pub const UDP_MAX_PKTS_PER_WINDOW: u64  = 64u64;
+pub const UDP_MAX_DRAIN_PER_TICK: usize = 32usize;
+
 pub struct NodeDaemonConfig {
     pub p2p_addr: String,
     pub rpc_addr: String,
@@ -46,10 +65,58 @@ pub struct NodeDaemonConfig {
     pub quiet: Bool,
 }
 
-pub fn default_node_config() -> NodeDaemonConfig / {ProcessEnvironment} {
-    let default_dir = match(var("HOME")) {
-        Ok(h) => if(h.len() > 0usize) { h + "/.quod-node" } else { String::from("/tmp/quod-node") },
-        Err(_) => String::from("/tmp/quod-node")
+pub fn resolve_xdg_datadir() -> Option<String> / {ProcessEnvironment} {
+    match(var("XDG_DATA_HOME")) {
+        Ok(xdg) =>
+            if(xdg.len() > 0usize) {
+                return(Some(xdg + "/quod"), @resolve_xdg_datadir)
+            };,
+        Err(_) => ()
+    };
+    match(var("HOME")) {
+        Ok(h) =>
+            if(h.len() > 0usize) {
+                return(Some(h + "/.local/share/quod"), @resolve_xdg_datadir)
+            };,
+        Err(_) => ()
+    };
+    None
+}
+
+pub fn resolve_ui_dir() -> String / {ProcessEnvironment, FileMetadata} {
+    if(is_file("./wallet-app/ui/index.html")) {
+        return(String::from("./wallet-app/ui"), @resolve_ui_dir)
+    };
+    if(is_file("../wallet-app/ui/index.html")) {
+        return(String::from("../wallet-app/ui"), @resolve_ui_dir)
+    };
+    match(var("XDG_DATA_HOME")) {
+        Ok(xdg) =>
+            if(xdg.len() > 0usize) {
+                let cand = xdg + "/quod/ui";
+                if(is_file((cand.clone() + "/index.html").as_str())) {
+                    return(cand, @resolve_ui_dir)
+                };
+            };,
+        Err(_) => ()
+    };
+    match(var("HOME")) {
+        Ok(h) =>
+            if(h.len() > 0usize) {
+                let cand = h + "/.local/share/quod/ui";
+                if(is_file((cand.clone() + "/index.html").as_str())) {
+                    return(cand, @resolve_ui_dir)
+                };
+            };,
+        Err(_) => ()
+    };
+    String::from("wallet-app/ui")
+}
+
+pub fn default_node_config() -> NodeDaemonConfig / {ProcessEnvironment, FileMetadata} {
+    let default_dir = match(resolve_xdg_datadir()) {
+        Some(d) => d,
+        None => String::new()
     };
     NodeDaemonConfig {
         p2p_addr: String::from("127.0.0.1:4001"),
@@ -57,14 +124,15 @@ pub fn default_node_config() -> NodeDaemonConfig / {ProcessEnvironment} {
         datadir: default_dir,
         network: String::from("mainnet"),
         bootstrap: None,
-        ui_dir: String::from("wallet-app/ui"),
+        ui_dir: resolve_ui_dir(),
         max_requests: 0usize,
         quiet: false,
     }
 }
 
-pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Console, ProcessEnvironment} {
+pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Console, ProcessEnvironment, FileMetadata} {
     let mut cfg = default_node_config();
+    let mut datadir_explicit = false;
     let n = argv.len();
     let mut i = 2usize;
     while({ i < n }) {
@@ -77,6 +145,7 @@ pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Consol
             i = i + 2usize
         } else if(flag == "--datadir" and { i + 1usize < n }) {
             cfg.datadir = argv[i + 1usize].clone();
+            datadir_explicit = true;
             i = i + 2usize
         } else if(flag == "--network" and { i + 1usize < n }) {
             let nv = argv[i + 1usize].as_str();
@@ -109,31 +178,97 @@ pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Consol
             return(None, @parse_node_args)
         }
     };
+    if(cfg.datadir.len() == 0usize) {
+        if(datadir_explicit) {
+            eprintln("[quod node] --datadir cannot be empty")
+        } else {
+            eprintln("[quod node] Cannot determine XDG data directory (neither $XDG_DATA_HOME nor $HOME is set); pass --datadir explicitly")
+        };
+        return(None, @parse_node_args)
+    };
     Some(cfg)
 }
 
-fn handle_udp_p2p_packet(
+fn make_padded_quodping() -> Vec<u8> {
+    let mut ping = Vec::filled(MIN_QUODPING_BYTES, 0u8);
+    let magic = "QUODPING".as_bytes();
+    for(0..8) { i => ping[i] = magic[i] };
+    ping
+}
+
+// Non-blocking drain loop on `udp` with per-window packet rate limiting and strict >= 256B
+// anti-amplification padding requirement (guarantees <= 1x UDP amplification!).
+fn handle_udp_p2p_packets(
     udp: &UdpSocket,
     st: &mut WalletRpcState,
-    ticket: &str
-) / {Net} {
-    match(UdpSocket::recv_from(udp, 2048usize)) {
-        Ok((pkt, peer)) =>
-            st.p2p_datagrams_rx = st.p2p_datagrams_rx + 1u64;
-            // Lightweight P2P status probe ("QUODPING") -> replies with "QUODPONG|<height>|<tip_hex>|<ticket>"
-            if(pkt.len() >= 8usize
-                and { pkt[0] == 81u8 } and { pkt[1] == 85u8 }
-                and { pkt[2] == 79u8 } and { pkt[3] == 68u8 }
-                and { pkt[4] == 80u8 } and { pkt[5] == 73u8 }
-                and { pkt[6] == 78u8 } and { pkt[7] == 71u8 }) {
-                let pong = String::from("QUODPONG|")
-                    + u64_to_decimal_string(st.chain.active.height).as_str()
-                    + "|" + hex_32(&st.chain.active.tip_hash).as_str()
-                    + "|" + ticket;
-                let _ = UdpSocket::send_to(udp, pong.as_bytes(), peer);
-            };,
-        Err(_) => ()
+    ticket: &str,
+    win_start_ns: &mut i64,
+    win_count: &mut u64
+) / {Net, Clock} {
+    let mut drained = 0usize;
+    let mut more = true;
+    while({ more and { drained < UDP_MAX_DRAIN_PER_TICK } }) {
+        match(UdpSocket::recv_from(udp, 2048usize)) {
+            Ok((pkt, peer)) =>
+                drained = drained + 1usize;
+                st.p2p_datagrams_rx = st.p2p_datagrams_rx + 1u64;
+
+                let now_ns = monotonic();
+                if(now_ns - *win_start_ns >= UDP_RATE_WINDOW_NS) {
+                    *win_start_ns = now_ns;
+                    *win_count = 0u64
+                };
+                if(*win_count < UDP_MAX_PKTS_PER_WINDOW) {
+                    *win_count = *win_count + 1u64;
+                    // Strict anti-amplification check: require >= 256B padded QUODPING AND reply <= request size!
+                    if(pkt.len() >= MIN_QUODPING_BYTES
+                        and { pkt[0] == 81u8 } and { pkt[1] == 85u8 }
+                        and { pkt[2] == 79u8 } and { pkt[3] == 68u8 }
+                        and { pkt[4] == 80u8 } and { pkt[5] == 73u8 }
+                        and { pkt[6] == 78u8 } and { pkt[7] == 71u8 }) {
+                        let pong = String::from("QUODPONG|")
+                            + u64_to_decimal_string(st.chain.active.height).as_str()
+                            + "|" + hex_32(&st.chain.active.tip_hash).as_str()
+                            + "|" + ticket;
+                        if(pong.len() <= pkt.len()) {
+                            let _ = UdpSocket::send_to(udp, pong.as_bytes(), peer);
+                        };
+                    };
+                };,
+            Err(_) => more = false
+        }
     }
+}
+
+// Install Linux `signalfd` for SIGINT (2) and SIGTERM (15); returns (sig_fd, old_sigmask) or (-1, empty).
+fn setup_graceful_signalfd() -> (i32, Vec<u8>) {
+    let mut mask: Vec<u8> = Vec::filled(128usize, 0u8);
+    let mut old_mask: Vec<u8> = Vec::filled(128usize, 0u8);
+    let mptr = ptr_address(ptr_const(Vec::as_mut_ptr(&mask)));
+    let optr = ptr_address(ptr_const(Vec::as_mut_ptr(&old_mask)));
+    let _ = unsafe { sigemptyset(mptr) };
+    let _ = unsafe { sigaddset(mptr, 2i32) };  // SIGINT
+    let _ = unsafe { sigaddset(mptr, 15i32) }; // SIGTERM
+    if(unsafe { sigprocmask(0i32, mptr, optr) } != 0i32) { // SIG_BLOCK = 0
+        return((-1i32, old_mask), @setup_graceful_signalfd)
+    };
+    // SFD_CLOEXEC (524288) | SFD_NONBLOCK (2048) = 526336
+    let sfd = unsafe { signalfd(-1i32, mptr, 526336i32) };
+    if(sfd < 0i32) {
+        let _ = unsafe { sigprocmask(2i32, optr, 0usize) }; // restore SIG_SETMASK = 2
+        return((-1i32, old_mask), @setup_graceful_signalfd)
+    };
+    (sfd, old_mask)
+}
+
+fn teardown_graceful_signalfd(sfd: i32, old_mask: &mut Vec<u8>) {
+    if(sfd >= 0i32) {
+        let _ = unsafe { close(sfd) };
+        if(Vec::len(old_mask) == 128usize) {
+            let optr = ptr_address(ptr_const(Vec::as_mut_ptr(old_mask)));
+            let _ = unsafe { sigprocmask(2i32, optr, 0usize) }; // SIG_SETMASK = 2
+        };
+    };
 }
 
 pub fn run_node_daemon_with_signal(
@@ -141,9 +276,24 @@ pub fn run_node_daemon_with_signal(
     rpc_port_out: Option<AtomicInt>,
     p2p_port_out: Option<AtomicInt>
 ) -> Bool / {Console, Clock, Net, FileRead, FileWrite, FileChange, FileMetadata} {
+    if(cfg.datadir.len() == 0usize) {
+        eprintln("[quod node] Refusing to start with empty datadir");
+        return(false, @run_node_daemon_with_signal)
+    };
     if(not(is_loopback_addr_str(cfg.rpc_addr.as_str()))) {
         eprintln(("[quod node] Refusing to bind wallet RPC to non-loopback address: " + cfg.rpc_addr.as_str()).as_str());
         return(false, @run_node_daemon_with_signal)
+    };
+
+    // Enforce 0700 datadir permissions & exclusive POSIX file lock on `<datadir>/.lock`
+    let _ = create_dir_all(cfg.datadir.as_str());
+    let _ = chmod_0700(cfg.datadir.as_str());
+    let lock_path = cfg.datadir.clone() + "/.lock";
+    let lock_fd = match(file_lock_exclusive(lock_path.as_str())) {
+        Some(fd) => fd,
+        None =>
+            eprintln(("[quod node] Failed to acquire exclusive datadir lock: " + lock_path.as_str()).as_str());
+            return(false, @run_node_daemon_with_signal)
     };
 
     let mut st = wallet_rpc_state_init(cfg.datadir.as_str(), cfg.ui_dir.as_str(), cfg.network.as_str());
@@ -153,6 +303,8 @@ pub fn run_node_daemon_with_signal(
         Ok(u) => u,
         Err(_) =>
             eprintln(("[quod node] Failed to bind P2P UDP socket on " + cfg.p2p_addr.as_str()).as_str());
+            wallet_rpc_shutdown(&mut st);
+            file_unlock(lock_fd);
             return(false, @run_node_daemon_with_signal)
     };
     let udp_local = match(UdpSocket::local_addr(&udp)) {
@@ -169,6 +321,8 @@ pub fn run_node_daemon_with_signal(
         Ok(l) => l,
         Err(_) =>
             eprintln(("[quod node] Failed to bind RPC TCP listener on " + cfg.rpc_addr.as_str()).as_str());
+            wallet_rpc_shutdown(&mut st);
+            file_unlock(lock_fd);
             return(false, @run_node_daemon_with_signal)
     };
     let tcp_local = match(TcpListener::local_addr(&tcp)) {
@@ -179,6 +333,7 @@ pub fn run_node_daemon_with_signal(
         Ok(sa) => SocketAddr::port(sa),
         Err(_) => 0u16
     };
+    st.bound_port = tcp_port;
 
     // Build real Iroh NodeIdBinding v3 + NodeTicket & register on TopicTracker
     let mut direct_addrs: Vec<String> = Vec::with_capacity(1);
@@ -196,10 +351,12 @@ pub fn run_node_daemon_with_signal(
         Some(bt) => match(decode_node_ticket(bt.as_str())) {
             Some(na) =>
                 boot_peers = boot_peers + 1usize;
-                // Send initial UDP discovery ping if bootstrap has a direct address
+                // Send initial 256-byte padded UDP discovery ping if bootstrap has a direct address
                 if(na.direct_addrs.len() > 0usize) {
                     match(SocketAddr::parse(na.direct_addrs[0].as_str())) {
-                        Ok(bsa) => let _ = UdpSocket::send_to(&udp, "QUODPING".as_bytes(), bsa);,
+                        Ok(bsa) =>
+                            let ping = make_padded_quodping();
+                            let _ = UdpSocket::send_to(&udp, Vec::as_slice(&ping), bsa);,
                         Err(_) => ()
                     }
                 };,
@@ -211,7 +368,7 @@ pub fn run_node_daemon_with_signal(
         None => ()
     };
 
-    // Register BOTH TCP & UDP sockets in Linux epoll (non-blocking) for zero-spin multiplexing
+    // Register TCP, UDP, and (for standalone mode) SIGINT/SIGTERM signalfd in Linux epoll
     let tcp_fd = TcpListener::as_raw_fd(&tcp);
     let udp_fd = UdpSocket::as_raw_fd(&udp);
     let _ = set_nonblocking(tcp_fd, true);
@@ -221,10 +378,28 @@ pub fn run_node_daemon_with_signal(
         Ok(e) => e,
         Err(_) =>
             eprintln("[quod node] Failed to create epoll instance");
+            wallet_rpc_shutdown(&mut st);
+            file_unlock(lock_fd);
             return(false, @run_node_daemon_with_signal)
     };
-    let _ = Epoll::add(&ep, tcp_fd, EPOLLIN, 1u64);
-    let _ = Epoll::add(&ep, udp_fd, EPOLLIN, 2u64);
+    let ev_mask = int_or(EPOLLIN, int_or(EPOLLERR, EPOLLHUP));
+    let add_tcp_ok = match(Epoll::add(&ep, tcp_fd, ev_mask, 1u64)) { Ok(_) => true, Err(_) => false };
+    let add_udp_ok = match(Epoll::add(&ep, udp_fd, ev_mask, 2u64)) { Ok(_) => true, Err(_) => false };
+    if(not(add_tcp_ok) or { not(add_udp_ok) }) {
+        eprintln("[quod node] Epoll::add failed for daemon sockets");
+        wallet_rpc_shutdown(&mut st);
+        file_unlock(lock_fd);
+        return(false, @run_node_daemon_with_signal)
+    };
+
+    let (sig_fd, mut old_sigmask) = if(cfg.max_requests == 0usize) {
+        setup_graceful_signalfd()
+    } else {
+        (-1i32, Vec::new())
+    };
+    if(sig_fd >= 0i32) {
+        let _ = Epoll::add(&ep, sig_fd, EPOLLIN, 3u64);
+    };
 
     if(not(cfg.quiet)) {
         let sr = ledger_state_root(&st.chain.active);
@@ -234,13 +409,14 @@ pub fn run_node_daemon_with_signal(
         println(("  Wallet GUI + JSON-RPC : http://" + tcp_local.as_str() + "/").as_str());
         println(("  Iroh QUIC v1 P2P UDP  : udp://" + udp_local.as_str()).as_str());
         println(("  Node Iroh Ticket      : " + local_ticket.as_str()).as_str());
-        println(("  Data Directory        : " + cfg.datadir.as_str()).as_str());
+        println(("  Data Directory (0700) : " + cfg.datadir.as_str()).as_str());
+        println(("  Wallet UI Directory   : " + cfg.ui_dir.as_str()).as_str());
         println(("  Network               : " + st.network.as_str()
             + " (height #" + u64_to_decimal_string(st.chain.active.height).as_str() + ")").as_str());
         println(("  SMT State Root        : " + hex_32(&sr).as_str()).as_str());
         println(("  TopicTracker Peers    : " + u64_to_decimal_string(tracker.records.len() as u64).as_str()
             + " local | " + u64_to_decimal_string(boot_peers as u64).as_str() + " bootstrap").as_str());
-        println("  Press Ctrl+C to zeroize secrets, persist chain, and exit cleanly.");
+        println("  Press Ctrl+C (SIGINT/SIGTERM) to zeroize secrets, persist chain, and exit cleanly.");
         println("========================================================================")
     };
 
@@ -254,13 +430,30 @@ pub fn run_node_daemon_with_signal(
         None => ()
     };
 
+    let mut udp_win_start = monotonic();
+    let mut udp_win_count = 0u64;
     let mut running = true;
     while({ running }) {
         match(Epoll::wait(&ep, 16usize, 250i32)) {
             Ok(events) =>
                 for(0..events.len()) { ei =>
-                    let tok = events[ei].token;
-                    if(tok == 1u64) {
+                    let ev = events[ei];
+                    let tok = ev.token;
+                    let is_err = int_and(ev.events, int_or(EPOLLERR, EPOLLHUP)) != 0u32;
+                    if(is_err) {
+                        if(not(cfg.quiet)) {
+                            eprintln("[quod node] Fatal EPOLLERR/EPOLLHUP on listener socket; shutting down cleanly")
+                        };
+                        running = false
+                    } else if(tok == 3u64 and { sig_fd >= 0i32 }) {
+                        // Drain signalfd_siginfo (128 bytes) and trigger clean shutdown
+                        let mut sbuf = Vec::filled(128usize, 0u8);
+                        let _ = unsafe { read(sig_fd, ptr_address(ptr_const(Vec::as_mut_ptr(&sbuf))), 128usize) };
+                        if(not(cfg.quiet)) {
+                            println("\n[quod node] Received SIGINT/SIGTERM — zeroizing secrets, persisting chain, and exiting cleanly...")
+                        };
+                        running = false
+                    } else if(tok == 1u64) {
                         // Drain ready TCP connections
                         let mut accepting = true;
                         while({ accepting and { running } }) {
@@ -275,14 +468,23 @@ pub fn run_node_daemon_with_signal(
                             }
                         }
                     } else if(tok == 2u64) {
-                        handle_udp_p2p_packet(&udp, &mut st, local_ticket.as_str())
+                        handle_udp_p2p_packets(&udp, &mut st, local_ticket.as_str(), &mut udp_win_start, &mut udp_win_count)
                     } else { () }
                 },
-            Err(_) => ()
+            Err(e) =>
+                // Only retry on EINTR (4); break on any persistent epoll error to prevent 100% CPU busy-spin!
+                if(e.code != 4) {
+                    if(not(cfg.quiet)) {
+                        eprintln("[quod node] Fatal epoll_wait error; shutting down cleanly")
+                    };
+                    running = false
+                };
         }
     };
 
     wallet_rpc_shutdown(&mut st);
+    teardown_graceful_signalfd(sig_fd, &mut old_sigmask);
+    file_unlock(lock_fd);
     true
 }
 

@@ -16,9 +16,9 @@
 //       * Real FIPS 203 ML-KEM-768 + XChaCha20-Poly1305 + SLH-DSA `sidecar`/`client` AI chat
 // ============================================================================
 
-use std::fs::{create_dir_all, read, write_file_atomic};
+use std::fs::{create_dir_all, read, write_file_atomic, path_exists};
 use std::host::{
-    println, eprintln, now,
+    println, eprintln, now, monotonic,
     Console, Clock, FileRead, FileWrite, FileChange, FileMetadata
 };
 use std::intrinsics::{int_and, int_or, int_shl, int_shr};
@@ -37,13 +37,14 @@ use merkle::{MerkleTree, compute_model_root};
 use seal::{SECTOR_BYTES, SealedReplica, seal_sector};
 use challenge::{prove_por};
 use bech32m::{encode_quod_address, decode_quod_address};
-use mnemonic::{entropy_to_mnemonic_24, validate_mnemonic_24};
+use mnemonic::{entropy_to_mnemonic_24, validate_mnemonic_24, is_valid_ascii_passphrase};
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, MAX_BLOCK_TIME_DRIFT_SECS, MIN_BOND_UNBOND_LOCK_BLOCKS,
     CONSENSUS_KIND_POR, TX_VERSION,
     GenesisConfig, Ledger, Block, Transaction, TxOut, BalanceSummary, UtxoEntry,
     ChainManager,
-    u128_max, checked_add_u128, u128_to_decimal_string, parse_u128_decimal, format_qod_amount,
+    u128_max, checked_add_u64, checked_add_u128, u128_to_decimal_string, parse_u128_decimal, format_qod_amount,
+    is_active_bond_utxo,
     ledger_new_genesis, ledger_state_root, ledger_balance, ledger_produce_block,
     ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy,
     chain_manager_new, chain_submit_block, clone_genesis_config, clone_block,
@@ -69,8 +70,11 @@ use client::{
     client_decrypt_and_verify_response, client_tunnel_zeroize,
 };
 
-pub const MAX_HTTP_HEADER_BYTES: usize = 16384usize;
-pub const MAX_HTTP_TOTAL_BYTES: usize  = 262144usize; // 256 KiB strict cap
+pub const MAX_HTTP_HEADER_BYTES: usize  = 16384usize;
+pub const MAX_HTTP_TOTAL_BYTES: usize   = 262144usize; // 256 KiB strict cap
+pub const HTTP_REQUEST_DEADLINE_NS: i64 = 3000000000i64; // 3000 ms hard wall-clock request deadline
+pub const HTTP_IO_TIMEOUT_MS: u64       = 500u64; // 500 ms per-chunk SO_RCVTIMEO / SO_SNDTIMEO
+pub const RPC_MAX_LABEL_BYTES: usize    = 64usize;
 pub const DEVNET_STARTER_LIQUID: u128   = 25000u128 * ONE_QOD;
 pub const DEVNET_STARTER_LOCKED: u128   = 5000u128 * ONE_QOD;
 pub const DEVNET_STARTER_LOCK_BLKS: u64 = 4096u64;
@@ -81,7 +85,10 @@ pub struct RpcProviderEntry {
     pub name: String,
     pub model: String,
     pub model_id: [u8; 32],
-    pub wallet: Wallet,
+    pub slh_pk: [u8; 32],
+    pub iroh_node_id: [u8; 32],
+    pub kem_ek: Vec<u8>,
+    pub sim_wallet: Option<Wallet>, // Some ONLY for local devnet demo providers; NEVER user secret keys!
     pub address: String,
     pub bond_amount: u128,
     pub unlock_height: u64,
@@ -114,6 +121,8 @@ pub struct WalletPublicMeta {
 pub struct WalletRpcState {
     pub datadir: String,
     pub ui_dir: String,
+    pub wallet_path: String,
+    pub bound_port: u16,
     pub network: String, // "mainnet" or "testnet"
     pub is_mainnet: Bool,
     pub network_id: u64,
@@ -130,6 +139,8 @@ pub struct WalletRpcState {
     pub wallet_meta: WalletPublicMeta,
     pub unlocked_wallet: Option<Wallet>,
     pub unlocked_account: u32,
+    pub failed_unlock_attempts: u32,
+    pub unlock_cooldown_until_ns: i64,
     pub requests_handled: u64,
     pub p2p_datagrams_rx: u64,
 }
@@ -296,7 +307,7 @@ fn parse_u64_ascii(s: &str) -> Option<u64> {
             return(None, @parse_u64_ascii)
         };
         let d = (b - 48u8) as u64;
-        if(acc > 1844674407370955161u64) {
+        if(acc > (18446744073709551615u64 - d) / 10u64) {
             return(None, @parse_u64_ascii)
         };
         acc = acc * 10u64 + d
@@ -314,28 +325,117 @@ fn json_get_str(obj: &Json, key: &str, def: &str) -> String {
     }
 }
 
-fn json_get_u64(obj: &Json, key: &str, def: u64) -> u64 {
+fn json_get_bool(obj: &Json, key: &str, def: Bool) -> Bool {
     match(Json::get(obj, key)) {
-        Some(v) => match(Json::as_i64(v)) {
-            Some(n) => if(n >= 0i64) { n as u64 } else { def },
-            None => match(Json::as_str(v)) {
-                Some(s) => match(parse_u64_ascii(s)) { Some(u) => u, None => def },
-                None => def
-            }
+        Some(v) => match(Json::as_bool(v)) {
+            Some(b) => b,
+            None => def
         },
         None => def
     }
 }
 
-fn json_get_number_text(obj: &Json, key: &str) -> Option<String> {
+fn json_get_u64(obj: &Json, key: &str, def: u64) -> u64 {
     match(Json::get(obj, key)) {
         Some(v) => match(v) {
-            Json::Number(s) => Some(s.clone()),
-            Json::Text(s) => if(s.len() > 0usize) { Some(s.clone()) } else { None },
+            Json::Number(s) => match(parse_u64_ascii(s.as_str())) { Some(u) => u, None => def },
+            Json::Text(s) => match(parse_u64_ascii(s.as_str())) { Some(u) => u, None => def },
+            _ => def
+        },
+        None => def
+    }
+}
+
+// Strict parser for required or explicitly-supplied unsigned 64-bit JSON fields (handles full 0..=u64::MAX).
+fn json_get_u64_strict(obj: &Json, key: &str) -> Option<u64> {
+    match(Json::get(obj, key)) {
+        Some(v) => match(v) {
+            Json::Number(s) => parse_u64_ascii(s.as_str()),
+            Json::Text(s) => parse_u64_ascii(s.as_str()),
             _ => None
         },
         None => None
     }
+}
+
+// Strict BIP-32 hardened account index validator: rejects >= 2^31 BEFORE casting u64 -> u32!
+fn json_get_account_strict(obj: &Json) -> Option<u32> {
+    match(Json::get(obj, "account")) {
+        None => Some(0u32),
+        Some(v) =>
+            let raw_opt = match(v) {
+                Json::Number(s) => parse_u64_ascii(s.as_str()),
+                Json::Text(s) => parse_u64_ascii(s.as_str()),
+                _ => None
+            };
+            match(raw_opt) {
+                Some(a) => if(a < 2147483648u64) { Some(a as u32) } else { None },
+                None => None
+            }
+    }
+}
+
+// Strict finite decimal grammar validator for AI sampling temperature (eliminates JSON injection!).
+// Accepts finite non-negative ASCII decimals in 0.0..=100.0; requires > 0.0 for mode_a, == 0.0 for unsubsidized.
+fn parse_and_validate_temperature(obj: &Json, mode: &str) -> Option<String> {
+    let raw_s = match(Json::get(obj, "temperature")) {
+        None =>
+            return(Some(if(mode == "mode_a") { String::from("0.8") } else { String::from("0.0") }), @parse_and_validate_temperature),
+        Some(v) => match(v) {
+            Json::Number(s) => trim_ascii(s.as_str()),
+            Json::Text(s) => trim_ascii(s.as_str()),
+            _ => return(None, @parse_and_validate_temperature)
+        }
+    };
+    let bs = raw_s.as_bytes();
+    if(bs.len() == 0usize or { bs.len() > 16usize }) {
+        return(None, @parse_and_validate_temperature)
+    };
+    let mut dot_pos: Option<usize> = None;
+    for(0..bs.len()) { i =>
+        let c = bs[i];
+        if(c == 46u8) { // '.'
+            if(dot_pos.is_some()) { return(None, @parse_and_validate_temperature) };
+            dot_pos = Some(i)
+        } else if(c < 48u8 or { c > 57u8 }) {
+            return(None, @parse_and_validate_temperature)
+        } else { () }
+    };
+    let (whole_s, frac_s) = match(dot_pos) {
+        Some(dp) =>
+            if(dp == 0usize or { dp + 1usize >= bs.len() }) {
+                return(None, @parse_and_validate_temperature)
+            };
+            (raw_s.as_str().slice(0, dp), raw_s.as_str().slice(dp + 1usize, raw_s.len())),
+        None => (raw_s.as_str(), "")
+    };
+    let whole = match(parse_u64_ascii(whole_s)) {
+        Some(w) => w,
+        None => return(None, @parse_and_validate_temperature)
+    };
+    let mut frac_nonzero = false;
+    let fbs = frac_s.as_bytes();
+    for(0..fbs.len()) { i =>
+        if(fbs[i] != 48u8) { frac_nonzero = true };
+    };
+    // Enforce finite bound 0.0 <= T <= 100.0
+    if(whole > 100u64 or { (whole == 100u64 and { frac_nonzero }) }) {
+        return(None, @parse_and_validate_temperature)
+    };
+    let is_zero = whole == 0u64 and { not(frac_nonzero) };
+    if(mode == "mode_a" and { is_zero }) {
+        return(None, @parse_and_validate_temperature)
+    };
+    if(mode == "unsubsidized" and { not(is_zero) }) {
+        return(None, @parse_and_validate_temperature)
+    };
+    // Reconstruct canonical sanitized ASCII JSON number
+    let canon = if(frac_s.len() > 0usize) {
+        u64_to_decimal_string(whole) + "." + frac_s
+    } else {
+        u64_to_decimal_string(whole)
+    };
+    Some(canon)
 }
 
 // Exact 18-decimal human-readable string (no ticker suffix, ZERO float precision loss!)
@@ -410,11 +510,25 @@ fn parse_quod_decimal_to_atto(s: &str) -> Option<u128> {
     checked_add_u128(whole_atto, frac_atto)
 }
 
+// Strictly parse a u128 atto-unit amount from `atto_key` or decimal `key`.
+// If a key is EXPLICITLY provided with an empty/non-numeric/invalid value, returns `None` (never silently falls back to `def`!).
 fn json_get_quod_atto(obj: &Json, key: &str, atto_key: &str, def: u128) -> Option<u128> {
-    match(json_get_number_text(obj, atto_key)) {
-        Some(a_txt) => parse_u128_decimal(trim_ascii(a_txt.as_str()).as_str()),
-        None => match(json_get_number_text(obj, key)) {
-            Some(q_txt) => parse_quod_decimal_to_atto(q_txt.as_str()),
+    match(Json::get(obj, atto_key)) {
+        Some(v) => match(v) {
+            Json::Number(s) => parse_u128_decimal(trim_ascii(s.as_str()).as_str()),
+            Json::Text(s) =>
+                let t = trim_ascii(s.as_str());
+                if(t.len() == 0usize) { None } else { parse_u128_decimal(t.as_str()) },
+            _ => None
+        },
+        None => match(Json::get(obj, key)) {
+            Some(v) => match(v) {
+                Json::Number(s) => parse_quod_decimal_to_atto(s.as_str()),
+                Json::Text(s) =>
+                    let t = trim_ascii(s.as_str());
+                    if(t.len() == 0usize) { None } else { parse_quod_decimal_to_atto(t.as_str()) },
+                _ => None
+            },
             None => Some(def)
         }
     }
@@ -433,7 +547,7 @@ fn now_unix_secs() -> u64 / {Clock} {
     if(ns <= 0i64) { 1700000000u64 } else { (ns / 1000000000i64) as u64 }
 }
 
-// ---- Security Validators (Loopback Bind & Origin Check) ----
+// ---- Security Validators (Loopback Bind, Strict Host Anti-DNS-Rebinding, & Hardened Origin) ----
 
 pub fn is_loopback_addr_str(addr: &str) -> Bool {
     match(SocketAddr::parse(addr)) {
@@ -444,39 +558,62 @@ pub fn is_loopback_addr_str(addr: &str) -> Bool {
     }
 }
 
-fn check_origin_loopback(origin: &str) -> Bool {
-    if(origin.len() == 0usize) {
-        return(true, @check_origin_loopback)
+fn is_exact_loopback_authority(auth_lower: &str, bound_port: u16) -> Bool {
+    if(bound_port == 0u16) {
+        return(false, @is_exact_loopback_authority)
     };
-    let low = ascii_lower_string(origin);
-    let s = low.as_str();
-    let rest = if(s.starts_with("http://")) {
-        s.slice(7, s.len())
-    } else if(s.starts_with("https://")) {
-        s.slice(8, s.len())
-    } else {
+    let pstr = u64_to_decimal_string(bound_port as u64);
+    let exp_v4 = String::from("127.0.0.1:") + pstr.as_str();
+    let exp_lh = String::from("localhost:") + pstr.as_str();
+    let exp_v6 = String::from("[::1]:") + pstr.as_str();
+    auth_lower == exp_v4.as_str()
+        or { auth_lower == exp_lh.as_str() }
+        or { auth_lower == exp_v6.as_str() }
+}
+
+// Strict Host header validation: blocks DNS rebinding across ALL endpoints (static + API).
+pub fn check_host_loopback(host: &str, bound_port: u16) -> Bool {
+    if(host.len() == 0usize) {
+        return(false, @check_host_loopback)
+    };
+    let low = ascii_lower_string(trim_ascii(host).as_str());
+    is_exact_loopback_authority(low.as_str(), bound_port)
+}
+
+// Strict Origin header validation: exact `http://`, exact bound loopback `:<port>`, ZERO `@`, ZERO trailing path!
+pub fn check_origin_loopback(origin: &str, bound_port: u16) -> Bool {
+    if(origin.len() == 0usize) {
         return(false, @check_origin_loopback)
     };
-    // Extract authority up to first '/'
-    let auth = match(rest.find("/")) {
-        Some(idx) => rest.slice(0, idx),
-        None => rest
+    let low = ascii_lower_string(trim_ascii(origin).as_str());
+    let s = low.as_str();
+    if(not(s.starts_with("http://"))) {
+        return(false, @check_origin_loopback)
     };
-    if(auth.starts_with("[::1]")) {
-        auth.len() == 5usize or { auth.as_bytes()[5] == 58u8 }
-    } else {
-        let host = match(auth.find(":")) {
-            Some(c) => auth.slice(0, c),
-            None => auth
+    let rest = s.slice(7, s.len());
+    // Reject any userinfo ('@'), path ('/'), query ('?'), fragment ('#'), or whitespace
+    let rbs = rest.as_bytes();
+    for(0..rbs.len()) { i =>
+        let c = rbs[i];
+        if(c == 64u8 or { c == 47u8 } or { c == 63u8 } or { c == 35u8 } or { c <= 32u8 }) {
+            return(false, @check_origin_loopback)
         };
-        host == "127.0.0.1" or { host == "localhost" }
-    }
+    };
+    is_exact_loopback_authority(rest, bound_port)
 }
 
 // ---- Wallet Metadata Persistence (Public Fields Only, Zero Secrets) ----
 
+fn default_wallet_file_path(datadir: &str) -> String {
+    String::from(datadir) + "/wallet.qod"
+}
+
+fn founder_wallet_file_path(datadir: &str) -> String {
+    String::from(datadir) + "/founder/founder.wallet"
+}
+
 fn wallet_file_path(st: &WalletRpcState) -> String {
-    st.datadir.clone() + "/wallet.qod"
+    st.wallet_path.clone()
 }
 
 fn wallet_meta_path(st: &WalletRpcState) -> String {
@@ -500,26 +637,37 @@ fn save_wallet_public_meta(st: &WalletRpcState) -> Bool / {FileWrite} {
     }
 }
 
-fn load_wallet_public_meta(datadir: &str, default_net: &str) -> WalletPublicMeta / {FileRead} {
-    let wpath = String::from(datadir) + "/wallet.qod";
-    let exists = match(read(wpath.as_str())) { Ok(b) => b.len() > 0usize, Err(_) => false };
+fn load_wallet_public_meta(datadir: &str, default_net: &str) -> (WalletPublicMeta, String) / {FileRead} {
+    let std_wpath = default_wallet_file_path(datadir);
+    let fnd_wpath = founder_wallet_file_path(datadir);
+    let std_exists = match(read(std_wpath.as_str())) { Ok(b) => b.len() > 0usize, Err(_) => false };
+    let fnd_exists = if(std_exists) {
+        false
+    } else {
+        match(read(fnd_wpath.as_str())) { Ok(b) => b.len() > 0usize, Err(_) => false }
+    };
+    let exists = std_exists or { fnd_exists };
+    let resolved_path = if(fnd_exists) { fnd_wpath } else { std_wpath };
+    let default_lbl = if(fnd_exists) { "Founder Keystore" } else { "Primary Quod Wallet" };
+
     let mpath = String::from(datadir) + "/wallet_meta.json";
-    match(read(mpath.as_str())) {
+    let meta = match(read(mpath.as_str())) {
         Ok(raw) =>
             let txt = match(String::from_utf8(raw)) { Ok(s) => s, Err(_) => String::new() };
             match(Json::parse(txt.as_str())) {
                 Ok(obj) =>
+                    let acc = match(json_get_account_strict(&obj)) { Some(a) => a, None => 0u32 };
                     WalletPublicMeta {
                         exists: exists,
                         address: json_get_str(&obj, "address", ""),
-                        label: json_get_str(&obj, "label", "Primary Quod Wallet"),
+                        label: json_get_str(&obj, "label", default_lbl),
                         network: json_get_str(&obj, "network", default_net),
-                        account: json_get_u64(&obj, "account", 0u64) as u32,
+                        account: acc,
                     },
                 Err(_) => WalletPublicMeta {
                     exists: exists,
                     address: String::new(),
-                    label: String::from("Primary Quod Wallet"),
+                    label: String::from(default_lbl),
                     network: String::from(default_net),
                     account: 0u32,
                 }
@@ -527,11 +675,12 @@ fn load_wallet_public_meta(datadir: &str, default_net: &str) -> WalletPublicMeta
         Err(_) => WalletPublicMeta {
             exists: exists,
             address: String::new(),
-            label: String::from("Primary Quod Wallet"),
+            label: String::from(default_lbl),
             network: String::from(default_net),
             account: 0u32,
         }
-    }
+    };
+    (meta, resolved_path)
 }
 
 // ---- Genesis & Chain Initialization ----
@@ -544,11 +693,17 @@ fn make_genesis_providers(is_mainnet: Bool, net_id: u64) -> Vec<RpcProviderEntry
     let s0 = det_seed32(if(is_mainnet) { "QUOD-MAINNET-PROV-0" } else { "QUOD-TESTNET-PROV-0" }, 0u64);
     let w0 = wallet_generate("Helios Tensor Foundry", net_id, &s0);
     let a0 = wallet_address_bech32m(&w0, is_mainnet);
+    let pk0 = w0.slh.pk;
+    let id0 = w0.iroh_node_id;
+    let ek0 = w0.kem.ek.clone();
     Vec::push(&mut out, RpcProviderEntry {
         name: String::from("Helios Tensor Foundry"),
         model: String::from("Qwen2.5-7B-Instruct-FP8-dynamic"),
         model_id: qwen_id,
-        wallet: w0,
+        slh_pk: pk0,
+        iroh_node_id: id0,
+        kem_ek: ek0,
+        sim_wallet: Some(w0),
         address: a0,
         bond_amount: 150000u128 * ONE_QOD,
         unlock_height: 525600u64,
@@ -559,11 +714,17 @@ fn make_genesis_providers(is_mainnet: Bool, net_id: u64) -> Vec<RpcProviderEntry
     let s1 = det_seed32(if(is_mainnet) { "QUOD-MAINNET-PROV-1" } else { "QUOD-TESTNET-PROV-1" }, 1u64);
     let w1 = wallet_generate("Aethelgard PQ Inference", net_id, &s1);
     let a1 = wallet_address_bech32m(&w1, is_mainnet);
+    let pk1 = w1.slh.pk;
+    let id1 = w1.iroh_node_id;
+    let ek1 = w1.kem.ek.clone();
     Vec::push(&mut out, RpcProviderEntry {
         name: String::from("Aethelgard PQ Inference"),
         model: String::from("Qwen2.5-7B-Instruct-FP8-dynamic"),
         model_id: qwen_id,
-        wallet: w1,
+        slh_pk: pk1,
+        iroh_node_id: id1,
+        kem_ek: ek1,
+        sim_wallet: Some(w1),
         address: a1,
         bond_amount: 95000u128 * ONE_QOD,
         unlock_height: 262800u64,
@@ -574,11 +735,17 @@ fn make_genesis_providers(is_mainnet: Bool, net_id: u64) -> Vec<RpcProviderEntry
     let s2 = det_seed32(if(is_mainnet) { "QUOD-MAINNET-PROV-2" } else { "QUOD-TESTNET-PROV-2" }, 2u64);
     let w2 = wallet_generate("Binius Micro-Cluster", net_id, &s2);
     let a2 = wallet_address_bech32m(&w2, is_mainnet);
+    let pk2 = w2.slh.pk;
+    let id2 = w2.iroh_node_id;
+    let ek2 = w2.kem.ek.clone();
     Vec::push(&mut out, RpcProviderEntry {
         name: String::from("Binius Micro-Cluster"),
         model: String::from("TinyStories-8M"),
         model_id: tiny_id,
-        wallet: w2,
+        slh_pk: pk2,
+        iroh_node_id: id2,
+        kem_ek: ek2,
+        sim_wallet: Some(w2),
         address: a2,
         bond_amount: 40000u128 * ONE_QOD,
         unlock_height: 131400u64,
@@ -588,6 +755,15 @@ fn make_genesis_providers(is_mainnet: Bool, net_id: u64) -> Vec<RpcProviderEntry
     out
 }
 
+fn zeroize_provider_sim_wallets(providers: &mut Vec<RpcProviderEntry>) {
+    for(0..providers.len()) { i =>
+        match(&mut providers[i].sim_wallet) {
+            Some(sw) => wallet_zeroize(sw),
+            None => ()
+        }
+    }
+}
+
 pub fn wallet_rpc_state_init(
     datadir: &str,
     ui_dir: &str,
@@ -595,7 +771,7 @@ pub fn wallet_rpc_state_init(
 ) -> WalletRpcState / {FileRead, FileWrite, FileChange, FileMetadata, Clock} {
     let _ = create_dir_all(datadir);
     let default_net = if(network_arg == "testnet") { "testnet" } else { "mainnet" };
-    let meta = load_wallet_public_meta(datadir, default_net);
+    let (meta, resolved_wpath) = load_wallet_public_meta(datadir, default_net);
     let net_str = if(meta.exists and { meta.network.as_str() == "testnet" or { meta.network.as_str() == "mainnet" } }) {
         meta.network.clone()
     } else {
@@ -605,8 +781,9 @@ pub fn wallet_rpc_state_init(
     let net_id = if(is_mainnet) { NETWORK_MAINNET } else { NETWORK_TESTNET };
 
     // Deterministic local proposer/faucet wallet + 1-sector PoR replica for real L1 block production
-    let prop_seed = det_seed32(if(is_mainnet) { "QUOD-LOCAL-PROPOSER-MAINNET" } else { "QUOD-LOCAL-PROPOSER-TESTNET" }, net_id);
+    let mut prop_seed = det_seed32(if(is_mainnet) { "QUOD-LOCAL-PROPOSER-MAINNET" } else { "QUOD-LOCAL-PROPOSER-TESTNET" }, net_id);
     let proposer_wallet = wallet_generate("quod-local-proposer", net_id, &prop_seed);
+    zeroize_32(&mut prop_seed);
 
     let mut por_model_data = Vec::with_capacity(SECTOR_BYTES);
     for(0..SECTOR_BYTES) { i => Vec::push(&mut por_model_data, int_and((i * 17 + 13) as u32, 0xffu32) as u8) };
@@ -641,12 +818,16 @@ pub fn wallet_rpc_state_init(
         let _ = save_chain_to_disk(cdir.as_str(), &chain.active);
     };
 
-    let token = hex_32(&os_csprng_32());
+    let mut tok_rand = os_csprng_32();
+    let token = hex_32(&tok_rand);
+    zeroize_32(&mut tok_rand);
     let providers = make_genesis_providers(is_mainnet, net_id);
 
     WalletRpcState {
         datadir: String::from(datadir),
         ui_dir: String::from(ui_dir),
+        wallet_path: resolved_wpath,
+        bound_port: 8545u16,
         network: net_str,
         is_mainnet: is_mainnet,
         network_id: net_id,
@@ -663,6 +844,8 @@ pub fn wallet_rpc_state_init(
         wallet_meta: meta,
         unlocked_wallet: None,
         unlocked_account: 0u32,
+        failed_unlock_attempts: 0u32,
+        unlock_cooldown_until_ns: 0i64,
         requests_handled: 0u64,
         p2p_datagrams_rx: 0u64,
     }
@@ -673,12 +856,17 @@ fn switch_state_network(st: &mut WalletRpcState, new_net: &str) / {FileRead, Fil
     if(want_main == st.is_mainnet) {
         return((), @switch_state_network)
     };
+    // Zeroize previous proposer & simulated provider secret keys before switching networks
+    wallet_zeroize(&mut st.proposer_wallet);
+    zeroize_provider_sim_wallets(&mut st.providers);
+
     st.is_mainnet = want_main;
     st.network = String::from(if(want_main) { "mainnet" } else { "testnet" });
     st.network_id = if(want_main) { NETWORK_MAINNET } else { NETWORK_TESTNET };
 
-    let prop_seed = det_seed32(if(want_main) { "QUOD-LOCAL-PROPOSER-MAINNET" } else { "QUOD-LOCAL-PROPOSER-TESTNET" }, st.network_id);
+    let mut prop_seed = det_seed32(if(want_main) { "QUOD-LOCAL-PROPOSER-MAINNET" } else { "QUOD-LOCAL-PROPOSER-TESTNET" }, st.network_id);
     st.proposer_wallet = wallet_generate("quod-local-proposer", st.network_id, &prop_seed);
+    zeroize_32(&mut prop_seed);
     st.por_replica = seal_sector(&Digest { bytes: st.proposer_wallet.slh.pk }, &st.por_tree.model_id, 0u64, &st.por_model_data);
 
     let init_beacon = b3_hash(
@@ -911,7 +1099,7 @@ fn build_utxo_json(u: &UtxoEntry, is_mainnet: Bool) -> String {
 }
 
 fn build_provider_json(p: &RpcProviderEntry) -> String {
-    let kem_fp = wallet_mlkem_fingerprint(&p.wallet);
+    let kem_fp = b3_hash(Vec::as_slice(&p.kem_ek));
     String::from("{")
         + "\"address\":" + jstr(p.address.as_str()).as_str()
         + ",\"name\":" + jstr(p.name.as_str()).as_str()
@@ -922,9 +1110,9 @@ fn build_provider_json(p: &RpcProviderEntry) -> String {
         + ",\"unlock_height\":" + u64_to_decimal_string(p.unlock_height).as_str()
         + ",\"status\":" + jstr(p.status.as_str()).as_str()
         + ",\"spot_zk_audits_passed\":" + u64_to_decimal_string(p.audits_passed).as_str()
-        + ",\"slh_dsa_pk_hex\":" + jstr(hex_32(&p.wallet.slh.pk).as_str()).as_str()
+        + ",\"slh_dsa_pk_hex\":" + jstr(hex_32(&p.slh_pk).as_str()).as_str()
         + ",\"ml_kem_pk_fp_hex\":" + jstr(hex_32(&kem_fp).as_str()).as_str()
-        + ",\"iroh_node_id_hex\":" + jstr(hex_32(&p.wallet.iroh_node_id).as_str()).as_str()
+        + ",\"iroh_node_id_hex\":" + jstr(hex_32(&p.iroh_node_id).as_str()).as_str()
         + "}"
 }
 
@@ -935,7 +1123,7 @@ fn build_balances_json(st: &WalletRpcState) -> Option<String> {
     };
     let l = &st.chain.active;
     let addr = wallet_address_bech32m(w, st.is_mainnet);
-    // Compute liquid_unlocked, locked_nonbond, bonded_active using ledger height + 1 spendability
+    // Compute liquid_unlocked, locked_nonbond, bonded_active using ledger's canonical `is_active_bond_utxo`
     let mut liquid = 0u128;
     let mut locked_nonbond = 0u128;
     let mut bonded_active = 0u128;
@@ -945,7 +1133,7 @@ fn build_balances_json(st: &WalletRpcState) -> Option<String> {
     for(0..l.utxos.len()) { i =>
         let u = &l.utxos[i];
         if(ct_eq_32(&u.out.owner_pk, &w.slh.pk)) {
-            if(u.out.is_bond and { u.out.unlock_height > l.height }) {
+            if(is_active_bond_utxo(&u.out, l.height)) {
                 bonded_active = bonded_active + u.out.amount
             } else if(u.out.unlock_height > spend_h) {
                 locked_nonbond = locked_nonbond + u.out.amount
@@ -1099,8 +1287,10 @@ struct HttpRequest {
     method: String,
     path: String,
     query: String,
+    host: String,
     x_quod_token: String,
     origin: String,
+    sec_fetch_site: String,
     body: Vec<u8>,
 }
 
@@ -1111,16 +1301,48 @@ fn reason_phrase(status: u32) -> &str {
     else if(status == 403u32) { "Forbidden" }
     else if(status == 404u32) { "Not Found" }
     else if(status == 405u32) { "Method Not Allowed" }
+    else if(status == 408u32) { "Request Timeout" }
+    else if(status == 409u32) { "Conflict" }
     else if(status == 413u32) { "Payload Too Large" }
+    else if(status == 429u32) { "Too Many Requests" }
     else { "Internal Server Error" }
+}
+
+// Write bytes respecting a hard monotonic wall-clock deadline (anti-Slowloris write loop).
+fn write_bounded_with_deadline(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline_ns: i64
+) -> Bool / {Net, Clock} {
+    let total = data.len();
+    let mut off = 0usize;
+    while({ off < total }) {
+        if(monotonic() > deadline_ns) {
+            return(false, @write_bounded_with_deadline)
+        };
+        let end = if(total - off > 8192usize) { off + 8192usize } else { total };
+        let mut chunk = Vec::with_capacity(end - off);
+        for(off..end) { i => Vec::push(&mut chunk, data[i]) };
+        match(TcpStream::write(stream, Vec::as_slice(&chunk))) {
+            Ok(n) =>
+                if(n == 0usize) {
+                    return(false, @write_bounded_with_deadline)
+                };
+                off = off + n,
+            Err(_) => return(false, @write_bounded_with_deadline)
+        }
+    };
+    true
 }
 
 fn send_http_response(
     stream: &mut TcpStream,
     status: u32,
     content_type: &str,
-    body: &[u8]
-) / {Net} {
+    body: &[u8],
+    _unused_deadline_ns: i64
+) / {Net, Clock} {
+    let write_deadline_ns = monotonic() + HTTP_REQUEST_DEADLINE_NS;
     let hdr = String::from("HTTP/1.1 ") + u64_to_decimal_string(status as u64).as_str()
         + " " + reason_phrase(status) + "\r\n"
         + "X-Content-Type-Options: nosniff\r\n"
@@ -1131,37 +1353,50 @@ fn send_http_response(
         + "Content-Type: " + content_type + "\r\n"
         + "Content-Length: " + u64_to_decimal_string(body.len() as u64).as_str() + "\r\n"
         + "Connection: close\r\n\r\n";
-    let _ = TcpStream::write_all(stream, hdr.as_bytes());
-    if(body.len() > 0usize) {
-        let _ = TcpStream::write_all(stream, body);
+    if(write_bounded_with_deadline(stream, hdr.as_bytes(), write_deadline_ns) and { body.len() > 0usize }) {
+        let _ = write_bounded_with_deadline(stream, body, write_deadline_ns);
     };
 }
 
-fn send_json(stream: &mut TcpStream, status: u32, json_body: &str) / {Net} {
-    send_http_response(stream, status, "application/json; charset=utf-8", json_body.as_bytes())
+fn send_json(stream: &mut TcpStream, status: u32, json_body: &str, deadline_ns: i64) / {Net, Clock} {
+    send_http_response(stream, status, "application/json; charset=utf-8", json_body.as_bytes(), deadline_ns)
 }
 
-fn send_json_error(stream: &mut TcpStream, status: u32, msg: &str) / {Net} {
+fn send_json_error(stream: &mut TcpStream, status: u32, msg: &str, deadline_ns: i64) / {Net, Clock} {
     let body = String::from("{\"error\":") + jstr(msg).as_str() + "}";
-    send_json(stream, status, body.as_str())
+    send_json(stream, status, body.as_str(), deadline_ns)
 }
 
-// Returns Ok(HttpRequest) or Err(status_code)
-fn read_bounded_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u32> / {Net} {
-    let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_secs(5u64)));
-    let _ = TcpStream::set_write_timeout(stream, Some(Duration::from_secs(5u64)));
+// Returns Ok(HttpRequest) or Err(status_code).
+// Enforces hard wall-clock total request deadline (3000 ms) + 500 ms socket timeouts against Slowloris,
+// and strictly validates Host (required, non-duplicate), Content-Length (non-duplicate, overflow-safe),
+// and rejects ANY Transfer-Encoding header.
+fn read_bounded_http_request(stream: &mut TcpStream, deadline_ns: i64) -> Result<HttpRequest, u32> / {Net, Clock} {
+    let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_millis(HTTP_IO_TIMEOUT_MS)));
+    let _ = TcpStream::set_write_timeout(stream, Some(Duration::from_millis(HTTP_IO_TIMEOUT_MS)));
 
     let mut raw: Vec<u8> = Vec::with_capacity(4096);
     let sep = "\r\n\r\n".as_bytes();
     let mut hdr_end: Option<usize> = None;
 
     while({ hdr_end.is_none() }) {
+        if(monotonic() > deadline_ns) {
+            return(Err(408u32), @read_bounded_http_request)
+        };
         if(raw.len() > MAX_HTTP_HEADER_BYTES) {
             return(Err(413u32), @read_bounded_http_request)
         };
         let chunk = match(TcpStream::read(stream, 4096usize)) {
             Ok(c) => c,
-            Err(_) => return(Err(400u32), @read_bounded_http_request)
+            Err(_) =>
+                if(monotonic() > deadline_ns) {
+                    return(Err(408u32), @read_bounded_http_request)
+                } else {
+                    return(Err(400u32), @read_bounded_http_request)
+                }
+        };
+        if(monotonic() > deadline_ns) {
+            return(Err(408u32), @read_bounded_http_request)
         };
         if(chunk.len() == 0usize) {
             return(Err(400u32), @read_bounded_http_request)
@@ -1193,8 +1428,12 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u32>
     };
 
     let mut content_len = 0usize;
+    let mut cl_seen = false;
+    let mut host = String::new();
+    let mut host_seen = false;
     let mut x_token = String::new();
     let mut origin = String::new();
+    let mut sec_fetch_site = String::new();
 
     for(1..lines.len()) { i =>
         let line = lines[i];
@@ -1202,7 +1441,20 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u32>
             Some(c) =>
                 let k = ascii_lower_string(trim_ascii(line.slice(0, c)).as_str());
                 let v = trim_ascii(line.slice(c + 1usize, line.len()));
-                if(k.as_str() == "content-length") {
+                if(k.as_str() == "host") {
+                    if(host_seen) {
+                        return(Err(400u32), @read_bounded_http_request)
+                    };
+                    host_seen = true;
+                    host = v.clone()
+                } else if(k.as_str() == "transfer-encoding") {
+                    // Reject ANY Transfer-Encoding header (eliminates CL/TE request smuggling!)
+                    return(Err(400u32), @read_bounded_http_request)
+                } else if(k.as_str() == "content-length") {
+                    if(cl_seen) {
+                        return(Err(400u32), @read_bounded_http_request)
+                    };
+                    cl_seen = true;
                     match(parse_u64_ascii(v.as_str())) {
                         Some(cl) =>
                             if(cl > (MAX_HTTP_TOTAL_BYTES as u64)) {
@@ -1215,9 +1467,15 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u32>
                     x_token = v.clone()
                 } else if(k.as_str() == "origin") {
                     origin = v.clone()
+                } else if(k.as_str() == "sec-fetch-site") {
+                    sec_fetch_site = v.clone()
                 } else { () },
             None => ()
         }
+    };
+
+    if(not(host_seen) or { host.len() == 0usize }) {
+        return(Err(400u32), @read_bounded_http_request)
     };
 
     let body_start = he + 4usize;
@@ -1225,11 +1483,22 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u32>
         return(Err(413u32), @read_bounded_http_request)
     };
     while({ raw.len() < body_start + content_len }) {
+        if(monotonic() > deadline_ns) {
+            return(Err(408u32), @read_bounded_http_request)
+        };
         let want = (body_start + content_len) - raw.len();
         let ask = if(want > 8192usize) { 8192usize } else { want };
         let chunk = match(TcpStream::read(stream, ask)) {
             Ok(c) => c,
-            Err(_) => return(Err(400u32), @read_bounded_http_request)
+            Err(_) =>
+                if(monotonic() > deadline_ns) {
+                    return(Err(408u32), @read_bounded_http_request)
+                } else {
+                    return(Err(400u32), @read_bounded_http_request)
+                }
+        };
+        if(monotonic() > deadline_ns) {
+            return(Err(408u32), @read_bounded_http_request)
         };
         if(chunk.len() == 0usize) {
             return(Err(400u32), @read_bounded_http_request)
@@ -1244,21 +1513,38 @@ fn read_bounded_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u32>
         method: method,
         path: path,
         query: query,
+        host: host,
         x_quod_token: x_token,
         origin: origin,
+        sec_fetch_site: sec_fetch_site,
         body: body,
     })
 }
 
-fn check_csrf_and_origin(req: &HttpRequest, st: &WalletRpcState, stream: &mut TcpStream) -> Bool / {Net} {
-    if(not(check_origin_loopback(req.origin.as_str()))) {
-        send_json_error(stream, 403u32, "Cross-origin request rejected");
-        return(false, @check_csrf_and_origin)
-    };
+fn check_csrf_and_origin(
+    req: &HttpRequest,
+    st: &WalletRpcState,
+    stream: &mut TcpStream,
+    deadline_ns: i64
+) -> Bool / {Net, Clock} {
+    if(req.origin.len() > 0usize) {
+        if(not(check_origin_loopback(req.origin.as_str(), st.bound_port))) {
+            send_json_error(stream, 403u32, "Cross-origin request rejected", deadline_ns);
+            return(false, @check_csrf_and_origin)
+        };
+    } else if(req.method.as_str() == "POST") {
+        // State-mutating POST MUST carry either a valid exact-port loopback Origin OR Sec-Fetch-Site: same-origin!
+        let sfs = ascii_lower_string(req.sec_fetch_site.as_str());
+        if(sfs.as_str() != "same-origin") {
+            send_json_error(stream, 403u32, "POST requests require exact loopback Origin or Sec-Fetch-Site: same-origin", deadline_ns);
+            return(false, @check_csrf_and_origin)
+        };
+    } else { () };
+
     let prov = req.x_quod_token.as_bytes();
     let exp = st.session_token.as_bytes();
     if(prov.len() == 0usize or { prov.len() != exp.len() } or { not(ct_eq_slice(prov, exp)) }) {
-        send_json_error(stream, 403u32, "Missing or invalid X-Quod-Token CSRF authentication header");
+        send_json_error(stream, 403u32, "Missing or invalid X-Quod-Token CSRF authentication header", deadline_ns);
         return(false, @check_csrf_and_origin)
     };
     true
@@ -1301,34 +1587,34 @@ fn parse_json_body(body: &Vec<u8>) -> Result<Json, String> {
 
 // ---- Endpoint Handlers ----
 
-fn handle_static_get(path: &str, st: &WalletRpcState, stream: &mut TcpStream) / {Net, FileRead} {
+fn handle_static_get(path: &str, st: &WalletRpcState, stream: &mut TcpStream, deadline_ns: i64) / {Net, Clock, FileRead} {
     if(path == "/" or { path == "/index.html" }) {
         let fpath = st.ui_dir.clone() + "/index.html";
         match(read(fpath.as_str())) {
             Ok(raw) =>
                 let html_raw = match(String::from_utf8(raw)) { Ok(s) => s, Err(_) => String::new() };
                 let injected = replace_once(html_raw.as_str(), "__QUOD_SESSION_TOKEN__", st.session_token.as_str());
-                send_http_response(stream, 200u32, "text/html; charset=utf-8", injected.as_bytes()),
-            Err(_) => send_json_error(stream, 404u32, "UI index.html not found")
+                send_http_response(stream, 200u32, "text/html; charset=utf-8", injected.as_bytes(), deadline_ns),
+            Err(_) => send_json_error(stream, 404u32, "UI index.html not found", deadline_ns)
         }
     } else if(path == "/styles.css") {
         let fpath = st.ui_dir.clone() + "/styles.css";
         match(read(fpath.as_str())) {
-            Ok(raw) => send_http_response(stream, 200u32, "text/css; charset=utf-8", Vec::as_slice(&raw)),
-            Err(_) => send_json_error(stream, 404u32, "styles.css not found")
+            Ok(raw) => send_http_response(stream, 200u32, "text/css; charset=utf-8", Vec::as_slice(&raw), deadline_ns),
+            Err(_) => send_json_error(stream, 404u32, "styles.css not found", deadline_ns)
         }
     } else if(path == "/app.js") {
         let fpath = st.ui_dir.clone() + "/app.js";
         match(read(fpath.as_str())) {
-            Ok(raw) => send_http_response(stream, 200u32, "application/javascript; charset=utf-8", Vec::as_slice(&raw)),
-            Err(_) => send_json_error(stream, 404u32, "app.js not found")
+            Ok(raw) => send_http_response(stream, 200u32, "application/javascript; charset=utf-8", Vec::as_slice(&raw), deadline_ns),
+            Err(_) => send_json_error(stream, 404u32, "app.js not found", deadline_ns)
         }
     } else {
-        send_json_error(stream, 404u32, "Not found")
+        send_json_error(stream, 404u32, "Not found", deadline_ns)
     }
 }
 
-fn handle_address_validate(query: &str, stream: &mut TcpStream) / {Net} {
+fn handle_address_validate(query: &str, stream: &mut TcpStream, deadline_ns: i64) / {Net, Clock} {
     let addr = trim_ascii(parse_query_param(query, "addr").as_str());
     match(decode_quod_address(addr.as_str())) {
         Some((is_main, ver, pk32)) =>
@@ -1342,19 +1628,28 @@ fn handle_address_validate(query: &str, stream: &mut TcpStream) / {Net} {
                 + ",\"pubkey_hex\":" + jstr(hex_32(&pk32).as_str()).as_str()
                 + ",\"address\":" + jstr(canon.as_str()).as_str()
                 + "}";
-            send_json(stream, 200u32, resp.as_str()),
+            send_json(stream, 200u32, resp.as_str(), deadline_ns),
         None =>
-            send_json(stream, 200u32, "{\"valid\":false,\"error\":\"Invalid Quod BIP-350 Bech32m address or checksum\"}")
+            send_json(stream, 200u32, "{\"valid\":false,\"error\":\"Invalid Quod BIP-350 Bech32m address or checksum\"}", deadline_ns)
     }
 }
 
-fn handle_wallet_generate(body: &Json, st: &WalletRpcState, stream: &mut TcpStream) / {Net} {
+fn handle_wallet_generate(body: &Json, st: &WalletRpcState, stream: &mut TcpStream, deadline_ns: i64) / {Net, Clock} {
     let net_in = ascii_lower_string(trim_ascii(json_get_str(body, "network", st.network.as_str()).as_str()).as_str());
     let is_main = net_in.as_str() != "testnet";
     let net_s = if(is_main) { "mainnet" } else { "testnet" };
     let net_id = if(is_main) { NETWORK_MAINNET } else { NETWORK_TESTNET };
     let passphrase = json_get_str(body, "passphrase", "");
-    let account = json_get_u64(body, "account", 0u64) as u32;
+    if(not(is_valid_ascii_passphrase(passphrase.as_str()))) {
+        send_json_error(stream, 400u32, "BIP-39 passphrase must contain printable ASCII characters only (0x20..=0x7E)", deadline_ns);
+        return((), @handle_wallet_generate)
+    };
+    let account = match(json_get_account_strict(body)) {
+        Some(a) => a,
+        None =>
+            send_json_error(stream, 400u32, "Account index must be a non-negative integer < 2147483648", deadline_ns);
+            return((), @handle_wallet_generate)
+    };
 
     let mut ent = os_csprng_32();
     let phrase = entropy_to_mnemonic_24(&ent);
@@ -1383,8 +1678,8 @@ fn handle_wallet_generate(body: &Json, st: &WalletRpcState, stream: &mut TcpStre
                 + ",\"derivation_path\":" + jstr(dpath.as_str()).as_str()
                 + ",\"pq_identity\":" + pq_json.as_str()
                 + "}";
-            send_json(stream, 200u32, resp.as_str()),
-        None => send_json_error(stream, 500u32, "Failed to derive PQ wallet from generated mnemonic")
+            send_json(stream, 200u32, resp.as_str(), deadline_ns),
+        None => send_json_error(stream, 500u32, "Failed to derive PQ wallet from generated mnemonic", deadline_ns)
     }
 }
 
@@ -1392,7 +1687,8 @@ fn handle_wallet_create_or_restore(
     body: &Json,
     st: &mut WalletRpcState,
     is_restore: Bool,
-    stream: &mut TcpStream
+    stream: &mut TcpStream,
+    deadline_ns: i64
 ) / {Net, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
     let phrase = json_get_str(body, "mnemonic", "");
     let passphrase = json_get_str(body, "passphrase", "");
@@ -1404,21 +1700,46 @@ fn handle_wallet_create_or_restore(
     let default_lbl = if(is_restore) { "Restored Quod Wallet" } else { "Primary Quod Wallet" };
     let lbl_raw = trim_ascii(json_get_str(body, "label", default_lbl).as_str());
     let label = if(lbl_raw.len() > 0usize) { lbl_raw } else { String::from(default_lbl) };
-    let account = json_get_u64(body, "account", 0u64) as u32;
+    let force_overwrite = json_get_bool(body, "force_overwrite", false);
 
+    if(label.as_bytes().len() > RPC_MAX_LABEL_BYTES) {
+        send_json_error(stream, 400u32, "Wallet label must be <= 64 bytes", deadline_ns);
+        return((), @handle_wallet_create_or_restore)
+    };
+    if(not(is_valid_ascii_passphrase(passphrase.as_str()))) {
+        send_json_error(stream, 400u32, "BIP-39 passphrase must contain printable ASCII characters only (0x20..=0x7E)", deadline_ns);
+        return((), @handle_wallet_create_or_restore)
+    };
+    let account = match(json_get_account_strict(body)) {
+        Some(a) => a,
+        None =>
+            send_json_error(stream, 400u32, "Account index must be a non-negative integer < 2147483648", deadline_ns);
+            return((), @handle_wallet_create_or_restore)
+    };
     if(password.len() < 8usize) {
-        send_json_error(stream, 400u32, "Keystore password must be at least 8 characters");
+        send_json_error(stream, 400u32, "Keystore password must be at least 8 characters", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
     if(validate_mnemonic_24(phrase.as_str()).is_none()) {
-        send_json_error(stream, 400u32, "Invalid 24-word BIP-39 mnemonic or checksum");
+        send_json_error(stream, 400u32, "Invalid 24-word BIP-39 mnemonic or checksum", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
 
-    let w = match(wallet_generate_from_mnemonic(label.as_str(), net_id, phrase.as_str(), passphrase.as_str(), account)) {
+    // Guard against silent overwrite of an existing encrypted keystore unless explicitly authorized
+    let target_wpath = default_wallet_file_path(st.datadir.as_str());
+    let cur_wpath = wallet_file_path(st);
+    let already_exists = st.wallet_meta.exists
+        or { path_exists(target_wpath.as_str()) }
+        or { path_exists(cur_wpath.as_str()) };
+    if(already_exists and { not(force_overwrite) }) {
+        send_json_error(stream, 409u32, "Encrypted keystore already exists; pass force_overwrite: true to replace it", deadline_ns);
+        return((), @handle_wallet_create_or_restore)
+    };
+
+    let mut w = match(wallet_generate_from_mnemonic(label.as_str(), net_id, phrase.as_str(), passphrase.as_str(), account)) {
         Some(wal) => wal,
         None =>
-            send_json_error(stream, 400u32, "Failed to derive PQ keys from mnemonic");
+            send_json_error(stream, 400u32, "Failed to derive PQ keys from mnemonic", deadline_ns);
             return((), @handle_wallet_create_or_restore)
     };
 
@@ -1429,11 +1750,14 @@ fn handle_wallet_create_or_restore(
     };
     st.unlocked_wallet = None;
 
-    let wpath = wallet_file_path(st);
-    if(not(wallet_save(wpath.as_str(), &w, password.as_str()))) {
-        send_json_error(stream, 500u32, "Failed to persist encrypted 0600 keystore");
+    if(not(wallet_save(target_wpath.as_str(), &w, password.as_str()))) {
+        wallet_zeroize(&mut w);
+        send_json_error(stream, 500u32, "Failed to persist encrypted 0600 keystore", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
+    st.wallet_path = target_wpath;
+    st.failed_unlock_attempts = 0u32;
+    st.unlock_cooldown_until_ns = 0i64;
 
     switch_state_network(st, net_s);
     let addr = wallet_address_bech32m(&w, is_main);
@@ -1466,30 +1790,49 @@ fn handle_wallet_create_or_restore(
         + ",\"balances\":" + bal_json.as_str()
         + ",\"status\":" + status_json.as_str()
         + "}";
-    send_json(stream, 200u32, resp.as_str())
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
 fn handle_wallet_unlock(
     body: &Json,
     st: &mut WalletRpcState,
-    stream: &mut TcpStream
+    stream: &mut TcpStream,
+    deadline_ns: i64
 ) / {Net, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
+    let now_ns = monotonic();
+    if(now_ns < st.unlock_cooldown_until_ns) {
+        send_json_error(stream, 429u32, "Too many failed unlock attempts; wait before retrying", deadline_ns);
+        return((), @handle_wallet_unlock)
+    };
+
     let password = json_get_str(body, "password", "");
     if(not(st.wallet_meta.exists)) {
-        send_json_error(stream, 400u32, "No encrypted keystore found; create or restore a wallet first");
+        send_json_error(stream, 400u32, "No encrypted keystore found; create or restore a wallet first", deadline_ns);
         return((), @handle_wallet_unlock)
     };
     let wpath = wallet_file_path(st);
     let w = match(wallet_load(wpath.as_str(), password.as_str())) {
         Some(wal) => wal,
         None =>
-            send_json_error(stream, 400u32, "Invalid keystore password or corrupted keystore");
+            st.failed_unlock_attempts = st.failed_unlock_attempts + 1u32;
+            if(st.failed_unlock_attempts >= 3u32) {
+                let shift = if(st.failed_unlock_attempts > 9u32) { 6u32 } else { st.failed_unlock_attempts - 3u32 };
+                let secs = int_shl(1u64, shift as u64);
+                let capped_secs = if(secs > 60u64) { 60u64 } else { secs };
+                st.unlock_cooldown_until_ns = monotonic() + ((capped_secs as i64) * 1000000000i64)
+            };
+            send_json_error(stream, 400u32, "Invalid keystore password or corrupted keystore", deadline_ns);
             return((), @handle_wallet_unlock)
     };
+    st.failed_unlock_attempts = 0u32;
+    st.unlock_cooldown_until_ns = 0i64;
+
     match(&mut st.unlocked_wallet) {
         Some(prev) => wallet_zeroize(prev),
         None => ()
     };
+    st.unlocked_wallet = None;
+
     let is_main = w.network_id != NETWORK_TESTNET;
     let net_s = if(is_main) { "mainnet" } else { "testnet" };
     switch_state_network(st, net_s);
@@ -1516,73 +1859,80 @@ fn handle_wallet_unlock(
         + ",\"balances\":" + bal_json.as_str()
         + ",\"status\":" + status_json.as_str()
         + "}";
-    send_json(stream, 200u32, resp.as_str())
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
-fn handle_wallet_lock(st: &mut WalletRpcState, stream: &mut TcpStream) / {Net} {
+fn handle_wallet_lock(st: &mut WalletRpcState, stream: &mut TcpStream, deadline_ns: i64) / {Net, Clock} {
     match(&mut st.unlocked_wallet) {
         Some(w) => wallet_zeroize(w),
         None => ()
     };
     st.unlocked_wallet = None;
-    send_json(stream, 200u32, "{\"locked\":true,\"unlocked\":false}")
+    send_json(stream, 200u32, "{\"locked\":true,\"unlocked\":false}", deadline_ns)
 }
 
 fn handle_tx_send(
     body: &Json,
     st: &mut WalletRpcState,
-    stream: &mut TcpStream
+    stream: &mut TcpStream,
+    deadline_ns: i64
 ) / {Net, Clock, FileWrite, FileChange, FileMetadata} {
     if(st.unlocked_wallet.is_none()) {
-        send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first");
+        send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_tx_send)
     };
     let to_addr = trim_ascii(json_get_str(body, "to_address", "").as_str());
     let (dest_main, _ver, dest_pk) = match(decode_quod_address(to_addr.as_str())) {
         Some(t) => t,
         None =>
-            send_json_error(stream, 400u32, "Invalid recipient Quod Bech32m address or checksum");
+            send_json_error(stream, 400u32, "Invalid recipient Quod Bech32m address or checksum", deadline_ns);
             return((), @handle_tx_send)
     };
     if(dest_main != st.is_mainnet) {
-        send_json_error(stream, 400u32, "Network mismatch between wallet and recipient Bech32m address");
+        send_json_error(stream, 400u32, "Network mismatch between wallet and recipient Bech32m address", deadline_ns);
         return((), @handle_tx_send)
     };
     let amount = match(json_get_quod_atto(body, "amount", "amount_atto", 0u128)) {
         Some(a) => a,
         None =>
-            send_json_error(stream, 400u32, "Invalid transfer amount decimal");
+            send_json_error(stream, 400u32, "Invalid transfer amount decimal", deadline_ns);
             return((), @handle_tx_send)
     };
     let fee = match(json_get_quod_atto(body, "fee", "fee_atto", 2u128 * ONE_QOD)) {
         Some(f) => f,
         None =>
-            send_json_error(stream, 400u32, "Invalid transaction fee decimal");
+            send_json_error(stream, 400u32, "Invalid transaction fee decimal", deadline_ns);
             return((), @handle_tx_send)
     };
     let memo = trim_ascii(json_get_str(body, "memo", "").as_str());
     if(amount == 0u128) {
-        send_json_error(stream, 400u32, "Transfer amount must be positive");
+        send_json_error(stream, 400u32, "Transfer amount must be positive", deadline_ns);
         return((), @handle_tx_send)
     };
     if(fee == 0u128) {
-        send_json_error(stream, 400u32, "Transaction fee must be positive");
+        send_json_error(stream, 400u32, "Transaction fee must be positive", deadline_ns);
         return((), @handle_tx_send)
     };
 
-    let burn = fee / 2u128;
-    let next_h = st.chain.active.height + 1u64;
+    // 100% of fee is burned and recycled into the Circular Emission Reserve!
+    let burn = fee;
+    let next_h = match(checked_add_u64(st.chain.active.height, 1u64)) {
+        Some(h) => h,
+        None =>
+            send_json_error(stream, 400u32, "Block height overflow", deadline_ns);
+            return((), @handle_tx_send)
+    };
     let (from_addr, tx_opt) = match(&mut st.unlocked_wallet) {
         Some(w) =>
             let fa = wallet_address_bech32m(w, st.is_mainnet);
-            let t = wallet_build_signed_tx(w, &st.chain.active, &dest_pk, amount, next_h, false, fee);
+            let t = wallet_build_signed_tx(w, &st.chain.active, &dest_pk, amount, next_h, false, burn);
             (fa, t),
         None => (String::new(), None)
     };
     let tx = match(tx_opt) {
         Some(t) => t,
         None =>
-            send_json_error(stream, 400u32, "Insufficient liquid unlocked balance");
+            send_json_error(stream, 400u32, "Insufficient liquid unlocked balance", deadline_ns);
             return((), @handle_tx_send)
     };
 
@@ -1592,7 +1942,7 @@ fn handle_tx_send(
     let blk = match(mine_local_block(st, &spend_txs)) {
         Some(b) => b,
         None =>
-            send_json_error(stream, 400u32, "Block application rejected transaction");
+            send_json_error(stream, 400u32, "Block application rejected transaction", deadline_ns);
             return((), @handle_tx_send)
     };
 
@@ -1617,28 +1967,36 @@ fn handle_tx_send(
     let resp = String::from("{\"tx\":") + tx_json.as_str()
         + ",\"block\":" + blk_json.as_str()
         + ",\"balances\":" + bal_json.as_str() + "}";
-    send_json(stream, 200u32, resp.as_str())
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
 fn handle_tx_bond(
     body: &Json,
     st: &mut WalletRpcState,
-    stream: &mut TcpStream
+    stream: &mut TcpStream,
+    deadline_ns: i64
 ) / {Net, Clock, FileWrite, FileChange, FileMetadata} {
     if(st.unlocked_wallet.is_none()) {
-        send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first");
+        send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_tx_bond)
     };
     let amount = match(json_get_quod_atto(body, "amount", "amount_atto", 0u128)) {
         Some(a) => a,
         None =>
-            send_json_error(stream, 400u32, "Invalid bond amount decimal");
+            send_json_error(stream, 400u32, "Invalid bond amount decimal", deadline_ns);
             return((), @handle_tx_bond)
     };
-    let lock_blocks = json_get_u64(body, "lock_blocks", 0u64);
+    let lock_blocks = match(json_get_u64_strict(body, "lock_blocks")) {
+        Some(lb) => lb,
+        None =>
+            send_json_error(stream, 400u32, "Invalid or missing lock_blocks integer", deadline_ns);
+            return((), @handle_tx_bond)
+    };
     let fee = match(json_get_quod_atto(body, "fee", "fee_atto", 0u128)) {
         Some(f) => f,
-        None => 0u128
+        None =>
+            send_json_error(stream, 400u32, "Invalid bond fee decimal", deadline_ns);
+            return((), @handle_tx_bond)
     };
     let model_in = json_get_str(body, "model", "Qwen2.5-7B-Instruct-FP8-dynamic");
     let model_name = if(model_in.as_str() == "TinyStories-8M") {
@@ -1653,29 +2011,45 @@ fn handle_tx_bond(
     };
     let pname_in = trim_ascii(json_get_str(body, "provider_name", "").as_str());
     let pname = if(pname_in.len() > 0usize) { pname_in } else { st.wallet_meta.label.clone() };
+    if(pname.as_bytes().len() > RPC_MAX_LABEL_BYTES) {
+        send_json_error(stream, 400u32, "Provider display name must be <= 64 bytes", deadline_ns);
+        return((), @handle_tx_bond)
+    };
 
     if(amount == 0u128) {
-        send_json_error(stream, 400u32, "Bond amount must be positive");
+        send_json_error(stream, 400u32, "Bond amount must be positive", deadline_ns);
         return((), @handle_tx_bond)
     };
     if(lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) {
-        send_json_error(stream, 400u32, "Provider bond lock_blocks must be >= 16 (Quod v0.33 anti-hit-and-run unbonding rule)");
+        send_json_error(stream, 400u32, "Provider bond lock_blocks must be >= 16 (Quod v0.33 anti-hit-and-run unbonding rule)", deadline_ns);
         return((), @handle_tx_bond)
     };
 
-    let next_h = st.chain.active.height + 1u64;
-    let unlock_h = next_h + lock_blocks;
-    let (from_addr, tx_opt, pk32) = match(&mut st.unlocked_wallet) {
+    let next_h = match(checked_add_u64(st.chain.active.height, 1u64)) {
+        Some(h) => h,
+        None =>
+            send_json_error(stream, 400u32, "Block height overflow", deadline_ns);
+            return((), @handle_tx_bond)
+    };
+    let unlock_h = match(checked_add_u64(next_h, lock_blocks)) {
+        Some(u) => u,
+        None =>
+            send_json_error(stream, 400u32, "Bond lock_blocks overflows unlock_height", deadline_ns);
+            return((), @handle_tx_bond)
+    };
+
+    let burn = fee;
+    let (from_addr, tx_opt, pk32, iroh_id, kem_ek_pub) = match(&mut st.unlocked_wallet) {
         Some(w) =>
             let fa = wallet_address_bech32m(w, st.is_mainnet);
-            let t = wallet_build_self_bond_tx(w, &st.chain.active, amount, lock_blocks);
-            (fa, t, w.slh.pk),
-        None => (String::new(), None, bytes32_zero())
+            let t = wallet_build_self_bond_tx(w, &st.chain.active, amount, lock_blocks, burn);
+            (fa, t, w.slh.pk, w.iroh_node_id, w.kem.ek.clone()),
+        None => (String::new(), None, bytes32_zero(), bytes32_zero(), Vec::new())
     };
     let tx = match(tx_opt) {
         Some(t) => t,
         None =>
-            send_json_error(stream, 400u32, "Insufficient liquid unlocked balance for bond");
+            send_json_error(stream, 400u32, "Insufficient liquid unlocked balance for bond", deadline_ns);
             return((), @handle_tx_bond)
     };
 
@@ -1685,11 +2059,11 @@ fn handle_tx_bond(
     let blk = match(mine_local_block(st, &spend_txs)) {
         Some(b) => b,
         None =>
-            send_json_error(stream, 400u32, "Block application rejected self-bond transaction");
+            send_json_error(stream, 400u32, "Block application rejected self-bond transaction", deadline_ns);
             return((), @handle_tx_bond)
     };
 
-    // Update or append provider entry in active provider list
+    // Update or append PUBLIC-ONLY provider entry (NEVER clone secret keys into `st.providers`!)
     let mut found_idx: Option<usize> = None;
     for(0..st.providers.len()) { i =>
         if(st.providers[i].address.as_str() == from_addr.as_str()) {
@@ -1708,24 +2082,14 @@ fn handle_tx_bond(
             st.providers[idx].status = String::from("active");
             build_provider_json(&st.providers[idx]),
         None =>
-            // Clone wallet keys for local provider record
-            let pseed = det_seed32("QUOD-SELF-BOND-PROV-REPLICA", blk.header.height);
-            let mut pw = wallet_generate(pname.as_str(), st.network_id, &pseed);
-            // Copy public identity fields so explorer shows exact user keys
-            match(&st.unlocked_wallet) {
-                Some(uw) =>
-                    pw.slh.pk = uw.slh.pk;
-                    pw.iroh_node_id = uw.iroh_node_id;
-                    pw.kem.ek = uw.kem.ek.clone();
-                    pw.kem.dk = uw.kem.dk.clone();
-                    pw.slh.sk = uw.slh.sk,
-                None => ()
-            };
             let entry = RpcProviderEntry {
                 name: pname.clone(),
                 model: model_name.clone(),
                 model_id: model_id,
-                wallet: pw,
+                slh_pk: pk32,
+                iroh_node_id: iroh_id,
+                kem_ek: kem_ek_pub,
+                sim_wallet: None, // Strictly ZERO secret keys stored for user self-bond!
                 address: from_addr.clone(),
                 bond_amount: amount,
                 unlock_height: unlock_h,
@@ -1746,7 +2110,7 @@ fn handle_tx_bond(
         to_address: from_addr,
         amount: amount,
         fee: fee,
-        burn: fee / 2u128,
+        burn: burn, // 100% burned & recycled into the Circular Emission Reserve!
         unlock_height: unlock_h,
         block_height: blk.header.height,
         timestamp: blk.header.timestamp,
@@ -1756,39 +2120,39 @@ fn handle_tx_bond(
     Vec::push(&mut st.tx_log, rec);
     let blk_json = build_block_json(&blk, st.is_mainnet);
     let bal_json = match(build_balances_json(st)) { Some(s) => s, None => String::from("{}") };
-    let _ = pk32;
     let resp = String::from("{\"tx\":") + tx_json.as_str()
         + ",\"bond\":" + bond_json.as_str()
         + ",\"block\":" + blk_json.as_str()
         + ",\"balances\":" + bal_json.as_str() + "}";
-    send_json(stream, 200u32, resp.as_str())
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
 fn handle_ai_chat(
     body: &Json,
     st: &mut WalletRpcState,
-    stream: &mut TcpStream
+    stream: &mut TcpStream,
+    deadline_ns: i64
 ) / {Net, Clock} {
     if(st.unlocked_wallet.is_none()) {
-        send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first");
+        send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_ai_chat)
     };
     let prompt = trim_ascii(json_get_str(body, "prompt", "").as_str());
     if(prompt.len() == 0usize) {
-        send_json_error(stream, 400u32, "Prompt cannot be empty");
+        send_json_error(stream, 400u32, "Prompt cannot be empty", deadline_ns);
         return((), @handle_ai_chat)
     };
     if(prompt.len() > 8192usize) {
-        send_json_error(stream, 400u32, "Prompt exceeds 8192 character limit");
+        send_json_error(stream, 400u32, "Prompt exceeds 8192 character limit", deadline_ns);
         return((), @handle_ai_chat)
     };
     let mode = ascii_lower_string(trim_ascii(json_get_str(body, "mode", "mode_a").as_str()).as_str());
     if(mode.as_str() != "mode_a" and { mode.as_str() != "mode_c" } and { mode.as_str() != "unsubsidized" }) {
-        send_json_error(stream, 400u32, "Unsupported inference mode; expected mode_a, mode_c, or unsubsidized");
+        send_json_error(stream, 400u32, "Unsupported inference mode; expected mode_a, mode_c, or unsubsidized", deadline_ns);
         return((), @handle_ai_chat)
     };
     if(st.providers.len() == 0usize) {
-        send_json_error(stream, 400u32, "No active bonded providers available");
+        send_json_error(stream, 400u32, "No active bonded providers available", deadline_ns);
         return((), @handle_ai_chat)
     };
 
@@ -1803,26 +2167,26 @@ fn handle_ai_chat(
             };
         };
         if(not(found)) {
-            send_json_error(stream, 400u32, "Requested provider is not an active bonded provider");
+            send_json_error(stream, 400u32, "Requested provider is not an active bonded provider", deadline_ns);
             return((), @handle_ai_chat)
         };
     };
 
-    let temp_text = match(json_get_number_text(body, "temperature")) {
+    // Strict decimal validation for temperature (eliminates JSON injection!)
+    let temp_text = match(parse_and_validate_temperature(body, mode.as_str())) {
         Some(t) => t,
-        None => if(mode.as_str() == "mode_a") { String::from("0.8") } else { String::from("0.0") }
-    };
-    if(mode.as_str() == "unsubsidized" and { temp_text.as_str() != "0" } and { temp_text.as_str() != "0.0" }) {
-        send_json_error(stream, 400u32, "Unsubsidized mode requires strict T = 0.0");
-        return((), @handle_ai_chat)
+        None =>
+            send_json_error(stream, 400u32, "Invalid temperature (must be finite decimal in 0.0..=100.0; > 0.0 for mode_a, == 0.0 for unsubsidized)", deadline_ns);
+            return((), @handle_ai_chat)
     };
 
     // 1. Run REAL FIPS 203 ML-KEM-768 + XChaCha20-Poly1305 PQ Prompt Tunnel + SLH-DSA Receipt via `client` & `sidecar`!
     let model_id = st.providers[pidx].model_id;
+    let prov_slh_pk = st.providers[pidx].slh_pk;
     let prov_cand = VerifiedProviderCandidate {
-        pq_pk: st.providers[pidx].wallet.slh.pk,
-        iroh_node_id: st.providers[pidx].wallet.iroh_node_id,
-        kem_ek: st.providers[pidx].wallet.kem.ek.clone(),
+        pq_pk: prov_slh_pk,
+        iroh_node_id: st.providers[pidx].iroh_node_id,
+        kem_ek: st.providers[pidx].kem_ek.clone(),
         bond_amount: st.providers[pidx].bond_amount,
         bond_unlock_height: st.providers[pidx].unlock_height,
     };
@@ -1842,25 +2206,37 @@ fn handle_ai_chat(
     let mut sess = match(sess_opt) {
         Some(s) => s,
         None =>
-            send_json_error(stream, 500u32, "ML-KEM-768 PQ tunnel establishment failed");
+            send_json_error(stream, 500u32, "ML-KEM-768 PQ tunnel establishment failed", deadline_ns);
             return((), @handle_ai_chat)
     };
 
     let cfg = local_deterministic_backend(st.providers[pidx].model.as_str(), 16u32);
     let height = st.chain.active.height;
-    let resp_opt = sidecar_handle_pq_request(
-        &mut st.sidecar_state,
-        &mut st.providers[pidx].wallet,
-        &cfg,
-        &model_id,
-        height,
-        &sess.request
-    );
+    let has_sim = st.providers[pidx].sim_wallet.is_some();
+    let resp_opt = if(has_sim) {
+        match(&mut st.providers[pidx].sim_wallet) {
+            Some(sw) => sidecar_handle_pq_request(
+                &mut st.sidecar_state, sw, &cfg, &model_id, height, &sess.request
+            ),
+            None => None
+        }
+    } else {
+        // User selected their own self-bonded provider: use active unlocked_wallet directly (ZERO key cloning!)
+        match(&mut st.unlocked_wallet) {
+            Some(uw) =>
+                if(ct_eq_32(&uw.slh.pk, &prov_slh_pk)) {
+                    sidecar_handle_pq_request(
+                        &mut st.sidecar_state, uw, &cfg, &model_id, height, &sess.request
+                    )
+                } else { None },
+            None => None
+        }
+    };
     let sc_resp = match(resp_opt) {
         Some(r) => r,
         None =>
             client_tunnel_zeroize(&mut sess);
-            send_json_error(stream, 500u32, "Sidecar PQ decryption or signing failed");
+            send_json_error(stream, 500u32, "Sidecar PQ decryption or signing failed", deadline_ns);
             return((), @handle_ai_chat)
     };
 
@@ -1882,7 +2258,7 @@ fn handle_ai_chat(
     let dec_bytes = match(dec_opt) {
         Some(pt) => pt,
         None =>
-            send_json_error(stream, 500u32, "SLH-DSA InferenceReceipt or AEAD token verification failed");
+            send_json_error(stream, 500u32, "SLH-DSA InferenceReceipt or AEAD token verification failed", deadline_ns);
             return((), @handle_ai_chat)
     };
     let raw_out = match(String::from_utf8(dec_bytes)) { Ok(s) => s, Err(_) => String::new() };
@@ -1936,7 +2312,7 @@ fn handle_ai_chat(
         + ",\"epoch_beacon_prefix\":" + jstr(beacon_prefix.as_str()).as_str()
         + ",\"timestamp\":" + u64_to_decimal_string(now_unix_secs()).as_str()
         + "}";
-    send_json(stream, 200u32, resp.as_str())
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
 // ---- Main HTTP Request Dispatcher (Called per Accepted Loopback TcpStream) ----
@@ -1946,11 +2322,25 @@ pub fn handle_http_client(
     st: &mut WalletRpcState
 ) / {Net, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
     st.requests_handled = st.requests_handled + 1u64;
-    let req = match(read_bounded_http_request(stream)) {
+    let deadline_ns = monotonic() + HTTP_REQUEST_DEADLINE_NS;
+    let req = match(read_bounded_http_request(stream, deadline_ns)) {
         Ok(r) => r,
         Err(code) =>
-            send_json_error(stream, code, if(code == 413u32) { "Request exceeds 256 KiB bound" } else { "Malformed HTTP request" });
+            let msg = if(code == 413u32) {
+                "Request exceeds 256 KiB bound"
+            } else if(code == 408u32) {
+                "HTTP request deadline exceeded"
+            } else {
+                "Malformed HTTP request"
+            };
+            send_json_error(stream, code, msg, monotonic() + 500000000i64);
             return((), @handle_http_client)
+    };
+
+    // Strict Anti-DNS-Rebinding Host check enforced on EVERY endpoint (static UI + API)!
+    if(not(check_host_loopback(req.host.as_str(), st.bound_port))) {
+        send_json_error(stream, 403u32, "Invalid or non-loopback Host header rejected (DNS rebinding protection)", deadline_ns);
+        return((), @handle_http_client)
     };
 
     let m = req.method.as_str();
@@ -1959,53 +2349,53 @@ pub fn handle_http_client(
     if(m == "GET") {
         if(p == "/api/status") {
             let body = build_status_json(st);
-            send_json(stream, 200u32, body.as_str())
+            send_json(stream, 200u32, body.as_str(), deadline_ns)
         } else if(p == "/api/explorer") {
             let body = build_explorer_json(st);
-            send_json(stream, 200u32, body.as_str())
+            send_json(stream, 200u32, body.as_str(), deadline_ns)
         } else if(p == "/api/address/validate") {
-            handle_address_validate(req.query.as_str(), stream)
+            handle_address_validate(req.query.as_str(), stream, deadline_ns)
         } else if(p == "/api/wallet/balances") {
-            if(check_csrf_and_origin(&req, st, stream)) {
+            if(check_csrf_and_origin(&req, st, stream, deadline_ns)) {
                 match(build_balances_json(st)) {
-                    Some(b) => send_json(stream, 200u32, b.as_str()),
-                    None => send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first")
+                    Some(b) => send_json(stream, 200u32, b.as_str(), deadline_ns),
+                    None => send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns)
                 }
             };
         } else {
-            handle_static_get(p, st, stream)
+            handle_static_get(p, st, stream, deadline_ns)
         }
     } else if(m == "POST") {
-        if(not(check_csrf_and_origin(&req, st, stream))) {
+        if(not(check_csrf_and_origin(&req, st, stream, deadline_ns))) {
             return((), @handle_http_client)
         };
         let jbody = match(parse_json_body(&req.body)) {
             Ok(j) => j,
             Err(e) =>
-                send_json_error(stream, 400u32, e.as_str());
+                send_json_error(stream, 400u32, e.as_str(), deadline_ns);
                 return((), @handle_http_client)
         };
         if(p == "/api/wallet/generate") {
-            handle_wallet_generate(&jbody, st, stream)
+            handle_wallet_generate(&jbody, st, stream, deadline_ns)
         } else if(p == "/api/wallet/create") {
-            handle_wallet_create_or_restore(&jbody, st, false, stream)
+            handle_wallet_create_or_restore(&jbody, st, false, stream, deadline_ns)
         } else if(p == "/api/wallet/restore") {
-            handle_wallet_create_or_restore(&jbody, st, true, stream)
+            handle_wallet_create_or_restore(&jbody, st, true, stream, deadline_ns)
         } else if(p == "/api/wallet/unlock") {
-            handle_wallet_unlock(&jbody, st, stream)
+            handle_wallet_unlock(&jbody, st, stream, deadline_ns)
         } else if(p == "/api/wallet/lock") {
-            handle_wallet_lock(st, stream)
+            handle_wallet_lock(st, stream, deadline_ns)
         } else if(p == "/api/tx/send") {
-            handle_tx_send(&jbody, st, stream)
+            handle_tx_send(&jbody, st, stream, deadline_ns)
         } else if(p == "/api/tx/bond") {
-            handle_tx_bond(&jbody, st, stream)
+            handle_tx_bond(&jbody, st, stream, deadline_ns)
         } else if(p == "/api/ai/chat") {
-            handle_ai_chat(&jbody, st, stream)
+            handle_ai_chat(&jbody, st, stream, deadline_ns)
         } else {
-            send_json_error(stream, 404u32, "Unknown API endpoint")
+            send_json_error(stream, 404u32, "Unknown API endpoint", deadline_ns)
         }
     } else {
-        send_json_error(stream, 405u32, "Method not allowed")
+        send_json_error(stream, 405u32, "Method not allowed", deadline_ns)
     }
 }
 
@@ -2015,6 +2405,8 @@ pub fn wallet_rpc_shutdown(st: &mut WalletRpcState) / {FileWrite, FileChange, Fi
         None => ()
     };
     st.unlocked_wallet = None;
+    wallet_zeroize(&mut st.proposer_wallet);
+    zeroize_provider_sim_wallets(&mut st.providers);
     let cdir = chain_dir_path(st);
     let _ = save_chain_to_disk(cdir.as_str(), &st.chain.active);
 }
