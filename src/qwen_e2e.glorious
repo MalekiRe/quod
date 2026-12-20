@@ -15,12 +15,13 @@ use std::cuda::{CudaCtx};
 use std::fs::{create_dir_all};
 use std::host::{println, eprintln, exit, monotonic, Console, Process, FileRead, FileWrite, FileChange, FileMetadata, Clock};
 use std::intrinsics::{int_and, int_shr, int_xor};
+use std::net::{Net};
 use std::vec::{Vec};
 
 use hash::{b3_hash, bytes32_zero, ct_eq_32, hex_32};
 use ml_kem::{MLKEM_CT_BYTES, validate_dk, ml_kem_decaps_internal};
 use aead::{xchacha20_poly1305_seal, xchacha20_poly1305_open, pq_derive_stream_keys};
-use slh_dsa::{NETWORK_DEVNET, slh_sign};
+use slh_dsa::{NETWORK_DEVNET, slh_sign, sign_node_binding};
 use merkle::{compute_model_root};
 use seal::{SEAL_LAYERS, extract_sector, seal_sector, replica_key_roots};
 use challenge::{prove_por};
@@ -29,10 +30,11 @@ use por_wire::{
     loopback_open, loopback_write_frame, loopback_read_frame,
 };
 use ledger::{
-    Transaction, GenesisConfig,
+    Transaction, GenesisConfig, Ledger, Block, ChainManager,
     ledger_new_genesis, ledger_state_root, ledger_active_bond,
     ledger_produce_block, mempool_new, mempool_add_tx, mempool_drain,
     push_bytes32, push_u32_le_buf, push_u64_le_buf, clone_tx, clone_u8_vec,
+    clone_genesis_config, clone_block, block_header_hash,
 };
 use por_consensus::{
     MIN_PROVIDER_BOND, POR_BOND_VEST_BLOCKS,
@@ -40,15 +42,22 @@ use por_consensus::{
     submit_por_proof_and_produce_block, arr_from_digest, digest_from_arr,
 };
 use storage::{storage_save_node, storage_load_node};
-use audit_rules::{
-    default_audit_policy, audit_state_new,
-    PrefixWindowEntry, Round2HeadsCommit, Round3ProofPacket,
-    audit_register_prefix_window, audit_register_round2_heads,
-    expected_round3_transcript_digest, audit_verify_round3_and_enforce,
+use vrf_xmss::{
+    provider_key_registry_new, register_provider_key,
+    vrf_keygen_at_slot, xmss_keygen_at_epoch, create_provider_key_record,
+    epoch_beacon_registry_new, epoch_beacon_archive,
 };
+use audit_rules::{
+    MODE_UNSUBSIDIZED,
+    OnChainAuditTranscript, audit_transcript_registry_new, register_audit_transcript_v33,
+    issue_unsubsidized_commitment_v33, issue_v33_receipt, client_verify_receipt_v33,
+};
+use iroh_endpoint::{secret_from_seed, secret_node_id, derive_seed};
 use p2p::{
+    P2pAuditMsg,
     p2p_table_new, p2p_admit_peer, p2p_subscribe_topic,
     p2p_topic_por, p2p_topic_infer, p2p_sync_blocks_framed,
+    quod_alpn_gossip, vec_to_bytes32, make_node_ticket, iroh_live_udp_sync_chain,
 };
 use wallet::{
     Wallet, wallet_generate, wallet_balance_summary,
@@ -86,7 +95,80 @@ use qwen_engine::{
 };
 use spot_audit::{
     run_phase3_qwen_spot_zk_audit, run_phase4_provider_c_cheat_audit,
+    adjudicate_gpu_binius_layer_audit_v33,
 };
+
+fn seed_16(tag: &str, ctr: u64) -> [u8; 16] {
+    let d = seed_32(tag, ctr);
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = d[i] };
+    out
+}
+
+fn ed_node_id_arr(ed_seed: &Vec<u8>) -> [u8; 32] {
+    let sk = secret_from_seed(ed_seed);
+    let nid = secret_node_id(&sk);
+    match(vec_to_bytes32(&nid.bytes)) {
+        Some(a) => a,
+        None => bytes32_zero()
+    }
+}
+
+fn chain_manager_from_synced_ledger(genesis: GenesisConfig, active: Ledger) -> ChainManager {
+    let nb = Vec::len(&active.blocks);
+    let mut all_blocks: Vec<Block> = Vec::with_capacity(nb);
+    let mut all_hashes: Vec<[u8; 32]> = Vec::with_capacity(nb);
+    for(0..nb) { i =>
+        let h = block_header_hash(&active.blocks[i].header);
+        Vec::push(&mut all_blocks, clone_block(&active.blocks[i]));
+        Vec::push(&mut all_hashes, h)
+    };
+    ChainManager {
+        genesis: genesis,
+        active: active,
+        all_blocks: all_blocks,
+        all_hashes: all_hashes,
+        mempool: mempool_new(),
+        reorg_count: 0u64,
+        max_reorg_depth: 0u64,
+    }
+}
+
+// Build a canonical Quod v0.33 `[48..64]` token window (`seq_len = 52`, all tokens `< 152064`)
+// directly from the real Qwen2.5-7B-FP8 prompt and generated token IDs!
+fn build_qwen_v33_token_window(
+    prompt_ids: &Vec<u32>,
+    gen_ids: &Vec<u32>,
+    vocab_size: usize,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let target_seq = 52usize;
+    let p_len = if(Vec::len(prompt_ids) >= 36usize) {
+        36usize
+    } else if(Vec::len(prompt_ids) >= 1usize) {
+        Vec::len(prompt_ids)
+    } else {
+        1usize
+    };
+    let out_len = target_seq - p_len;
+    let mut sent_prompt: Vec<u32> = Vec::with_capacity(p_len);
+    for(0..p_len) { i =>
+        let t = if(i < Vec::len(prompt_ids)) { prompt_ids[i] } else { 151643u32 };
+        Vec::push(&mut sent_prompt, t % (vocab_size as u32))
+    };
+    let mut recv_out: Vec<u32> = Vec::with_capacity(out_len);
+    for(0..out_len) { i =>
+        let t = if(Vec::len(gen_ids) > 0usize) {
+            gen_ids[i % Vec::len(gen_ids)]
+        } else {
+            151645u32
+        };
+        Vec::push(&mut recv_out, t % (vocab_size as u32))
+    };
+    let mut full: Vec<u32> = Vec::with_capacity(target_seq);
+    for(0..p_len) { i => Vec::push(&mut full, sent_prompt[i]) };
+    for(0..out_len) { i => Vec::push(&mut full, recv_out[i]) };
+    (sent_prompt, recv_out, full)
+}
 
 fn seed_32(tag: &str, ctr: u64) -> [u8; 32] {
     let tb = tag.as_bytes();
@@ -345,7 +427,7 @@ fn run_pq_tunnel_over_iroh(
     (dec_out, rx_rec, wire_transcript, gen)
 }
 
-pub fn run_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, FileMetadata, Clock} {
+pub fn run_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, FileMetadata, Clock, Net} {
         let t_total0 = monotonic();
         let model_dir = "/home/malek/Models/Qwen2.5-7B-Instruct-FP8-dynamic";
         let work_dir = "/tmp/quod-e2e-live";
@@ -621,53 +703,69 @@ pub fn run_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, File
         // Free Qwen inference GPU workspace cleanly before running `glorious-binius` v4 prover!
         qwen_gpu_engine_free(qwen_eng);
 
-        // Post Provider B's & Provider C's Round-0 PrefixWindow + Round-2 R_heads commitments on-chain!
-        let policy = default_audit_policy();
-        let mut astate_a = audit_state_new();
-        let mut astate_b = audit_state_new();
-        let mut astate_d = audit_state_new();
+        // ====================================================================
+        // Set up Finalized Quod v0.33 On-Chain Registries (Opus R9 R9-L2 Safe!)
+        //   - ProviderKeyRegistry (VRF + XMSS + SLH-DSA keys for Provider B & C)
+        //   - EpochBeaconRegistry (archived canonical epoch beacon `eta_1`)
+        //   - OnChainAuditTranscriptRegistry (commitments, vocab_size=152064, weights digest)
+        // ====================================================================
+        let qwen_vocab_size = 152064usize;
+        let curr_epoch_v33 = 19u32;
+        let audit_beacon_v33 = seed_32("quod-qwen-v33-audit-beacon", 19u64);
+        let round3_l1_beacon_v33 = seed_32("quod-qwen-v33-round3-l1-beacon", 19u64);
+        let prompt_ids_real = qwen_encode_chat_prompt(&qwen_tok, user_prompt_bytes);
 
-        let pw_b = PrefixWindowEntry {
-            session_id: sess_b_id, model_id: model_id, provider_pk: wallet_b.slh.pk,
-            window_root: rec_b.prompt_hash, num_tokens: rec_b.token_count as u64, commit_height: node_a.height,
-        };
-        let r2_b = Round2HeadsCommit {
-            session_id: sess_b_id, provider_pk: wallet_b.slh.pk,
-            com_kv: rec_b.com_kv, com_r_heads: rec_b.com_r_heads, commit_height: node_a.height,
-        };
-        check(audit_register_prefix_window(&node_a, &mut astate_a, &policy, PrefixWindowEntry {
-            session_id: pw_b.session_id, model_id: pw_b.model_id, provider_pk: pw_b.provider_pk,
-            window_root: pw_b.window_root, num_tokens: pw_b.num_tokens, commit_height: pw_b.commit_height,
-        }), "Node A registers Provider B PrefixWindow");
-        check(audit_register_round2_heads(&mut astate_a, &policy, Round2HeadsCommit {
-            session_id: r2_b.session_id, provider_pk: r2_b.provider_pk,
-            com_kv: r2_b.com_kv, com_r_heads: r2_b.com_r_heads, commit_height: r2_b.commit_height,
-        }), "Node A registers Provider B Round-2 R_heads");
+        let mut prov_reg = provider_key_registry_new();
+        let vrf_b = vrf_keygen_at_slot(&seed_32("quod-qwen-vrf-b", 1u64), 8u32, 0u64);
+        let xmss_b = xmss_keygen_at_epoch(&seed_32("quod-qwen-xmss-b", 1u64), 4u32, curr_epoch_v33);
+        let (prec_b, _) = create_provider_key_record(wallet_b.slh.pk, &vrf_b, xmss_b);
+        check(register_provider_key(&mut prov_reg, prec_b), "v0.33 register Provider B PQ/VRF/XMSS key record");
 
-        // Register Provider B on Nodes B & D as well
-        check(audit_register_prefix_window(&node_b, &mut astate_b, &policy, PrefixWindowEntry {
-            session_id: pw_b.session_id, model_id: pw_b.model_id, provider_pk: pw_b.provider_pk,
-            window_root: pw_b.window_root, num_tokens: pw_b.num_tokens, commit_height: pw_b.commit_height,
-        }), "Node B registers Provider B PrefixWindow");
-        check(audit_register_round2_heads(&mut astate_b, &policy, Round2HeadsCommit {
-            session_id: r2_b.session_id, provider_pk: r2_b.provider_pk,
-            com_kv: r2_b.com_kv, com_r_heads: r2_b.com_r_heads, commit_height: r2_b.commit_height,
-        }), "Node B registers Provider B Round-2");
-        check(audit_register_prefix_window(&node_d, &mut astate_d, &policy, PrefixWindowEntry {
-            session_id: pw_b.session_id, model_id: pw_b.model_id, provider_pk: pw_b.provider_pk,
-            window_root: pw_b.window_root, num_tokens: pw_b.num_tokens, commit_height: pw_b.commit_height,
-        }), "Client D registers Provider B PrefixWindow");
-        check(audit_register_round2_heads(&mut astate_d, &policy, Round2HeadsCommit {
-            session_id: r2_b.session_id, provider_pk: r2_b.provider_pk,
-            com_kv: r2_b.com_kv, com_r_heads: r2_b.com_r_heads, commit_height: r2_b.commit_height,
-        }), "Client D registers Provider B Round-2");
+        let vrf_c = vrf_keygen_at_slot(&seed_32("quod-qwen-vrf-c", 2u64), 8u32, 0u64);
+        let xmss_c = xmss_keygen_at_epoch(&seed_32("quod-qwen-xmss-c", 2u64), 4u32, curr_epoch_v33);
+        let (prec_c, _) = create_provider_key_record(wallet_c.slh.pk, &vrf_c, xmss_c);
+        check(register_provider_key(&mut prov_reg, prec_c), "v0.33 register Provider C PQ/VRF/XMSS key record");
+
+        let mut beacon_reg = epoch_beacon_registry_new();
+        check(epoch_beacon_archive(&mut beacon_reg, curr_epoch_v33, node_a.beacon_eta), "v0.33 archive epoch beacon");
+
+        let mut tr_reg = audit_transcript_registry_new();
+
+        // Provider B issues & SLH-DSA-signs real v0.33 Unsubsidized (+0.0 greedy) commitment & receipt!
+        let (pr_b, out_b, toks_b) = build_qwen_v33_token_window(&prompt_ids_real, &gen_b.generated_tokens, qwen_vocab_size);
+        let salt_b = 202601u64;
+        let comm_b = match(issue_unsubsidized_commitment_v33(
+            sess_b_id, model_id, qwen_vocab_size, curr_epoch_v33, &node_a.beacon_eta,
+            wallet_b.slh.pk, salt_b, Vec::len(&pr_b), 0u64, 0usize,
+            &toks_b, rec_b.com_kv, rec_b.com_r_heads, rec_b.output_hash, true,
+        )) {
+            Some(c) => c,
+            None => eprintln("[QUOD-E2E FAIL] Provider B v0.33 commitment issuance failed"); exit(70i32)
+        };
+        let v33_rec_b = issue_v33_receipt(&wallet_b.slh, &comm_b, &seed_16("quod-v33-rec-b", 1u64));
+        check(client_verify_receipt_v33(
+            &wallet_b.slh.pk, &wallet_b.slh.pk, &model_id, qwen_vocab_size, &node_a.beacon_eta,
+            &v33_rec_b, salt_b, &pr_b, &out_b, MODE_UNSUBSIDIZED, 0u64, 0usize, curr_epoch_v33,
+        ), "Client D verifies Provider B v0.33 SLH-DSA receipt");
+        check(register_audit_transcript_v33(&mut tr_reg, OnChainAuditTranscript {
+            session_id: sess_b_id,
+            provider_pk: wallet_b.slh.pk,
+            model_id: model_id,
+            receipt_epoch_id: curr_epoch_v33,
+            vocab_size: qwen_vocab_size,
+            expected_weights_digest: model_id,
+            audit_beacon: audit_beacon_v33,
+            round3_l1_beacon: round3_l1_beacon_v33,
+            expected_r2_heads_root: rec_b.com_r_heads,
+            k_draws: 7u64,
+        }), "Register Provider B v0.33 on-chain audit transcript");
 
         // ====================================================================
         // PHASE 3: REAL Live RTX 3080 `glorious-binius` v4 FP8 (E4M3) Spot-ZK
         //          Proof of Provider B's EXACT `Qwen2.5-7B-FP8` Layer l* +
-        //          Standalone CPU Verification & On-Chain Settlement!
+        //          Standalone CPU Verification & v0.33 On-Chain Adjudication!
         // ====================================================================
-        println("\n================ PHASE 3: LIVE RTX 3080 `glorious-binius` v4 FP8 SPOT-ZK ================");
+        println("\n================ PHASE 3: LIVE RTX 3080 `glorious-binius` v4 FP8 SPOT-ZK (v0.33) ================");
         println(("  Beacon eta_1=" + hex_32(&node_a.beacon_eta).as_str() + " -> Selected Layer l*=" + (audit_layer as i64)
             + ", Token t*=" + (gen_b.trace.audit_pos as i64)).as_str());
         println("  Proving ALL 7 REAL Qwen2.5-7B-FP8 projections (256-LUT OCP E4M3 LogUp + Single-FRI BaseFold, q=64):");
@@ -686,74 +784,70 @@ pub fn run_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, File
         println(("                   Total Proof Size:   " + ((p3.total_proof_bytes / 1024) as i64)
             + " KB (7 Single-FRI proofs) | Peak VRAM: " + p3.peak_vram_mb + " MiB (delta +" + p3_delta_vram + " MiB)").as_str());
 
-        // Settle Provider B's verified Round-3 Spot-ZK proof on-chain across all 3 nodes!
-        let r3_digest_b = expected_round3_transcript_digest(&pw_b, &r2_b, &node_a.beacon_eta, &p3.proof_bundle_bytes);
-        let pkt_b_a = Round3ProofPacket {
-            session_id: sess_b_id, provider_pk: wallet_b.slh.pk, challenge_seed: node_a.beacon_eta,
-            proof_digest: r3_digest_b, proof_bytes: clone_u8_vec(&p3.proof_bundle_bytes),
-        };
-        let pkt_b_b = Round3ProofPacket {
-            session_id: sess_b_id, provider_pk: wallet_b.slh.pk, challenge_seed: node_b.beacon_eta,
-            proof_digest: r3_digest_b, proof_bytes: clone_u8_vec(&p3.proof_bundle_bytes),
-        };
-        let pkt_b_d = Round3ProofPacket {
-            session_id: sess_b_id, provider_pk: wallet_b.slh.pk, challenge_seed: node_d.beacon_eta,
-            proof_digest: r3_digest_b, proof_bytes: clone_u8_vec(&p3.proof_bundle_bytes),
-        };
-        let h_a = node_a.height;
-        let h_b = node_b.height;
-        let h_d = node_d.height;
-        let vb_a = audit_verify_round3_and_enforce(&mut node_a, &mut astate_a, &policy, &pkt_b_a, h_a);
-        let vb_b = audit_verify_round3_and_enforce(&mut node_b, &mut astate_b, &policy, &pkt_b_b, h_b);
-        let vb_d = audit_verify_round3_and_enforce(&mut node_d, &mut astate_d, &policy, &pkt_b_d, h_d);
-        check(vb_a.accepted and { not(vb_a.slashed) } and { vb_b.accepted } and { vb_d.accepted }, "Provider B Spot-ZK audit accepted on all 3 nodes!");
+        // Settle Provider B's verified Round-3 GPU Binius proof via finalized v0.33 `adjudicate_gpu_binius_layer_audit_v33`!
+        let vb_a = adjudicate_gpu_binius_layer_audit_v33(
+            &mut node_a, &prov_reg, &beacon_reg, &tr_reg, &model_id,
+            &v33_rec_b, &toks_b, salt_b, &comm_b,
+            p3.all_verified, &p3.proof_bundle_bytes, curr_epoch_v33, 1000u64,
+        );
+        let vb_b = adjudicate_gpu_binius_layer_audit_v33(
+            &mut node_b, &prov_reg, &beacon_reg, &tr_reg, &model_id,
+            &v33_rec_b, &toks_b, salt_b, &comm_b,
+            p3.all_verified, &p3.proof_bundle_bytes, curr_epoch_v33, 1000u64,
+        );
+        let vb_d = adjudicate_gpu_binius_layer_audit_v33(
+            &mut node_d, &prov_reg, &beacon_reg, &tr_reg, &model_id,
+            &v33_rec_b, &toks_b, salt_b, &comm_b,
+            p3.all_verified, &p3.proof_bundle_bytes, curr_epoch_v33, 1000u64,
+        );
+        check(
+            vb_a.receipt_valid and { not(vb_a.request_rejected_invalid) } and { vb_a.audit_passed } and { not(vb_a.slashed) }
+            and { vb_b.audit_passed } and { not(vb_b.slashed) }
+            and { vb_d.audit_passed } and { not(vb_d.slashed) },
+            "Provider B v0.33 GPU Binius layer audit PASS on all 3 nodes!"
+        );
         check(ledger_active_bond(&node_a, &wallet_b.slh.pk) == MIN_PROVIDER_BOND, "Provider B bond remains intact at 250M QOD");
-        println(("[3.2] On-chain settlement PASS: Provider B accepted=true, slashed=false, bond="
-            + (ledger_active_bond(&node_a, &wallet_b.slh.pk) as i64) + " QOD, audits_passed=" + (astate_a.total_audits_passed as i64)).as_str());
+        println(("[3.2] v0.33 `adjudicate_gpu_binius_layer_audit_v33` PASS: Provider B audit_passed=true, slashed=false, bond="
+            + (ledger_active_bond(&node_a, &wallet_b.slh.pk) as i64) + " QOD").as_str());
 
         // ====================================================================
         // PHASE 4: REAL Live Adversarial Cheat (Malicious Provider C) +
-        //          100% Rejection by Standalone CPU Verifier + Atomic On-Chain
-        //          `ledger_slash_bond` to $0 + 3-Node SMT Sync!
+        //          100% Rejection by Standalone CPU Verifier + v0.33 Atomic
+        //          `ledger_slash_bond` to $0 + REAL Live OS UDP Iroh QUIC v1 Sync!
         // ====================================================================
-        println("\n================ PHASE 4: ADVERSARIAL CHEAT (PROVIDER C) & ON-CHAIN SLASHING ================");
+        println("\n================ PHASE 4: ADVERSARIAL CHEAT (PROVIDER C), v0.33 SLASH & LIVE IROH QUIC SYNC ================");
         println(("  [4.1] Malicious Provider C served INT4-degraded `Qwen2.5-7B` weights on same real prompt:").as_str());
         println(("        Cheated output: \"" + answer_c.as_str() + "\"").as_str());
         println(("        Provider C signed SLH-DSA InferenceReceipt | com_kv=" + hex_32(&rec_c.com_kv).as_str()).as_str());
 
-        // Register Provider C's Round-0 PrefixWindow + Round-2 commitments on all 3 nodes
-        let pw_c = PrefixWindowEntry {
-            session_id: sess_c_id, model_id: model_id, provider_pk: wallet_c.slh.pk,
-            window_root: rec_c.prompt_hash, num_tokens: rec_c.token_count as u64, commit_height: node_a.height,
+        // Provider C signs a syntactically valid v0.33 receipt over its cheated INT4 session
+        let (pr_c, out_c, toks_c) = build_qwen_v33_token_window(&prompt_ids_real, &gen_c.generated_tokens, qwen_vocab_size);
+        let salt_c = 202602u64;
+        let comm_c = match(issue_unsubsidized_commitment_v33(
+            sess_c_id, model_id, qwen_vocab_size, curr_epoch_v33, &node_a.beacon_eta,
+            wallet_c.slh.pk, salt_c, Vec::len(&pr_c), 0u64, 0usize,
+            &toks_c, rec_c.com_kv, rec_c.com_r_heads, rec_c.output_hash, true,
+        )) {
+            Some(c) => c,
+            None => eprintln("[QUOD-E2E FAIL] Provider C v0.33 commitment issuance failed"); exit(71i32)
         };
-        let r2_c = Round2HeadsCommit {
-            session_id: sess_c_id, provider_pk: wallet_c.slh.pk,
-            com_kv: rec_c.com_kv, com_r_heads: rec_c.com_r_heads, commit_height: node_a.height,
-        };
-        check(audit_register_prefix_window(&node_a, &mut astate_a, &policy, PrefixWindowEntry {
-            session_id: pw_c.session_id, model_id: pw_c.model_id, provider_pk: pw_c.provider_pk,
-            window_root: pw_c.window_root, num_tokens: pw_c.num_tokens, commit_height: pw_c.commit_height,
-        }), "Node A registers Provider C PrefixWindow");
-        check(audit_register_round2_heads(&mut astate_a, &policy, Round2HeadsCommit {
-            session_id: r2_c.session_id, provider_pk: r2_c.provider_pk,
-            com_kv: r2_c.com_kv, com_r_heads: r2_c.com_r_heads, commit_height: r2_c.commit_height,
-        }), "Node A registers Provider C Round-2");
-        check(audit_register_prefix_window(&node_b, &mut astate_b, &policy, PrefixWindowEntry {
-            session_id: pw_c.session_id, model_id: pw_c.model_id, provider_pk: pw_c.provider_pk,
-            window_root: pw_c.window_root, num_tokens: pw_c.num_tokens, commit_height: pw_c.commit_height,
-        }), "Node B registers Provider C PrefixWindow");
-        check(audit_register_round2_heads(&mut astate_b, &policy, Round2HeadsCommit {
-            session_id: r2_c.session_id, provider_pk: r2_c.provider_pk,
-            com_kv: r2_c.com_kv, com_r_heads: r2_c.com_r_heads, commit_height: r2_c.commit_height,
-        }), "Node B registers Provider C Round-2");
-        check(audit_register_prefix_window(&node_d, &mut astate_d, &policy, PrefixWindowEntry {
-            session_id: pw_c.session_id, model_id: pw_c.model_id, provider_pk: pw_c.provider_pk,
-            window_root: pw_c.window_root, num_tokens: pw_c.num_tokens, commit_height: pw_c.commit_height,
-        }), "Client D registers Provider C PrefixWindow");
-        check(audit_register_round2_heads(&mut astate_d, &policy, Round2HeadsCommit {
-            session_id: r2_c.session_id, provider_pk: r2_c.provider_pk,
-            com_kv: r2_c.com_kv, com_r_heads: r2_c.com_r_heads, commit_height: r2_c.commit_height,
-        }), "Client D registers Provider C Round-2");
+        let v33_rec_c = issue_v33_receipt(&wallet_c.slh, &comm_c, &seed_16("quod-v33-rec-c", 2u64));
+        check(client_verify_receipt_v33(
+            &wallet_c.slh.pk, &wallet_c.slh.pk, &model_id, qwen_vocab_size, &node_a.beacon_eta,
+            &v33_rec_c, salt_c, &pr_c, &out_c, MODE_UNSUBSIDIZED, 0u64, 0usize, curr_epoch_v33,
+        ), "Client D verifies Provider C v0.33 receipt signature before targeted audit");
+        check(register_audit_transcript_v33(&mut tr_reg, OnChainAuditTranscript {
+            session_id: sess_c_id,
+            provider_pk: wallet_c.slh.pk,
+            model_id: model_id,
+            receipt_epoch_id: curr_epoch_v33,
+            vocab_size: qwen_vocab_size,
+            expected_weights_digest: model_id,
+            audit_beacon: audit_beacon_v33,
+            round3_l1_beacon: round3_l1_beacon_v33,
+            expected_r2_heads_root: rec_c.com_r_heads,
+            k_draws: 1u64,
+        }), "Register Provider C v0.33 on-chain audit transcript");
 
         // Targeted PRIVATE Spot-ZK audit challenges Provider C on Layer l* q_proj [3584x3584]!
         let p4 = run_phase4_provider_c_cheat_audit(
@@ -768,62 +862,128 @@ pub fn run_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, File
         let bond_c_before = ledger_active_bond(&node_a, &wallet_c.slh.pk);
         let root_before_slash = ledger_state_root(&node_a);
 
-        // Because `fp8_matmul_v4_verify` returned FALSE, the Round-3 audit packet fails verification
-        // (empty/rejected proof payload triggers atomic `ledger_slash_bond` across all 3 L1 nodes!)
-        let empty_forged: Vec<u8> = Vec::new();
-        let pkt_c_a = Round3ProofPacket {
-            session_id: sess_c_id, provider_pk: wallet_c.slh.pk, challenge_seed: node_a.beacon_eta,
-            proof_digest: bytes32_zero(), proof_bytes: clone_u8_vec(&empty_forged),
-        };
-        let pkt_c_b = Round3ProofPacket {
-            session_id: sess_c_id, provider_pk: wallet_c.slh.pk, challenge_seed: node_b.beacon_eta,
-            proof_digest: bytes32_zero(), proof_bytes: clone_u8_vec(&empty_forged),
-        };
-        let pkt_c_d = Round3ProofPacket {
-            session_id: sess_c_id, provider_pk: wallet_c.slh.pk, challenge_seed: node_d.beacon_eta,
-            proof_digest: bytes32_zero(), proof_bytes: clone_u8_vec(&empty_forged),
-        };
+        // Execute finalized v0.33 `adjudicate_gpu_binius_layer_audit_v33` with `binius_verified = false`!
+        // Triggers atomic 100% `ledger_slash_bond` (10% requester bounty / 90% burn) across all 3 nodes!
+        let binius_ok_c = not(p4.int4_cheat_rejected);
+        let vc_a = adjudicate_gpu_binius_layer_audit_v33(
+            &mut node_a, &prov_reg, &beacon_reg, &tr_reg, &model_id,
+            &v33_rec_c, &toks_c, salt_c, &comm_c,
+            binius_ok_c, &p4.forged_proof_bytes, curr_epoch_v33, 1000u64,
+        );
+        let vc_b = adjudicate_gpu_binius_layer_audit_v33(
+            &mut node_b, &prov_reg, &beacon_reg, &tr_reg, &model_id,
+            &v33_rec_c, &toks_c, salt_c, &comm_c,
+            binius_ok_c, &p4.forged_proof_bytes, curr_epoch_v33, 1000u64,
+        );
+        let vc_d = adjudicate_gpu_binius_layer_audit_v33(
+            &mut node_d, &prov_reg, &beacon_reg, &tr_reg, &model_id,
+            &v33_rec_c, &toks_c, salt_c, &comm_c,
+            binius_ok_c, &p4.forged_proof_bytes, curr_epoch_v33, 1000u64,
+        );
 
-        let hc_a = node_a.height;
-        let hc_b = node_b.height;
-        let hc_d = node_d.height;
-        let vc_a = audit_verify_round3_and_enforce(&mut node_a, &mut astate_a, &policy, &pkt_c_a, hc_a);
-        let vc_b = audit_verify_round3_and_enforce(&mut node_b, &mut astate_b, &policy, &pkt_c_b, hc_b);
-        let vc_d = audit_verify_round3_and_enforce(&mut node_d, &mut astate_d, &policy, &pkt_c_d, hc_d);
+        let exp_bounty = MIN_PROVIDER_BOND / 10u64;
+        let exp_burn = MIN_PROVIDER_BOND - exp_bounty;
+        check(
+            vc_a.receipt_valid and { not(vc_a.request_rejected_invalid) } and { not(vc_a.audit_passed) }
+            and { vc_a.slashed } and { vc_a.slashed_amount == MIN_PROVIDER_BOND }
+            and { vc_a.requester_bounty == exp_bounty } and { vc_a.burned_amount == exp_burn },
+            "Node A v0.33 atomically slashed Provider C 250M bond (10% bounty / 90% burn)"
+        );
+        check(not(vc_b.audit_passed) and { vc_b.slashed } and { vc_b.slashed_amount == MIN_PROVIDER_BOND }, "Node B v0.33 atomically slashed Provider C 250M bond");
+        check(not(vc_d.audit_passed) and { vc_d.slashed } and { vc_d.slashed_amount == MIN_PROVIDER_BOND }, "Client D v0.33 atomically slashed Provider C 250M bond");
 
-        check(not(vc_a.accepted) and { vc_a.slashed } and { vc_a.slash_amount == MIN_PROVIDER_BOND }, "Node A atomically slashed Provider C 250M bond to $0");
-        check(not(vc_b.accepted) and { vc_b.slashed } and { vc_b.slash_amount == MIN_PROVIDER_BOND }, "Node B atomically slashed Provider C 250M bond to $0");
-        check(not(vc_d.accepted) and { vc_d.slashed } and { vc_d.slash_amount == MIN_PROVIDER_BOND }, "Client D atomically slashed Provider C 250M bond to $0");
-
-        // Produce settlement Block 20 committing the slashed SMT state_root & sync over Iroh ALPN across all 3 nodes!
+        // Produce settlement Block 20 committing the post-slash SMT state_root on Node A!
         check(match(ledger_produce_block(&mut node_a, &wallet_a.slh.pk, None, &empty_txs, 1734679200u64)) {
             Some(b) => b.header.height == 20u64, None => false
-        }, "Block 20 commits slashed SMT state_root on Node A");
-        check(match(p2p_sync_blocks_framed(&node_a, &wallet_a.iroh_node_id, &mut node_b, &wallet_b.iroh_node_id, &peers_b, cur_epoch)) {
-            Some(n) => n == 1, None => false
-        }, "Iroh ALPN sync slash Block 20: A -> B");
-        check(match(p2p_sync_blocks_framed(&node_b, &wallet_b.iroh_node_id, &mut node_d, &wallet_d.iroh_node_id, &peers_d, cur_epoch)) {
-            Some(n) => n == 1, None => false
-        }, "Iroh ALPN sync slash Block 20: B -> D");
-
+        }, "Block 20 commits post-slash SMT state_root on Node A");
         let root_a20 = ledger_state_root(&node_a);
-        let root_b20 = ledger_state_root(&node_b);
-        let root_d20 = ledger_state_root(&node_d);
-        check(not(ct_eq_32(&root_before_slash, &root_a20)), "256-bit BLAKE3 SMT state_root updated after slash!");
+
+        // Sync post-slash Block 20 + v0.33 Slash Audit Announcement across ALL nodes over
+        // REAL LIVE OS UDP IROH QUIC v1 (`iroh_live_udp_sync_chain`: TLS 1.3 + Ed25519 + SLH-DSA dual auth)!
+        let a_ed_seed = derive_seed("quod-qwen-e2e-node-a-ed25519-v1");
+        let b_ed_seed = derive_seed("quod-qwen-e2e-node-b-ed25519-v1");
+        let d_ed_seed = derive_seed("quod-qwen-e2e-node-d-ed25519-v1");
+        let a_nid = ed_node_id_arr(&a_ed_seed);
+        let b_nid = ed_node_id_arr(&b_ed_seed);
+        let d_nid = ed_node_id_arr(&d_ed_seed);
+
+        let a_qbind = sign_node_binding(&wallet_a.slh, &a_nid, NETWORK_DEVNET, 2000u64, &seed_16("qwen-qbind-a", 1u64));
+        let b_qbind = sign_node_binding(&wallet_b.slh, &b_nid, NETWORK_DEVNET, 2000u64, &seed_16("qwen-qbind-b", 2u64));
+        let d_qbind = sign_node_binding(&wallet_d.slh, &d_nid, NETWORK_DEVNET, 2000u64, &seed_16("qwen-qbind-d", 3u64));
+
+        let mut a_addrs: Vec<String> = Vec::new(); Vec::push(&mut a_addrs, String::from("127.0.0.1:4441"));
+        let mut b_addrs: Vec<String> = Vec::new(); Vec::push(&mut b_addrs, String::from("127.0.0.1:4442"));
+        let mut d_addrs: Vec<String> = Vec::new(); Vec::push(&mut d_addrs, String::from("127.0.0.1:4443"));
+        let a_ticket = make_node_ticket(&a_nid, "https://relay.quod.network", &a_addrs);
+        let b_ticket = make_node_ticket(&b_nid, "https://relay.quod.network", &b_addrs);
+        let d_ticket = make_node_ticket(&d_nid, "https://relay.quod.network", &d_addrs);
+
+        let mut slash_audits: Vec<P2pAuditMsg> = Vec::new();
+        Vec::push(&mut slash_audits, P2pAuditMsg {
+            session_id: sess_c_id,
+            model_id: model_id,
+            provider_pk: wallet_c.slh.pk,
+            audit_root: root_a20,
+            commit_height: 20u64,
+            kind: 3u8,
+        });
+
+        let mut cm_b = chain_manager_from_synced_ledger(clone_genesis_config(&genesis_cfg), node_b);
+        let mut cm_d = chain_manager_from_synced_ledger(clone_genesis_config(&genesis_cfg), node_d);
+        let mut rx_aud_b: Vec<P2pAuditMsg> = Vec::new();
+        let mut rx_aud_d: Vec<P2pAuditMsg> = Vec::new();
+
+        let t_quic = monotonic();
+        let sync_ab = iroh_live_udp_sync_chain(
+            &b_ed_seed, &a_ed_seed,
+            &b_qbind, b_ticket.as_str(),
+            &a_qbind, a_ticket.as_str(),
+            NETWORK_DEVNET, cur_epoch,
+            &node_a, &empty_txs, &slash_audits,
+            &mut cm_b, &mut rx_aud_b,
+        );
+        check(sync_ab.ok and { sync_ab.blocks_synced == 1 } and { sync_ab.audits_synced == 1 }
+            and { sync_ab.negotiated_alpn.as_str() == quod_alpn_gossip() },
+            "Live OS UDP Iroh QUIC v1 sync post-slash Block 20: Node A -> Node B");
+
+        let sync_bd = iroh_live_udp_sync_chain(
+            &d_ed_seed, &b_ed_seed,
+            &d_qbind, d_ticket.as_str(),
+            &b_qbind, b_ticket.as_str(),
+            NETWORK_DEVNET, cur_epoch,
+            &cm_b.active, &empty_txs, &rx_aud_b,
+            &mut cm_d, &mut rx_aud_d,
+        );
+        let quic_sync_ns = monotonic() - t_quic;
+        check(sync_bd.ok and { sync_bd.blocks_synced == 1 } and { sync_bd.audits_synced == 1 }
+            and { sync_bd.negotiated_alpn.as_str() == quod_alpn_gossip() },
+            "Live OS UDP Iroh QUIC v1 sync post-slash Block 20: Node B -> Client D");
+
+        let root_b20 = ledger_state_root(&cm_b.active);
+        let root_d20 = ledger_state_root(&cm_d.active);
+        check(not(ct_eq_32(&root_before_slash, &root_a20)), "256-bit BLAKE3 SMT state_root updated after v0.33 slash!");
         check(ct_eq_32(&root_a20, &root_b20) and { ct_eq_32(&root_b20, &root_d20) }, "All 3 nodes agree BIT-FOR-BIT on post-slash 256-bit SMT state_root!");
+        check(ct_eq_32(&node_a.tip_hash, &cm_b.active.tip_hash) and { ct_eq_32(&cm_b.active.tip_hash, &cm_d.active.tip_hash) },
+            "All 3 nodes agree BIT-FOR-BIT on Block 20 tip_hash over live Iroh QUIC v1!");
 
         let bond_c_after_a = ledger_active_bond(&node_a, &wallet_c.slh.pk);
-        let bond_c_after_b = ledger_active_bond(&node_b, &wallet_c.slh.pk);
-        let bond_c_after_d = ledger_active_bond(&node_d, &wallet_c.slh.pk);
+        let bond_c_after_b = ledger_active_bond(&cm_b.active, &wallet_c.slh.pk);
+        let bond_c_after_d = ledger_active_bond(&cm_d.active, &wallet_c.slh.pk);
         check(bond_c_after_a == 0u64 and { bond_c_after_b == 0u64 } and { bond_c_after_d == 0u64 }, "Provider C bond == $0 on ALL 3 nodes!");
 
         // Verify Client D's SMT provider discovery now EXCLUDES slashed Provider C and ONLY admits honest Provider B!
-        let post_slash_providers = client_discover_providers(&node_d, &peers_d, &model_id, cur_epoch, MIN_PROVIDER_BOND);
+        let post_slash_providers = client_discover_providers(&cm_d.active, &peers_d, &model_id, cur_epoch, MIN_PROVIDER_BOND);
         check(post_slash_providers.len() == 1 and { ct_eq_32(&post_slash_providers[0].pq_pk, &wallet_b.slh.pk) }, "Post-slash SMT discovery admits ONLY honest Provider B!");
 
-        println(("  [4.3] Atomic `ledger_slash_bond` executed & synced across all 3 nodes (Block 20):").as_str());
-        println(("        Provider C bond: " + (bond_c_before as i64) + " QOD -> " + (bond_c_after_a as i64) + " QOD ($0) | Burned: " + (node_a.total_burned as i64) + " QOD").as_str());
+        let total_quic_pkts = sync_ab.cli_tx_pkts + sync_ab.srv_tx_pkts + sync_bd.cli_tx_pkts + sync_bd.srv_tx_pkts;
+        println(("  [4.3] v0.33 `adjudicate_gpu_binius_layer_audit_v33` -> Atomic `ledger_slash_bond` & Live OS UDP Iroh QUIC v1 Sync (" + fmt_ms(quic_sync_ns).as_str() + "):").as_str());
+        println(("        Provider C bond: " + (bond_c_before as i64) + " QOD -> " + (bond_c_after_a as i64)
+            + " QOD ($0) | 10% Bounty: " + (vc_a.requester_bounty as i64)
+            + " | 90% Burn: " + (vc_a.burned_amount as i64)).as_str());
         println(("        Provider B bond: " + (ledger_active_bond(&node_a, &wallet_b.slh.pk) as i64) + " QOD (intact!)").as_str());
+        println(("        Live Iroh QUIC v1 Sync (A->B->D): alpn=" + sync_bd.negotiated_alpn.as_str()
+            + " | UDP QUIC pkts=" + (total_quic_pkts as i64)
+            + " | blocks=1 | audits=" + (Vec::len(&rx_aud_d) as i64)).as_str());
         println(("        Post-slash SMT root (Node A == Node B == Client D): " + hex_32(&root_a20).as_str()).as_str());
         println("        Post-slash Client D provider discovery: 1/2 eligible (honest Provider B ONLY; slashed Provider C evicted!)");
 
@@ -832,9 +992,9 @@ pub fn run_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, File
         println("\n================================================================================");
         println(("  ALL 4 PHASES PASSED 100% LIVE ON RTX 3080 IN " + fmt_ms(total_ns).as_str() + "!").as_str());
         println("  - Real 8.7 GB `Qwen2.5-7B-Instruct-FP8-dynamic` weights + coherent English output");
-        println("  - Real $0-premine PoR + 3-node Iroh sync + cold disk SMT bit-exact reload");
+        println("  - Real $0-premine PoR + cold disk SMT bit-exact reload");
         println("  - Real ML-KEM-768 + XChaCha20-Poly1305 PQ Prompt Tunnel (0 plaintext wire bytes)");
-        println("  - Real RTX 3080 `glorious-binius` v4 FP8 proof (233.05M MACs) verified standalone on CPU");
-        println("  - Real Provider C INT4 & 1-bit cheat REJECTED 100% -> atomic bond slash to $0 synced!");
+        println("  - Real RTX 3080 `glorious-binius` v4 FP8 proof (233.05M MACs) + v0.33 `adjudicate_gpu_binius_layer_audit_v33` PASS");
+        println("  - Real Provider C INT4 & 1-bit cheat REJECTED 100% -> v0.33 atomic slash (10% bounty / 90% burn) synced via live OS UDP Iroh QUIC v1!");
         println("================================================================================")
 }

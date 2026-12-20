@@ -1,0 +1,687 @@
+// ============================================================================
+// Pure-Glorious Serving-Engine Sidecar Bridge (`sidecar-verify` CLI)
+//   - Bridges vLLM / SGLang / OpenAI-compatible serving hooks directly into
+//     the exact Pure-Glorious Quod v0.33 consensus & audit engine:
+//       1) `validate_canonical_request_inputs_v33(..., true)`
+//       2) Honest issuers (`issue_mode_c_commitment_v33`,
+//          `issue_mode_a_commitment_v33`, `issue_unsubsidized_commitment_v33`)
+//       3) Real SLH-DSA-BLAKE3-128s receipt signing (`issue_v33_receipt` -> 7856 B)
+//       4) `client_verify_receipt_v33`
+//       5) Input-only `PrefixWindowRegistryV33` registration & replay check
+//   - Accepts canonical `key=value` line format OR flat JSON `{...}`.
+//   - Emits machine-readable JSON on stdout:
+//       exit code 0 -> accepted with verified 7,856-byte SLH-DSA receipt
+//       exit code 2 -> rejected invalid request
+// ============================================================================
+
+use std::fs::{read};
+use std::host::{println, exit, Console, Process, FileRead};
+use std::vec::{Vec};
+
+use hash::{b3_hash, bytes32_zero, hex_32};
+use slh_dsa::{SlhKeypair, slh_keygen};
+use ledger::{push_u32_le_buf, push_u64_le_buf, push_bytes32};
+use genesis_config::{hex_decode_32, hex_decode_u64, hex_decode_vec, parse_u64_strict};
+use audit_rules::{
+    MODE_C_PREFILL, MODE_A_CONE, MODE_UNSUBSIDIZED,
+    SPOTZK_MIN_SEQ_LEN, SPOTZK_MAX_SEQ_LEN, SPOTZK_MIN_SURPRISAL_MILLIBITS,
+    is_valid_mode_a_temperature_bits, tokens_in_canonical_vocab,
+    has_valid_epoch_prefix_at, has_valid_provider_nonce_at,
+    validate_canonical_request_inputs_v33,
+    issue_mode_c_commitment_v33, issue_mode_a_commitment_v33, issue_unsubsidized_commitment_v33,
+    issue_v33_receipt, compute_v33_receipt_digest, client_verify_receipt_v33,
+    prefix_registry_v33_new, prefix_registry_v33_try_register,
+};
+
+fn seed16_from(tag: &str, seed32: &[u8; 32]) -> [u8; 16] {
+    let tb = tag.as_bytes();
+    let mut buf = Vec::with_capacity(tb.len() + 32);
+    for(0..tb.len()) { i => Vec::push(&mut buf, tb[i]) };
+    push_bytes32(&mut buf, seed32);
+    let d = b3_hash(Vec::as_slice(&buf));
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = d[i] };
+    out
+}
+
+pub fn sidecar_default_provider_seed() -> [u8; 32] {
+    b3_hash("QUOD-SIDECAR-DEFAULT-PROVIDER-V33".as_bytes())
+}
+
+pub fn sidecar_derive_provider_kp(provider_seed: &[u8; 32]) -> SlhKeypair {
+    let sk_seed = seed16_from("QUOD-SIDECAR-SK-SEED-V33", provider_seed);
+    let sk_prf  = seed16_from("QUOD-SIDECAR-SK-PRF-V33",  provider_seed);
+    let pk_seed = seed16_from("QUOD-SIDECAR-PK-SEED-V33", provider_seed);
+    slh_keygen(&sk_seed, &sk_prf, &pk_seed)
+}
+
+fn trim_ascii(bs: &[u8], start: usize, end: usize) -> (usize, usize) {
+    let mut s = start;
+    let mut e = end;
+    while({ s < e and { bs[s] == 32u8 or { bs[s] == 9u8 } or { bs[s] == 10u8 } or { bs[s] == 13u8 } } }) {
+        s = s + 1usize
+    };
+    while({ e > s and { bs[e - 1] == 32u8 or { bs[e - 1] == 9u8 } or { bs[e - 1] == 10u8 } or { bs[e - 1] == 13u8 } } }) {
+        e = e - 1usize
+    };
+    (s, e)
+}
+
+fn slice_to_string(bs: &[u8], start: usize, end: usize) -> Option<String> {
+    if(start > end or { end > bs.len() }) {
+        None
+    } else {
+        let mut out: Vec<u8> = Vec::with_capacity(end - start);
+        for(start..end) { i => Vec::push(&mut out, bs[i]) };
+        match(String::from_utf8(out)) {
+            Ok(s) => Some(s),
+            Err(_) => None
+        }
+    }
+}
+
+struct SidecarVerifyRequest {
+    mode: u32,
+    mode_name: String,
+    epoch_id: u32,
+    epoch_beacon: [u8; 32],
+    vocab_size: usize,
+    prefill_len: usize,
+    seq_len: usize,
+    sid_pos: usize,
+    temp_bits: u64,
+    claimed_surprisal_millibits: u64,
+    claimed_cone_start_t: usize,
+    zero_drift_ok: Bool,
+    tokens: Vec<u32>,
+    com_r_heads: [u8; 32],
+    com_kv: [u8; 32],
+    model_id: [u8; 32],
+    client_salt: u64,
+    active_vocab_cap: usize,
+    provider_seed: [u8; 32],
+    session_id: [u8; 32],
+    has_session_id: Bool,
+    output_hash: [u8; 32],
+    has_output_hash: Bool,
+}
+
+fn parse_tokens_csv(s: &str) -> Option<Vec<u32>> {
+    let bs = s.as_bytes();
+    let n = bs.len();
+    let (s0, e0) = trim_ascii(bs, 0usize, n);
+    if(s0 == e0) {
+        return(Some(Vec::new()), @parse_tokens_csv)
+    };
+    let mut toks: Vec<u32> = Vec::new();
+    let mut cur = s0;
+    while({ cur < e0 }) {
+        if(Vec::len(&toks) >= 2048usize) {
+            return(None, @parse_tokens_csv)
+        };
+        let mut sep = cur;
+        while({ sep < e0 and { bs[sep] != 44u8 } }) {
+            sep = sep + 1usize
+        };
+        let (ts, te) = trim_ascii(bs, cur, sep);
+        let tok_s = match(slice_to_string(bs, ts, te)) {
+            Some(st) => st,
+            None => return(None, @parse_tokens_csv)
+        };
+        let v = match(parse_u64_strict(tok_s.as_str())) {
+            Some(x) => x,
+            None => return(None, @parse_tokens_csv)
+        };
+        if(v > 4294967295u64) {
+            return(None, @parse_tokens_csv)
+        };
+        Vec::push(&mut toks, v as u32);
+        if(sep < e0) {
+            cur = sep + 1usize
+        } else {
+            cur = e0
+        }
+    };
+    Some(toks)
+}
+
+fn parse_bool_val(s: &str) -> Option<Bool> {
+    if(s == "true" or { s == "1" } or { s == "TRUE" }) {
+        Some(true)
+    } else if(s == "false" or { s == "0" } or { s == "FALSE" }) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn apply_kv_field(
+    req: &mut SidecarVerifyRequest,
+    seen_mask: &mut u32,
+    k: &str,
+    v: &str,
+) -> Bool {
+    if(k == "mode") {
+        if(v == "mode_c" or { v == "0" }) {
+            req.mode = MODE_C_PREFILL;
+            req.mode_name = String::from("mode_c");
+            *seen_mask = std::intrinsics::int_or(*seen_mask, 1u32);
+            true
+        } else if(v == "mode_a" or { v == "1" }) {
+            req.mode = MODE_A_CONE;
+            req.mode_name = String::from("mode_a");
+            *seen_mask = std::intrinsics::int_or(*seen_mask, 1u32);
+            true
+        } else if(v == "unsub" or { v == "unsubsidized" } or { v == "2" }) {
+            req.mode = MODE_UNSUBSIDIZED;
+            req.mode_name = String::from("unsub");
+            *seen_mask = std::intrinsics::int_or(*seen_mask, 1u32);
+            true
+        } else {
+            false
+        }
+    } else if(k == "epoch_id") {
+        match(parse_u64_strict(v)) {
+            Some(x) =>
+                if(x > 4294967295u64) { false }
+                else { req.epoch_id = x as u32; *seen_mask = std::intrinsics::int_or(*seen_mask, 2u32); true },
+            None => false
+        }
+    } else if(k == "epoch_beacon_hex") {
+        match(hex_decode_32(v)) {
+            Some(h) => req.epoch_beacon = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 4u32); true,
+            None => false
+        }
+    } else if(k == "vocab_size") {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.vocab_size = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 8u32); true,
+            None => false
+        }
+    } else if(k == "prefill_len") {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.prefill_len = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 16u32); true,
+            None => false
+        }
+    } else if(k == "seq_len") {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.seq_len = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 32u32); true,
+            None => false
+        }
+    } else if(k == "sid_pos") {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.sid_pos = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 64u32); true,
+            None => false
+        }
+    } else if(k == "temp_bits_hex") {
+        match(hex_decode_u64(v)) {
+            Some(x) => req.temp_bits = x; *seen_mask = std::intrinsics::int_or(*seen_mask, 128u32); true,
+            None => false
+        }
+    } else if(k == "claimed_surprisal_millibits") {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.claimed_surprisal_millibits = x; *seen_mask = std::intrinsics::int_or(*seen_mask, 256u32); true,
+            None => false
+        }
+    } else if(k == "claimed_cone_start_t") {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.claimed_cone_start_t = x as usize; *seen_mask = std::intrinsics::int_or(*seen_mask, 512u32); true,
+            None => false
+        }
+    } else if(k == "zero_drift_ok") {
+        match(parse_bool_val(v)) {
+            Some(b) => req.zero_drift_ok = b; *seen_mask = std::intrinsics::int_or(*seen_mask, 1024u32); true,
+            None => false
+        }
+    } else if(k == "tokens_csv") {
+        match(parse_tokens_csv(v)) {
+            Some(ts) => req.tokens = ts; *seen_mask = std::intrinsics::int_or(*seen_mask, 2048u32); true,
+            None => false
+        }
+    } else if(k == "com_r_heads_hex") {
+        match(hex_decode_32(v)) {
+            Some(h) => req.com_r_heads = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 4096u32); true,
+            None => false
+        }
+    } else if(k == "com_kv_hex") {
+        match(hex_decode_32(v)) {
+            Some(h) => req.com_kv = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 8192u32); true,
+            None => false
+        }
+    } else if(k == "model_id_hex") {
+        match(hex_decode_32(v)) {
+            Some(h) => req.model_id = h; *seen_mask = std::intrinsics::int_or(*seen_mask, 16384u32); true,
+            None => false
+        }
+    } else if(k == "client_salt" or { k == "req_salt" }) {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.client_salt = x; true,
+            None => false
+        }
+    } else if(k == "active_vocab_cap") {
+        match(parse_u64_strict(v)) {
+            Some(x) => req.active_vocab_cap = x as usize; true,
+            None => false
+        }
+    } else if(k == "provider_seed_hex") {
+        match(hex_decode_32(v)) {
+            Some(h) => req.provider_seed = h; true,
+            None => false
+        }
+    } else if(k == "session_id_hex") {
+        match(hex_decode_32(v)) {
+            Some(h) => req.session_id = h; req.has_session_id = true; true,
+            None => false
+        }
+    } else if(k == "output_hash_hex") {
+        match(hex_decode_32(v)) {
+            Some(h) => req.output_hash = h; req.has_output_hash = true; true,
+            None => false
+        }
+    } else {
+        // Ignore unknown forward-compatible keys cleanly
+        true
+    }
+}
+
+fn new_empty_request() -> SidecarVerifyRequest {
+    SidecarVerifyRequest {
+        mode: 99u32,
+        mode_name: String::from("unknown"),
+        epoch_id: 0u32,
+        epoch_beacon: bytes32_zero(),
+        vocab_size: 0usize,
+        prefill_len: 0usize,
+        seq_len: 0usize,
+        sid_pos: 0usize,
+        temp_bits: 0u64,
+        claimed_surprisal_millibits: 0u64,
+        claimed_cone_start_t: 0usize,
+        zero_drift_ok: false,
+        tokens: Vec::new(),
+        com_r_heads: bytes32_zero(),
+        com_kv: bytes32_zero(),
+        model_id: bytes32_zero(),
+        client_salt: 0u64,
+        active_vocab_cap: 0usize,
+        provider_seed: sidecar_default_provider_seed(),
+        session_id: bytes32_zero(),
+        has_session_id: false,
+        output_hash: bytes32_zero(),
+        has_output_hash: false,
+    }
+}
+
+// Parse flat JSON object (`{"key": value, ...}`) safely with strict bounds checks
+fn parse_flat_json_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
+    let n = bs.len();
+    let mut p = 0usize;
+    while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
+        p = p + 1usize
+    };
+    if(p >= n or { bs[p] != 123u8 }) { return(None, @parse_flat_json_request) };
+    p = p + 1usize;
+
+    let mut req = new_empty_request();
+    let mut seen_mask = 0u32;
+
+    while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
+        p = p + 1usize
+    };
+    let mut done = p < n and { bs[p] == 125u8 };
+    if(done) { p = p + 1usize };
+
+    let mut fields = 0usize;
+    while({ not(done) }) {
+        fields = fields + 1usize;
+        if(fields > 64usize) { return(None, @parse_flat_json_request) };
+        while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
+            p = p + 1usize
+        };
+        if(p >= n or { bs[p] != 34u8 }) { return(None, @parse_flat_json_request) };
+        p = p + 1usize;
+        let k_start = p;
+        while({ p < n and { bs[p] != 34u8 } }) { p = p + 1usize };
+        if(p >= n) { return(None, @parse_flat_json_request) };
+        let key = match(slice_to_string(bs, k_start, p)) {
+            Some(s) => s,
+            None => return(None, @parse_flat_json_request)
+        };
+        p = p + 1usize;
+        while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
+            p = p + 1usize
+        };
+        if(p >= n or { bs[p] != 58u8 }) { return(None, @parse_flat_json_request) };
+        p = p + 1usize;
+        while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
+            p = p + 1usize
+        };
+        if(p >= n) { return(None, @parse_flat_json_request) };
+
+        let val_s = if(bs[p] == 34u8) {
+            p = p + 1usize;
+            let vs = p;
+            while({ p < n and { bs[p] != 34u8 } }) { p = p + 1usize };
+            if(p >= n) { return(None, @parse_flat_json_request) };
+            let st = match(slice_to_string(bs, vs, p)) { Some(x) => x, None => return(None, @parse_flat_json_request) };
+            p = p + 1usize;
+            st
+        } else {
+            let vs = p;
+            while({ p < n and { bs[p] != 44u8 and { bs[p] != 125u8 } and { bs[p] != 32u8 } and { bs[p] != 10u8 } and { bs[p] != 13u8 } and { bs[p] != 9u8 } } }) {
+                p = p + 1usize
+            };
+            match(slice_to_string(bs, vs, p)) { Some(x) => x, None => return(None, @parse_flat_json_request) }
+        };
+
+        if(not(apply_kv_field(&mut req, &mut seen_mask, key.as_str(), val_s.as_str()))) {
+            return(None, @parse_flat_json_request)
+        };
+
+        while({ p < n and { bs[p] == 32u8 or { bs[p] == 9u8 } or { bs[p] == 10u8 } or { bs[p] == 13u8 } } }) {
+            p = p + 1usize
+        };
+        if(p >= n) { return(None, @parse_flat_json_request) };
+        if(bs[p] == 44u8) {
+            p = p + 1usize
+        } else if(bs[p] == 125u8) {
+            p = p + 1usize;
+            done = true
+        } else {
+            return(None, @parse_flat_json_request)
+        }
+    };
+
+    // Require all 15 mandatory fields (bits 0..14 -> 0x7fff = 32767)
+    if(seen_mask != 32767u32) {
+        None
+    } else {
+        Some(req)
+    }
+}
+
+// Parse canonical `key=value` line format safely
+fn parse_kv_lines_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
+    let n = bs.len();
+    let mut req = new_empty_request();
+    let mut seen_mask = 0u32;
+    let mut pos = 0usize;
+    while({ pos < n }) {
+        let mut eol = pos;
+        while({ eol < n and { bs[eol] != 10u8 } }) { eol = eol + 1usize };
+        let (ls, le) = trim_ascii(bs, pos, eol);
+        if(ls < le and { bs[ls] != 35u8 }) { // skip blank lines and '#' comments
+            let mut eq = ls;
+            while({ eq < le and { bs[eq] != 61u8 } }) { eq = eq + 1usize };
+            if(eq >= le) {
+                return(None, @parse_kv_lines_request)
+            };
+            let (ks, ke) = trim_ascii(bs, ls, eq);
+            let (vs, ve) = trim_ascii(bs, eq + 1usize, le);
+            let key = match(slice_to_string(bs, ks, ke)) { Some(x) => x, None => return(None, @parse_kv_lines_request) };
+            let val = match(slice_to_string(bs, vs, ve)) { Some(x) => x, None => return(None, @parse_kv_lines_request) };
+            if(not(apply_kv_field(&mut req, &mut seen_mask, key.as_str(), val.as_str()))) {
+                return(None, @parse_kv_lines_request)
+            };
+        };
+        pos = if(eol < n) { eol + 1usize } else { n }
+    };
+    if(seen_mask != 32767u32) {
+        None
+    } else {
+        Some(req)
+    }
+}
+
+fn parse_sidecar_request(bs: &[u8]) -> Option<SidecarVerifyRequest> {
+    if(bs.len() == 0usize or { bs.len() > 262144usize }) {
+        return(None, @parse_sidecar_request)
+    };
+    let (s, e) = trim_ascii(bs, 0usize, bs.len());
+    if(s >= e) {
+        return(None, @parse_sidecar_request)
+    };
+    if(bs[s] == 123u8) {
+        parse_flat_json_request(bs)
+    } else {
+        parse_kv_lines_request(bs)
+    }
+}
+
+fn emit_reject(reason: &str, surprisal: u64) / {Console, Process} {
+    println(("{\"accepted\": false, \"reason\": \"" + reason
+        + "\", \"receipt_hash\": \"\", \"slh_sig_bytes\": 0, \"surprisal_millibits\": "
+        + (surprisal as i64) + "}").as_str());
+    exit(2i32)
+}
+
+fn diagnose_canonical_rejection(req: &SidecarVerifyRequest, provider_pk: &[u8; 32]) -> &str {
+    if(req.seq_len != Vec::len(&req.tokens)) {
+        "seq_len_token_count_mismatch"
+    } else if(req.seq_len < SPOTZK_MIN_SEQ_LEN or { req.seq_len > SPOTZK_MAX_SEQ_LEN }) {
+        "invalid_seq_len"
+    } else if(req.vocab_size == 0usize or { not(tokens_in_canonical_vocab(&req.tokens, req.vocab_size)) }) {
+        "out_of_vocab_token"
+    } else if(req.mode == MODE_C_PREFILL) {
+        if(req.prefill_len != req.seq_len) {
+            "mode_c_prefill_len_mismatch"
+        } else if(not(has_valid_epoch_prefix_at(&req.tokens, req.sid_pos, &req.model_id, req.vocab_size, &req.epoch_beacon))) {
+            "mode_c_invalid_epoch_prefix"
+        } else if(not(has_valid_provider_nonce_at(&req.tokens, req.sid_pos, provider_pk, req.epoch_id, req.client_salt, req.vocab_size))) {
+            "mode_c_invalid_provider_nonce"
+        } else {
+            "mode_c_invalid_sid_header"
+        }
+    } else if(req.mode == MODE_A_CONE) {
+        if(not(is_valid_mode_a_temperature_bits(req.temp_bits))) {
+            "invalid_mode_a_temperature"
+        } else {
+            "invalid_mode_a_bounds"
+        }
+    } else if(req.mode == MODE_UNSUBSIDIZED) {
+        if(req.temp_bits != 0u64) {
+            "invalid_unsub_temperature_not_pos_zero"
+        } else {
+            "invalid_unsub_bounds"
+        }
+    } else {
+        "invalid_canonical_request"
+    }
+}
+
+pub fn cli_sidecar_info(seed_hex_opt: Option<&str>) / {Console, Process} {
+    let seed = match(seed_hex_opt) {
+        Some(h) =>
+            match(hex_decode_32(h)) {
+                Some(s) => s,
+                None =>
+                    println("{\"error\": \"invalid_provider_seed_hex\"}");
+                    exit(2i32)
+            },
+        None => sidecar_default_provider_seed()
+    };
+    let kp = sidecar_derive_provider_kp(&seed);
+    let b3_empty = b3_hash("".as_bytes());
+    let b3_quod  = b3_hash("quod-v0.33-sidecar-blake3-parity".as_bytes());
+    let mut pat: Vec<u8> = Vec::with_capacity(1025);
+    for(0usize..1025usize) { i => Vec::push(&mut pat, (i % 251usize) as u8) };
+    let b3_1025 = b3_hash(Vec::as_slice(&pat));
+    println(("{\"provider_seed\": \"" + hex_32(&seed).as_str()
+        + "\", \"provider_pk\": \"" + hex_32(&kp.pk).as_str()
+        + "\", \"b3_empty\": \"" + hex_32(&b3_empty).as_str()
+        + "\", \"b3_quod\": \"" + hex_32(&b3_quod).as_str()
+        + "\", \"b3_1025\": \"" + hex_32(&b3_1025).as_str()
+        + "\"}").as_str())
+}
+
+pub fn cli_sidecar_blake3_hex(payload_hex: &str) / {Console, Process} {
+    let raw = match(hex_decode_vec(payload_hex)) {
+        Some(v) => v,
+        None =>
+            println("{\"error\": \"invalid_hex\"}");
+            exit(2i32)
+    };
+    let d = b3_hash(Vec::as_slice(&raw));
+    println(("{\"blake3\": \"" + hex_32(&d).as_str() + "\"}").as_str())
+}
+
+pub fn cli_sidecar_verify(req_path: &str) / {Console, Process, FileRead} {
+    let raw = match(read(req_path)) {
+        Ok(b) => b,
+        Err(_) => emit_reject("unreadable_request_file", 0u64); Vec::new()
+    };
+    let req = match(parse_sidecar_request(Vec::as_slice(&raw))) {
+        Some(r) => r,
+        None => emit_reject("malformed_request_file", 0u64); new_empty_request()
+    };
+
+    // Derive deterministic provider SLH-DSA-BLAKE3-128s keypair
+    let slh_kp = sidecar_derive_provider_kp(&req.provider_seed);
+
+    // 1. Exact Pure-Glorious `validate_canonical_request_inputs_v33(..., true)`
+    let canon_ok = validate_canonical_request_inputs_v33(
+        req.mode,
+        &req.model_id,
+        req.vocab_size,
+        req.epoch_id,
+        &req.epoch_beacon,
+        &slh_kp.pk,
+        req.client_salt,
+        req.seq_len,
+        req.prefill_len,
+        req.sid_pos,
+        req.temp_bits,
+        req.active_vocab_cap,
+        &req.tokens,
+        true,
+    );
+    if(not(canon_ok)) {
+        emit_reject(diagnose_canonical_rejection(&req, &slh_kp.pk), req.claimed_surprisal_millibits)
+    };
+
+    // Derive deterministic session_id & output_hash if caller omitted optional overrides
+    let session_id = if(req.has_session_id) {
+        req.session_id
+    } else {
+        let mut sb = Vec::with_capacity(140);
+        let dom = "QUOD-SIDECAR-SESS-V33".as_bytes();
+        for(0..dom.len()) { i => Vec::push(&mut sb, dom[i]) };
+        push_bytes32(&mut sb, &req.model_id);
+        push_bytes32(&mut sb, &slh_kp.pk);
+        push_u32_le_buf(&mut sb, req.epoch_id);
+        push_u64_le_buf(&mut sb, req.client_salt);
+        push_bytes32(&mut sb, &req.com_kv);
+        push_bytes32(&mut sb, &req.com_r_heads);
+        b3_hash(Vec::as_slice(&sb))
+    };
+
+    let output_hash = if(req.has_output_hash) {
+        req.output_hash
+    } else {
+        let mut ob = Vec::with_capacity(32 + req.seq_len * 4);
+        let dom = "QUOD-SIDECAR-OUT-V33".as_bytes();
+        for(0..dom.len()) { i => Vec::push(&mut ob, dom[i]) };
+        for(req.prefill_len..req.seq_len) { i => push_u32_le_buf(&mut ob, req.tokens[i]) };
+        b3_hash(Vec::as_slice(&ob))
+    };
+
+    // 2. Exact Pure-Glorious Honest Issuer (`zero_drift_ok`, Mode A surprisal >= 64000, cone_start_t, etc.)
+    if(not(req.zero_drift_ok)) {
+        emit_reject("zero_drift_failed", req.claimed_surprisal_millibits)
+    };
+
+    let comm_opt = if(req.mode == MODE_C_PREFILL) {
+        issue_mode_c_commitment_v33(
+            session_id, req.model_id, req.vocab_size, req.epoch_id, &req.epoch_beacon,
+            slh_kp.pk, req.client_salt, req.sid_pos, req.active_vocab_cap, &req.tokens,
+            req.com_kv, req.com_r_heads, output_hash, req.zero_drift_ok,
+        )
+    } else if(req.mode == MODE_A_CONE) {
+        if(req.claimed_surprisal_millibits < SPOTZK_MIN_SURPRISAL_MILLIBITS) {
+            emit_reject("surprisal_below_64_bits", req.claimed_surprisal_millibits)
+        };
+        if(req.claimed_cone_start_t < req.prefill_len or { req.claimed_cone_start_t >= req.seq_len }) {
+            emit_reject("invalid_cone_start_t", req.claimed_surprisal_millibits)
+        };
+        issue_mode_a_commitment_v33(
+            session_id, req.model_id, req.vocab_size, req.epoch_id, &req.epoch_beacon,
+            slh_kp.pk, req.client_salt, req.prefill_len, f64::from_bits(req.temp_bits),
+            req.active_vocab_cap, req.claimed_surprisal_millibits, req.claimed_cone_start_t,
+            &req.tokens, req.com_kv, req.com_r_heads, output_hash, req.zero_drift_ok,
+        )
+    } else {
+        issue_unsubsidized_commitment_v33(
+            session_id, req.model_id, req.vocab_size, req.epoch_id, &req.epoch_beacon,
+            slh_kp.pk, req.client_salt, req.prefill_len, req.temp_bits,
+            req.active_vocab_cap, &req.tokens, req.com_kv, req.com_r_heads,
+            output_hash, req.zero_drift_ok,
+        )
+    };
+
+    let comm = match(comm_opt) {
+        Some(c) => c,
+        None => emit_reject("honest_issuer_rejected", req.claimed_surprisal_millibits);
+            // unreachable after exit(2)
+            match(issue_unsubsidized_commitment_v33(
+                session_id, req.model_id, 1usize, 0u32, &req.epoch_beacon,
+                slh_kp.pk, 0u64, 1usize, 0u64, 0usize, &req.tokens,
+                req.com_kv, req.com_r_heads, output_hash, true,
+            )) { Some(c2) => c2, None => exit(2i32) }
+    };
+
+    // 3. Real SLH-DSA-BLAKE3-128s Receipt Signing (7,856-byte PQ signature!)
+    let opt_rand = seed16_from("QUOD-SIDECAR-SIGN-OPT-V33", &session_id);
+    let receipt = issue_v33_receipt(&slh_kp, &comm, &opt_rand);
+
+    // 4. Exact Pure-Glorious `client_verify_receipt_v33`
+    let mut sent_prompt: Vec<u32> = Vec::with_capacity(req.prefill_len);
+    for(0..req.prefill_len) { i => Vec::push(&mut sent_prompt, req.tokens[i]) };
+    let mut recv_out: Vec<u32> = Vec::with_capacity(req.seq_len - req.prefill_len);
+    for(req.prefill_len..req.seq_len) { i => Vec::push(&mut recv_out, req.tokens[i]) };
+
+    let client_ok = client_verify_receipt_v33(
+        &slh_kp.pk, &slh_kp.pk, &req.model_id, req.vocab_size, &req.epoch_beacon,
+        &receipt, req.client_salt, &sent_prompt, &recv_out,
+        req.mode, req.temp_bits, req.active_vocab_cap, req.epoch_id,
+    );
+    if(not(client_ok)) {
+        emit_reject("client_verify_receipt_failed", req.claimed_surprisal_millibits)
+    };
+
+    // 5. Exact Input-Only `PrefixWindowRegistryV33` check (first insert succeeds & replay blocked for Mode A/C)
+    let mut pfx_reg = prefix_registry_v33_new(req.epoch_id);
+    let first_reg = prefix_registry_v33_try_register(&mut pfx_reg, req.epoch_id, &comm);
+    let replay_reg = prefix_registry_v33_try_register(&mut pfx_reg, req.epoch_id, &comm);
+    let pfx_ok = if(req.mode == MODE_UNSUBSIDIZED) {
+        not(first_reg) and { not(replay_reg) }
+    } else {
+        first_reg and { not(replay_reg) }
+    };
+    if(not(pfx_ok)) {
+        emit_reject("prefix_window_registry_error", req.claimed_surprisal_millibits)
+    };
+
+    let receipt_hash = compute_v33_receipt_digest(
+        &receipt.session_id, &receipt.provider_pk, &receipt.model_id,
+        receipt.epoch_id, receipt.fresh_mode, receipt.seq_len, receipt.prefill_len,
+        receipt.sid_pos, receipt.temp_bits, receipt.active_vocab_cap,
+        receipt.claimed_surprisal_millibits, receipt.claimed_cone_start_t,
+        &receipt.salt_commit, &receipt.io_commit, &receipt.token_seq_root,
+        &receipt.prng_seed, &receipt.u0_prefix_digest, &receipt.chunk_commit_digest,
+        &receipt.output_hash,
+    );
+
+    println(("{\"accepted\": true, \"reason\": \"ok\", \"mode\": \"" + req.mode_name.as_str()
+        + "\", \"provider_pk\": \"" + hex_32(&slh_kp.pk).as_str()
+        + "\", \"receipt_hash\": \"" + hex_32(&receipt_hash).as_str()
+        + "\", \"token_seq_root\": \"" + hex_32(&receipt.token_seq_root).as_str()
+        + "\", \"io_commit\": \"" + hex_32(&receipt.io_commit).as_str()
+        + "\", \"salt_commit\": \"" + hex_32(&receipt.salt_commit).as_str()
+        + "\", \"prng_seed\": \"" + hex_32(&receipt.prng_seed).as_str()
+        + "\", \"u0_prefix_digest\": \"" + hex_32(&receipt.u0_prefix_digest).as_str()
+        + "\", \"slh_sig_bytes\": " + (Vec::len(&receipt.slh_sig) as i64)
+        + ", \"surprisal_millibits\": " + (receipt.claimed_surprisal_millibits as i64)
+        + ", \"cone_start_t\": " + (receipt.claimed_cone_start_t as i64)
+        + ", \"prefix_registered\": " + (if(first_reg) { "true" } else { "false" })
+        + ", \"replay_blocked\": " + (if(not(replay_reg)) { "true" } else { "false" })
+        + "}").as_str())
+}
