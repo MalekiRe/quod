@@ -8,13 +8,16 @@
 // ============================================================================
 
 use std::vec::{Vec};
-use hash::{ct_eq_32};
+use hash::{b3_hash, ct_eq_32};
+use slh_dsa::{SlhKeypair};
 use b3::{Digest, digest_copy, digest_eq};
+use merkle::{CHUNK_SIZE};
 use seal::{SEAL_LAYERS, compute_replica_id};
 use challenge::{PorProof, verify_por};
 use ledger::{
-    TX_VERSION, MAX_SUPPLY,
+    TX_VERSION, MAX_SUPPLY, BLOCK_MAX_SUBSIDY, COINBASE_MATURITY_BLOCKS, MIN_BOND_UNBOND_LOCK_BLOCKS,
     TxOut, Transaction, Block, Ledger,
+    checked_add_u64, push_u32_le_buf, push_u64_le_buf, push_bytes32,
     ledger_active_bond, ledger_produce_block,
 };
 
@@ -84,7 +87,11 @@ pub fn registry_register_model(
     total_bytes: u64,
     total_chunks: u64
 ) -> Bool {
-    if(total_chunks == 0u64) {
+    if(total_bytes == 0u64 or { total_chunks == 0u64 }) {
+        return(false, @registry_register_model)
+    };
+    let expected_chunks = (total_bytes - 1u64) / (CHUNK_SIZE as u64) + 1u64;
+    if(total_chunks != expected_chunks) {
         return(false, @registry_register_model)
     };
     match(find_model_index(reg, model_id)) {
@@ -136,9 +143,39 @@ pub fn registry_register_replica(
     Some(rid)
 }
 
+// Canonical 32-byte commitment digest over a verified PoR proof (bound into BlockHeader.consensus_proof_hash!)
+pub fn compute_por_consensus_proof_hash(proof: &PorProof) -> [u8; 32] {
+    let dom = "QUOD-POR-PROOF-COMMIT-V1".as_bytes();
+    let n_kr = Vec::len(&proof.key_roots);
+    let n_ch = Vec::len(&proof.challenges);
+    let mut buf = Vec::with_capacity(dom.len() + 160 + n_kr * 32 + n_ch * 16);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_bytes32(&mut buf, &proof.eta.bytes);
+    push_bytes32(&mut buf, &proof.replica_id.bytes);
+    push_bytes32(&mut buf, &proof.model_id.bytes);
+    push_u64_le_buf(&mut buf, proof.shard_idx);
+    push_u64_le_buf(&mut buf, proof.total_model_bytes);
+    push_bytes32(&mut buf, &proof.replica_root.bytes);
+    push_u32_le_buf(&mut buf, n_kr as u32);
+    for(0..n_kr) { i =>
+        let kr_b = proof.key_roots[i].bytes;
+        push_bytes32(&mut buf, &kr_b)
+    };
+    push_u32_le_buf(&mut buf, n_ch as u32);
+    for(0..n_ch) { i =>
+        let ch = &proof.challenges[i];
+        push_u32_le_buf(&mut buf, ch.challenge_j);
+        push_u32_le_buf(&mut buf, ch.page_idx);
+        push_u32_le_buf(&mut buf, ch.node_in_page);
+        let sp_h = b3_hash(Vec::as_slice(&ch.sealed_page));
+        push_bytes32(&mut buf, &sp_h)
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
 // Build a $0-premine PoR storage coinbase transaction with automatic self-bonding:
 // Rewards are auto-locked into `is_bond = true` UTXOs with `unlock_height = next_height + vest`
-// until the provider reaches `MIN_PROVIDER_BOND`; any remainder is emitted liquid!
+// until the provider reaches `MIN_PROVIDER_BOND`; any remainder is emitted at coinbase maturity!
 pub fn build_por_coinbase_tx(
     ledger: &Ledger,
     provider_pk: &[u8; 32],
@@ -147,8 +184,23 @@ pub fn build_por_coinbase_tx(
     vest_blocks: u64,
     next_height: u64
 ) -> Option<Transaction> {
-    if(reward == 0u64 or { ledger.total_minted + reward > MAX_SUPPLY }) {
+    if(reward == 0u64 or { reward > BLOCK_MAX_SUBSIDY } or { vest_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS }) {
         return(None, @build_por_coinbase_tx)
+    };
+    let new_minted = match(checked_add_u64(ledger.total_minted, reward)) {
+        None => return(None, @build_por_coinbase_tx),
+        Some(v) => v
+    };
+    if(new_minted > MAX_SUPPLY) {
+        return(None, @build_por_coinbase_tx)
+    };
+    let bond_unlock_h = match(checked_add_u64(next_height, vest_blocks)) {
+        None => return(None, @build_por_coinbase_tx),
+        Some(v) => v
+    };
+    let liquid_unlock_h = match(checked_add_u64(next_height, COINBASE_MATURITY_BLOCKS)) {
+        None => return(None, @build_por_coinbase_tx),
+        Some(v) => v
     };
     let current_bond = ledger_active_bond(ledger, provider_pk);
     let mut outs: Vec<TxOut> = Vec::new();
@@ -159,14 +211,14 @@ pub fn build_por_coinbase_tx(
         Vec::push(&mut outs, TxOut {
             amount: to_bond,
             owner_pk: *provider_pk,
-            unlock_height: next_height + vest_blocks,
+            unlock_height: bond_unlock_h,
             is_bond: true,
         });
         if(to_liquid > 0u64) {
             Vec::push(&mut outs, TxOut {
                 amount: to_liquid,
                 owner_pk: *provider_pk,
-                unlock_height: next_height,
+                unlock_height: liquid_unlock_h,
                 is_bond: false,
             })
         };
@@ -174,7 +226,7 @@ pub fn build_por_coinbase_tx(
         Vec::push(&mut outs, TxOut {
             amount: reward,
             owner_pk: *provider_pk,
-            unlock_height: next_height,
+            unlock_height: liquid_unlock_h,
             is_bond: false,
         })
     };
@@ -190,11 +242,11 @@ pub fn build_por_coinbase_tx(
 }
 
 // Validate a real PoR proof against the on-chain ModelRegistry & current beacon_eta,
-// then mint the Block-1+ storage coinbase + apply queued spend transactions in one block!
+// then mint the Block-1+ storage coinbase + apply queued spend transactions & SLH-DSA sign the block!
 pub fn submit_por_proof_and_produce_block(
     ledger: &mut Ledger,
     reg: &mut ModelRegistry,
-    provider_pk: &[u8; 32],
+    proposer_kp: &SlhKeypair,
     model_id: &[u8; 32],
     shard_idx: u64,
     expected_num_challenges: u32,
@@ -202,6 +254,7 @@ pub fn submit_por_proof_and_produce_block(
     spend_txs: &Vec<Transaction>,
     timestamp: u64
 ) -> Option<Block> {
+    let provider_pk = &proposer_kp.pk;
     let m_idx = match(find_model_index(reg, model_id)) {
         None => return(None, @submit_por_proof_and_produce_block),
         Some(idx) => idx
@@ -239,7 +292,10 @@ pub fn submit_por_proof_and_produce_block(
         return(None, @submit_por_proof_and_produce_block)
     };
 
-    let next_height = ledger.height + 1u64;
+    let next_height = match(checked_add_u64(ledger.height, 1u64)) {
+        None => return(None, @submit_por_proof_and_produce_block),
+        Some(h) => h
+    };
     let cb_opt = build_por_coinbase_tx(
         ledger,
         provider_pk,
@@ -252,8 +308,9 @@ pub fn submit_por_proof_and_produce_block(
         None => return(None, @submit_por_proof_and_produce_block),
         Some(tx) => tx
     };
+    let por_commit = compute_por_consensus_proof_hash(proof);
 
-    match(ledger_produce_block(ledger, provider_pk, Some(cb), spend_txs, timestamp)) {
+    match(ledger_produce_block(ledger, proposer_kp, Some(cb), spend_txs, &por_commit, timestamp)) {
         None => None,
         Some(blk) =>
             reg.replicas[r_idx].epochs_verified = reg.replicas[r_idx].epochs_verified + 1u64;

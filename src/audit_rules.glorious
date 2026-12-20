@@ -23,7 +23,8 @@ use std::vec::{Vec};
 use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
 use ledger::{
-    Ledger, ledger_active_bond, ledger_slash_bond,
+    Ledger, SlashRecord, SLASH_REASON_SPOTZK,
+    ledger_active_bond, ledger_slash_bond, ledger_slash_bond_with_bounty,
     push_u32_le_buf, push_u64_le_buf, push_bytes32,
 };
 use vrf_xmss::{
@@ -59,6 +60,7 @@ pub struct PrefixWindowEntry {
     pub window_root: [u8; 32],
     pub num_tokens: u64,
     pub commit_height: u64,
+    pub provider_sig: Vec<u8>,
 }
 
 pub struct Round2HeadsCommit {
@@ -67,6 +69,42 @@ pub struct Round2HeadsCommit {
     pub com_kv: [u8; 32],
     pub com_r_heads: [u8; 32],
     pub commit_height: u64,
+    pub provider_sig: Vec<u8>,
+}
+
+pub fn prefix_window_commit_digest(e: &PrefixWindowEntry) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(176);
+    push_str_bytes(&mut buf, "SPOTZK-LEGACY-PW-V1");
+    push_bytes32(&mut buf, &e.session_id);
+    push_bytes32(&mut buf, &e.model_id);
+    push_bytes32(&mut buf, &e.provider_pk);
+    push_bytes32(&mut buf, &e.window_root);
+    push_u64_le_buf(&mut buf, e.num_tokens);
+    push_u64_le_buf(&mut buf, e.commit_height);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn sign_prefix_window_entry(kp: &SlhKeypair, e: &mut PrefixWindowEntry, opt_rand: &[u8; 16]) {
+    let d = prefix_window_commit_digest(e);
+    let dv = Vec::from_array(d);
+    e.provider_sig = slh_sign(&kp.sk, Vec::as_slice(&dv), opt_rand)
+}
+
+pub fn round2_heads_commit_digest(c: &Round2HeadsCommit) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(160);
+    push_str_bytes(&mut buf, "SPOTZK-LEGACY-R2-V1");
+    push_bytes32(&mut buf, &c.session_id);
+    push_bytes32(&mut buf, &c.provider_pk);
+    push_bytes32(&mut buf, &c.com_kv);
+    push_bytes32(&mut buf, &c.com_r_heads);
+    push_u64_le_buf(&mut buf, c.commit_height);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn sign_round2_heads_commit(kp: &SlhKeypair, c: &mut Round2HeadsCommit, opt_rand: &[u8; 16]) {
+    let d = round2_heads_commit_digest(c);
+    let dv = Vec::from_array(d);
+    c.provider_sig = slh_sign(&kp.sk, Vec::as_slice(&dv), opt_rand)
 }
 
 pub struct Round3ProofPacket {
@@ -146,7 +184,13 @@ pub fn audit_register_prefix_window(
     if(not(audit_check_bond_solvency(ledger, policy, &entry.provider_pk))) {
         return(false, @audit_register_prefix_window)
     };
-    if(entry.num_tokens == 0u64) {
+    if(entry.num_tokens == 0u64 or { Vec::len(&entry.provider_sig) != SLH_SIG_BYTES }) {
+        return(false, @audit_register_prefix_window)
+    };
+    // CRITICAL-3: Require real provider SLH-DSA signature so unauthenticated callers can NEVER plant a slashable entry!
+    let dig = prefix_window_commit_digest(&entry);
+    let dv = Vec::from_array(dig);
+    if(not(slh_verify(&entry.provider_pk, Vec::as_slice(&dv), Vec::as_slice(&entry.provider_sig)))) {
         return(false, @audit_register_prefix_window)
     };
     match(find_prefix_window(state, &entry.session_id)) {
@@ -162,6 +206,9 @@ pub fn audit_register_round2_heads(
     policy: &AuditPolicy,
     commit: Round2HeadsCommit
 ) -> Bool {
+    if(Vec::len(&commit.provider_sig) != SLH_SIG_BYTES) {
+        return(false, @audit_register_round2_heads)
+    };
     let pw_idx = match(find_prefix_window(state, &commit.session_id)) {
         None => return(false, @audit_register_round2_heads),
         Some(i) => i
@@ -170,8 +217,14 @@ pub fn audit_register_round2_heads(
     if(not(ct_eq_32(&pw.provider_pk, &commit.provider_pk))) {
         return(false, @audit_register_round2_heads)
     };
+    // CRITICAL-3: Require real provider SLH-DSA signature on Round-2 heads commitment!
+    let dig = round2_heads_commit_digest(&commit);
+    let dv = Vec::from_array(dig);
+    if(not(slh_verify(&commit.provider_pk, Vec::as_slice(&dv), Vec::as_slice(&commit.provider_sig)))) {
+        return(false, @audit_register_round2_heads)
+    };
     if(commit.commit_height < pw.commit_height
-        or { commit.commit_height > pw.commit_height + policy.prefix_window_ttl_blocks }) {
+        or { (commit.commit_height - pw.commit_height) > policy.prefix_window_ttl_blocks }) {
         return(false, @audit_register_round2_heads)
     };
     match(find_round2_commit(state, &commit.session_id)) {
@@ -241,7 +294,8 @@ pub fn audit_verify_round3_and_enforce(
         return(AuditVerdict { accepted: false, slashed: false, slash_amount: 0u64 }, @audit_verify_round3_and_enforce)
     };
 
-    let expired = current_height > r2.commit_height + policy.challenge_window_blocks;
+    let expired = current_height < r2.commit_height
+        or { (current_height - r2.commit_height) > policy.challenge_window_blocks };
     let proof_valid = if(expired) { false } else { verify_round3_proof_hook(pw, r2, packet) };
     Vec::push(&mut state.resolved_sessions, packet.session_id);
 
@@ -347,11 +401,19 @@ pub fn bond_rules_state_new(
 }
 
 // Record verified FLOPs into the 3-epoch rolling 24h ring buffer (`epoch_id % 3`)
+// HIGH-3: Only overwrite a valid ring slot when `epoch_id > st.epoch_flops_ids[slot]`; ignore stale epochs!
 pub fn bond_rules_record_epoch_flops(st: &mut BondRulesState, epoch_id: u32, flops: f64) {
     if(f64_is_finite(flops) and { flops > 0.0 }) {
         let slot = (epoch_id % EPOCHS_PER_DAY_V33) as usize;
-        if(st.epoch_flops_valid[slot] and { st.epoch_flops_ids[slot] == epoch_id }) {
-            st.epoch_flops_ring[slot] = st.epoch_flops_ring[slot] + flops
+        if(st.epoch_flops_valid[slot]) {
+            if(st.epoch_flops_ids[slot] == epoch_id) {
+                st.epoch_flops_ring[slot] = st.epoch_flops_ring[slot] + flops
+            } else if(epoch_id > st.epoch_flops_ids[slot]) {
+                st.epoch_flops_ids[slot] = epoch_id;
+                st.epoch_flops_ring[slot] = flops
+            } else {
+                () // Stale epoch_id < st.epoch_flops_ids[slot]: NEVER overwrite newer rolling FLOPs!
+            }
         } else {
             st.epoch_flops_ids[slot] = epoch_id;
             st.epoch_flops_ring[slot] = flops;
@@ -392,13 +454,15 @@ pub fn bond_rules_rolling_day_flops(
 }
 
 // Recompute `w_active_flops` (W_act) and `w_pending_flops` (W_pend) at `curr_epoch`
-// using the 3-epoch pending delay + 120-epoch linear decay!
+// using the 3-epoch pending delay + 120-epoch linear decay (checked u32 arithmetic)!
 pub fn bond_rules_refresh_weights(st: &mut BondRulesState, curr_epoch: u32) {
     let mut w_act = 0.0;
     let mut w_pend = 0.0;
     for(0..Vec::len(&st.leases)) { i =>
         let l = &st.leases[i];
-        if(curr_epoch < l.lease_start_epoch or { (curr_epoch - l.lease_start_epoch) < LEASE_ACTIVATION_DELAY_EPOCHS_V33 }) {
+        if(curr_epoch < l.lease_start_epoch
+            or { (curr_epoch - l.lease_start_epoch) < LEASE_ACTIVATION_DELAY_EPOCHS_V33 }
+            or { l.lease_start_epoch > 4294967295u32 - LEASE_ACTIVATION_DELAY_EPOCHS_V33 }) {
             w_pend = w_pend + l.amount
         } else {
             let active_start = l.lease_start_epoch + LEASE_ACTIVATION_DELAY_EPOCHS_V33;
@@ -443,6 +507,7 @@ pub fn bond_rules_check_rule2(kappa: f64, f_day_rolling: f64, bond_units: f64) -
 }
 
 // Full Unified 2-Rule Bond Solvency Check sourced strictly from live on-chain `Ledger` bond!
+// MED-4: Fail CLOSED on NaN / +Inf / negative inputs!
 pub fn bond_rules_check_solvency_v33(
     ledger: &Ledger,
     st: &mut BondRulesState,
@@ -450,11 +515,14 @@ pub fn bond_rules_check_solvency_v33(
     curr_epoch_flops: f64,
     pending_new_weight: f64,
 ) -> Bool {
+    if(not(f64_is_finite(curr_epoch_flops)) or { curr_epoch_flops < 0.0 }
+        or { not(f64_is_finite(pending_new_weight)) } or { pending_new_weight < 0.0 }) {
+        return(false, @bond_rules_check_solvency_v33)
+    };
     bond_rules_refresh_weights(st, curr_epoch);
     let bond_units = ledger_active_bond(ledger, &st.provider_pk) as f64;
     let f_day = bond_rules_rolling_day_flops(st, curr_epoch, curr_epoch_flops);
-    let new_w = if(f64_is_finite(pending_new_weight) and { pending_new_weight > 0.0 }) { pending_new_weight } else { 0.0 };
-    bond_rules_check_rule1(st.w_active_flops, st.w_pending_flops + new_w, bond_units)
+    bond_rules_check_rule1(st.w_active_flops, st.w_pending_flops + pending_new_weight, bond_units)
         and { bond_rules_check_rule2(st.current_kappa, f_day, bond_units) }
 }
 
@@ -1387,10 +1455,34 @@ pub fn client_verify_receipt_v33(
                 );
                 let exp_io_c = compute_io_commit_v33(client_salt, prompt_len, total_len, &full_tokens);
                 let exp_tok_r = compute_token_seq_root_v33(total_len, &full_tokens);
+                // HIGH-7: Recompute & verify prng_seed, u0_prefix_digest, and Mode A surprisal/cone bounds!
+                let exp_pseed = if(requested_fresh_mode == MODE_A_CONE) {
+                    derive_fresh_prng_seed_v33(
+                        receipt_epoch_beacon, expected_provider_pk, client_salt, MODE_A_CONE,
+                        requested_temp_bits, requested_vocab_cap, prompt_len,
+                    )
+                } else {
+                    non_mode_a_prng_seed_tag(requested_fresh_mode)
+                };
+                let exp_u0 = compute_input_u0_v33(
+                    requested_model_id, receipt.epoch_id, expected_provider_pk, &exp_pseed,
+                    requested_fresh_mode, requested_temp_bits, requested_vocab_cap,
+                    prompt_len, total_len, receipt.sid_pos, &exp_io_c, &exp_tok_r,
+                );
+                let mode_a_bounds_ok = if(requested_fresh_mode == MODE_A_CONE) {
+                    receipt.claimed_surprisal_millibits >= SPOTZK_MIN_SURPRISAL_MILLIBITS
+                        and { receipt.claimed_cone_start_t >= prompt_len }
+                        and { receipt.claimed_cone_start_t < total_len }
+                } else {
+                    true
+                };
                 verify_v33_receipt_sig(registered_slh_pk, receipt)
                     and { ct_eq_32(&exp_salt_c, &receipt.salt_commit) }
                     and { ct_eq_32(&exp_io_c, &receipt.io_commit) }
                     and { ct_eq_32(&exp_tok_r, &receipt.token_seq_root) }
+                    and { ct_eq_32(&exp_pseed, &receipt.prng_seed) }
+                    and { ct_eq_32(&exp_u0, &receipt.u0_prefix_digest) }
+                    and { mode_a_bounds_ok }
             }
         }
     }
@@ -1435,11 +1527,12 @@ pub fn prefix_registry_v33_new(curr_epoch: u32) -> PrefixWindowRegistryV33 {
     }
 }
 
-// Automatic 2-epoch TTL pruning on epoch advance (overflow-safe `u32`!)
+// Automatic 2-epoch TTL pruning on epoch advance (overflow-safe `u32` + HIGH-2 backward-epoch guard!)
 pub fn prefix_registry_v33_advance_epoch(reg: &mut PrefixWindowRegistryV33, new_epoch: u32) {
-    if(new_epoch == reg.curr_epoch) {
-        ()
-    } else if(new_epoch > reg.curr_epoch and { (new_epoch - reg.curr_epoch) == 1u32 }) {
+    // HIGH-2: NEVER wipe buckets on backward `new_epoch < reg.curr_epoch`!
+    if(new_epoch <= reg.curr_epoch) {
+        return((), @prefix_registry_v33_advance_epoch)
+    } else if((new_epoch - reg.curr_epoch) == 1u32) {
         reg.prev_epoch = reg.curr_epoch;
         reg.has_prev = true;
         reg.curr_epoch = new_epoch;
@@ -1449,7 +1542,7 @@ pub fn prefix_registry_v33_advance_epoch(reg: &mut PrefixWindowRegistryV33, new_
             reg.keys_odd = Vec::new()
         }
     } else {
-        // Jumped >= 2 epochs (or reset): both old buckets expired past 2-epoch TTL!
+        // Jumped >= 2 epochs forward: both old buckets expired past 2-epoch TTL!
         reg.curr_epoch = new_epoch;
         reg.prev_epoch = 0u32;
         reg.has_prev = false;
@@ -1496,12 +1589,19 @@ fn pfx_v33_insert_curr(reg: &mut PrefixWindowRegistryV33, key: [u8; 32]) {
 
 // Atomic input-only deduplication (strictly `H(model_id || provider_pk || token_seq_root || prng_seed_or_u0)`):
 //   NEVER touches `com_r_heads` or `com_kv` or `R_H^(L)`!
+//   HIGH-2: Rejects backward `curr_epoch < reg.curr_epoch` & enforces `is_epoch_in_grace_window(comm.epoch_id, reg.curr_epoch)`!
 pub fn prefix_registry_v33_try_register(
     reg: &mut PrefixWindowRegistryV33,
     curr_epoch: u32,
     comm: &V33RequestCommitment,
 ) -> Bool {
+    if(curr_epoch < reg.curr_epoch) {
+        return(false, @prefix_registry_v33_try_register)
+    };
     prefix_registry_v33_advance_epoch(reg, curr_epoch);
+    if(not(is_epoch_in_grace_window(comm.epoch_id, reg.curr_epoch))) {
+        return(false, @prefix_registry_v33_try_register)
+    };
     let zero = bytes32_zero();
     let k_tok = compute_input_only_dedup_key_v33(
         "TOKSEQ", &comm.model_id, &comm.provider_pk, &comm.token_seq_root, &zero,
@@ -1537,9 +1637,70 @@ pub fn prefix_registry_v33_try_register(
 }
 
 // ============================================================================
-// PART F: On-Chain Audit Transcript Registry (Closing Opus R9 `R9-L2`!) &
-//         Round-3 Batched Single-FRI GPU Binius Adjudication Hook
+// PART F: Canonical On-Chain ApprovedModelRegistry, Authenticated Audit Transcript
+//         Registry (Closing CRITICAL-3 + Opus R9 `R9-L2`!) & Round-3 Adjudication
 // ============================================================================
+
+pub struct ApprovedModelSpec {
+    pub model_id: [u8; 32],
+    pub vocab_size: usize,
+    pub expected_weights_digest: [u8; 32],
+}
+
+pub struct ApprovedModelRegistry {
+    pub models: Vec<ApprovedModelSpec>,
+}
+
+pub fn approved_model_registry_new() -> ApprovedModelRegistry {
+    ApprovedModelRegistry { models: Vec::new() }
+}
+
+pub fn register_approved_model(
+    reg: &mut ApprovedModelRegistry,
+    model_id: &[u8; 32],
+    vocab_size: usize,
+    expected_weights_digest: &[u8; 32],
+) -> Bool {
+    let z = bytes32_zero();
+    if(vocab_size == 0usize or { ct_eq_32(model_id, &z) } or { ct_eq_32(expected_weights_digest, &z) }) {
+        return(false, @register_approved_model)
+    };
+    for(0..Vec::len(&reg.models)) { i =>
+        if(ct_eq_32(&reg.models[i].model_id, model_id)) {
+            return(false, @register_approved_model)
+        };
+    };
+    Vec::push(&mut reg.models, ApprovedModelSpec {
+        model_id: *model_id,
+        vocab_size: vocab_size,
+        expected_weights_digest: *expected_weights_digest,
+    });
+    true
+}
+
+pub fn lookup_approved_model(
+    reg: &ApprovedModelRegistry,
+    model_id: &[u8; 32],
+) -> Option<ApprovedModelSpec> {
+    let mut found_count = 0usize;
+    let mut found_idx = 0usize;
+    for(0..Vec::len(&reg.models)) { i =>
+        if(ct_eq_32(&reg.models[i].model_id, model_id)) {
+            found_count = found_count + 1usize;
+            found_idx = i
+        };
+    };
+    if(found_count == 1usize) {
+        let m = &reg.models[found_idx];
+        Some(ApprovedModelSpec {
+            model_id: m.model_id,
+            vocab_size: m.vocab_size,
+            expected_weights_digest: m.expected_weights_digest,
+        })
+    } else {
+        None
+    }
+}
 
 pub struct OnChainAuditTranscript {
     pub session_id: [u8; 32],
@@ -1556,17 +1717,87 @@ pub struct OnChainAuditTranscript {
 
 pub struct OnChainAuditTranscriptRegistry {
     pub transcripts: Vec<OnChainAuditTranscript>,
+    pub slashed_sessions: Vec<[u8; 32]>,
 }
 
 pub fn audit_transcript_registry_new() -> OnChainAuditTranscriptRegistry {
-    OnChainAuditTranscriptRegistry { transcripts: Vec::new() }
+    OnChainAuditTranscriptRegistry {
+        transcripts: Vec::new(),
+        slashed_sessions: Vec::new(),
+    }
 }
 
+pub fn is_session_slashed_v33(
+    reg: &OnChainAuditTranscriptRegistry,
+    session_id: &[u8; 32],
+) -> Bool {
+    for(0..Vec::len(&reg.slashed_sessions)) { i =>
+        if(ct_eq_32(&reg.slashed_sessions[i], session_id)) {
+            return(true, @is_session_slashed_v33)
+        };
+    };
+    false
+}
+
+pub fn compute_r2_commit_digest_v33(
+    session_id: &[u8; 32],
+    epoch_id: u32,
+    model_id: &[u8; 32],
+    expected_r2_heads_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(128);
+    push_str_bytes(&mut buf, "QUOD-R2-COMMIT-V33");
+    push_bytes32(&mut buf, session_id);
+    push_u32_le_buf(&mut buf, epoch_id);
+    push_bytes32(&mut buf, model_id);
+    push_bytes32(&mut buf, expected_r2_heads_root);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn sign_r2_commit_v33(
+    slh_kp: &SlhKeypair,
+    session_id: &[u8; 32],
+    epoch_id: u32,
+    model_id: &[u8; 32],
+    expected_r2_heads_root: &[u8; 32],
+    opt_rand: &[u8; 16],
+) -> Vec<u8> {
+    let d = compute_r2_commit_digest_v33(session_id, epoch_id, model_id, expected_r2_heads_root);
+    let dv = Vec::from_array(d);
+    slh_sign(&slh_kp.sk, Vec::as_slice(&dv), opt_rand)
+}
+
+// CRITICAL-3: Authenticated On-Chain Audit Transcript Registration:
+//   - Requires valid SLH-DSA signature (`r2_provider_sig`) from registered provider over
+//     `QUOD-R2-COMMIT-V33 || session_id || epoch_id || model_id || expected_r2_heads_root`
+//   - Sources `vocab_size` & `expected_weights_digest` STRICTLY from canonical `ApprovedModelRegistry`
+//     (NEVER trusts caller-supplied `vocab_size` or weights digest!)
 pub fn register_audit_transcript_v33(
     reg: &mut OnChainAuditTranscriptRegistry,
+    provider_reg: &ProviderKeyRegistry,
+    model_reg: &ApprovedModelRegistry,
     tr: OnChainAuditTranscript,
+    r2_provider_sig: &Vec<u8>,
 ) -> Bool {
-    if(tr.vocab_size == 0usize or { tr.k_draws == 0u64 } or { tr.k_draws > K_DAY_BATCH_AUDITS }) {
+    if(tr.k_draws == 0u64 or { tr.k_draws > K_DAY_BATCH_AUDITS } or { Vec::len(r2_provider_sig) != SLH_SIG_BYTES }) {
+        return(false, @register_audit_transcript_v33)
+    };
+    let prov = match(lookup_provider_key(provider_reg, &tr.provider_pk)) {
+        None => return(false, @register_audit_transcript_v33),
+        Some(p) => p,
+    };
+    let model_spec = match(lookup_approved_model(model_reg, &tr.model_id)) {
+        None => return(false, @register_audit_transcript_v33),
+        Some(m) => m,
+    };
+    if(model_spec.vocab_size == 0usize) {
+        return(false, @register_audit_transcript_v33)
+    };
+    let r2_dig = compute_r2_commit_digest_v33(
+        &tr.session_id, tr.receipt_epoch_id, &tr.model_id, &tr.expected_r2_heads_root,
+    );
+    let r2_v = Vec::from_array(r2_dig);
+    if(not(slh_verify(&prov.slh_pk, Vec::as_slice(&r2_v), Vec::as_slice(r2_provider_sig)))) {
         return(false, @register_audit_transcript_v33)
     };
     for(0..Vec::len(&reg.transcripts)) { i =>
@@ -1574,7 +1805,18 @@ pub fn register_audit_transcript_v33(
             return(false, @register_audit_transcript_v33)
         };
     };
-    Vec::push(&mut reg.transcripts, tr);
+    Vec::push(&mut reg.transcripts, OnChainAuditTranscript {
+        session_id: tr.session_id,
+        provider_pk: tr.provider_pk,
+        model_id: tr.model_id,
+        receipt_epoch_id: tr.receipt_epoch_id,
+        vocab_size: model_spec.vocab_size,
+        expected_weights_digest: model_spec.expected_weights_digest,
+        audit_beacon: tr.audit_beacon,
+        round3_l1_beacon: tr.round3_l1_beacon,
+        expected_r2_heads_root: tr.expected_r2_heads_root,
+        k_draws: tr.k_draws,
+    });
     true
 }
 
@@ -1659,6 +1901,8 @@ pub struct V33Round3ProofSubmission {
     pub proof_bytes: Vec<u8>,
 }
 
+// HIGH-7: Bind `chunk_commit_digest`, `io_commit`, `claimed_surprisal_millibits`, & `claimed_cone_start_t`
+//         into `expected_v33_round3_proof_digest` alongside beacons & R2 heads root!
 pub fn expected_v33_round3_proof_digest(
     session_id: &[u8; 32],
     provider_pk: &[u8; 32],
@@ -1666,10 +1910,14 @@ pub fn expected_v33_round3_proof_digest(
     audit_beacon: &[u8; 32],
     round3_l1_beacon: &[u8; 32],
     expected_r2_heads_root: &[u8; 32],
+    chunk_commit_digest: &[u8; 32],
+    io_commit: &[u8; 32],
+    claimed_surprisal_millibits: u64,
+    claimed_cone_start_t: usize,
     proof_bytes: &Vec<u8>,
 ) -> [u8; 32] {
     let plen = Vec::len(proof_bytes);
-    let mut buf = Vec::with_capacity(240 + plen);
+    let mut buf = Vec::with_capacity(320 + plen);
     push_str_bytes(&mut buf, "QUOD-ROUND3-BINIUS-V33");
     push_bytes32(&mut buf, session_id);
     push_bytes32(&mut buf, provider_pk);
@@ -1677,6 +1925,10 @@ pub fn expected_v33_round3_proof_digest(
     push_bytes32(&mut buf, audit_beacon);
     push_bytes32(&mut buf, round3_l1_beacon);
     push_bytes32(&mut buf, expected_r2_heads_root);
+    push_bytes32(&mut buf, chunk_commit_digest);
+    push_bytes32(&mut buf, io_commit);
+    push_u64_le_buf(&mut buf, claimed_surprisal_millibits);
+    push_u64_le_buf(&mut buf, claimed_cone_start_t as u64);
     for(0..plen) { i => Vec::push(&mut buf, proof_bytes[i]) };
     fast_b3(Vec::as_slice(&buf))
 }
@@ -1690,6 +1942,7 @@ pub struct TargetedAuditVerdictV33 {
     pub requester_bounty: u64,
     pub burned_amount: u64,
     pub fee_forfeited: u64,
+    pub slash_record: Option<SlashRecord>,
 }
 
 fn verdict_rejected_invalid(receipt_valid: Bool, fee_audit: u64) -> TargetedAuditVerdictV33 {
@@ -1702,17 +1955,35 @@ fn verdict_rejected_invalid(receipt_valid: Bool, fee_audit: u64) -> TargetedAudi
         requester_bounty: 0u64,
         burned_amount: 0u64,
         fee_forfeited: fee_audit,
+        slash_record: None,
     }
 }
 
 fn verdict_slash_provider_v33(
     ledger: &mut Ledger,
+    transcript_reg: &mut OnChainAuditTranscriptRegistry,
     provider_pk: &[u8; 32],
+    requester_pk: &[u8; 32],
+    session_id: &[u8; 32],
 ) -> TargetedAuditVerdictV33 {
+    Vec::push(&mut transcript_reg.slashed_sessions, *session_id);
     let bond_now = ledger_active_bond(ledger, provider_pk);
-    let slashed_actual = ledger_slash_bond(ledger, provider_pk, bond_now);
-    let bounty = slashed_actual / 10u64;       // 10% requester bounty
-    let burned = slashed_actual - bounty;      // 90% burn
+    let z = bytes32_zero();
+    let req_opt = if(ct_eq_32(requester_pk, &z)) { None } else { Some(*requester_pk) };
+    let (slashed_actual, bounty, burned) = ledger_slash_bond_with_bounty(
+        ledger, provider_pk, req_opt, bond_now, session_id,
+    );
+    let srec = if(slashed_actual > 0u64) {
+        Some(SlashRecord {
+            provider_pk: *provider_pk,
+            requester_pk: *requester_pk,
+            slash_amount: slashed_actual,
+            evidence_hash: *session_id,
+            reason_code: SLASH_REASON_SPOTZK,
+        })
+    } else {
+        None
+    };
     TargetedAuditVerdictV33 {
         receipt_valid: true,
         request_rejected_invalid: false,
@@ -1722,26 +1993,25 @@ fn verdict_slash_provider_v33(
         requester_bounty: bounty,
         burned_amount: burned,
         fee_forfeited: 0u64,
+        slash_record: srec,
     }
 }
 
 // Finalized Quod v0.33 Targeted Private Audit Adjudication Engine:
-//   - Closes Opus R9 `R9-L2`: sources `epoch_beacon`, `audit_beacon`, `round3_l1_beacon`,
-//     `expected_r2_heads_root`, `vocab_size`, `expected_weights_digest`, and `bond`
-//     STRICTLY from on-chain `EpochBeaconRegistry`, `OnChainAuditTranscriptRegistry`,
-//     `ProviderKeyRegistry`, and `Ledger` (ZERO caller-supplied beacons/roots/bonds!).
-//   - Step 3 (`request_rejected_invalid = true`, **0% slash**): client-controlled invalid
-//     `seq_len`, OOV prompt `[0..prefill_len)`, bad Mode C `[sid]` / `sid_pos > seq_len - 7`,
-//     bad Mode A temperature, bad Unsubsidized `-0.0`, or mismatched `io_commit`/`salt_commit`.
-//   - Step 4 & Step 5 (**100% atomic `ledger_slash_bond`**, 10% requester bounty / 90% burn):
-//     provider-signed OOV output `[prefill_len..seq_len)`, malicious Mode C `prefill_len != seq_len`,
-//     mismatched commitment/Round-2 `R_heads` root, `zero_drift_ok = false`, or failed GPU Binius v4 proof!
+//   - Closes Opus R9 `R9-L2` + CRITICAL-3 + HIGH-1 + HIGH-7:
+//     * Sources beacons, R2 heads root, vocab_size, weights digest strictly on-chain
+//     * Rejects duplicate slash replay via `transcript_reg.slashed_sessions`
+//     * Verifies `prng_seed`, `u0_prefix_digest`, `claimed_surprisal_millibits`, `claimed_cone_start_t`,
+//       & full Round-3 proof bindings
+//     * Executes atomic 100% slash with real 10% requester bounty UTXO (`requester_pk`) & 90% burn,
+//       and returns canonical `SlashRecord` for on-chain block inclusion!
 pub fn adjudicate_targeted_private_audit_v33(
     ledger: &mut Ledger,
     provider_reg: &ProviderKeyRegistry,
     beacon_reg: &EpochBeaconRegistry,
-    transcript_reg: &OnChainAuditTranscriptRegistry,
+    transcript_reg: &mut OnChainAuditTranscriptRegistry,
     loaded_weights_digest: &[u8; 32],
+    requester_pk: &[u8; 32],
     receipt: &V33InferenceReceipt,
     private_tokens_for_zk: &Vec<u32>,
     client_salt_for_zk: u64,
@@ -1750,12 +2020,15 @@ pub fn adjudicate_targeted_private_audit_v33(
     curr_epoch: u32,
     fee_audit: u64,
 ) -> TargetedAuditVerdictV33 {
-    // Step 0: Receipt wire bounds check
+    // Step 0: Receipt wire bounds check & HIGH-7 duplicate slash replay guard!
     if(not(commitment_wire_bounds_valid(
         receipt.seq_len, receipt.sid_pos, receipt.prefill_len,
         receipt.claimed_cone_start_t, receipt.active_vocab_cap,
     ))) {
         return(verdict_rejected_invalid(false, fee_audit), @adjudicate_targeted_private_audit_v33)
+    };
+    if(is_session_slashed_v33(transcript_reg, &receipt.session_id)) {
+        return(verdict_rejected_invalid(true, fee_audit), @adjudicate_targeted_private_audit_v33)
     };
 
     // Step 1: Resolve registered provider uniquely on-chain & verify SLH-DSA receipt signature
@@ -1838,21 +2111,32 @@ pub fn adjudicate_targeted_private_audit_v33(
         and { provider_comm.claimed_surprisal_millibits == receipt.claimed_surprisal_millibits }
         and { provider_comm.claimed_cone_start_t == receipt.claimed_cone_start_t };
     if(not(prov_bind_ok)) {
-        return(verdict_slash_provider_v33(ledger, &receipt.provider_pk), @adjudicate_targeted_private_audit_v33)
+        return(verdict_slash_provider_v33(ledger, transcript_reg, &receipt.provider_pk, requester_pk, &receipt.session_id), @adjudicate_targeted_private_audit_v33)
     };
 
-    // Step 5: Provider-side full-vocab, Mode C `prefill_len == seq_len`, Mode A surprisal/PRNG,
-    //         `zero_drift_ok`, & Round-3 GPU Binius proof binding verification!
+    // Step 5: Provider-side full-vocab, Mode C `prefill_len == seq_len`, `prng_seed`, `u0_prefix_digest`,
+    //         Mode A surprisal/cone, `zero_drift_ok`, & full Round-3 GPU Binius proof binding verification!
     let full_vocab_ok = tokens_in_canonical_vocab(private_tokens_for_zk, onchain_tr.vocab_size);
+    let exp_pseed = if(receipt.fresh_mode == MODE_A_CONE) {
+        derive_fresh_prng_seed_v33(
+            &epoch_beacon, &receipt.provider_pk, client_salt_for_zk, MODE_A_CONE,
+            receipt.temp_bits, receipt.active_vocab_cap, receipt.prefill_len,
+        )
+    } else {
+        non_mode_a_prng_seed_tag(receipt.fresh_mode)
+    };
+    let exp_u0 = compute_input_u0_v33(
+        &receipt.model_id, receipt.epoch_id, &receipt.provider_pk, &exp_pseed,
+        receipt.fresh_mode, receipt.temp_bits, receipt.active_vocab_cap,
+        receipt.prefill_len, receipt.seq_len, receipt.sid_pos,
+        &req_io_c, &req_tok_r,
+    );
+    let seed_and_u0_ok = ct_eq_32(&exp_pseed, &receipt.prng_seed)
+        and { ct_eq_32(&exp_u0, &receipt.u0_prefix_digest) };
     let mode_provider_ok = if(receipt.fresh_mode == MODE_C_PREFILL) {
         receipt.prefill_len == receipt.seq_len
     } else if(receipt.fresh_mode == MODE_A_CONE) {
-        let exp_pseed = derive_fresh_prng_seed_v33(
-            &epoch_beacon, &receipt.provider_pk, client_salt_for_zk, MODE_A_CONE,
-            receipt.temp_bits, receipt.active_vocab_cap, receipt.prefill_len,
-        );
-        ct_eq_32(&exp_pseed, &receipt.prng_seed)
-            and { receipt.claimed_surprisal_millibits >= SPOTZK_MIN_SURPRISAL_MILLIBITS }
+        receipt.claimed_surprisal_millibits >= SPOTZK_MIN_SURPRISAL_MILLIBITS
             and { receipt.claimed_cone_start_t >= receipt.prefill_len }
             and { receipt.claimed_cone_start_t < receipt.seq_len }
     } else {
@@ -1866,13 +2150,17 @@ pub fn adjudicate_targeted_private_audit_v33(
         &onchain_tr.audit_beacon,
         &onchain_tr.round3_l1_beacon,
         &onchain_tr.expected_r2_heads_root,
+        &receipt.chunk_commit_digest,
+        &receipt.io_commit,
+        receipt.claimed_surprisal_millibits,
+        receipt.claimed_cone_start_t,
         &proof_sub.proof_bytes,
     );
     let proof_ok = proof_sub.binius_verified
         and { Vec::len(&proof_sub.proof_bytes) > 0usize }
         and { ct_eq_32(&exp_proof_dig, &proof_sub.proof_digest) };
 
-    if(full_vocab_ok and { mode_provider_ok } and { provider_comm.zero_drift_ok } and { proof_ok }) {
+    if(full_vocab_ok and { seed_and_u0_ok } and { mode_provider_ok } and { provider_comm.zero_drift_ok } and { proof_ok }) {
         TargetedAuditVerdictV33 {
             receipt_valid: true,
             request_rejected_invalid: false,
@@ -1882,8 +2170,9 @@ pub fn adjudicate_targeted_private_audit_v33(
             requester_bounty: 0u64,
             burned_amount: 0u64,
             fee_forfeited: fee_audit,
+            slash_record: None,
         }
     } else {
-        verdict_slash_provider_v33(ledger, &receipt.provider_pk)
+        verdict_slash_provider_v33(ledger, transcript_reg, &receipt.provider_pk, requester_pk, &receipt.session_id)
     }
 }

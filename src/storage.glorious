@@ -14,16 +14,29 @@ use std::fs::{create_dir_all, read, write_file_atomic};
 use std::host::{FileRead, FileWrite, FileChange, FileMetadata};
 use std::vec::{Vec};
 use hash::{b3_hash, ct_eq_32};
-use smt::{SparseMerkleTree, smt_insert, smt_root};
+use smt::{SparseMerkleTree, smt_insert, smt_get, smt_root};
 use ledger::{
+    MAX_SUPPLY, FOUNDER_ALLOC,
     push_u32_le_buf, push_u64_le_buf, push_bytes32,
     read_u32_le_buf, read_u64_le_buf, read_bytes32_buf,
-    TxIn, TxOut, Transaction, UtxoEntry, BlockHeader, Block, Ledger,
+    checked_add_u64,
+    TxIn, TxOut, Transaction, UtxoEntry, SlashRecord, BlockHeader, Block, GenesisConfig, Ledger,
     utxo_smt_key, serialize_txout, deserialize_txout, block_header_hash, ledger_state_root,
+    ledger_new_genesis, ledger_apply_block,
 };
 use por_consensus::{RegisteredModel, RegisteredReplica, ModelRegistry};
 
-const STORAGE_VERSION: u8 = 1u8;
+const STORAGE_VERSION: u8 = 2u8;
+pub const HEADER_SERIALIZED_BYTES: usize = 208usize;
+pub const SLASH_RECORD_SERIALIZED_BYTES: usize = 105usize;
+const MIN_TX_BYTES: usize = 37usize;
+const MIN_BLOCK_BYTES: usize = 220usize; // 208 header + 4 sig_len + 4 n_tx + 4 n_slashes
+const MAX_DISK_BLOCKS: usize = 1000000usize;
+const MAX_DISK_UTXOS: usize = 10000000usize;
+const MAX_DISK_MODELS: usize = 65536usize;
+const MAX_DISK_REPLICAS: usize = 65536usize;
+const MIN_MODEL_BYTES: usize = 52usize;
+const MIN_REPLICA_BYTES: usize = 148usize;
 
 // ---- Integrity Envelope: MAGIC(4) | VER(1) | PAYLOAD | BLAKE3(32) ----
 
@@ -71,11 +84,13 @@ pub fn encode_header(buf: &mut Vec<u8>, h: &BlockHeader) {
     push_bytes32(buf, &h.tx_root);
     push_bytes32(buf, &h.beacon_eta);
     push_bytes32(buf, &h.proposer_pk);
-    push_u64_le_buf(buf, h.timestamp)
+    push_u64_le_buf(buf, h.timestamp);
+    push_bytes32(buf, &h.consensus_proof_hash)
 }
 
 pub fn decode_header(buf: &Vec<u8>, off: usize) -> Option<(BlockHeader, usize)> {
-    if(off + 176 > Vec::len(buf)) {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < HEADER_SERIALIZED_BYTES }) {
         None
     } else {
         let h = BlockHeader {
@@ -86,8 +101,32 @@ pub fn decode_header(buf: &Vec<u8>, off: usize) -> Option<(BlockHeader, usize)> 
             beacon_eta: read_bytes32_buf(buf, off + 104),
             proposer_pk: read_bytes32_buf(buf, off + 136),
             timestamp: read_u64_le_buf(buf, off + 168),
+            consensus_proof_hash: read_bytes32_buf(buf, off + 176),
         };
-        Some((h, off + 176))
+        Some((h, off + HEADER_SERIALIZED_BYTES))
+    }
+}
+
+pub fn encode_slash_record(buf: &mut Vec<u8>, s: &SlashRecord) {
+    push_bytes32(buf, &s.provider_pk);
+    push_bytes32(buf, &s.requester_pk);
+    push_u64_le_buf(buf, s.slash_amount);
+    push_bytes32(buf, &s.evidence_hash);
+    Vec::push(buf, s.reason_code)
+}
+
+pub fn decode_slash_record(buf: &Vec<u8>, off: usize) -> Option<(SlashRecord, usize)> {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < SLASH_RECORD_SERIALIZED_BYTES }) {
+        None
+    } else {
+        Some((SlashRecord {
+            provider_pk: read_bytes32_buf(buf, off),
+            requester_pk: read_bytes32_buf(buf, off + 32),
+            slash_amount: read_u64_le_buf(buf, off + 64),
+            evidence_hash: read_bytes32_buf(buf, off + 72),
+            reason_code: buf[off + 104],
+        }, off + SLASH_RECORD_SERIALIZED_BYTES))
     }
 }
 
@@ -115,33 +154,34 @@ pub fn encode_transaction(buf: &mut Vec<u8>, tx: &Transaction) {
 
 pub fn decode_transaction(buf: &Vec<u8>, off: usize) -> Option<(Transaction, usize)> {
     let total = Vec::len(buf);
-    if(off + 17 > total) { return(None, @decode_transaction) };
+    if(off > total or { total - off < 17usize }) { return(None, @decode_transaction) };
     let version = read_u32_le_buf(buf, off);
     let network_id = read_u64_le_buf(buf, off + 4);
     let cb_byte = buf[off + 12];
     if(cb_byte > 1u8) { return(None, @decode_transaction) };
     let n_in = read_u32_le_buf(buf, off + 13) as usize;
-    if(n_in > 4096) { return(None, @decode_transaction) };
     let mut cur = off + 17;
+    if(n_in > 4096usize or { n_in > (total - cur) / 40usize }) { return(None, @decode_transaction) };
 
     let mut inputs: Vec<TxIn> = Vec::with_capacity(n_in);
     for(0..n_in) { _ =>
-        if(cur + 40 > total) { return(None, @decode_transaction) };
+        if(cur > total or { total - cur < 40usize }) { return(None, @decode_transaction) };
         let prev_txid = read_bytes32_buf(buf, cur);
         let prev_vout = read_u32_le_buf(buf, cur + 32);
         let slen = read_u32_le_buf(buf, cur + 36) as usize;
         cur = cur + 40;
-        if(slen > 16384 or { cur + slen > total }) { return(None, @decode_transaction) };
+        if(slen > 16384usize or { total - cur < slen }) { return(None, @decode_transaction) };
         let mut sig = Vec::with_capacity(slen);
         for(0..slen) { k => Vec::push(&mut sig, buf[cur + k]) };
         cur = cur + slen;
         Vec::push(&mut inputs, TxIn { prev_txid: prev_txid, prev_vout: prev_vout, sig: sig })
     };
 
-    if(cur + 4 > total) { return(None, @decode_transaction) };
+    if(cur > total or { total - cur < 4usize }) { return(None, @decode_transaction) };
     let n_out = read_u32_le_buf(buf, cur) as usize;
     cur = cur + 4;
-    if(n_out > 4096 or { cur + n_out * 49 + 16 > total }) { return(None, @decode_transaction) };
+    if(total - cur < 16usize) { return(None, @decode_transaction) };
+    if(n_out > 4096usize or { n_out > (total - cur - 16usize) / 49usize }) { return(None, @decode_transaction) };
     let mut outputs: Vec<TxOut> = Vec::with_capacity(n_out);
     for(0..n_out) { _ =>
         let o = match(deserialize_txout(buf, cur)) {
@@ -152,6 +192,7 @@ pub fn decode_transaction(buf: &Vec<u8>, off: usize) -> Option<(Transaction, usi
         Vec::push(&mut outputs, o)
     };
 
+    if(total - cur < 16usize) { return(None, @decode_transaction) };
     let burn = read_u64_le_buf(buf, cur);
     let nonce = read_u64_le_buf(buf, cur + 8);
     cur = cur + 16;
@@ -169,9 +210,15 @@ pub fn decode_transaction(buf: &Vec<u8>, off: usize) -> Option<(Transaction, usi
 
 pub fn encode_block(buf: &mut Vec<u8>, blk: &Block) {
     encode_header(buf, &blk.header);
+    let sig_len = Vec::len(&blk.proposer_sig);
+    push_u32_le_buf(buf, sig_len as u32);
+    for(0..sig_len) { k => Vec::push(buf, blk.proposer_sig[k]) };
     let n_tx = Vec::len(&blk.txs);
     push_u32_le_buf(buf, n_tx as u32);
-    for(0..n_tx) { i => encode_transaction(buf, &blk.txs[i]) }
+    for(0..n_tx) { i => encode_transaction(buf, &blk.txs[i]) };
+    let n_sl = Vec::len(&blk.slashes);
+    push_u32_le_buf(buf, n_sl as u32);
+    for(0..n_sl) { i => encode_slash_record(buf, &blk.slashes[i]) }
 }
 
 pub fn decode_block(buf: &Vec<u8>, off: usize) -> Option<(Block, usize)> {
@@ -180,10 +227,18 @@ pub fn decode_block(buf: &Vec<u8>, off: usize) -> Option<(Block, usize)> {
         Some(x) => x
     };
     let total = Vec::len(buf);
-    if(c1 + 4 > total) { return(None, @decode_block) };
-    let n_tx = read_u32_le_buf(buf, c1) as usize;
-    if(n_tx > 4096) { return(None, @decode_block) };
+    if(c1 > total or { total - c1 < 4usize }) { return(None, @decode_block) };
+    let sig_len = read_u32_le_buf(buf, c1) as usize;
     let mut cur = c1 + 4;
+    if(sig_len > 16384usize or { total - cur < sig_len }) { return(None, @decode_block) };
+    let mut proposer_sig: Vec<u8> = Vec::with_capacity(sig_len);
+    for(0..sig_len) { k => Vec::push(&mut proposer_sig, buf[cur + k]) };
+    cur = cur + sig_len;
+
+    if(total - cur < 4usize) { return(None, @decode_block) };
+    let n_tx = read_u32_le_buf(buf, cur) as usize;
+    cur = cur + 4;
+    if(n_tx > 4096usize or { n_tx > (total - cur) / MIN_TX_BYTES }) { return(None, @decode_block) };
     let mut txs: Vec<Transaction> = Vec::with_capacity(n_tx);
     for(0..n_tx) { _ =>
         let (tx, next) = match(decode_transaction(buf, cur)) {
@@ -193,7 +248,27 @@ pub fn decode_block(buf: &Vec<u8>, off: usize) -> Option<(Block, usize)> {
         Vec::push(&mut txs, tx);
         cur = next
     };
-    Some((Block { header: hdr, txs: txs }, cur))
+
+    if(cur > total or { total - cur < 4usize }) { return(None, @decode_block) };
+    let n_sl = read_u32_le_buf(buf, cur) as usize;
+    cur = cur + 4;
+    if(n_sl > 1024usize or { n_sl > (total - cur) / SLASH_RECORD_SERIALIZED_BYTES }) { return(None, @decode_block) };
+    let mut slashes: Vec<SlashRecord> = Vec::with_capacity(n_sl);
+    for(0..n_sl) { _ =>
+        let (sr, next) = match(decode_slash_record(buf, cur)) {
+            None => return(None, @decode_block),
+            Some(x) => x
+        };
+        Vec::push(&mut slashes, sr);
+        cur = next
+    };
+
+    Some((Block {
+        header: hdr,
+        proposer_sig: proposer_sig,
+        txs: txs,
+        slashes: slashes,
+    }, cur))
 }
 
 // ---- Disk Snapshot Serialization: Blocks, State (UTXO + SMT Root), Models ----
@@ -213,9 +288,13 @@ pub fn deserialize_blocks_log(blob: &Vec<u8>) -> Option<Vec<Block>> {
         Some(v) => v
     };
     let total = Vec::len(&p);
-    if(total < 4) { return(None, @deserialize_blocks_log) };
+    if(total < 4usize) { return(None, @deserialize_blocks_log) };
     let n = read_u32_le_buf(&p, 0) as usize;
     let mut cur = 4usize;
+    // HIGH-6: Strictly bound `n` against BOTH hard cap AND minimum serialized record size BEFORE allocation!
+    if(n > MAX_DISK_BLOCKS or { n > (total - cur) / MIN_BLOCK_BYTES }) {
+        return(None, @deserialize_blocks_log)
+    };
     let mut blocks: Vec<Block> = Vec::with_capacity(n);
     for(0..n) { _ =>
         let (blk, next) = match(decode_block(&p, cur)) {
@@ -257,7 +336,7 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
         Some(v) => v
     };
     let total = Vec::len(&p);
-    if(total < 132) { return(None, @deserialize_ledger_state) };
+    if(total < 132usize) { return(None, @deserialize_ledger_state) };
     let network_id = read_u64_le_buf(&p, 0);
     let height = read_u64_le_buf(&p, 8);
     let tip_hash = read_bytes32_buf(&p, 16);
@@ -267,13 +346,19 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
     let saved_state_root = read_bytes32_buf(&p, 96);
     let n_utxo = read_u32_le_buf(&p, 128) as usize;
     let mut cur = 132usize;
-    if(cur + n_utxo * 85 != total) {
+    let rem = total - cur;
+    if(n_utxo > MAX_DISK_UTXOS or { (rem % 85usize) != 0usize } or { n_utxo != rem / 85usize }) {
+        return(None, @deserialize_ledger_state)
+    };
+    // MED-3: Enforce supply & burn conservation invariants strictly on reload
+    if(total_minted > MAX_SUPPLY or { total_burned > total_minted }) {
         return(None, @deserialize_ledger_state)
     };
 
     // Reconstruct the full 256-bit BLAKE3 SMT from scratch from persisted UTXOs!
     let mut smt = SparseMerkleTree::new();
     let mut utxos: Vec<UtxoEntry> = Vec::with_capacity(n_utxo);
+    let mut sum_utxos = 0u64;
     for(0..n_utxo) { _ =>
         let txid = read_bytes32_buf(&p, cur);
         let vout = read_u32_le_buf(&p, cur + 32);
@@ -281,11 +366,32 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
             None => return(None, @deserialize_ledger_state),
             Some(o) => o
         };
+        if(out.amount == 0u64) {
+            return(None, @deserialize_ledger_state)
+        };
+        sum_utxos = match(checked_add_u64(sum_utxos, out.amount)) {
+            None => return(None, @deserialize_ledger_state),
+            Some(v) => v
+        };
         let key = utxo_smt_key(&txid, vout);
+        // MED-3: Reject duplicate UTXO outpoints in state.bin!
+        match(smt_get(&smt, &key)) {
+            Some(_) => return(None, @deserialize_ledger_state),
+            None => ()
+        };
         let val = serialize_txout(&out);
         smt_insert(&mut smt, &key, Vec::as_slice(&val));
         Vec::push(&mut utxos, UtxoEntry { txid: txid, vout: vout, out: out });
         cur = cur + 85
+    };
+
+    // MED-3: Exact conservation check: sum(utxos) + total_burned == total_minted!
+    let accounted = match(checked_add_u64(sum_utxos, total_burned)) {
+        None => return(None, @deserialize_ledger_state),
+        Some(v) => v
+    };
+    if(accounted != total_minted) {
+        return(None, @deserialize_ledger_state)
     };
 
     // BIT-EXACT COLD-RELOAD CHECK: rebuilt SMT root MUST equal saved state_root!
@@ -295,19 +401,21 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
     };
     // Verify block log tip matches persisted tip_hash & height
     let nb = Vec::len(&blocks);
-    if(nb == 0 or { blocks[nb - 1].header.height != height }) {
+    if(nb == 0usize or { blocks[nb - 1].header.height != height }) {
         return(None, @deserialize_ledger_state)
     };
     let last_hdr_hash = block_header_hash(&blocks[nb - 1].header);
     if(not(ct_eq_32(&last_hdr_hash, &tip_hash))) {
         return(None, @deserialize_ledger_state)
     };
+    let last_ts = blocks[nb - 1].header.timestamp;
 
     Some(Ledger {
         network_id: network_id,
         height: height,
         tip_hash: tip_hash,
         beacon_eta: beacon_eta,
+        last_timestamp: last_ts,
         total_minted: total_minted,
         total_burned: total_burned,
         utxos: utxos,
@@ -354,15 +462,20 @@ pub fn deserialize_model_registry(blob: &Vec<u8>) -> Option<ModelRegistry> {
         Some(v) => v
     };
     let total = Vec::len(&p);
-    if(total < 4) { return(None, @deserialize_model_registry) };
+    if(total < 4usize) { return(None, @deserialize_model_registry) };
     let nm = read_u32_le_buf(&p, 0) as usize;
     let mut cur = 4usize;
+    if(nm > MAX_DISK_MODELS or { nm > (total - cur) / MIN_MODEL_BYTES }) {
+        return(None, @deserialize_model_registry)
+    };
     let mut models: Vec<RegisteredModel> = Vec::with_capacity(nm);
     for(0..nm) { _ =>
-        if(cur + 4 > total) { return(None, @deserialize_model_registry) };
+        if(cur > total or { total - cur < 4usize }) { return(None, @deserialize_model_registry) };
         let slen = read_u32_le_buf(&p, cur) as usize;
         cur = cur + 4;
-        if(slen > 4096 or { cur + slen + 48 > total }) { return(None, @deserialize_model_registry) };
+        if(slen > 4096usize or { total - cur < 48usize } or { total - cur - 48usize < slen }) {
+            return(None, @deserialize_model_registry)
+        };
         let mut sbytes = Vec::with_capacity(slen);
         for(0..slen) { k => Vec::push(&mut sbytes, p[cur + k]) };
         cur = cur + slen;
@@ -382,12 +495,15 @@ pub fn deserialize_model_registry(blob: &Vec<u8>) -> Option<ModelRegistry> {
         })
     };
 
-    if(cur + 4 > total) { return(None, @deserialize_model_registry) };
+    if(cur > total or { total - cur < 4usize }) { return(None, @deserialize_model_registry) };
     let nr = read_u32_le_buf(&p, cur) as usize;
     cur = cur + 4;
+    if(nr > MAX_DISK_REPLICAS or { nr > (total - cur) / MIN_REPLICA_BYTES }) {
+        return(None, @deserialize_model_registry)
+    };
     let mut replicas: Vec<RegisteredReplica> = Vec::with_capacity(nr);
     for(0..nr) { _ =>
-        if(cur + 140 > total) { return(None, @deserialize_model_registry) };
+        if(cur > total or { total - cur < 140usize }) { return(None, @deserialize_model_registry) };
         let provider_pk = read_bytes32_buf(&p, cur);
         let model_id = read_bytes32_buf(&p, cur + 32);
         let shard_idx = read_u64_le_buf(&p, cur + 64);
@@ -395,7 +511,9 @@ pub fn deserialize_model_registry(blob: &Vec<u8>) -> Option<ModelRegistry> {
         let replica_root = read_bytes32_buf(&p, cur + 104);
         let nkr = read_u32_le_buf(&p, cur + 136) as usize;
         cur = cur + 140;
-        if(nkr > 16 or { cur + nkr * 32 + 8 > total }) { return(None, @deserialize_model_registry) };
+        if(nkr > 16usize or { total - cur < 8usize } or { nkr > (total - cur - 8usize) / 32usize }) {
+            return(None, @deserialize_model_registry)
+        };
         let mut key_roots: Vec<[u8; 32]> = Vec::with_capacity(nkr);
         for(0..nkr) { _ =>
             Vec::push(&mut key_roots, read_bytes32_buf(&p, cur));
@@ -415,6 +533,65 @@ pub fn deserialize_model_registry(blob: &Vec<u8>) -> Option<ModelRegistry> {
     };
 
     if(cur != total) { None } else { Some(ModelRegistry { models: models, replicas: replicas }) }
+}
+
+// ---- Fallback Full Replay from `blocks.bin` if `state.bin` Lags Behind ----
+
+pub fn replay_ledger_from_blocks(blocks: &Vec<Block>, fallback_network_id: u64) -> Option<Ledger> {
+    let nb = Vec::len(blocks);
+    if(nb == 0usize) {
+        return(None, @replay_ledger_from_blocks)
+    };
+    let b0 = &blocks[0];
+    if(b0.header.height != 0u64 or { Vec::len(&b0.slashes) != 0usize }) {
+        return(None, @replay_ledger_from_blocks)
+    };
+    let n_tx0 = Vec::len(&b0.txs);
+    let cfg = if(n_tx0 == 0usize) {
+        let nid = if(nb > 1usize and { Vec::len(&blocks[1].txs) > 0usize }) {
+            blocks[1].txs[0].network_id
+        } else {
+            fallback_network_id
+        };
+        GenesisConfig {
+            network_id: nid,
+            fair_launch: true,
+            founder_pk: b0.header.proposer_pk,
+            founder_unlock_height: 0u64,
+            initial_beacon: b0.header.beacon_eta,
+        }
+    } else if(n_tx0 == 1usize and { Vec::len(&b0.txs[0].outputs) == 1usize }
+        and { b0.txs[0].outputs[0].amount == FOUNDER_ALLOC }) {
+        GenesisConfig {
+            network_id: b0.txs[0].network_id,
+            fair_launch: false,
+            founder_pk: b0.txs[0].outputs[0].owner_pk,
+            founder_unlock_height: b0.txs[0].outputs[0].unlock_height,
+            initial_beacon: b0.header.beacon_eta,
+        }
+    } else {
+        return(None, @replay_ledger_from_blocks)
+    };
+
+    let mut ledger = ledger_new_genesis(&cfg);
+    let b0_hash = block_header_hash(&b0.header);
+    let b0_sr = ledger_state_root(&ledger);
+    if(not(ct_eq_32(&ledger.tip_hash, &b0_hash)) or { not(ct_eq_32(&b0_sr, &b0.header.state_root)) }) {
+        return(None, @replay_ledger_from_blocks)
+    };
+    for(1..nb) { i =>
+        if(not(ledger_apply_block(&mut ledger, &blocks[i]))) {
+            return(None, @replay_ledger_from_blocks)
+        };
+    };
+    Some(ledger)
+}
+
+fn state_blob_network_id(blob: &Vec<u8>) -> Option<u64> {
+    match(unwrap_disk_blob(blob, 71u8, 83u8, 84u8, 65u8)) {
+        None => None,
+        Some(p) => if(Vec::len(&p) >= 8usize) { Some(read_u64_le_buf(&p, 0)) } else { None }
+    }
 }
 
 // ---- Atomic Disk Save & Cold-Restart Reload ----
@@ -455,9 +632,19 @@ pub fn storage_load_node(dir: &str) -> Option<(Ledger, ModelRegistry)> / {FileRe
         None => return(None, @storage_load_node),
         Some(b) => b
     };
-    let ledger = match(deserialize_ledger_state(&s_raw, blocks)) {
+    let fallback_nid = match(state_blob_network_id(&s_raw)) { Some(n) => n, None => 0u64 };
+    let blocks_for_fallback = match(deserialize_blocks_log(&b_raw)) {
         None => return(None, @storage_load_node),
-        Some(l) => l
+        Some(b) => b
+    };
+    let ledger = match(deserialize_ledger_state(&s_raw, blocks)) {
+        Some(l) => l,
+        None =>
+            // MED-3: If state.bin lags behind blocks.bin, fall back to deterministic full replay!
+            match(replay_ledger_from_blocks(&blocks_for_fallback, fallback_nid)) {
+                Some(l) => l,
+                None => return(None, @storage_load_node)
+            }
     };
     let reg = match(deserialize_model_registry(&m_raw)) {
         None => return(None, @storage_load_node),
@@ -470,7 +657,8 @@ pub fn storage_load_node(dir: &str) -> Option<(Ledger, ModelRegistry)> / {FileRe
 
 fn verify_canonical_block_linkage(blocks: &Vec<Block>, expected_height: u64, expected_tip: &[u8; 32], expected_state_root: &[u8; 32]) -> Bool {
     let nb = Vec::len(blocks);
-    if(nb == 0 or { (nb as u64) != expected_height + 1u64 }) {
+    // MED-3: Overflow-safe height comparison (never computes `expected_height + 1` on u64::MAX!)
+    if(nb == 0usize or { ((nb as u64) - 1u64) != expected_height }) {
         return(false, @verify_canonical_block_linkage)
     };
     if(blocks[0].header.height != 0u64) {
@@ -521,15 +709,32 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
     let p_state  = String::from(dir) + "/state.bin";
 
     let b_raw = match(read(p_blocks.as_str())) { Ok(v) => v, Err(_) => return(None, @load_chain_from_disk) };
-    let s_raw = match(read(p_state.as_str()))  { Ok(v) => v, Err(_) => return(None, @load_chain_from_disk) };
+    let s_raw_opt = match(read(p_state.as_str())) { Ok(v) => Some(v), Err(_) => None };
 
     let blocks = match(deserialize_blocks_log(&b_raw)) {
         None => return(None, @load_chain_from_disk),
         Some(b) => b
     };
-    let ledger = match(deserialize_ledger_state(&s_raw, blocks)) {
-        None => return(None, @load_chain_from_disk),
-        Some(l) => l
+    let ledger = match(&s_raw_opt) {
+        Some(s_raw) =>
+            let fallback_nid = match(state_blob_network_id(s_raw)) { Some(n) => n, None => 0u64 };
+            let blocks_copy = match(deserialize_blocks_log(&b_raw)) {
+                None => return(None, @load_chain_from_disk),
+                Some(b) => b
+            };
+            match(deserialize_ledger_state(s_raw, blocks)) {
+                Some(l) => l,
+                None =>
+                    match(replay_ledger_from_blocks(&blocks_copy, fallback_nid)) {
+                        Some(l) => l,
+                        None => return(None, @load_chain_from_disk)
+                    }
+            },
+        None =>
+            match(replay_ledger_from_blocks(&blocks, 0u64)) {
+                Some(l) => l,
+                None => return(None, @load_chain_from_disk)
+            }
     };
     let sr = ledger_state_root(&ledger);
     if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {

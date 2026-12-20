@@ -16,19 +16,54 @@ use std::intrinsics::{int_and, int_or, int_shl, int_shr};
 use std::vec::{Vec};
 
 use hash::{bytes32_zero, ct_eq_32};
+use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
 use ledger::{
     Ledger, ledger_active_bond, ledger_slash_bond,
     push_u32_le_buf, push_u64_le_buf, push_bytes32,
 };
 
-#[link(name = "m")]
-extern "C" {
-    fn log(x: f64) -> f64;
-}
-
 pub const VRF_DEFAULT_DEPTH: u32 = 16u32;          // 65,536 slots >= full bond lifetime
 pub const XMSS_DEFAULT_DEPTH: u32 = 8u32;          // 256 one-time epoch leaves (> 123-ep lease)
 pub const XMSS_ROTATION_DELAY_EPOCHS: u32 = 6u32;  // +6-epoch activation lead time
+pub const MAX_MERKLE_DEPTH: u32 = 24u32;           // Cap depth <= 24 (<= 16,777,216 leaves)
+pub const MAX_MERKLE_LEAVES: usize = 16777216usize;
+
+fn f64_is_finite_vrf(x: f64) -> Bool {
+    x == x and { x < 1.0e307 } and { x > -1.0e307 }
+}
+
+fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask32 = 4294967295u64;
+    let a_lo = int_and(a, mask32);
+    let a_hi = int_shr(a, 32u64);
+    let b_lo = int_and(b, mask32);
+    let b_hi = int_shr(b, 32u64);
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid1 = int_shr(p0, 32u64) + int_and(p1, mask32) + int_and(p2, mask32);
+    let lo = int_or(int_and(p0, mask32), int_shl(int_and(mid1, mask32), 32u64));
+    let hi = p3 + int_shr(p1, 32u64) + int_shr(p2, 32u64) + int_shr(mid1, 32u64);
+    (hi, lo)
+}
+
+fn u128_pair_lt(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> Bool {
+    if(a_hi < b_hi) {
+        true
+    } else if(a_hi > b_hi) {
+        false
+    } else {
+        a_lo < b_lo
+    }
+}
+
+pub fn derive_miner_pk(vrf_root: &[u8; 32]) -> [u8; 32] {
+    let mut pk_buf = Vec::with_capacity(56);
+    push_str_bytes(&mut pk_buf, "QUOD-MINER-PK-V25");
+    push_bytes32(&mut pk_buf, vrf_root);
+    fast_b3(Vec::as_slice(&pk_buf))
+}
 
 // ---- Fast BLAKE3 & Canonical Byte Helpers ----
 
@@ -154,8 +189,9 @@ pub fn clone_vrf_opening(op: &VrfOpening) -> VrfOpening {
 }
 
 pub fn vrf_keygen_at_slot(secret_seed: &[u8; 32], depth: u32, reg_slot: u64) -> VrfKeypair {
+    let safe_depth = if(depth > MAX_MERKLE_DEPTH) { MAX_MERKLE_DEPTH } else { depth };
     let mut num_slots = 1usize;
-    for(0u32..depth) { _ => num_slots = num_slots * 2usize };
+    for(0u32..safe_depth) { _ => num_slots = num_slots * 2usize };
 
     let zero = bytes32_zero();
     let mut secrets: Vec<[u8; 32]> = Vec::with_capacity(num_slots);
@@ -193,17 +229,13 @@ pub fn vrf_keygen_at_slot(secret_seed: &[u8; 32], depth: u32, reg_slot: u64) -> 
         idx = idx - 1usize
     };
     let vrf_root = tree[1];
-
-    let mut pk_buf = Vec::with_capacity(56);
-    push_str_bytes(&mut pk_buf, "QUOD-MINER-PK-V25");
-    push_bytes32(&mut pk_buf, &vrf_root);
-    let miner_pk = fast_b3(Vec::as_slice(&pk_buf));
+    let miner_pk = derive_miner_pk(&vrf_root);
 
     VrfKeypair {
         miner_pk: miner_pk,
         vrf_root: vrf_root,
         reg_slot: reg_slot,
-        depth: depth,
+        depth: safe_depth,
         num_slots: num_slots,
         secrets: secrets,
         tree: tree,
@@ -396,6 +428,8 @@ pub struct ProviderKeyRecord {
 
 pub struct ProviderKeyRegistry {
     pub records: Vec<ProviderKeyRecord>,
+    pub slashed_eq_pks: Vec<[u8; 32]>,
+    pub slashed_eq_epochs: Vec<u32>,
 }
 
 pub fn xmss_interval_end_epoch(start_epoch: u32, num_leaves: u32) -> u32 {
@@ -454,11 +488,74 @@ pub fn clone_provider_key_record(r: &ProviderKeyRecord) -> ProviderKeyRecord {
 }
 
 pub fn provider_key_registry_new() -> ProviderKeyRegistry {
-    ProviderKeyRegistry { records: Vec::new() }
+    ProviderKeyRegistry {
+        records: Vec::new(),
+        slashed_eq_pks: Vec::new(),
+        slashed_eq_epochs: Vec::new(),
+    }
 }
 
-// Unique primary-key registration on `slh_pk` (rejects duplicates cleanly!)
-pub fn register_provider_key(reg: &mut ProviderKeyRegistry, rec: ProviderKeyRecord) -> Bool {
+pub fn compute_provider_key_pop_digest(rec: &ProviderKeyRecord) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(160);
+    push_str_bytes(&mut buf, "QUOD-KEY-POP-V33");
+    push_bytes32(&mut buf, &rec.slh_pk);
+    push_bytes32(&mut buf, &rec.vrf_root);
+    push_bytes32(&mut buf, &rec.xmss_root);
+    push_u64_le_buf(&mut buf, rec.vrf_num_slots as u64);
+    push_u64_le_buf(&mut buf, rec.xmss_num_leaves as u64);
+    push_u64_le_buf(&mut buf, rec.vrf_reg_slot);
+    push_u32_le_buf(&mut buf, rec.xmss_reg_epoch);
+    fast_b3(Vec::as_slice(&buf))
+}
+
+pub fn sign_provider_key_pop(
+    slh_kp: &SlhKeypair,
+    rec: &ProviderKeyRecord,
+    opt_rand: &[u8; 16],
+) -> Vec<u8> {
+    let pop_dig = compute_provider_key_pop_digest(rec);
+    let pop_v = Vec::from_array(pop_dig);
+    slh_sign(&slh_kp.sk, Vec::as_slice(&pop_v), opt_rand)
+}
+
+// Authenticated unique primary-key registration on `slh_pk`:
+//   - Requires valid SLH-DSA proof-of-possession signature from `rec.slh_pk`
+//   - Enforces `rec.miner_pk == derive_miner_pk(&rec.vrf_root)`
+//   - Enforces exact power-of-2 `vrf_num_slots <= 2^24` & `xmss_num_leaves <= 2^24`
+//   - Rejects duplicate `slh_pk`!
+pub fn register_provider_key(
+    reg: &mut ProviderKeyRegistry,
+    rec: ProviderKeyRecord,
+    pop_sig: &Vec<u8>,
+) -> Bool {
+    if(Vec::len(pop_sig) != SLH_SIG_BYTES) {
+        return(false, @register_provider_key)
+    };
+    let (_dv, vrf_pow2) = xmss_expected_depth(rec.vrf_num_slots);
+    let (_dx, xmss_pow2) = xmss_expected_depth(rec.xmss_num_leaves);
+    if(not(vrf_pow2) or { rec.vrf_num_slots > MAX_MERKLE_LEAVES }
+        or { not(xmss_pow2) } or { rec.xmss_num_leaves > MAX_MERKLE_LEAVES }) {
+        return(false, @register_provider_key)
+    };
+    let exp_miner_pk = derive_miner_pk(&rec.vrf_root);
+    if(not(ct_eq_32(&rec.miner_pk, &exp_miner_pk))) {
+        return(false, @register_provider_key)
+    };
+    if(Vec::len(&rec.xmss_history) == 0usize) {
+        return(false, @register_provider_key)
+    };
+    let h0 = &rec.xmss_history[0];
+    if(not(ct_eq_32(&h0.xmss_root, &rec.xmss_root))
+        or { not(ct_eq_32(&h0.pub_seed, &rec.xmss_pub_seed)) }
+        or { h0.start_epoch != rec.xmss_reg_epoch }
+        or { (h0.num_leaves as usize) != rec.xmss_num_leaves }) {
+        return(false, @register_provider_key)
+    };
+    let pop_dig = compute_provider_key_pop_digest(&rec);
+    let pop_v = Vec::from_array(pop_dig);
+    if(not(slh_verify(&rec.slh_pk, Vec::as_slice(&pop_v), Vec::as_slice(pop_sig)))) {
+        return(false, @register_provider_key)
+    };
     for(0..Vec::len(&reg.records)) { i =>
         if(ct_eq_32(&reg.records[i].slh_pk, &rec.slh_pk)) {
             return(false, @register_provider_key)
@@ -524,9 +621,22 @@ pub fn create_provider_key_record(
     (rec, signer)
 }
 
-// ---- Verified Per-Candidate VRF Leader Selection (v0.33 L-1 + L-2) ----
+// ---- Verified Per-Candidate VRF Leader Selection (v0.33 L-1 + L-2 + MED-5) ----
 // Verifies EVERY candidate's VRF opening strictly BEFORE inspecting `score_u64`,
-// so forged `score_u64 = 0` or `999999999` (or invalid proof) is skipped cleanly!
+// uses 100% deterministic integer 128-bit cross-multiplication (`score_a * weight_b < score_b * weight_a`,
+// ZERO platform `libm log()` divergence!), requires finite positive weights, and breaks ties
+// canonically by `bytes32_lt(&op.vrf_output, &win.vrf_output)`!
+fn weight_to_fixed_u64(w: f64) -> Option<u64> {
+    if(not(f64_is_finite_vrf(w)) or { w <= 0.0 }) {
+        None
+    } else if(w >= 1.0e12) {
+        Some(1000000000000000000u64)
+    } else {
+        let scaled = (w * 1000000.0) as u64;
+        if(scaled == 0u64) { Some(1u64) } else { Some(scaled) }
+    }
+}
+
 pub fn select_verified_vrf_leader(
     records: &Vec<ProviderKeyRecord>,
     weights: &Vec<f64>,
@@ -536,34 +646,53 @@ pub fn select_verified_vrf_leader(
 ) -> Option<(usize, VrfOpening)> {
     let n = Vec::len(records);
     let mut best_i = 0usize;
-    let mut best_val = 1000000000000.0;
+    let mut best_score = 0u64;
+    let mut best_weight = 1u64;
+    let mut best_vrf_out = bytes32_zero();
     let mut found = false;
     let mut win_op: Option<VrfOpening> = None;
 
     for(0..n) { i =>
-        if(i < Vec::len(weights) and { i < Vec::len(candidates) } and { weights[i] > 0.0 }) {
-            match(&candidates[i]) {
-                Some(op) => {
-                    if(vrf_verify_opening_at_global_slot(
-                        &records[i].vrf_root,
-                        &records[i].miner_pk,
-                        vrf_beacon,
-                        op,
-                        records[i].vrf_reg_slot,
-                        global_slot,
-                        records[i].vrf_num_slots,
-                    )) {
-                        let u = ((op.score_u64 % 1000000000u64) as f64 + 0.5) / 1000000000.0;
-                        let ln_u = unsafe { log(u) };
-                        let norm = (0.0 - ln_u) / weights[i];
-                        if(not(found) or { norm < best_val }) {
-                            best_val = norm;
-                            best_i = i;
-                            found = true;
-                            win_op = Some(clone_vrf_opening(op))
-                        };
-                    };
-                },
+        if(i < Vec::len(weights) and { i < Vec::len(candidates) }) {
+            match(weight_to_fixed_u64(weights[i])) {
+                Some(w_u64) =>
+                    match(&candidates[i]) {
+                        Some(op) => {
+                            if(vrf_verify_opening_at_global_slot(
+                                &records[i].vrf_root,
+                                &records[i].miner_pk,
+                                vrf_beacon,
+                                op,
+                                records[i].vrf_reg_slot,
+                                global_slot,
+                                records[i].vrf_num_slots,
+                            )) {
+                                let cand_score = (op.score_u64 % 1000000000u64) + 1u64;
+                                let is_better = if(not(found)) {
+                                    true
+                                } else {
+                                    let (lhs_hi, lhs_lo) = mul_u64_wide(cand_score, best_weight);
+                                    let (rhs_hi, rhs_lo) = mul_u64_wide(best_score, w_u64);
+                                    if(u128_pair_lt(lhs_hi, lhs_lo, rhs_hi, rhs_lo)) {
+                                        true
+                                    } else if(lhs_hi == rhs_hi and { lhs_lo == rhs_lo }) {
+                                        bytes32_lt(&op.vrf_output, &best_vrf_out)
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if(is_better) {
+                                    best_score = cand_score;
+                                    best_weight = w_u64;
+                                    best_vrf_out = op.vrf_output;
+                                    best_i = i;
+                                    found = true;
+                                    win_op = Some(clone_vrf_opening(op))
+                                };
+                            };
+                        },
+                        None => {},
+                    },
                 None => {},
             }
         };
@@ -646,8 +775,9 @@ fn derive_wots_sk_chain(secret_seed: &[u8; 32], leaf_idx: u32, chain_idx: u32) -
 }
 
 pub fn xmss_keygen_at_epoch(secret_seed: &[u8; 32], depth: u32, reg_epoch: u32) -> XmssKeypair {
+    let safe_depth = if(depth > MAX_MERKLE_DEPTH) { MAX_MERKLE_DEPTH } else { depth };
     let mut num_leaves = 1usize;
-    for(0u32..depth) { _ => num_leaves = num_leaves * 2usize };
+    for(0u32..safe_depth) { _ => num_leaves = num_leaves * 2usize };
 
     let mut psb = Vec::with_capacity(56);
     push_str_bytes(&mut psb, "QUOD-XMSS-PUBSEED-V25");
@@ -690,7 +820,7 @@ pub fn xmss_keygen_at_epoch(secret_seed: &[u8; 32], depth: u32, reg_epoch: u32) 
     XmssKeypair {
         xmss_root: xmss_root,
         pub_seed: pub_seed,
-        depth: depth,
+        depth: safe_depth,
         num_leaves: num_leaves,
         reg_epoch: reg_epoch,
         has_signed: false,
@@ -869,8 +999,13 @@ pub fn schedule_pending_xmss_rotation(
     curr_epoch: u32,
     activation_epoch: u32,
 ) -> Bool {
-    if(Vec::len(&record.xmss_history) == 0usize) {
+    if(Vec::len(&record.xmss_history) == 0usize or { depth == 0u32 } or { depth > MAX_MERKLE_DEPTH }) {
         return(false, @schedule_pending_xmss_rotation)
+    };
+    // MED-1: Reject scheduling a new rotation while `pending_xmss` is already active!
+    match(&record.pending_xmss) {
+        Some(_) => return(false, @schedule_pending_xmss_rotation),
+        None => ()
     };
     let last_idx = Vec::len(&record.xmss_history) - 1usize;
     let old_start = record.xmss_history[last_idx].start_epoch;
@@ -1056,16 +1191,32 @@ pub fn verify_equivocation_evidence(
     }
 }
 
-// Verify equivocation evidence & atomically execute 100% bond slash via `ledger_slash_bond`!
+pub fn is_equivocation_slashed(reg: &ProviderKeyRegistry, slh_pk: &[u8; 32], epoch: u32) -> Bool {
+    for(0..Vec::len(&reg.slashed_eq_pks)) { i =>
+        if(reg.slashed_eq_epochs[i] == epoch and { ct_eq_32(&reg.slashed_eq_pks[i], slh_pk) }) {
+            return(true, @is_equivocation_slashed)
+        };
+    };
+    false
+}
+
+// Verify equivocation evidence & atomically execute 100% bond slash via `ledger_slash_bond`
+// with replay protection tracked in `ProviderKeyRegistry`!
 pub fn enforce_equivocation_slash(
     ledger: &mut Ledger,
+    reg: &mut ProviderKeyRegistry,
     record: &ProviderKeyRecord,
     pre_a: &CheckpointPreimage,
     sig_a: &XmssSig,
     pre_b: &CheckpointPreimage,
     sig_b: &XmssSig,
 ) -> u64 {
+    if(is_equivocation_slashed(reg, &record.slh_pk, pre_a.epoch)) {
+        return(0u64, @enforce_equivocation_slash)
+    };
     if(verify_equivocation_evidence(record, pre_a, sig_a, pre_b, sig_b)) {
+        Vec::push(&mut reg.slashed_eq_pks, record.slh_pk);
+        Vec::push(&mut reg.slashed_eq_epochs, pre_a.epoch);
         let bond_now = ledger_active_bond(ledger, &record.slh_pk);
         ledger_slash_bond(ledger, &record.slh_pk, bond_now)
     } else {
@@ -1143,23 +1294,32 @@ pub fn verify_beacon_reveal(
 // (or all) committee members withhold or submit invalid reveals, plus PQ iterated hash delay.
 pub fn run_pq_committee_beacon_round(round: &CommitteeBeaconRound) -> CommitteeBeaconOutcome {
     let m_len = Vec::len(&round.members);
+    let mut seen_pks: Vec<[u8; 32]> = Vec::with_capacity(m_len);
     let mut rev_pks: Vec<[u8; 32]> = Vec::with_capacity(m_len);
     let mut reveals: Vec<[u8; 32]> = Vec::with_capacity(m_len);
     let mut withheld: Vec<[u8; 32]> = Vec::new();
 
     for(0..m_len) { i =>
         let mem = &round.members[i];
-        match(&mem.reveal) {
-            Some(r) => {
-                if(verify_beacon_reveal(&mem.provider_pk, round.epoch_id, round.phase, &mem.commit, r)) {
-                    Vec::push(&mut rev_pks, mem.provider_pk);
-                    Vec::push(&mut reveals, *r)
-                } else {
-                    Vec::push(&mut withheld, mem.provider_pk)
-                }
-            },
-            None => Vec::push(&mut withheld, mem.provider_pk),
-        }
+        // MED-5: Deduplicate committee members by `provider_pk` so duplicates cannot bias the beacon!
+        let mut is_dup = false;
+        for(0..Vec::len(&seen_pks)) { s =>
+            if(ct_eq_32(&seen_pks[s], &mem.provider_pk)) { is_dup = true };
+        };
+        if(not(is_dup)) {
+            Vec::push(&mut seen_pks, mem.provider_pk);
+            match(&mem.reveal) {
+                Some(r) => {
+                    if(verify_beacon_reveal(&mem.provider_pk, round.epoch_id, round.phase, &mem.commit, r)) {
+                        Vec::push(&mut rev_pks, mem.provider_pk);
+                        Vec::push(&mut reveals, *r)
+                    } else {
+                        Vec::push(&mut withheld, mem.provider_pk)
+                    }
+                },
+                None => Vec::push(&mut withheld, mem.provider_pk),
+            }
+        };
     };
 
     let n = Vec::len(&rev_pks);

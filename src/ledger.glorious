@@ -15,10 +15,18 @@ use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
 use smt::{SparseMerkleTree, SmtProof, smt_insert, smt_delete, smt_root, smt_prove, smt_clone};
 
-pub const MAX_SUPPLY: u64       = 1000000000000u64; // 1,000,000,000,000 base units
-pub const FOUNDER_ALLOC: u64    = 1000000000u64;    // 0.1% of MAX_SUPPLY
-pub const BLOCKS_PER_YEAR: u64  = 525600u64;        // 1-minute blocks * 365 days
-pub const TX_VERSION: u32       = 1u32;
+pub const MAX_SUPPLY: u64                 = 1000000000000u64; // 1,000,000,000,000 base units
+pub const FOUNDER_ALLOC: u64              = 1000000000u64;    // 0.1% of MAX_SUPPLY
+pub const BLOCKS_PER_YEAR: u64            = 525600u64;        // 1-minute blocks * 365 days
+pub const TX_VERSION: u32                 = 1u32;
+pub const BLOCK_MAX_SUBSIDY: u64          = 50000000u64;      // 50.0 exact per-block PoR coinbase subsidy cap
+pub const COINBASE_MATURITY_BLOCKS: u64   = 1u64;             // Coinbase outputs cannot be spent in same block
+pub const MIN_BOND_UNBOND_LOCK_BLOCKS: u64 = 16u64;           // Active slashable bond must have >= 16 blocks remaining
+pub const MAX_BLOCK_TIME_DRIFT_SECS: u64  = 7200u64;          // Max 2-hour forward timestamp jump between blocks
+pub const MAX_ORPHAN_HEIGHT_AHEAD: u64    = 64u64;            // Max orphan height ahead of active tip
+pub const MAX_CHAIN_BLOCKS: usize         = 4096usize;        // Bounded ChainManager block store
+pub const SLASH_REASON_SPOTZK: u8         = 1u8;
+pub const SLASH_REASON_EQUIVOCATION: u8   = 2u8;
 
 // ---- Binary Encoding Helpers ----
 
@@ -67,12 +75,18 @@ pub fn clone_u8_vec(v: &Vec<u8>) -> Vec<u8> {
     out
 }
 
-fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
     if(a > 18446744073709551615u64 - b) {
         None
     } else {
         Some(a + b)
     }
+}
+
+pub fn is_active_bond_utxo(o: &TxOut, current_height: u64) -> Bool {
+    o.is_bond
+        and { o.unlock_height > current_height }
+        and { (o.unlock_height - current_height) >= MIN_BOND_UNBOND_LOCK_BLOCKS }
 }
 
 // ---- Core UTXO, Transaction, and Block Data Structures ----
@@ -106,6 +120,14 @@ pub struct UtxoEntry {
     pub out: TxOut,
 }
 
+pub struct SlashRecord {
+    pub provider_pk: [u8; 32],
+    pub requester_pk: [u8; 32],
+    pub slash_amount: u64,
+    pub evidence_hash: [u8; 32],
+    pub reason_code: u8,
+}
+
 pub struct BlockHeader {
     pub height: u64,
     pub parent_hash: [u8; 32],
@@ -114,11 +136,14 @@ pub struct BlockHeader {
     pub beacon_eta: [u8; 32],
     pub proposer_pk: [u8; 32],
     pub timestamp: u64,
+    pub consensus_proof_hash: [u8; 32],
 }
 
 pub struct Block {
     pub header: BlockHeader,
+    pub proposer_sig: Vec<u8>,
     pub txs: Vec<Transaction>,
+    pub slashes: Vec<SlashRecord>,
 }
 
 pub struct GenesisConfig {
@@ -141,6 +166,7 @@ pub struct Ledger {
     pub height: u64,
     pub tip_hash: [u8; 32],
     pub beacon_eta: [u8; 32],
+    pub last_timestamp: u64,
     pub total_minted: u64,
     pub total_burned: u64,
     pub utxos: Vec<UtxoEntry>,
@@ -189,6 +215,16 @@ pub fn clone_tx(tx: &Transaction) -> Transaction {
     }
 }
 
+pub fn clone_slash_record(s: &SlashRecord) -> SlashRecord {
+    SlashRecord {
+        provider_pk: s.provider_pk,
+        requester_pk: s.requester_pk,
+        slash_amount: s.slash_amount,
+        evidence_hash: s.evidence_hash,
+        reason_code: s.reason_code,
+    }
+}
+
 pub fn clone_header(h: &BlockHeader) -> BlockHeader {
     BlockHeader {
         height: h.height,
@@ -198,15 +234,20 @@ pub fn clone_header(h: &BlockHeader) -> BlockHeader {
         beacon_eta: h.beacon_eta,
         proposer_pk: h.proposer_pk,
         timestamp: h.timestamp,
+        consensus_proof_hash: h.consensus_proof_hash,
     }
 }
 
 pub fn clone_block(b: &Block) -> Block {
     let mut txs = Vec::with_capacity(Vec::len(&b.txs));
     for(0..Vec::len(&b.txs)) { i => Vec::push(&mut txs, clone_tx(&b.txs[i])) };
+    let mut slashes = Vec::with_capacity(Vec::len(&b.slashes));
+    for(0..Vec::len(&b.slashes)) { i => Vec::push(&mut slashes, clone_slash_record(&b.slashes[i])) };
     Block {
         header: clone_header(&b.header),
+        proposer_sig: clone_u8_vec(&b.proposer_sig),
         txs: txs,
+        slashes: slashes,
     }
 }
 
@@ -236,6 +277,7 @@ pub fn ledger_clone_state(ledger: &Ledger) -> Ledger {
         height: ledger.height,
         tip_hash: ledger.tip_hash,
         beacon_eta: ledger.beacon_eta,
+        last_timestamp: ledger.last_timestamp,
         total_minted: ledger.total_minted,
         total_burned: ledger.total_burned,
         utxos: utxos,
@@ -265,7 +307,8 @@ pub fn serialize_txout(o: &TxOut) -> Vec<u8> {
 }
 
 pub fn deserialize_txout(buf: &Vec<u8>, off: usize) -> Option<TxOut> {
-    if(off + 49 > Vec::len(buf)) {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < 49usize }) {
         None
     } else {
         let amount = read_u64_le_buf(buf, off);
@@ -330,9 +373,32 @@ pub fn compute_tx_root(txs: &Vec<Transaction>) -> [u8; 32] {
     b3_hash(Vec::as_slice(&buf))
 }
 
+pub fn compute_block_tx_root(txs: &Vec<Transaction>, slashes: &Vec<SlashRecord>) -> [u8; 32] {
+    let base_tx_root = compute_tx_root(txs);
+    let ns = Vec::len(slashes);
+    if(ns == 0usize) {
+        base_tx_root
+    } else {
+        let dom = "GLORIOUS-TXSLASHROOT-V1".as_bytes();
+        let mut buf = Vec::with_capacity(dom.len() + 36 + ns * 105);
+        for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+        push_bytes32(&mut buf, &base_tx_root);
+        push_u32_le_buf(&mut buf, ns as u32);
+        for(0..ns) { i =>
+            let s = &slashes[i];
+            push_bytes32(&mut buf, &s.provider_pk);
+            push_bytes32(&mut buf, &s.requester_pk);
+            push_u64_le_buf(&mut buf, s.slash_amount);
+            push_bytes32(&mut buf, &s.evidence_hash);
+            Vec::push(&mut buf, s.reason_code)
+        };
+        b3_hash(Vec::as_slice(&buf))
+    }
+}
+
 pub fn block_header_hash(h: &BlockHeader) -> [u8; 32] {
     let dom = "GLORIOUS-BLK-HDR-V1".as_bytes();
-    let mut buf = Vec::with_capacity(dom.len() + 176);
+    let mut buf = Vec::with_capacity(dom.len() + 208);
     for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
     push_u64_le_buf(&mut buf, h.height);
     push_bytes32(&mut buf, &h.parent_hash);
@@ -341,7 +407,26 @@ pub fn block_header_hash(h: &BlockHeader) -> [u8; 32] {
     push_bytes32(&mut buf, &h.beacon_eta);
     push_bytes32(&mut buf, &h.proposer_pk);
     push_u64_le_buf(&mut buf, h.timestamp);
+    push_bytes32(&mut buf, &h.consensus_proof_hash);
     b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn sign_block_header(kp: &SlhKeypair, hdr: &BlockHeader, opt_rand: &[u8; 16]) -> Vec<u8> {
+    let hh = block_header_hash(hdr);
+    let hh_v = Vec::from_array(hh);
+    slh_sign(&kp.sk, Vec::as_slice(&hh_v), opt_rand)
+}
+
+pub fn verify_block_proposer_sig(blk: &Block) -> Bool {
+    if(blk.header.height == 0u64) {
+        true
+    } else if(Vec::len(&blk.proposer_sig) != SLH_SIG_BYTES) {
+        false
+    } else {
+        let hh = block_header_hash(&blk.header);
+        let hh_v = Vec::from_array(hh);
+        slh_verify(&blk.header.proposer_pk, Vec::as_slice(&hh_v), Vec::as_slice(&blk.proposer_sig))
+    }
 }
 
 pub fn next_beacon_eta(prev_eta: &[u8; 32], height: u64, prev_hash: &[u8; 32]) -> [u8; 32] {
@@ -388,15 +473,20 @@ fn find_utxo_index(ledger: &Ledger, txid: &[u8; 32], vout: u32) -> Option<usize>
     None
 }
 
-fn insert_utxo_internal(ledger: &mut Ledger, txid: &[u8; 32], vout: u32, out: TxOut) {
-    let key = utxo_smt_key(txid, vout);
-    let val = serialize_txout(&out);
-    smt_insert(&mut ledger.smt, &key, Vec::as_slice(&val));
-    Vec::push(&mut ledger.utxos, UtxoEntry {
-        txid: *txid,
-        vout: vout,
-        out: out,
-    })
+fn insert_utxo_internal(ledger: &mut Ledger, txid: &[u8; 32], vout: u32, out: TxOut) -> Bool {
+    match(find_utxo_index(ledger, txid, vout)) {
+        Some(_) => false, // BIP30 guard: NEVER overwrite existing UTXO / desync SMT!
+        None =>
+            let key = utxo_smt_key(txid, vout);
+            let val = serialize_txout(&out);
+            smt_insert(&mut ledger.smt, &key, Vec::as_slice(&val));
+            Vec::push(&mut ledger.utxos, UtxoEntry {
+                txid: *txid,
+                vout: vout,
+                out: out,
+            });
+            true
+    }
 }
 
 fn remove_utxo_at(ledger: &mut Ledger, idx: usize) {
@@ -428,6 +518,7 @@ pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
         height: 0u64,
         tip_hash: bytes32_zero(),
         beacon_eta: cfg.initial_beacon,
+        last_timestamp: 0u64,
         total_minted: 0u64,
         total_burned: 0u64,
         utxos: Vec::new(),
@@ -455,12 +546,13 @@ pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
             nonce: 0u64,
         };
         let gtxid = tx_id(&gtx);
-        insert_utxo_internal(&mut ledger, &gtxid, 0u32, clone_txout(&gtx.outputs[0]));
+        let _ = insert_utxo_internal(&mut ledger, &gtxid, 0u32, clone_txout(&gtx.outputs[0]));
         ledger.total_minted = FOUNDER_ALLOC;
         Vec::push(&mut genesis_txs, gtx)
     };
 
-    let tx_root = compute_tx_root(&genesis_txs);
+    let empty_slashes: Vec<SlashRecord> = Vec::new();
+    let tx_root = compute_block_tx_root(&genesis_txs, &empty_slashes);
     let state_root = smt_root(&ledger.smt);
     let hdr = BlockHeader {
         height: 0u64,
@@ -470,9 +562,15 @@ pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
         beacon_eta: cfg.initial_beacon,
         proposer_pk: cfg.founder_pk,
         timestamp: 0u64,
+        consensus_proof_hash: bytes32_zero(),
     };
     ledger.tip_hash = block_header_hash(&hdr);
-    Vec::push(&mut ledger.blocks, Block { header: hdr, txs: genesis_txs });
+    Vec::push(&mut ledger.blocks, Block {
+        header: hdr,
+        proposer_sig: Vec::new(),
+        txs: genesis_txs,
+        slashes: empty_slashes,
+    });
     ledger
 }
 
@@ -535,13 +633,19 @@ pub fn validate_spend_tx(ledger: &Ledger, tx: &Transaction, spend_height: u64) -
         }
     };
 
-    // 3. Validate all outputs > 0 and conservation of value: sum_in >= sum_out + burn
+    // 3. Validate all outputs > 0, strict unbonding lock on any newly created bond output,
+    //    and conservation of value: sum_in >= sum_out + burn
     let mut sum_out = 0u64;
     for(0..n_out) { i =>
-        if(tx.outputs[i].amount == 0u64) {
+        let o = &tx.outputs[i];
+        if(o.amount == 0u64) {
             return(false, @validate_spend_tx)
         };
-        sum_out = match(checked_add_u64(sum_out, tx.outputs[i].amount)) {
+        // CRITICAL-2: Reject instantly-spendable fake bond outputs!
+        if(o.is_bond and { not(is_active_bond_utxo(o, spend_height)) }) {
+            return(false, @validate_spend_tx)
+        };
+        sum_out = match(checked_add_u64(sum_out, o.amount)) {
             None => return(false, @validate_spend_tx),
             Some(v) => v
         }
@@ -553,24 +657,48 @@ pub fn validate_spend_tx(ledger: &Ledger, tx: &Transaction, spend_height: u64) -
     sum_in >= required
 }
 
-pub fn validate_coinbase_tx(ledger: &Ledger, tx: &Transaction) -> Bool {
+pub fn validate_coinbase_tx(
+    ledger: &Ledger,
+    tx: &Transaction,
+    expected_height: u64,
+    proposer_pk: &[u8; 32]
+) -> Bool {
     if(tx.version != TX_VERSION
         or { tx.network_id != ledger.network_id }
         or { not(tx.is_coinbase) }
         or { Vec::len(&tx.inputs) != 0 }
         or { Vec::len(&tx.outputs) == 0 }
-        or { tx.burn != 0u64 }) {
+        or { tx.burn != 0u64 }
+        or { tx.nonce != expected_height }) {
         return(false, @validate_coinbase_tx)
     };
     let mut minted = 0u64;
     for(0..Vec::len(&tx.outputs)) { i =>
-        if(tx.outputs[i].amount == 0u64) {
+        let o = &tx.outputs[i];
+        if(o.amount == 0u64) {
             return(false, @validate_coinbase_tx)
         };
-        minted = match(checked_add_u64(minted, tx.outputs[i].amount)) {
+        // CRITICAL-1: Coinbase outputs MUST pay the authenticated block proposer
+        if(not(ct_eq_32(&o.owner_pk, proposer_pk))) {
+            return(false, @validate_coinbase_tx)
+        };
+        // CRITICAL-1: Coinbase maturity (never spendable in same block!)
+        if(o.unlock_height <= expected_height
+            or { (o.unlock_height - expected_height) < COINBASE_MATURITY_BLOCKS }) {
+            return(false, @validate_coinbase_tx)
+        };
+        // CRITICAL-2: Bond coinbase outputs must obey MIN_BOND_UNBOND_LOCK_BLOCKS
+        if(o.is_bond and { not(is_active_bond_utxo(o, expected_height)) }) {
+            return(false, @validate_coinbase_tx)
+        };
+        minted = match(checked_add_u64(minted, o.amount)) {
             None => return(false, @validate_coinbase_tx),
             Some(v) => v
         }
+    };
+    // CRITICAL-1: Strict per-block coinbase subsidy cap
+    if(minted > BLOCK_MAX_SUBSIDY) {
+        return(false, @validate_coinbase_tx)
     };
     match(checked_add_u64(ledger.total_minted, minted)) {
         None => false,
@@ -584,7 +712,9 @@ fn apply_validated_tx(ledger: &mut Ledger, tx: &Transaction) -> Bool {
         let mut minted = 0u64;
         for(0..Vec::len(&tx.outputs)) { i =>
             minted = minted + tx.outputs[i].amount;
-            insert_utxo_internal(ledger, &tid, i as u32, clone_txout(&tx.outputs[i]))
+            if(not(insert_utxo_internal(ledger, &tid, i as u32, clone_txout(&tx.outputs[i])))) {
+                return(false, @apply_validated_tx)
+            };
         };
         ledger.total_minted = ledger.total_minted + minted;
         true
@@ -603,7 +733,9 @@ fn apply_validated_tx(ledger: &mut Ledger, tx: &Transaction) -> Bool {
         let mut sum_out = 0u64;
         for(0..Vec::len(&tx.outputs)) { i =>
             sum_out = sum_out + tx.outputs[i].amount;
-            insert_utxo_internal(ledger, &tid, i as u32, clone_txout(&tx.outputs[i]))
+            if(not(insert_utxo_internal(ledger, &tid, i as u32, clone_txout(&tx.outputs[i])))) {
+                return(false, @apply_validated_tx)
+            };
         };
         // Explicit burn + implicit fee burn (conservation: sum_in - sum_out burned)
         ledger.total_burned = ledger.total_burned + (sum_in - sum_out);
@@ -611,25 +743,157 @@ fn apply_validated_tx(ledger: &mut Ledger, tx: &Transaction) -> Bool {
     }
 }
 
+// ---- Deterministic On-Chain Slashing + Real 10% Requester Bounty UTXO ----
+
+pub fn slash_bounty_txid(
+    block_height: u64,
+    slash_idx: u32,
+    provider_pk: &[u8; 32],
+    requester_pk: &[u8; 32],
+    evidence_hash: &[u8; 32]
+) -> [u8; 32] {
+    let dom = "QUOD-SLASH-BOUNTY-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 108);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u64_le_buf(&mut buf, block_height);
+    push_u32_le_buf(&mut buf, slash_idx);
+    push_bytes32(&mut buf, provider_pk);
+    push_bytes32(&mut buf, requester_pk);
+    push_bytes32(&mut buf, evidence_hash);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+fn slash_bond_utxos_raw(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amount: u64) -> u64 {
+    let mut remaining = slash_amount;
+    let mut slashed = 0u64;
+    let mut i = 0usize;
+    while({ remaining > 0u64 and { i < Vec::len(&ledger.utxos) } }) {
+        let is_target = ledger.utxos[i].out.is_bond and { ct_eq_32(&ledger.utxos[i].out.owner_pk, provider_pk) };
+        if(is_target) {
+            let amt = ledger.utxos[i].out.amount;
+            if(amt <= remaining) {
+                remove_utxo_at(ledger, i);
+                remaining = remaining - amt;
+                slashed = slashed + amt
+                // Do NOT increment i because swap-remove put a new element at i
+            } else {
+                // Partial slash: reduce bond UTXO amount in place and update SMT leaf
+                let txid = ledger.utxos[i].txid;
+                let vout = ledger.utxos[i].vout;
+                ledger.utxos[i].out.amount = amt - remaining;
+                let key = utxo_smt_key(&txid, vout);
+                let val = serialize_txout(&ledger.utxos[i].out);
+                smt_insert(&mut ledger.smt, &key, Vec::as_slice(&val));
+                slashed = slashed + remaining;
+                remaining = 0u64;
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    };
+    slashed
+}
+
+// Deterministically apply an on-chain `SlashRecord` inside block execution (updates utxos, SMT,
+// total_burned (90%), and mints the real 10% requester bounty UTXO when `requester_pk != 0`!)
+pub fn ledger_apply_slash_record(
+    ledger: &mut Ledger,
+    rec: &SlashRecord,
+    block_height: u64,
+    slash_idx: u32
+) -> (Bool, u64, u64, u64) {
+    let z = bytes32_zero();
+    if(rec.slash_amount == 0u64
+        or { ct_eq_32(&rec.provider_pk, &z) }
+        or { ct_eq_32(&rec.evidence_hash, &z) }
+        or { rec.reason_code != SLASH_REASON_SPOTZK and { rec.reason_code != SLASH_REASON_EQUIVOCATION } }) {
+        return((false, 0u64, 0u64, 0u64), @ledger_apply_slash_record)
+    };
+    let slashed = slash_bond_utxos_raw(ledger, &rec.provider_pk, rec.slash_amount);
+    if(slashed == 0u64) {
+        return((false, 0u64, 0u64, 0u64), @ledger_apply_slash_record)
+    };
+    let has_requester = not(ct_eq_32(&rec.requester_pk, &z));
+    let bounty = if(has_requester) { slashed / 10u64 } else { 0u64 };
+    let burned = slashed - bounty;
+    if(bounty > 0u64) {
+        let b_txid = slash_bounty_txid(block_height, slash_idx, &rec.provider_pk, &rec.requester_pk, &rec.evidence_hash);
+        let unlock_h = match(checked_add_u64(block_height, COINBASE_MATURITY_BLOCKS)) {
+            Some(v) => v,
+            None => return((false, 0u64, 0u64, 0u64), @ledger_apply_slash_record)
+        };
+        let ok_ins = insert_utxo_internal(ledger, &b_txid, 0u32, TxOut {
+            amount: bounty,
+            owner_pk: rec.requester_pk,
+            unlock_height: unlock_h,
+            is_bond: false,
+        });
+        if(not(ok_ins)) {
+            return((false, 0u64, 0u64, 0u64), @ledger_apply_slash_record)
+        };
+    };
+    ledger.total_burned = ledger.total_burned + burned;
+    (true, slashed, bounty, burned)
+}
+
 // ---- Block Production & Full Block Verification/Application ----
 
-pub fn ledger_produce_block(
-    ledger: &mut Ledger,
+fn derive_block_sig_opt_rand(
     proposer_pk: &[u8; 32],
+    height: u64,
+    parent_hash: &[u8; 32],
+    timestamp: u64
+) -> [u8; 16] {
+    let dom = "QUOD-BLK-SIG-OPT-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 80);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_bytes32(&mut buf, proposer_pk);
+    push_u64_le_buf(&mut buf, height);
+    push_bytes32(&mut buf, parent_hash);
+    push_u64_le_buf(&mut buf, timestamp);
+    let h = b3_hash(Vec::as_slice(&buf));
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = h[i] };
+    out
+}
+
+fn check_block_timestamp(ledger: &Ledger, timestamp: u64) -> Bool {
+    if(timestamp < ledger.last_timestamp) {
+        false
+    } else if(ledger.height > 0u64 and { (timestamp - ledger.last_timestamp) > MAX_BLOCK_TIME_DRIFT_SECS }) {
+        false
+    } else {
+        true
+    }
+}
+
+pub fn ledger_produce_block_with_slashes(
+    ledger: &mut Ledger,
+    proposer_kp: &SlhKeypair,
     coinbase_opt: Option<Transaction>,
     spend_txs: &Vec<Transaction>,
+    slashes: &Vec<SlashRecord>,
+    consensus_proof_hash: &[u8; 32],
     timestamp: u64
 ) -> Option<Block> {
+    if(ledger.height == 18446744073709551615u64 or { not(check_block_timestamp(ledger, timestamp)) }) {
+        return(None, @ledger_produce_block_with_slashes)
+    };
     let next_height = ledger.height + 1u64;
+
+    // HIGH-5: Execute EVERY tx & slash on a scratch clone — commit to `ledger` ONLY if 100% succeed!
+    let mut scratch = ledger_clone_state(ledger);
     let mut block_txs: Vec<Transaction> = Vec::new();
+    let mut block_slashes: Vec<SlashRecord> = Vec::with_capacity(Vec::len(slashes));
 
     match(coinbase_opt) {
         Some(cb) =>
-            if(not(validate_coinbase_tx(ledger, &cb))) {
-                return(None, @ledger_produce_block)
+            if(not(validate_coinbase_tx(&scratch, &cb, next_height, &proposer_kp.pk))) {
+                return(None, @ledger_produce_block_with_slashes)
             };
-            if(not(apply_validated_tx(ledger, &cb))) {
-                return(None, @ledger_produce_block)
+            if(not(apply_validated_tx(&mut scratch, &cb))) {
+                return(None, @ledger_produce_block_with_slashes)
             };
             Vec::push(&mut block_txs, cb),
         None => ()
@@ -637,37 +901,81 @@ pub fn ledger_produce_block(
 
     for(0..Vec::len(spend_txs)) { i =>
         let tx = &spend_txs[i];
-        if(not(validate_spend_tx(ledger, tx, next_height))) {
-            return(None, @ledger_produce_block)
+        if(not(validate_spend_tx(&scratch, tx, next_height))) {
+            return(None, @ledger_produce_block_with_slashes)
         };
-        if(not(apply_validated_tx(ledger, tx))) {
-            return(None, @ledger_produce_block)
+        if(not(apply_validated_tx(&mut scratch, tx))) {
+            return(None, @ledger_produce_block_with_slashes)
         };
         Vec::push(&mut block_txs, clone_tx(tx))
     };
 
+    for(0..Vec::len(slashes)) { i =>
+        let s = &slashes[i];
+        let (ok_s, _sl, _bn, _br) = ledger_apply_slash_record(&mut scratch, s, next_height, i as u32);
+        if(not(ok_s)) {
+            return(None, @ledger_produce_block_with_slashes)
+        };
+        Vec::push(&mut block_slashes, clone_slash_record(s))
+    };
+
     let eta = next_beacon_eta(&ledger.beacon_eta, next_height, &ledger.tip_hash);
-    let tx_root = compute_tx_root(&block_txs);
-    let state_root = smt_root(&ledger.smt);
+    let tx_root = compute_block_tx_root(&block_txs, &block_slashes);
+    let state_root = smt_root(&scratch.smt);
     let hdr = BlockHeader {
         height: next_height,
         parent_hash: ledger.tip_hash,
         state_root: state_root,
         tx_root: tx_root,
         beacon_eta: eta,
-        proposer_pk: *proposer_pk,
+        proposer_pk: proposer_kp.pk,
         timestamp: timestamp,
+        consensus_proof_hash: *consensus_proof_hash,
     };
-    let blk = Block { header: hdr, txs: block_txs };
+    let opt_rand = derive_block_sig_opt_rand(&proposer_kp.pk, next_height, &ledger.tip_hash, timestamp);
+    let proposer_sig = sign_block_header(proposer_kp, &hdr, &opt_rand);
+    let blk = Block {
+        header: hdr,
+        proposer_sig: proposer_sig,
+        txs: block_txs,
+        slashes: block_slashes,
+    };
+    if(not(verify_block_proposer_sig(&blk))) {
+        return(None, @ledger_produce_block_with_slashes)
+    };
+
+    // Commit atomically ONLY after all txs, slashes, and SLH-DSA block signature succeeded!
+    ledger.utxos = scratch.utxos;
+    ledger.smt = scratch.smt;
+    ledger.total_minted = scratch.total_minted;
+    ledger.total_burned = scratch.total_burned;
     ledger.height = next_height;
     ledger.tip_hash = block_header_hash(&blk.header);
     ledger.beacon_eta = eta;
+    ledger.last_timestamp = timestamp;
     Vec::push(&mut ledger.blocks, clone_block(&blk));
     Some(blk)
 }
 
+pub fn ledger_produce_block(
+    ledger: &mut Ledger,
+    proposer_kp: &SlhKeypair,
+    coinbase_opt: Option<Transaction>,
+    spend_txs: &Vec<Transaction>,
+    consensus_proof_hash: &[u8; 32],
+    timestamp: u64
+) -> Option<Block> {
+    let empty_slashes: Vec<SlashRecord> = Vec::new();
+    ledger_produce_block_with_slashes(
+        ledger, proposer_kp, coinbase_opt, spend_txs, &empty_slashes, consensus_proof_hash, timestamp
+    )
+}
+
 // Verify & apply a block received from a peer (used by P2P sync & cold replay!)
 pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
+    if(ledger.height == 18446744073709551615u64) {
+        return(false, @ledger_apply_block)
+    };
     let expected_height = ledger.height + 1u64;
     if(blk.header.height != expected_height) {
         return(false, @ledger_apply_block)
@@ -675,22 +983,29 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
     if(not(ct_eq_32(&blk.header.parent_hash, &ledger.tip_hash))) {
         return(false, @ledger_apply_block)
     };
+    if(not(check_block_timestamp(ledger, blk.header.timestamp))) {
+        return(false, @ledger_apply_block)
+    };
     let expected_eta = next_beacon_eta(&ledger.beacon_eta, expected_height, &ledger.tip_hash);
     if(not(ct_eq_32(&blk.header.beacon_eta, &expected_eta))) {
         return(false, @ledger_apply_block)
     };
-    let expected_tx_root = compute_tx_root(&blk.txs);
+    let expected_tx_root = compute_block_tx_root(&blk.txs, &blk.slashes);
     if(not(ct_eq_32(&blk.header.tx_root, &expected_tx_root))) {
         return(false, @ledger_apply_block)
     };
+    // CRITICAL-1: Authenticate every non-genesis block with real SLH-DSA signature from header.proposer_pk!
+    if(not(verify_block_proposer_sig(blk))) {
+        return(false, @ledger_apply_block)
+    };
 
-    // Validate & apply all transactions on a scratch clone BEFORE mutating `ledger` (100% atomic!)
+    // Validate & apply all transactions + slashes on a scratch clone BEFORE mutating `ledger` (100% atomic!)
     let mut scratch = ledger_clone_state(ledger);
     let n_tx = Vec::len(&blk.txs);
     for(0..n_tx) { i =>
         let tx = &blk.txs[i];
         if(tx.is_coinbase) {
-            if(i != 0 or { not(validate_coinbase_tx(&scratch, tx)) }) {
+            if(i != 0 or { not(validate_coinbase_tx(&scratch, tx, expected_height, &blk.header.proposer_pk)) }) {
                 return(false, @ledger_apply_block)
             };
         } else {
@@ -703,12 +1018,20 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
         };
     };
 
+    let n_sl = Vec::len(&blk.slashes);
+    for(0..n_sl) { i =>
+        let (ok_s, _sl, _bn, _br) = ledger_apply_slash_record(&mut scratch, &blk.slashes[i], expected_height, i as u32);
+        if(not(ok_s)) {
+            return(false, @ledger_apply_block)
+        };
+    };
+
     let computed_state_root = smt_root(&scratch.smt);
     if(not(ct_eq_32(&computed_state_root, &blk.header.state_root))) {
         return(false, @ledger_apply_block)
     };
 
-    // Commit atomically only after every tx, SLH-DSA sig, timelock, and SMT state_root passed!
+    // Commit atomically only after every sig, tx, slash, timelock, and SMT state_root passed!
     ledger.utxos = scratch.utxos;
     ledger.smt = scratch.smt;
     ledger.total_minted = scratch.total_minted;
@@ -716,6 +1039,7 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
     ledger.height = expected_height;
     ledger.tip_hash = block_header_hash(&blk.header);
     ledger.beacon_eta = expected_eta;
+    ledger.last_timestamp = blk.header.timestamp;
     Vec::push(&mut ledger.blocks, clone_block(blk));
     true
 }
@@ -770,7 +1094,7 @@ pub fn ledger_balance(ledger: &Ledger, owner_pk: &[u8; 32]) -> BalanceSummary {
     for(0..Vec::len(&ledger.utxos)) { i =>
         let o = &ledger.utxos[i].out;
         if(ct_eq_32(&o.owner_pk, owner_pk)) {
-            if(o.is_bond) {
+            if(is_active_bond_utxo(o, ledger.height)) {
                 bonded = bonded + o.amount
             } else if(ledger.height >= o.unlock_height) {
                 liquid = liquid + o.amount
@@ -813,11 +1137,11 @@ pub fn ledger_prove_utxo(ledger: &Ledger, txid: &[u8; 32], vout: u32) -> SmtProo
     smt_prove(&ledger.smt, &key)
 }
 
-// Find first active bond UTXO for a provider (for client SMT bond verification!)
+// Find first active slashable bond UTXO for a provider (requires >= MIN_BOND_UNBOND_LOCK_BLOCKS remaining!)
 pub fn ledger_find_bond_utxo(ledger: &Ledger, owner_pk: &[u8; 32]) -> Option<UtxoEntry> {
     for(0..Vec::len(&ledger.utxos)) { i =>
         let e = &ledger.utxos[i];
-        if(e.out.is_bond and { ct_eq_32(&e.out.owner_pk, owner_pk) }) {
+        if(is_active_bond_utxo(&e.out, ledger.height) and { ct_eq_32(&e.out.owner_pk, owner_pk) }) {
             return(Some(UtxoEntry {
                 txid: e.txid,
                 vout: e.vout,
@@ -831,36 +1155,29 @@ pub fn ledger_find_bond_utxo(ledger: &Ledger, owner_pk: &[u8; 32]) -> Option<Utx
 // Atomically slash up to `slash_amount` from a dishonest provider's bonded UTXOs,
 // returning the actual amount slashed and updating the canonical SMT state root!
 pub fn ledger_slash_bond(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amount: u64) -> u64 {
-    let mut remaining = slash_amount;
-    let mut slashed = 0u64;
-    let mut i = 0usize;
-    while({ remaining > 0u64 and { i < Vec::len(&ledger.utxos) } }) {
-        let is_target = ledger.utxos[i].out.is_bond and { ct_eq_32(&ledger.utxos[i].out.owner_pk, provider_pk) };
-        if(is_target) {
-            let amt = ledger.utxos[i].out.amount;
-            if(amt <= remaining) {
-                remove_utxo_at(ledger, i);
-                remaining = remaining - amt;
-                slashed = slashed + amt
-                // Do NOT increment i because swap-remove put a new element at i
-            } else {
-                // Partial slash: reduce bond UTXO amount in place and update SMT leaf
-                let txid = ledger.utxos[i].txid;
-                let vout = ledger.utxos[i].vout;
-                ledger.utxos[i].out.amount = amt - remaining;
-                let key = utxo_smt_key(&txid, vout);
-                let val = serialize_txout(&ledger.utxos[i].out);
-                smt_insert(&mut ledger.smt, &key, Vec::as_slice(&val));
-                slashed = slashed + remaining;
-                remaining = 0u64;
-                i = i + 1
-            }
-        } else {
-            i = i + 1
-        }
-    };
+    let slashed = slash_bond_utxos_raw(ledger, provider_pk, slash_amount);
     ledger.total_burned = ledger.total_burned + slashed;
     slashed
+}
+
+// Atomically slash up to `slash_amount`, crediting 10% requester bounty UTXO and burning 90%!
+pub fn ledger_slash_bond_with_bounty(
+    ledger: &mut Ledger,
+    provider_pk: &[u8; 32],
+    requester_pk: Option<[u8; 32]>,
+    slash_amount: u64,
+    evidence_hash: &[u8; 32]
+) -> (u64, u64, u64) {
+    let req_pk = match(requester_pk) { Some(pk) => pk, None => bytes32_zero() };
+    let rec = SlashRecord {
+        provider_pk: *provider_pk,
+        requester_pk: req_pk,
+        slash_amount: slash_amount,
+        evidence_hash: *evidence_hash,
+        reason_code: SLASH_REASON_SPOTZK,
+    };
+    let (_ok, slashed, bounty, burned) = ledger_apply_slash_record(ledger, &rec, ledger.height, 0u32);
+    (slashed, bounty, burned)
 }
 
 // ============================================================================
@@ -972,7 +1289,7 @@ fn trace_lineage_to_genesis(cm: &ChainManager, blk: &Block) -> LineageTrace {
             Some(idx) => idx
         };
         let p_height = cm.all_blocks[pidx].header.height;
-        if(p_height + 1u64 != cur_height) {
+        if(p_height >= cur_height or { (cur_height - p_height) != 1u64 }) {
             return(LineageTrace::Broken, @trace_lineage_to_genesis)
         };
         if(p_height == 0u64) {
@@ -1079,7 +1396,45 @@ fn commit_atomic_reorg(cm: &mut ChainManager, new_active: Ledger) -> u64 {
     reorg_depth
 }
 
-// Re-evaluate stored orphan tips after a new valid block connects to genesis
+fn cm_is_canonical_hash(cm: &ChainManager, hash: &[u8; 32]) -> Bool {
+    for(0..Vec::len(&cm.active.blocks)) { i =>
+        let bh = block_header_hash(&cm.active.blocks[i].header);
+        if(ct_eq_32(&bh, hash)) {
+            return(true, @cm_is_canonical_hash)
+        };
+    };
+    false
+}
+
+fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 32]) -> Bool {
+    if(Vec::len(&cm.all_blocks) >= MAX_CHAIN_BLOCKS) {
+        // Evict the oldest non-canonical block (index >= 1) to prevent orphan flood OOM
+        let mut evict_idx = 0usize;
+        let mut found = false;
+        let n = Vec::len(&cm.all_blocks);
+        for(1..n) { i =>
+            if(not(found) and { not(cm_is_canonical_hash(cm, &cm.all_hashes[i])) }) {
+                evict_idx = i;
+                found = true
+            };
+        };
+        if(not(found)) {
+            return(false, @cm_store_block_bounded)
+        };
+        let last = n - 1usize;
+        if(evict_idx != last) {
+            cm.all_blocks[evict_idx] = clone_block(&cm.all_blocks[last]);
+            cm.all_hashes[evict_idx] = cm.all_hashes[last]
+        };
+        let _ = Vec::pop(&mut cm.all_blocks);
+        let _ = Vec::pop(&mut cm.all_hashes);
+    };
+    Vec::push(&mut cm.all_blocks, blk);
+    Vec::push(&mut cm.all_hashes, blk_hash);
+    true
+}
+
+// Re-evaluate stored maximal leaf tips after a new valid block connects to genesis
 fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
     let mut best_ledger_opt: Option<Ledger> = None;
     let mut best_height = cm.active.height;
@@ -1088,7 +1443,9 @@ fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
     for(1..Vec::len(&cm.all_blocks)) { i =>
         let cand_h = cm.all_blocks[i].header.height;
         let cand_hash = cm.all_hashes[i];
-        if(is_candidate_better(cand_h, &cand_hash, best_height, &best_tip)) {
+        // HIGH-4: Only evaluate maximal leaf tips (blocks with no children)
+        if(not(cm_has_children(cm, &cand_hash))
+            and { is_candidate_better(cand_h, &cand_hash, best_height, &best_tip) }) {
             let blk_copy = clone_block(&cm.all_blocks[i]);
             match(trace_lineage_to_genesis(cm, &blk_copy)) {
                 LineageTrace::ReachedGenesis(branch) =>
@@ -1119,22 +1476,30 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
         None => ()
     };
 
-    // 2. Basic structural sanity (height > 0 and valid tx_root)
-    if(blk.header.height == 0u64) {
+    // 2. Basic structural sanity, overflow-safe orphan height cap, tx_root, & SLH-DSA proposer sig!
+    if(blk.header.height == 0u64 or { blk.header.height == 18446744073709551615u64 }) {
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
-    let expected_tx_root = compute_tx_root(&blk.txs);
+    if(blk.header.height > cm.active.height
+        and { (blk.header.height - cm.active.height) > MAX_ORPHAN_HEIGHT_AHEAD }) {
+        return(ChainSubmitResult::Rejected, @chain_submit_block)
+    };
+    let expected_tx_root = compute_block_tx_root(&blk.txs, &blk.slashes);
     if(not(ct_eq_32(&blk.header.tx_root, &expected_tx_root))) {
+        return(ChainSubmitResult::Rejected, @chain_submit_block)
+    };
+    if(not(verify_block_proposer_sig(&blk))) {
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
 
     // 3. Fast path: directly extends current active tip
-    if(blk.header.height == cm.active.height + 1u64 and { ct_eq_32(&blk.header.parent_hash, &cm.active.tip_hash) }) {
+    if(cm.active.height < 18446744073709551615u64
+        and { blk.header.height == cm.active.height + 1u64 }
+        and { ct_eq_32(&blk.header.parent_hash, &cm.active.tip_hash) }) {
         if(not(ledger_apply_block(&mut cm.active, &blk))) {
             return(ChainSubmitResult::Rejected, @chain_submit_block)
         };
-        Vec::push(&mut cm.all_blocks, blk);
-        Vec::push(&mut cm.all_hashes, blk_hash);
+        let _ = cm_store_block_bounded(cm, blk, blk_hash);
         prune_mempool_for_active(cm);
         if(cm_has_children(cm, &blk_hash)) {
             let _ = cm_try_promote_best_valid_tip(cm);
@@ -1146,10 +1511,12 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
     match(trace_lineage_to_genesis(cm, &blk)) {
         LineageTrace::Broken => ChainSubmitResult::Rejected,
         LineageTrace::Orphan =>
-            // Store orphan block without touching cm.active; will be validated from genesis if parent arrives
-            Vec::push(&mut cm.all_blocks, blk);
-            Vec::push(&mut cm.all_hashes, blk_hash);
-            ChainSubmitResult::StoredFork,
+            // Store bounded authenticated orphan block without touching cm.active
+            if(cm_store_block_bounded(cm, blk, blk_hash)) {
+                ChainSubmitResult::StoredFork
+            } else {
+                ChainSubmitResult::Rejected
+            },
         LineageTrace::ReachedGenesis(branch) =>
             // Validate EVERY block on the candidate branch from genesis on a fresh scratch Ledger BEFORE touching cm.active!
             let scratch = match(validate_branch_from_genesis(&cm.genesis, &branch)) {
@@ -1157,8 +1524,7 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
                 Some(l) => l
             };
             // Valid block on a valid branch from genesis -> record it in all_blocks
-            Vec::push(&mut cm.all_blocks, blk);
-            Vec::push(&mut cm.all_hashes, blk_hash);
+            let _ = cm_store_block_bounded(cm, blk, blk_hash);
 
             // Check if any stored orphan children now form an even longer valid branch
             if(cm_has_children(cm, &blk_hash)) {
