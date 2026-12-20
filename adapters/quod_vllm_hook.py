@@ -1111,6 +1111,8 @@ def vllm_openai_middleware(
     epoch_beacon_hex: Optional[str] = None,
 ) -> VllmOpenAIMiddleware:
     """Create a ready-to-use `VllmOpenAIMiddleware` bound to a live authenticated `QuodSidecarClient`."""
+    if sidecar.trusted_epoch is None:
+        sidecar.trusted_epoch = int(epoch_id)
     info = sidecar.get_info()
     beacon_hex = epoch_beacon_hex or blake3_hex(b"QUOD-EPOCH-BEACON-V33:" + str(epoch_id).encode("utf-8"))
     return VllmOpenAIMiddleware(

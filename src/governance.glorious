@@ -44,7 +44,9 @@ use por_wire::{encode_por_proof};
 use ledger::{
     ONE_QOD, MIN_POR_CHALLENGES, Ledger, Block, BlockHeader,
     push_u32_le_buf, push_u64_le_buf, push_u128_le_buf, push_bytes32,
-    read_u32_le_buf, clone_u8_vec, checked_add_u64, checked_add_u128,
+    read_u32_le_buf, read_u64_le_buf, clone_u8_vec, u128_max,
+    checked_add_u64, checked_add_u128,
+    ledger_lookup_epoch_beacon, ledger_curator_bond_for_workload,
     ledger_slash_curator_bond_with_bounty,
 };
 
@@ -86,6 +88,8 @@ pub const VERSIONBIT_MAX_BIT: u8           = 28u8;                       // Bits
 pub const VERSIONBIT_WINDOW_BLOCKS: u64    = 20160u64;                   // 14-day signaling window (mainnet default)
 pub const VERSIONBIT_THRESHOLD_BPS: u64    = 8000u64;                    // 80.00% proposer threshold
 pub const VERSIONBIT_LOCKIN_DELAY: u64     = 20160u64;                   // 14-day lock-in grace before ACTIVE
+pub const VERSIONBIT_MAX_WINDOW_BLOCKS: u64 = 1000000u64;                // Hard cap against huge window/delay DoS
+pub const VERSIONBIT_MAX_LOCKIN_DELAY: u64  = 1000000u64;
 
 pub const VB_STATE_DEFINED: u8             = 0u8;
 pub const VB_STATE_STARTED: u8             = 1u8;
@@ -122,8 +126,57 @@ pub fn push_i16_le_buf(buf: &mut Vec<u8>, v: i64) {
     Vec::push(buf, int_and(int_shr(raw, 8u32), 0xffu32) as u8)
 }
 
+fn read_i8_as_i64(b: u8) -> i64 {
+    if(b >= 128u8) { (b as i64) - 256i64 } else { b as i64 }
+}
+
+fn push_i64_le_buf(buf: &mut Vec<u8>, v: i64) {
+    let u = if(v >= 0i64) {
+        v as u64
+    } else {
+        // Two's complement exact bit pattern even for i64::MIN!
+        let pos_m1 = (0i64 - (v + 1i64)) as u64;
+        18446744073709551615u64 - pos_m1
+    };
+    push_u64_le_buf(buf, u)
+}
+
 fn i64_abs_u128(v: i64) -> u128 {
-    if(v < 0i64) { (0i64 - v) as u128 } else { v as u128 }
+    if(v >= 0i64) {
+        v as u128
+    } else {
+        // Safe even for i64::MIN (-9223372036854775808): never computes `0i64 - i64::MIN`!
+        ((0i64 - (v + 1i64)) as u128) + 1u128
+    }
+}
+
+// Exact signed 128-bit integer `(neg, mag)` using pure u128 (zero i64/i128 UB or overflow!)
+fn s128_mul_i64(a: i64, b: i64) -> (Bool, u128) {
+    let ma = i64_abs_u128(a);
+    let mb = i64_abs_u128(b);
+    let mag = ma * mb; // <= 2^126 < 2^128
+    let neg = if(mag == 0u128) { false } else { (a < 0i64) != (b < 0i64) };
+    (neg, mag)
+}
+
+fn s128_checked_add(na: Bool, ma: u128, nb: Bool, mb: u128) -> Option<(Bool, u128)> {
+    if(na == nb) {
+        match(checked_add_u128(ma, mb)) {
+            Some(s) => Some((if(s == 0u128) { false } else { na }, s)),
+            None => None
+        }
+    } else if(ma >= mb) {
+        let d = ma - mb;
+        Some((if(d == 0u128) { false } else { na }, d))
+    } else {
+        let d = mb - ma;
+        Some((if(d == 0u128) { false } else { nb }, d))
+    }
+}
+
+fn s128_div_pos_i64(neg: Bool, mag: u128, div_pos: i64) -> (Bool, u128) {
+    let q = mag / (div_pos as u128);
+    (if(q == 0u128) { false } else { neg }, q)
 }
 
 // ============================================================================
@@ -271,6 +324,7 @@ pub struct WorkloadEntry {
     pub workload_kind: u8,
     pub dtype_circuit_id: u16,
     pub manifest_hash: [u8; 32],
+    pub total_chunks: u32,
     pub rows_m: u64,
     pub cols_n: u64,
     pub num_layers_or_steps: u64,
@@ -282,6 +336,7 @@ pub struct WorkloadEntry {
     pub status: u8,
     pub invalidated_reason: u8,
     pub invalidated_grace_until_epoch: u32,
+    pub grace_max_daily_flops: u128,
     pub is_genesis_canonical: Bool,
 }
 
@@ -296,16 +351,18 @@ pub fn compute_workload_id(
     workload_kind: u8,
     dtype_circuit_id: u16,
     manifest_hash: &[u8; 32],
+    total_chunks: u32,
     rows_m: u64,
     cols_n: u64,
     num_layers_or_steps: u64,
     flops_per_unit: u64,
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(112);
-    push_tag(&mut buf, "QUOD-WORKLOAD-ID-V1");
+    let mut buf = Vec::with_capacity(116);
+    push_tag(&mut buf, "QUOD-WORKLOAD-ID-V2");
     Vec::push(&mut buf, workload_kind);
     push_u16_le_buf(&mut buf, dtype_circuit_id);
     push_bytes32(&mut buf, manifest_hash);
+    push_u32_le_buf(&mut buf, total_chunks);
     push_u64_le_buf(&mut buf, rows_m);
     push_u64_le_buf(&mut buf, cols_n);
     push_u64_le_buf(&mut buf, num_layers_or_steps);
@@ -360,30 +417,20 @@ pub fn registry_find_workload_idx(reg: &WorkloadRegistry, workload_id: &[u8; 32]
     None
 }
 
-// Compute curator's total on-chain bond UTXOs locked for at least `current_height + WORKLOAD_UNBOND_DELAY`!
-pub fn curator_eligible_locked_bond(ledger: &Ledger, curator_pk: &[u8; 32], current_height: u64) -> (u128, u64) {
-    let min_unlock = match(checked_add_u64(current_height, WORKLOAD_UNBOND_DELAY)) {
-        Some(v) => v,
-        None => return((0u128, 0u64), @curator_eligible_locked_bond)
-    };
-    let mut sum = 0u128;
-    let mut max_unlock = 0u64;
-    for(0..Vec::len(&ledger.utxos)) { i =>
-        let o = &ledger.utxos[i].out;
-        if(o.is_bond and { ct_eq_32(&o.owner_pk, curator_pk) } and { o.unlock_height >= min_unlock }) {
-            sum = match(checked_add_u128(sum, o.amount)) {
-                Some(v) => v,
-                None => return((0u128, 0u64), @curator_eligible_locked_bond)
-            };
-            if(o.unlock_height > max_unlock) {
-                max_unlock = o.unlock_height
-            };
-        };
-    };
-    (sum, max_unlock)
+// A-CRIT-6: Compute curator's DEDICATED on-chain bond UTXOs bound strictly to `workload_id`
+// locked for at least `current_height + WORKLOAD_UNBOND_DELAY`, tracking `min_unlock_height`!
+// NEVER counts provider bond UTXOs (`bond_workload_id == 0`) or other workloads' bond UTXOs!
+pub fn curator_eligible_locked_bond(
+    ledger: &Ledger,
+    curator_pk: &[u8; 32],
+    workload_id: &[u8; 32],
+    current_height: u64,
+) -> (u128, u64) {
+    ledger_curator_bond_for_workload(ledger, curator_pk, workload_id, current_height, WORKLOAD_UNBOND_DELAY)
 }
 
 // Total curator bond already committed across currently ACTIVE workloads for `curator_pk`
+// (saturates on overflow rather than silently dropping terms!)
 pub fn curator_committed_bond(reg: &WorkloadRegistry, curator_pk: &[u8; 32]) -> u128 {
     let mut sum = 0u128;
     for(0..Vec::len(&reg.workloads)) { i =>
@@ -391,7 +438,7 @@ pub fn curator_committed_bond(reg: &WorkloadRegistry, curator_pk: &[u8; 32]) -> 
         if(w.status == WORKLOAD_STATUS_ACTIVE and { ct_eq_32(&w.curator_pk, curator_pk) }) {
             sum = match(checked_add_u128(sum, w.curator_bond)) {
                 Some(v) => v,
-                None => sum
+                None => u128_max()
             };
         };
     };
@@ -405,6 +452,7 @@ pub fn workload_registry_add_genesis_canonical(
     workload_kind: u8,
     dtype_circuit_id: u16,
     manifest_hash: &[u8; 32],
+    total_chunks: u32,
     rows_m: u64,
     cols_n: u64,
     num_layers_or_steps: u64,
@@ -416,12 +464,13 @@ pub fn workload_registry_add_genesis_canonical(
         or { workload_kind < WORKLOAD_LLM_TRANSFORMER or { workload_kind > WORKLOAD_GENERIC_PRNG_MATMUL } }
         or { not(registry_supports_circuit(reg, dtype_circuit_id)) }
         or { ct_eq_32(manifest_hash, &z) }
+        or { total_chunks == 0u32 }
         or { rows_m == 0u64 } or { cols_n == 0u64 } or { num_layers_or_steps == 0u64 } or { flops_per_unit == 0u64 }
         or { canonical_bond_weight < MIN_WORKLOAD_CURATOR_BOND }
         or { registry_active_workload_count(reg) >= MAX_ACTIVE_WORKLOADS }) {
         return(None, @workload_registry_add_genesis_canonical)
     };
-    let wid = compute_workload_id(workload_kind, dtype_circuit_id, manifest_hash, rows_m, cols_n, num_layers_or_steps, flops_per_unit);
+    let wid = compute_workload_id(workload_kind, dtype_circuit_id, manifest_hash, total_chunks, rows_m, cols_n, num_layers_or_steps, flops_per_unit);
     match(registry_find_workload_idx(reg, &wid)) {
         Some(_) => return(None, @workload_registry_add_genesis_canonical),
         None => ()
@@ -432,6 +481,7 @@ pub fn workload_registry_add_genesis_canonical(
         workload_kind: workload_kind,
         dtype_circuit_id: dtype_circuit_id,
         manifest_hash: *manifest_hash,
+        total_chunks: total_chunks,
         rows_m: rows_m,
         cols_n: cols_n,
         num_layers_or_steps: num_layers_or_steps,
@@ -443,13 +493,15 @@ pub fn workload_registry_add_genesis_canonical(
         status: WORKLOAD_STATUS_ACTIVE,
         invalidated_reason: FRAUD_NONE,
         invalidated_grace_until_epoch: 0u32,
+        grace_max_daily_flops: 0u128,
         is_genesis_canonical: true,
     });
     Some(wid)
 }
 
-// Permissionless immediate workload listing by staking a slashable curator bond `B_model >= 1,000 QOD`!
-// Zero voting cartels, zero 2-week wait!
+// Permissionless immediate workload listing by staking a DEDICATED slashable curator bond
+// `B_model >= 1,000 QOD` bound strictly to `workload_id`!
+// Zero voting cartels, zero 2-week wait, ZERO double-pledging with provider bond!
 pub fn workload_registry_list_permissionless(
     ledger: &Ledger,
     reg: &mut WorkloadRegistry,
@@ -459,6 +511,7 @@ pub fn workload_registry_list_permissionless(
     workload_kind: u8,
     dtype_circuit_id: u16,
     manifest_hash: &[u8; 32],
+    total_chunks: u32,
     rows_m: u64,
     cols_n: u64,
     num_layers_or_steps: u64,
@@ -472,21 +525,12 @@ pub fn workload_registry_list_permissionless(
         or { workload_kind < WORKLOAD_LLM_TRANSFORMER or { workload_kind > WORKLOAD_GENERIC_PRNG_MATMUL } }
         or { not(registry_supports_circuit(reg, dtype_circuit_id)) }
         or { ct_eq_32(manifest_hash, &z) }
+        or { total_chunks == 0u32 }
         or { rows_m == 0u64 } or { cols_n == 0u64 } or { num_layers_or_steps == 0u64 } or { flops_per_unit == 0u64 }
         or { registry_active_workload_count(reg) >= MAX_ACTIVE_WORKLOADS }) {
         return(None, @workload_registry_list_permissionless)
     };
-    // Verify curator holds sufficient FREE locked on-chain bond (`unlock_height >= height + WORKLOAD_UNBOND_DELAY`)!
-    let (elig_bond, max_unlock) = curator_eligible_locked_bond(ledger, curator_pk, current_height);
-    let already_committed = curator_committed_bond(reg, curator_pk);
-    let required_total = match(checked_add_u128(already_committed, stake_amount)) {
-        Some(v) => v,
-        None => return(None, @workload_registry_list_permissionless)
-    };
-    if(elig_bond < required_total) {
-        return(None, @workload_registry_list_permissionless)
-    };
-    let wid = compute_workload_id(workload_kind, dtype_circuit_id, manifest_hash, rows_m, cols_n, num_layers_or_steps, flops_per_unit);
+    let wid = compute_workload_id(workload_kind, dtype_circuit_id, manifest_hash, total_chunks, rows_m, cols_n, num_layers_or_steps, flops_per_unit);
     // Reject duplicate workload_id or duplicate manifest_hash
     for(0..Vec::len(&reg.workloads)) { i =>
         if(ct_eq_32(&reg.workloads[i].workload_id, &wid)
@@ -494,23 +538,31 @@ pub fn workload_registry_list_permissionless(
             return(None, @workload_registry_list_permissionless)
         };
     };
+    // A-CRIT-6: Verify curator holds sufficient DEDICATED on-chain curator bond UTXOs bound strictly to `wid`
+    // (`unlock_height >= height + WORKLOAD_UNBOND_DELAY`), recording `min_unlock`!
+    let (elig_bond, min_unlock) = curator_eligible_locked_bond(ledger, curator_pk, &wid, current_height);
+    if(elig_bond < stake_amount or { min_unlock == 0u64 }) {
+        return(None, @workload_registry_list_permissionless)
+    };
     Vec::push(&mut reg.workloads, WorkloadEntry {
         workload_id: wid,
         name: String::from(name),
         workload_kind: workload_kind,
         dtype_circuit_id: dtype_circuit_id,
         manifest_hash: *manifest_hash,
+        total_chunks: total_chunks,
         rows_m: rows_m,
         cols_n: cols_n,
         num_layers_or_steps: num_layers_or_steps,
         flops_per_unit: flops_per_unit,
         curator_pk: *curator_pk,
         curator_bond: stake_amount,
-        bond_unlock_height: max_unlock,
+        bond_unlock_height: min_unlock,
         listed_height: current_height,
         status: WORKLOAD_STATUS_ACTIVE,
         invalidated_reason: FRAUD_NONE,
         invalidated_grace_until_epoch: 0u32,
+        grace_max_daily_flops: 0u128,
         is_genesis_canonical: false,
     });
     Some(wid)
@@ -533,56 +585,68 @@ pub fn workload_registry_topup_bond(
         None => return(false, @workload_registry_topup_bond)
     };
     if(reg.workloads[idx].status != WORKLOAD_STATUS_ACTIVE
+        or { reg.workloads[idx].is_genesis_canonical }
         or { not(ct_eq_32(&reg.workloads[idx].curator_pk, curator_pk)) }) {
-        return(false, @workload_registry_topup_bond)
-    };
-    let (elig_bond, max_unlock) = curator_eligible_locked_bond(ledger, curator_pk, current_height);
-    let already_committed = curator_committed_bond(reg, curator_pk);
-    let required_total = match(checked_add_u128(already_committed, additional_stake)) {
-        Some(v) => v,
-        None => return(false, @workload_registry_topup_bond)
-    };
-    if(elig_bond < required_total) {
         return(false, @workload_registry_topup_bond)
     };
     let new_bond = match(checked_add_u128(reg.workloads[idx].curator_bond, additional_stake)) {
         Some(v) => v,
         None => return(false, @workload_registry_topup_bond)
     };
-    reg.workloads[idx].curator_bond = new_bond;
-    if(max_unlock > reg.workloads[idx].bond_unlock_height) {
-        reg.workloads[idx].bond_unlock_height = max_unlock
+    // A-CRIT-6: Re-verify dedicated curator bond UTXOs bound to `workload_id` cover `new_bond`!
+    let (elig_bond, min_unlock) = curator_eligible_locked_bond(ledger, curator_pk, workload_id, current_height);
+    if(elig_bond < new_bond or { min_unlock == 0u64 }) {
+        return(false, @workload_registry_topup_bond)
     };
+    reg.workloads[idx].curator_bond = new_bond;
+    reg.workloads[idx].bond_unlock_height = min_unlock;
     true
 }
 
-// Daily credited FLOP cap strictly proportional to staked curator bond:
-//   `max_daily_flops(M) = (B_model / ONE_QOD) * CURATOR_FLOPS_PER_QOD`
-pub fn workload_max_daily_flops(w: &WorkloadEntry) -> u128 {
+fn flops_cap_for_bond(bond_atto: u128) -> u128 {
+    let whole_qod = bond_atto / ONE_QOD;
+    let rem_atto = bond_atto % ONE_QOD;
+    whole_qod * CURATOR_FLOPS_PER_QOD + (rem_atto * CURATOR_FLOPS_PER_QOD) / ONE_QOD
+}
+
+// Daily credited FLOP cap strictly proportional to LIVE dedicated on-chain curator bond:
+//   `max_daily_flops(M) = (live_B_model / ONE_QOD) * CURATOR_FLOPS_PER_QOD`
+// A-CRIT-6: If a curator's dedicated bond expires (`unlock_height < current_height + WORKLOAD_UNBOND_DELAY`)
+// or is spent, daily credited FLOPs IMMEDIATELY drop to `0`!
+pub fn workload_max_daily_flops(ledger: &Ledger, w: &WorkloadEntry, current_height: u64) -> u128 {
     if(w.status != WORKLOAD_STATUS_ACTIVE) {
-        0u128
-    } else {
-        let whole_qod = w.curator_bond / ONE_QOD;
-        let rem_atto = w.curator_bond % ONE_QOD;
-        whole_qod * CURATOR_FLOPS_PER_QOD + (rem_atto * CURATOR_FLOPS_PER_QOD) / ONE_QOD
-    }
+        return(0u128, @workload_max_daily_flops)
+    };
+    if(w.is_genesis_canonical) {
+        return(flops_cap_for_bond(w.curator_bond), @workload_max_daily_flops)
+    };
+    let (live_bond, min_unlock) = curator_eligible_locked_bond(ledger, &w.curator_pk, &w.workload_id, current_height);
+    if(live_bond < MIN_WORKLOAD_CURATOR_BOND or { min_unlock == 0u64 }) {
+        return(0u128, @workload_max_daily_flops)
+    };
+    let eff_bond = if(live_bond < w.curator_bond) { live_bond } else { w.curator_bond };
+    flops_cap_for_bond(eff_bond)
 }
 
 // Unified Global Work Pool credit: all active workloads compete in ONE pool (zero dilution!),
-// while each workload is capped at `workload_max_daily_flops(w)`!
-// During the 6-epoch non-retroactive settlement grace after invalidation, in-flight receipts
-// from epochs `<= invalidated_grace_until_epoch` settle cleanly without falsely slashing providers.
+// while each workload is capped at `workload_max_daily_flops(ledger, w, current_height)`!
+// A-MED-3: During the 6-epoch non-retroactive settlement grace after invalidation, in-flight receipts
+// from epochs `<= invalidated_grace_until_epoch` settle cleanly against `w.grace_max_daily_flops`!
 pub fn workload_credited_flops_in_pool(
+    ledger: &Ledger,
     w: &WorkloadEntry,
     receipt_epoch: u32,
+    current_height: u64,
     submitted_flops: u128,
     already_credited_today: u128,
 ) -> u128 {
-    if(w.status != WORKLOAD_STATUS_ACTIVE) {
+    let cap = if(w.status == WORKLOAD_STATUS_ACTIVE) {
+        workload_max_daily_flops(ledger, w, current_height)
+    } else if(w.status == WORKLOAD_STATUS_INVALIDATED and { workload_receipt_in_settlement_grace(w, receipt_epoch) }) {
+        w.grace_max_daily_flops
+    } else {
         return(0u128, @workload_credited_flops_in_pool)
     };
-    let _ep_used = receipt_epoch;
-    let cap = workload_max_daily_flops(w);
     if(already_credited_today >= cap) {
         0u128
     } else {
@@ -632,17 +696,26 @@ fn execute_objective_fraud_slash(
     evidence_hash: &[u8; 32],
     current_epoch: u32,
 ) -> FraudProofVerdict {
-    if(reg.workloads[w_idx].status == WORKLOAD_STATUS_INVALIDATED) {
+    // A-CRIT-1 & A-CRIT-2: Genesis canonical models are protected from unilateral curator fraud proofs
+    // (genesis model upgrades/retirements use BIP-9 `versionbits`!).
+    if(reg.workloads[w_idx].status == WORKLOAD_STATUS_INVALIDATED
+        or { reg.workloads[w_idx].is_genesis_canonical }) {
         return(verdict_no_fraud(), @execute_objective_fraud_slash)
     };
+    let wid = reg.workloads[w_idx].workload_id;
     let curator_pk = reg.workloads[w_idx].curator_pk;
     let stake = reg.workloads[w_idx].curator_bond;
-    let is_gen = reg.workloads[w_idx].is_genesis_canonical;
-    let grace_until = current_epoch + INVALIDATE_GRACE_EPOCHS;
+    let grace_cap = flops_cap_for_bond(stake);
+    // A-MED-3: Saturate `grace_until` against `u32::MAX` (zero wraparound!)
+    let grace_until = if(current_epoch > 4294967295u32 - INVALIDATE_GRACE_EPOCHS) {
+        4294967295u32
+    } else {
+        current_epoch + INVALIDATE_GRACE_EPOCHS
+    };
 
-    let (slashed, bounty, burned) = if(not(is_gen) and { stake > 0u128 }) {
+    let (slashed, bounty, burned) = if(stake > 0u128) {
         let (ok_s, sl, bn, br) = ledger_slash_curator_bond_with_bounty(
-            ledger, &curator_pk, challenger_pk, stake, evidence_hash
+            ledger, &curator_pk, &wid, challenger_pk, stake, evidence_hash
         );
         if(ok_s) { (sl, bn, br) } else { (0u128, 0u128, 0u128) }
     } else {
@@ -652,6 +725,7 @@ fn execute_objective_fraud_slash(
     reg.workloads[w_idx].status = WORKLOAD_STATUS_INVALIDATED;
     reg.workloads[w_idx].invalidated_reason = reason_code;
     reg.workloads[w_idx].invalidated_grace_until_epoch = grace_until;
+    reg.workloads[w_idx].grace_max_daily_flops = grace_cap;
     reg.workloads[w_idx].curator_bond = 0u128;
     reg.total_slashed_curators = reg.total_slashed_curators + 1u64;
     reg.total_curator_bond_slashed = reg.total_curator_bond_slashed + slashed;
@@ -668,8 +742,42 @@ fn execute_objective_fraud_slash(
 
 // ---- FRAUD PROOF 1: Sparsity / Zero-Tile Proof (> 20% Zero or Constant Weights!) ----
 
+pub fn derive_sparsity_sample_chunks(
+    challenge_beacon: &[u8; 32],
+    workload_id: &[u8; 32],
+    total_chunks: u32,
+    req_k: usize,
+) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(req_k);
+    if(total_chunks == 0u32 or { req_k == 0usize } or { req_k > (total_chunks as usize) }) {
+        return(out, @derive_sparsity_sample_chunks)
+    };
+    let tc_u64 = total_chunks as u64;
+    let mut ctr = 0u64;
+    while({ Vec::len(&out) < req_k }) {
+        let mut buf = Vec::with_capacity(96);
+        push_tag(&mut buf, "QUOD-SP-CHUNK");
+        push_bytes32(&mut buf, challenge_beacon);
+        push_bytes32(&mut buf, workload_id);
+        push_u64_le_buf(&mut buf, ctr);
+        let h = b3_hash(Vec::as_slice(&buf));
+        let hv = Vec::from_array(h);
+        let cand = (read_u64_le_buf(&hv, 0) % tc_u64) as u32;
+        let mut dup = false;
+        for(0..Vec::len(&out)) { i =>
+            if(out[i] == cand) { dup = true };
+        };
+        if(not(dup)) {
+            Vec::push(&mut out, cand)
+        };
+        ctr = ctr + 1u64
+    };
+    out
+}
+
 pub struct SparsityFraudProof {
     pub workload_id: [u8; 32],
+    pub beacon_epoch: u32,                  // On-chain archived epoch beacon used to derive required chunks!
     pub chunk_proofs: Vec<WeightChunkProof>,
 }
 
@@ -684,41 +792,56 @@ pub fn submit_sparsity_fraud_proof(
         Some(i) => i,
         None => return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
     };
-    if(reg.workloads[w_idx].status != WORKLOAD_STATUS_ACTIVE) {
+    if(reg.workloads[w_idx].status != WORKLOAD_STATUS_ACTIVE
+        or { reg.workloads[w_idx].is_genesis_canonical }) {
         return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
+    };
+    // A-CRIT-2: Look up canonical L1 challenge beacon strictly from on-chain `ledger`!
+    let challenge_beacon = match(ledger_lookup_epoch_beacon(ledger, proof.beacon_epoch)) {
+        Some(b) => b,
+        None => return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
     };
     let manifest_hash = reg.workloads[w_idx].manifest_hash;
     let dtype = reg.workloads[w_idx].dtype_circuit_id;
-    let n_chunks = Vec::len(&proof.chunk_proofs);
-    if(n_chunks == 0usize or { n_chunks > 256usize }) {
+    let total_chunks = reg.workloads[w_idx].total_chunks;
+    if(total_chunks == 0u32) {
         return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
     };
+    // A-CRIT-2: Require K = min(total_chunks, 64) beacon-derived distinct chunks (ALL chunks when < 64)!
+    let req_k = if(total_chunks < 64u32) { total_chunks as usize } else { 64usize };
+    let n_chunks = Vec::len(&proof.chunk_proofs);
+    if(n_chunks != req_k) {
+        return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
+    };
+    let expected_chunks = derive_sparsity_sample_chunks(&challenge_beacon, &proof.workload_id, total_chunks, req_k);
 
-    // Enforce unique chunk indices & verify EVERY Merkle proof against `manifest_hash`!
+    // Enforce exact beacon-derived chunk indices, committed `total_chunks`, & valid Merkle proofs!
     for(0..n_chunks) { i =>
-        if(not(verify_weight_chunk_proof(&manifest_hash, &proof.chunk_proofs[i]))) {
+        let cp = &proof.chunk_proofs[i];
+        if(cp.chunk_idx != expected_chunks[i]
+            or { cp.total_chunks != total_chunks }
+            or { not(verify_weight_chunk_proof(&manifest_hash, cp)) }) {
             return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
-        };
-        for((i + 1usize)..n_chunks) { j =>
-            if(proof.chunk_proofs[i].chunk_idx == proof.chunk_proofs[j].chunk_idx) {
-                return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
-            };
         };
     };
 
-    // Deterministic integer sparsity / constant-tile tally across all Merkle-verified weight chunks!
+    // Deterministic integer sparsity / constant-tile tally across all beacon-sampled weight chunks!
     let mut total_elems = 0u64;
     let mut zero_elems = 0u64;
-    let mut hist: Vec<u64> = Vec::filled(256usize, 0u64);
-    let mut ev_buf: Vec<u8> = Vec::with_capacity(96);
-    push_tag(&mut ev_buf, "QUOD-FRAUD-SPARSITY-V1");
+    let mut max_const_count = 0u64;
+    let mut ev_buf: Vec<u8> = Vec::with_capacity(128);
+    push_tag(&mut ev_buf, "QUOD-FRAUD-SPARSITY-V2");
     push_bytes32(&mut ev_buf, &proof.workload_id);
+    push_u32_le_buf(&mut ev_buf, proof.beacon_epoch);
 
-    for(0..n_chunks) { i =>
-        let cp = &proof.chunk_proofs[i];
-        push_u32_le_buf(&mut ev_buf, cp.chunk_idx);
-        let dlen = Vec::len(&cp.data);
-        if(dtype == CIRCUIT_BF16_128MX) {
+    if(dtype == CIRCUIT_BF16_128MX) {
+        // A-CRIT-2: Count EXACT 16-bit `(b0, b1)` equality (NEVER upper byte `b1` alone!)
+        // and count `zero_elems` strictly on exact `0x0000` / `0x8000`!
+        let mut hist16: Vec<u64> = Vec::filled(65536usize, 0u64);
+        for(0..n_chunks) { i =>
+            let cp = &proof.chunk_proofs[i];
+            push_u32_le_buf(&mut ev_buf, cp.chunk_idx);
+            let dlen = Vec::len(&cp.data);
             if((dlen % 2usize) != 0usize) {
                 return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
             };
@@ -727,15 +850,24 @@ pub fn submit_sparsity_fraud_proof(
                 let b0 = cp.data[k * 2usize];
                 let b1 = cp.data[k * 2usize + 1usize];
                 total_elems = total_elems + 1u64;
-                // BF16 +0.0 (0x0000) or -0.0 (0x8000 in LE: b0=0x00, b1=0x80)
                 if(b0 == 0u8 and { b1 == 0u8 or { b1 == 0x80u8 } }) {
                     zero_elems = zero_elems + 1u64
                 };
-                // Track high-byte frequency for constant-tile detection
-                hist[b1 as usize] = hist[b1 as usize] + 1u64
+                let w16 = int_or(b0 as u32, int_shl(b1 as u32, 8u32)) as usize;
+                let nv = hist16[w16] + 1u64;
+                hist16[w16] = nv;
+                if(nv > max_const_count) {
+                    max_const_count = nv
+                };
             }
-        } else {
-            // FP8 E4M3 or INT8: 1 byte per weight element
+        }
+    } else {
+        // FP8 E4M3 or INT8: 1 byte per weight element
+        let mut hist8: Vec<u64> = Vec::filled(256usize, 0u64);
+        for(0..n_chunks) { i =>
+            let cp = &proof.chunk_proofs[i];
+            push_u32_le_buf(&mut ev_buf, cp.chunk_idx);
+            let dlen = Vec::len(&cp.data);
             for(0..dlen) { k =>
                 let b = cp.data[k];
                 total_elems = total_elems + 1u64;
@@ -747,7 +879,11 @@ pub fn submit_sparsity_fraud_proof(
                 if(is_zero) {
                     zero_elems = zero_elems + 1u64
                 };
-                hist[b as usize] = hist[b as usize] + 1u64
+                let nv = hist8[b as usize] + 1u64;
+                hist8[b as usize] = nv;
+                if(nv > max_const_count) {
+                    max_const_count = nv
+                };
             }
         }
     };
@@ -755,15 +891,9 @@ pub fn submit_sparsity_fraud_proof(
     if(total_elems < 64u64) {
         return(verdict_no_fraud(), @submit_sparsity_fraud_proof)
     };
-    let mut max_const_count = 0u64;
-    for(0..256usize) { b =>
-        if(hist[b] > max_const_count) {
-            max_const_count = hist[b]
-        };
-    };
     let degenerate_count = if(zero_elems > max_const_count) { zero_elems } else { max_const_count };
-    // Fraud holds strictly iff > 20.00% (> 2000 bps) of weights are zero or constant!
-    if(degenerate_count * 10000u64 > total_elems * SPARSITY_MAX_ZERO_BPS) {
+    // Fraud holds strictly iff > 20.00% (> 2000 bps) of weights are zero or constant (u128 overflow-safe)!
+    if((degenerate_count as u128) * 10000u128 > (total_elems as u128) * (SPARSITY_MAX_ZERO_BPS as u128)) {
         let ev_hash = b3_hash(Vec::as_slice(&ev_buf));
         execute_objective_fraud_slash(ledger, reg, w_idx, challenger_pk, FRAUD_PROOF_SPARSITY, &ev_hash, current_epoch)
     } else {
@@ -772,14 +902,82 @@ pub fn submit_sparsity_fraud_proof(
 }
 
 // ---- FRAUD PROOF 2: Low-Rank Shortcut Proof (`W ~ U*V`, `r < min(m,n)/2`, rel L2 <= 5%!) ----
-// Uses 100% exact integer fixed-point arithmetic (ZERO floats, ZERO cross-CPU rounding drift!).
+// A-CRIT-1: Commit-then-beacon-sample (`v_commit` committed BEFORE `beacon_epoch`),
+// `n_samp = max(min(rows_m, 64), min(rows_m, 4 * rank_r)) > rank_r`,
+// exact signed 128-bit accumulation & overflow-safe comparison, dtype-aware row decoding!
+
+pub fn compute_low_rank_v_commit(
+    workload_id: &[u8; 32],
+    rank_r: u64,
+    cols_n: u64,
+    v_cols: &Vec<Vec<i64>>,
+) -> [u8; 32] {
+    let r = Vec::len(v_cols);
+    let mut buf = Vec::with_capacity(80 + r * (cols_n as usize) * 8);
+    push_tag(&mut buf, "QUOD-LR-V-COMMIT-V1");
+    push_bytes32(&mut buf, workload_id);
+    push_u64_le_buf(&mut buf, rank_r);
+    push_u64_le_buf(&mut buf, cols_n);
+    for(0..r) { k =>
+        let row = &v_cols[k];
+        push_u32_le_buf(&mut buf, Vec::len(row) as u32);
+        for(0..Vec::len(row)) { j =>
+            push_i64_le_buf(&mut buf, row[j])
+        }
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn low_rank_required_samples(rows_m: u64, rank_r: u64) -> usize {
+    let a = if(rows_m < 64u64) { rows_m } else { 64u64 };
+    let r4 = if(rank_r > 18446744073709551615u64 / 4u64) { rows_m } else { rank_r * 4u64 };
+    let b = if(rows_m < r4) { rows_m } else { r4 };
+    if(a > b) { a as usize } else { b as usize }
+}
+
+pub fn derive_low_rank_sample_rows(
+    commit_beacon: &[u8; 32],
+    v_commit: &[u8; 32],
+    workload_id: &[u8; 32],
+    rows_m: u64,
+    n_samp: usize,
+) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(n_samp);
+    if(rows_m == 0u64 or { n_samp == 0usize } or { (n_samp as u64) > rows_m }) {
+        return(out, @derive_low_rank_sample_rows)
+    };
+    let mut ctr = 0u64;
+    while({ Vec::len(&out) < n_samp }) {
+        let mut buf = Vec::with_capacity(128);
+        push_tag(&mut buf, "QUOD-LR-ROW");
+        push_bytes32(&mut buf, commit_beacon);
+        push_bytes32(&mut buf, v_commit);
+        push_bytes32(&mut buf, workload_id);
+        push_u64_le_buf(&mut buf, ctr);
+        let h = b3_hash(Vec::as_slice(&buf));
+        let hv = Vec::from_array(h);
+        let cand = (read_u64_le_buf(&hv, 0) % rows_m) as u32;
+        let mut dup = false;
+        for(0..Vec::len(&out)) { i =>
+            if(out[i] == cand) { dup = true };
+        };
+        if(not(dup)) {
+            Vec::push(&mut out, cand)
+        };
+        ctr = ctr + 1u64
+    };
+    out
+}
 
 pub struct LowRankFraudProof {
     pub workload_id: [u8; 32],
     pub rank_r: u64,
     pub scale_div: i64,                     // >= 1; pred = (sum_k u[s][k] * v[k][j]) / scale_div
-    pub sample_row_proofs: Vec<WeightChunkProof>, // Each chunk = 1 row of `cols_n` signed i16 LE weights
-    pub u_rows: Vec<Vec<i64>>,              // [num_samples][rank_r]
+    pub commit_epoch: u32,                  // Epoch at which `v_commit` was committed
+    pub beacon_epoch: u32,                  // Strictly > commit_epoch; beacon looked up from on-chain `ledger`!
+    pub v_commit: [u8; 32],                 // Commitment to `v_cols` BEFORE `commit_beacon` is revealed!
+    pub sample_row_proofs: Vec<WeightChunkProof>, // Beacon-derived distinct rows of W
+    pub u_rows: Vec<Vec<i64>>,              // [n_samp][rank_r]
     pub v_cols: Vec<Vec<i64>>,              // [rank_r][cols_n]
 }
 
@@ -794,10 +992,22 @@ pub fn submit_low_rank_fraud_proof(
         Some(i) => i,
         None => return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
     };
-    if(reg.workloads[w_idx].status != WORKLOAD_STATUS_ACTIVE) {
+    if(reg.workloads[w_idx].status != WORKLOAD_STATUS_ACTIVE
+        or { reg.workloads[w_idx].is_genesis_canonical }) {
         return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
     };
+    // A-CRIT-1: Strict commit-then-beacon-sample ordering & on-chain beacon authentication!
+    if(proof.beacon_epoch <= proof.commit_epoch) {
+        return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+    };
+    let commit_beacon = match(ledger_lookup_epoch_beacon(ledger, proof.beacon_epoch)) {
+        Some(b) => b,
+        None => return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+    };
+
     let manifest_hash = reg.workloads[w_idx].manifest_hash;
+    let dtype = reg.workloads[w_idx].dtype_circuit_id;
+    let total_chunks = reg.workloads[w_idx].total_chunks;
     let rows_m = reg.workloads[w_idx].rows_m;
     let cols_n = reg.workloads[w_idx].cols_n;
     let min_dim = if(rows_m < cols_n) { rows_m } else { cols_n };
@@ -806,9 +1016,14 @@ pub fn submit_low_rank_fraud_proof(
     if(proof.rank_r == 0u64 or { proof.rank_r * 2u64 >= min_dim } or { proof.scale_div <= 0i64 }) {
         return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
     };
-    let n_samp = Vec::len(&proof.sample_row_proofs);
-    let min_samples = if(rows_m < 4u64) { rows_m as usize } else { 4usize };
-    if(n_samp < min_samples or { n_samp != Vec::len(&proof.u_rows) } or { Vec::len(&proof.v_cols) != (proof.rank_r as usize) }) {
+    // A-CRIT-1: Require `n_samp = max(min(rows_m, 64), min(rows_m, 4 * rank_r))` AND strictly `n_samp > rank_r`!
+    let n_samp = low_rank_required_samples(rows_m, proof.rank_r);
+    if((n_samp as u64) <= proof.rank_r or { n_samp == 0usize } or { (n_samp as u64) > rows_m }) {
+        return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+    };
+    if(Vec::len(&proof.sample_row_proofs) != n_samp
+        or { Vec::len(&proof.u_rows) != n_samp }
+        or { Vec::len(&proof.v_cols) != (proof.rank_r as usize) }) {
         return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
     };
     let cols_usize = cols_n as usize;
@@ -819,44 +1034,71 @@ pub fn submit_low_rank_fraud_proof(
         };
     };
 
-    // Verify EVERY sample row Merkle proof, unique row indices, & exact row length (`cols_n * 2` bytes for i16 LE)!
-    let expected_row_bytes = cols_usize * 2usize;
+    // A-CRIT-1: Verify `v_commit` matches `v_cols` and derive exact beacon-sampled row indices!
+    let exp_v_commit = compute_low_rank_v_commit(&proof.workload_id, proof.rank_r, cols_n, &proof.v_cols);
+    if(not(ct_eq_32(&exp_v_commit, &proof.v_commit))) {
+        return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+    };
+    let expected_rows = derive_low_rank_sample_rows(&commit_beacon, &proof.v_commit, &proof.workload_id, rows_m, n_samp);
+
+    // Dtype-aware row byte length: BF16 = 2 bytes/elem, FP8/INT8 = 1 byte/elem!
+    let elem_bytes = if(dtype == CIRCUIT_BF16_128MX) { 2usize } else { 1usize };
+    let expected_row_bytes = cols_usize * elem_bytes;
     for(0..n_samp) { s =>
         let rp = &proof.sample_row_proofs[s];
-        if((rp.chunk_idx as u64) >= rows_m
+        if(rp.chunk_idx != expected_rows[s]
+            or { rp.total_chunks != total_chunks }
+            or { (rp.chunk_idx as u64) >= rows_m }
             or { Vec::len(&rp.data) != expected_row_bytes }
             or { Vec::len(&proof.u_rows[s]) != r_usize }
             or { not(verify_weight_chunk_proof(&manifest_hash, rp)) }) {
             return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
         };
-        for((s + 1usize)..n_samp) { s2 =>
-            if(rp.chunk_idx == proof.sample_row_proofs[s2].chunk_idx) {
-                return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
-            };
-        };
     };
 
-    // Exact integer L2 error: `||W_sample - (U*V)_sample||_2^2 * 10000 <= ||W_sample||_2^2 * 25` (<= 5% rel L2 error!)
+    // Exact signed 128-bit integer L2 error: `||W_sample - (U*V)_sample||_2^2 * 400 <= ||W_sample||_2^2` (<= 5% rel L2!)
     let mut err_sq = 0u128;
     let mut norm_sq = 0u128;
-    let mut ev_buf: Vec<u8> = Vec::with_capacity(128);
-    push_tag(&mut ev_buf, "QUOD-FRAUD-LOWRANK-V1");
+    let mut ev_buf: Vec<u8> = Vec::with_capacity(160);
+    push_tag(&mut ev_buf, "QUOD-FRAUD-LOWRANK-V2");
     push_bytes32(&mut ev_buf, &proof.workload_id);
     push_u64_le_buf(&mut ev_buf, proof.rank_r);
+    push_u32_le_buf(&mut ev_buf, proof.beacon_epoch);
+    push_bytes32(&mut ev_buf, &proof.v_commit);
 
     for(0..n_samp) { s =>
         let rp = &proof.sample_row_proofs[s];
         push_u32_le_buf(&mut ev_buf, rp.chunk_idx);
         for(0..cols_usize) { j =>
-            let w_val = read_i16_le_as_i64(&rp.data, j * 2usize);
-            let mut dot = 0i64;
-            for(0..r_usize) { k =>
-                dot = dot + proof.u_rows[s][k] * proof.v_cols[k][j]
+            let w_val = if(dtype == CIRCUIT_BF16_128MX) {
+                read_i16_le_as_i64(&rp.data, j * 2usize)
+            } else {
+                read_i8_as_i64(rp.data[j])
             };
-            let pred = dot / proof.scale_div;
-            let diff = w_val - pred;
-            let d_abs = i64_abs_u128(diff);
+            let mut dot_neg = false;
+            let mut dot_mag = 0u128;
+            for(0..r_usize) { k =>
+                let (p_neg, p_mag) = s128_mul_i64(proof.u_rows[s][k], proof.v_cols[k][j]);
+                let (sn, sm) = match(s128_checked_add(dot_neg, dot_mag, p_neg, p_mag)) {
+                    Some(v) => v,
+                    None => return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+                };
+                dot_neg = sn;
+                dot_mag = sm
+            };
+            let (pred_neg, pred_mag) = s128_div_pos_i64(dot_neg, dot_mag, proof.scale_div);
+            let w_neg = w_val < 0i64;
             let w_abs = i64_abs_u128(w_val);
+            // diff = w_val - pred = w_val + (-pred)
+            let neg_pred_neg = if(pred_mag == 0u128) { false } else { not(pred_neg) };
+            let (_d_neg, d_abs) = match(s128_checked_add(w_neg, w_abs, neg_pred_neg, pred_mag)) {
+                Some(v) => v,
+                None => return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+            };
+            // Guard d_abs^2 & w_abs^2 against u128 overflow (`<= u64::MAX`)
+            if(d_abs > 18446744073709551615u128 or { w_abs > 18446744073709551615u128 }) {
+                return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+            };
             err_sq = match(checked_add_u128(err_sq, d_abs * d_abs)) {
                 Some(v) => v,
                 None => return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
@@ -868,11 +1110,15 @@ pub fn submit_low_rank_fraud_proof(
         }
     };
 
-    if(norm_sq == 0u128) {
-        return(verdict_no_fraud(), @submit_low_rank_fraud_proof)
+    // Overflow-safe exact integer comparison:
+    //   - If norm_sq == 0 on beacon-sampled rows: all sampled rows are identically zero -> zero/rank-0 fraud!
+    //   - Otherwise exact `err_sq * 400 <= norm_sq` (equivalent to `err_sq * 10000 <= norm_sq * 25`, 0.05^2)!
+    let fraud_holds = if(norm_sq == 0u128) {
+        err_sq == 0u128
+    } else {
+        err_sq <= (u128_max() / 400u128) and { err_sq * 400u128 <= norm_sq }
     };
-    // Exact integer check without floating-point non-determinism: err_sq / norm_sq <= 25 / 10000 (0.05^2)
-    if(err_sq * LOW_RANK_ERR_SQ_DEN <= norm_sq * LOW_RANK_ERR_SQ_NUM) {
+    if(fraud_holds) {
         let ev_hash = b3_hash(Vec::as_slice(&ev_buf));
         execute_objective_fraud_slash(ledger, reg, w_idx, challenger_pk, FRAUD_PROOF_LOW_RANK, &ev_hash, current_epoch)
     } else {
@@ -969,6 +1215,7 @@ pub fn submit_por_unavailability_fraud_proof(
         None => return(verdict_no_fraud(), @submit_por_unavailability_fraud_proof)
     };
     if(reg.workloads[w_idx].status != WORKLOAD_STATUS_ACTIVE
+        or { reg.workloads[w_idx].is_genesis_canonical }
         or { Vec::len(&proof.curator_por_sig) != SLH_SIG_BYTES }) {
         return(verdict_no_fraud(), @submit_por_unavailability_fraud_proof)
     };
@@ -1026,6 +1273,7 @@ pub fn submit_degenerate_output_fraud_proof(
         None => return(verdict_no_fraud(), @submit_degenerate_output_fraud_proof)
     };
     if(reg.workloads[w_idx].status != WORKLOAD_STATUS_ACTIVE
+        or { reg.workloads[w_idx].is_genesis_canonical }
         or { Vec::len(&proof.curator_output_sig) != SLH_SIG_BYTES }
         or { Vec::len(&proof.output_bytes) < 16usize }) {
         return(verdict_no_fraud(), @submit_degenerate_output_fraud_proof)
@@ -1138,7 +1386,8 @@ pub fn versionbit_deployment_new(
     unlocks_circuit_id: u16,
 ) -> Option<VersionBitDeployment> {
     if(bit > VERSIONBIT_MAX_BIT
-        or { window_blocks == 0u64 }
+        or { window_blocks == 0u64 } or { window_blocks > VERSIONBIT_MAX_WINDOW_BLOCKS }
+        or { lockin_delay > VERSIONBIT_MAX_LOCKIN_DELAY }
         or { threshold_bps == 0u64 } or { threshold_bps > 10000u64 }
         or { timeout_height <= start_height }) {
         None
@@ -1173,24 +1422,31 @@ pub fn versionbit_is_signaled(version_bits: u32, bit: u8) -> Bool {
     }
 }
 
-pub fn versionbits_step_header(state: &mut VersionBitsState, hdr: &BlockHeader) {
+// A-HIGH-2: Strictly enforce sequential `hdr.height == state.last_height + 1`, u128 threshold mul,
+// checked `active_height`, and strict BIP-9 `timeout_height`!
+pub fn versionbits_step_header(state: &mut VersionBitsState, hdr: &BlockHeader) -> Bool {
     if(hdr.height == 0u64) {
-        return((), @versionbits_step_header)
+        return(state.last_height == 0u64, @versionbits_step_header)
+    };
+    let expected_h = match(checked_add_u64(state.last_height, 1u64)) {
+        Some(v) => v,
+        None => return(false, @versionbits_step_header)
+    };
+    if(hdr.height != expected_h) {
+        return(false, @versionbits_step_header)
     };
     state.last_height = hdr.height;
     let nd = Vec::len(&state.deployments);
     for(0..nd) { i =>
         let mut d = clone_versionbit_deployment(&state.deployments[i]);
         if(d.state == VB_STATE_DEFINED) {
-            if(hdr.height >= d.start_height) {
-                if(hdr.height >= d.timeout_height) {
-                    d.state = VB_STATE_FAILED
-                } else {
-                    d.state = VB_STATE_STARTED;
-                    d.window_signals = 0u64;
-                    d.window_elapsed = 0u64
-                }
-            };
+            if(hdr.height >= d.timeout_height) {
+                d.state = VB_STATE_FAILED
+            } else if(hdr.height >= d.start_height) {
+                d.state = VB_STATE_STARTED;
+                d.window_signals = 0u64;
+                d.window_elapsed = 0u64
+            } else { () };
         };
         if(d.state == VB_STATE_STARTED) {
             d.window_elapsed = d.window_elapsed + 1u64;
@@ -1198,13 +1454,18 @@ pub fn versionbits_step_header(state: &mut VersionBitsState, hdr: &BlockHeader) 
                 d.window_signals = d.window_signals + 1u64
             };
             if(d.window_elapsed == d.window_blocks) {
-                if(d.window_signals * 10000u64 >= d.window_blocks * d.threshold_bps) {
+                if((d.window_signals as u128) * 10000u128 >= (d.window_blocks as u128) * (d.threshold_bps as u128)) {
                     d.locked_in_height = hdr.height;
-                    d.active_height = hdr.height + d.lockin_delay;
-                    if(d.lockin_delay == 0u64) {
-                        d.state = VB_STATE_ACTIVE
-                    } else {
-                        d.state = VB_STATE_LOCKED_IN
+                    match(checked_add_u64(hdr.height, d.lockin_delay)) {
+                        Some(ah) =>
+                            d.active_height = ah;
+                            if(d.lockin_delay == 0u64) {
+                                d.state = VB_STATE_ACTIVE
+                            } else {
+                                d.state = VB_STATE_LOCKED_IN
+                            },
+                        None =>
+                            d.state = VB_STATE_FAILED
                     }
                 } else if(hdr.height >= d.timeout_height) {
                     d.state = VB_STATE_FAILED
@@ -1221,7 +1482,8 @@ pub fn versionbits_step_header(state: &mut VersionBitsState, hdr: &BlockHeader) 
             };
         } else { () };
         state.deployments[i] = d
-    }
+    };
+    true
 }
 
 // 100% Reorg-Safe Deterministic Replay of `versionbits` strictly from canonical block sequence!
@@ -1246,13 +1508,19 @@ pub fn versionbits_recompute_from_chain(
     };
     for(0..Vec::len(canonical_blocks)) { bi =>
         let blk_ref = &canonical_blocks[bi];
-        versionbits_step_header(&mut st, &blk_ref.header)
+        let _ = versionbits_step_header(&mut st, &blk_ref.header);
     };
     st
 }
 
-// Sync newly ACTIVE versionbit deployments into `WorkloadRegistry.supported_circuits`
+// A-HIGH-2: Rebuild `reg.supported_circuits` cleanly from genesis defaults + currently `VB_STATE_ACTIVE`
+// deployments on EVERY call (zero reorg leak when an unactivated branch wins!)
 pub fn governance_sync_unlocked_circuits(vb: &VersionBitsState, reg: &mut WorkloadRegistry) {
+    let mut circuits: Vec<u16> = Vec::with_capacity(4);
+    Vec::push(&mut circuits, CIRCUIT_FP8_E4M3);
+    Vec::push(&mut circuits, CIRCUIT_BF16_128MX);
+    Vec::push(&mut circuits, CIRCUIT_INT8);
+    reg.supported_circuits = circuits;
     for(0..Vec::len(&vb.deployments)) { i =>
         let d = &vb.deployments[i];
         if(d.state == VB_STATE_ACTIVE and { d.unlocks_circuit_id != 0u16 }) {

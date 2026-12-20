@@ -17,8 +17,8 @@ use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
 use smt::{SparseMerkleTree, SmtProof, smt_insert, smt_delete, smt_root, smt_prove, smt_clone};
 use b3::{Digest};
-use merkle::{CHUNK_SIZE};
-use seal::{SEAL_LAYERS};
+use merkle::{CHUNK_SIZE, compute_model_root};
+use seal::{SEAL_LAYERS, SECTOR_BYTES, compute_replica_id, seal_sector, replica_key_roots};
 use challenge::{PorProof, verify_por};
 use por_wire::{encode_por_proof, decode_por_proof};
 use vrf_xmss::{
@@ -46,6 +46,10 @@ pub const MAX_ORPHAN_HEIGHT_AHEAD: u64    = 64u64;                              
 pub const MAX_CHAIN_BLOCKS: usize         = 4096usize;                            // Bounded ChainManager block store
 pub const SLASH_REASON_SPOTZK: u8         = 1u8;
 pub const SLASH_REASON_EQUIVOCATION: u8   = 2u8;
+pub const SLASH_REASON_CURATOR: u8        = 3u8;
+pub const BOND_KIND_NONE: u8              = 0u8;
+pub const BOND_KIND_PROVIDER: u8          = 1u8;
+pub const BOND_KIND_CURATOR: u8           = 2u8;
 pub const CONSENSUS_KIND_GENESIS: u8      = 0u8;
 pub const CONSENSUS_KIND_POR: u8          = 1u8;
 pub const CONSENSUS_KIND_BONDED_VRF: u8   = 2u8;
@@ -56,7 +60,8 @@ pub const MAX_CONSENSUS_PROOF_BYTES: usize = 524288usize;                       
 pub const MAX_SLASH_EVIDENCE_BYTES: usize  = 65536usize;                          // 64 KiB max self-contained SlashRecord fraud evidence
 pub const SPOTZK_FRAUD_RECEIPT_VIOLATION: u8 = 1u8;
 pub const SPOTZK_FRAUD_R2_R3_CONFLICT: u8    = 2u8;
-pub const TXOUT_SERIALIZED_BYTES: usize      = 57usize;                           // 16B u128 amount + 32B pk + 8B unlock_height + 1B is_bond
+pub const TXOUT_SERIALIZED_BYTES: usize      = 89usize;                           // 16B u128 amount + 32B pk + 8B unlock_height + 1B bond_kind + 32B bond_workload_id
+pub const MAX_ONCHAIN_REG_ENTRIES: usize     = 65536usize;
 
 // ---- Binary Encoding Helpers ----
 
@@ -128,6 +133,16 @@ pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
         None
     } else {
         Some(a + b)
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if(a == 0u64 or { b == 0u64 }) {
+        Some(0u64)
+    } else if(a > 18446744073709551615u64 / b) {
+        None
+    } else {
+        Some(a * b)
     }
 }
 
@@ -218,8 +233,23 @@ pub fn format_qod_amount(atto: u128) -> String {
     }
 }
 
+pub fn is_provider_bond_utxo(o: &TxOut) -> Bool {
+    let z = bytes32_zero();
+    o.is_bond and { ct_eq_32(&o.bond_workload_id, &z) }
+}
+
+pub fn is_curator_bond_utxo(o: &TxOut) -> Bool {
+    let z = bytes32_zero();
+    o.is_bond and { not(ct_eq_32(&o.bond_workload_id, &z)) }
+}
+
+pub fn is_curator_bond_for_workload(o: &TxOut, workload_id: &[u8; 32]) -> Bool {
+    let z = bytes32_zero();
+    o.is_bond and { not(ct_eq_32(workload_id, &z)) } and { ct_eq_32(&o.bond_workload_id, workload_id) }
+}
+
 pub fn is_active_bond_utxo(o: &TxOut, current_height: u64) -> Bool {
-    o.is_bond
+    is_provider_bond_utxo(o)
         and { o.unlock_height > current_height }
         and { (o.unlock_height - current_height) >= MIN_BOND_UNBOND_LOCK_BLOCKS }
 }
@@ -231,6 +261,7 @@ pub struct TxOut {
     pub owner_pk: [u8; 32],
     pub unlock_height: u64,
     pub is_bond: Bool,
+    pub bond_workload_id: [u8; 32], // [0u8; 32] = provider bond (when is_bond=true) or normal; non-zero = dedicated curator bond bound to `workload_id`
 }
 
 pub struct TxIn {
@@ -301,6 +332,42 @@ pub struct BalanceSummary {
     pub total: u128,
 }
 
+pub struct ArchivedEpochBeacon {
+    pub epoch_id: u32,
+    pub beacon: [u8; 32],
+}
+
+pub struct OnChainApprovedModel {
+    pub model_id: [u8; 32],
+    pub vocab_size: u32,
+    pub total_bytes: u64,
+}
+
+pub struct LedgerPorModel {
+    pub model_id: [u8; 32],
+    pub total_bytes: u64,
+    pub total_chunks: u64,
+    pub reg_height: u64,
+}
+
+pub struct LedgerPorReplica {
+    pub provider_pk: [u8; 32],
+    pub model_id: [u8; 32],
+    pub shard_idx: u64,
+    pub replica_id: [u8; 32],
+    pub replica_root: [u8; 32],
+    pub key_roots: Vec<[u8; 32]>,
+    pub reg_height: u64,
+}
+
+pub struct LedgerVrfKey {
+    pub provider_pk: [u8; 32],
+    pub vrf_root: [u8; 32],
+    pub vrf_num_slots: u64,
+    pub vrf_reg_slot: u64,
+    pub reg_height: u64,
+}
+
 pub struct Ledger {
     pub network_id: u64,
     pub height: u64,
@@ -312,6 +379,14 @@ pub struct Ledger {
     pub utxos: Vec<UtxoEntry>,
     pub smt: SparseMerkleTree,
     pub blocks: Vec<Block>,
+    pub slash_seq: u64,
+    pub por_eligibility_target: u64,
+    pub consumed_slash_nullifiers: Vec<[u8; 32]>,
+    pub epoch_beacons: Vec<ArchivedEpochBeacon>,
+    pub approved_models: Vec<OnChainApprovedModel>,
+    pub registered_por_models: Vec<LedgerPorModel>,
+    pub registered_por_replicas: Vec<LedgerPorReplica>,
+    pub registered_vrf_keys: Vec<LedgerVrfKey>,
 }
 
 pub struct Mempool {
@@ -328,6 +403,7 @@ pub fn clone_txout(o: &TxOut) -> TxOut {
         owner_pk: o.owner_pk,
         unlock_height: o.unlock_height,
         is_bond: o.is_bond,
+        bond_workload_id: o.bond_workload_id,
     }
 }
 
@@ -406,6 +482,63 @@ pub fn clone_genesis_config(cfg: &GenesisConfig) -> GenesisConfig {
     }
 }
 
+fn clone_ledger_por_replica(r: &LedgerPorReplica) -> LedgerPorReplica {
+    let nkr = Vec::len(&r.key_roots);
+    let mut krs: Vec<[u8; 32]> = Vec::with_capacity(nkr);
+    for(0..nkr) { i => Vec::push(&mut krs, r.key_roots[i]) };
+    LedgerPorReplica {
+        provider_pk: r.provider_pk,
+        model_id: r.model_id,
+        shard_idx: r.shard_idx,
+        replica_id: r.replica_id,
+        replica_root: r.replica_root,
+        key_roots: krs,
+        reg_height: r.reg_height,
+    }
+}
+
+pub fn ledger_copy_registries(dst: &mut Ledger, src: &Ledger) {
+    dst.por_eligibility_target = src.por_eligibility_target;
+    dst.epoch_beacons = Vec::with_capacity(Vec::len(&src.epoch_beacons));
+    for(0..Vec::len(&src.epoch_beacons)) { i =>
+        Vec::push(&mut dst.epoch_beacons, ArchivedEpochBeacon {
+            epoch_id: src.epoch_beacons[i].epoch_id,
+            beacon: src.epoch_beacons[i].beacon,
+        })
+    };
+    dst.approved_models = Vec::with_capacity(Vec::len(&src.approved_models));
+    for(0..Vec::len(&src.approved_models)) { i =>
+        Vec::push(&mut dst.approved_models, OnChainApprovedModel {
+            model_id: src.approved_models[i].model_id,
+            vocab_size: src.approved_models[i].vocab_size,
+            total_bytes: src.approved_models[i].total_bytes,
+        })
+    };
+    dst.registered_por_models = Vec::with_capacity(Vec::len(&src.registered_por_models));
+    for(0..Vec::len(&src.registered_por_models)) { i =>
+        Vec::push(&mut dst.registered_por_models, LedgerPorModel {
+            model_id: src.registered_por_models[i].model_id,
+            total_bytes: src.registered_por_models[i].total_bytes,
+            total_chunks: src.registered_por_models[i].total_chunks,
+            reg_height: src.registered_por_models[i].reg_height,
+        })
+    };
+    dst.registered_por_replicas = Vec::with_capacity(Vec::len(&src.registered_por_replicas));
+    for(0..Vec::len(&src.registered_por_replicas)) { i =>
+        Vec::push(&mut dst.registered_por_replicas, clone_ledger_por_replica(&src.registered_por_replicas[i]))
+    };
+    dst.registered_vrf_keys = Vec::with_capacity(Vec::len(&src.registered_vrf_keys));
+    for(0..Vec::len(&src.registered_vrf_keys)) { i =>
+        Vec::push(&mut dst.registered_vrf_keys, LedgerVrfKey {
+            provider_pk: src.registered_vrf_keys[i].provider_pk,
+            vrf_root: src.registered_vrf_keys[i].vrf_root,
+            vrf_num_slots: src.registered_vrf_keys[i].vrf_num_slots,
+            vrf_reg_slot: src.registered_vrf_keys[i].vrf_reg_slot,
+            reg_height: src.registered_vrf_keys[i].reg_height,
+        })
+    }
+}
+
 pub fn ledger_clone_state(ledger: &Ledger) -> Ledger {
     let n_u = Vec::len(&ledger.utxos);
     let mut utxos: Vec<UtxoEntry> = Vec::with_capacity(n_u);
@@ -417,7 +550,10 @@ pub fn ledger_clone_state(ledger: &Ledger) -> Ledger {
             out: clone_txout(&e.out),
         })
     };
-    Ledger {
+    let n_nul = Vec::len(&ledger.consumed_slash_nullifiers);
+    let mut nuls: Vec<[u8; 32]> = Vec::with_capacity(n_nul);
+    for(0..n_nul) { i => Vec::push(&mut nuls, ledger.consumed_slash_nullifiers[i]) };
+    let mut out = Ledger {
         network_id: ledger.network_id,
         height: ledger.height,
         tip_hash: ledger.tip_hash,
@@ -428,7 +564,17 @@ pub fn ledger_clone_state(ledger: &Ledger) -> Ledger {
         utxos: utxos,
         smt: smt_clone(&ledger.smt),
         blocks: Vec::new(),
-    }
+        slash_seq: ledger.slash_seq,
+        por_eligibility_target: ledger.por_eligibility_target,
+        consumed_slash_nullifiers: nuls,
+        epoch_beacons: Vec::new(),
+        approved_models: Vec::new(),
+        registered_por_models: Vec::new(),
+        registered_por_replicas: Vec::new(),
+        registered_vrf_keys: Vec::new(),
+    };
+    ledger_copy_registries(&mut out, ledger);
+    out
 }
 
 // ---- Canonical Hashing & Serialization for UTXOs, Txs, and Headers ----
@@ -447,7 +593,15 @@ pub fn serialize_txout(o: &TxOut) -> Vec<u8> {
     push_u128_le_buf(&mut buf, o.amount);
     push_bytes32(&mut buf, &o.owner_pk);
     push_u64_le_buf(&mut buf, o.unlock_height);
-    Vec::push(&mut buf, if(o.is_bond) { 1u8 } else { 0u8 });
+    let bkind = if(not(o.is_bond)) {
+        BOND_KIND_NONE
+    } else if(is_curator_bond_utxo(o)) {
+        BOND_KIND_CURATOR
+    } else {
+        BOND_KIND_PROVIDER
+    };
+    Vec::push(&mut buf, bkind);
+    push_bytes32(&mut buf, &o.bond_workload_id);
     buf
 }
 
@@ -460,14 +614,23 @@ pub fn deserialize_txout(buf: &Vec<u8>, off: usize) -> Option<TxOut> {
         let owner_pk = read_bytes32_buf(buf, off + 16);
         let unlock_height = read_u64_le_buf(buf, off + 48);
         let bond_b = buf[off + 56];
-        if(bond_b > 1u8) {
+        let wid = read_bytes32_buf(buf, off + 57);
+        let z = bytes32_zero();
+        if(bond_b > BOND_KIND_CURATOR) {
+            None
+        } else if(bond_b == BOND_KIND_NONE and { not(ct_eq_32(&wid, &z)) }) {
+            None
+        } else if(bond_b == BOND_KIND_PROVIDER and { not(ct_eq_32(&wid, &z)) }) {
+            None
+        } else if(bond_b == BOND_KIND_CURATOR and { ct_eq_32(&wid, &z) }) {
             None
         } else {
             Some(TxOut {
                 amount: amount,
                 owner_pk: owner_pk,
                 unlock_height: unlock_height,
-                is_bond: bond_b == 1u8,
+                is_bond: bond_b != BOND_KIND_NONE,
+                bond_workload_id: wid,
             })
         }
     }
@@ -656,7 +819,285 @@ fn remove_utxo_at(ledger: &mut Ledger, idx: usize) {
     let _ = Vec::pop(&mut ledger.utxos);
 }
 
+// ---- On-Chain Epoch Beacon, Approved Model, PoR Replica, VRF Key & Nullifier Registries ----
+
+pub fn ledger_archive_epoch_beacon(ledger: &mut Ledger, epoch_id: u32, beacon: [u8; 32]) -> Bool {
+    let z = bytes32_zero();
+    if(ct_eq_32(&beacon, &z)) {
+        return(false, @ledger_archive_epoch_beacon)
+    };
+    for(0..Vec::len(&ledger.epoch_beacons)) { i =>
+        if(ledger.epoch_beacons[i].epoch_id == epoch_id) {
+            return(ct_eq_32(&ledger.epoch_beacons[i].beacon, &beacon), @ledger_archive_epoch_beacon)
+        };
+    };
+    if(Vec::len(&ledger.epoch_beacons) >= MAX_ONCHAIN_REG_ENTRIES) {
+        return(false, @ledger_archive_epoch_beacon)
+    };
+    Vec::push(&mut ledger.epoch_beacons, ArchivedEpochBeacon { epoch_id: epoch_id, beacon: beacon });
+    true
+}
+
+pub fn ledger_lookup_epoch_beacon(ledger: &Ledger, epoch_id: u32) -> Option<[u8; 32]> {
+    for(0..Vec::len(&ledger.epoch_beacons)) { i =>
+        if(ledger.epoch_beacons[i].epoch_id == epoch_id) {
+            return(Some(ledger.epoch_beacons[i].beacon), @ledger_lookup_epoch_beacon)
+        };
+    };
+    None
+}
+
+pub fn ledger_register_approved_model(
+    ledger: &mut Ledger,
+    model_id: &[u8; 32],
+    vocab_size: u32,
+    total_bytes: u64,
+) -> Bool {
+    let z = bytes32_zero();
+    if(ct_eq_32(model_id, &z) or { vocab_size == 0u32 }) {
+        return(false, @ledger_register_approved_model)
+    };
+    for(0..Vec::len(&ledger.approved_models)) { i =>
+        if(ct_eq_32(&ledger.approved_models[i].model_id, model_id)) {
+            return(ledger.approved_models[i].vocab_size == vocab_size, @ledger_register_approved_model)
+        };
+    };
+    if(Vec::len(&ledger.approved_models) >= MAX_ONCHAIN_REG_ENTRIES) {
+        return(false, @ledger_register_approved_model)
+    };
+    Vec::push(&mut ledger.approved_models, OnChainApprovedModel {
+        model_id: *model_id,
+        vocab_size: vocab_size,
+        total_bytes: total_bytes,
+    });
+    true
+}
+
+pub fn ledger_lookup_approved_model(ledger: &Ledger, model_id: &[u8; 32]) -> Option<OnChainApprovedModel> {
+    for(0..Vec::len(&ledger.approved_models)) { i =>
+        if(ct_eq_32(&ledger.approved_models[i].model_id, model_id)) {
+            return(Some(OnChainApprovedModel {
+                model_id: ledger.approved_models[i].model_id,
+                vocab_size: ledger.approved_models[i].vocab_size,
+                total_bytes: ledger.approved_models[i].total_bytes,
+            }), @ledger_lookup_approved_model)
+        };
+    };
+    None
+}
+
+pub fn ledger_register_por_model(
+    ledger: &mut Ledger,
+    model_id: &[u8; 32],
+    total_bytes: u64,
+    total_chunks: u64,
+) -> Bool {
+    let z = bytes32_zero();
+    if(ct_eq_32(model_id, &z) or { total_bytes < (SECTOR_BYTES as u64) } or { total_chunks == 0u64 }) {
+        return(false, @ledger_register_por_model)
+    };
+    let expected_chunks = (total_bytes - 1u64) / (CHUNK_SIZE as u64) + 1u64;
+    if(total_chunks != expected_chunks) {
+        return(false, @ledger_register_por_model)
+    };
+    for(0..Vec::len(&ledger.registered_por_models)) { i =>
+        if(ct_eq_32(&ledger.registered_por_models[i].model_id, model_id)) {
+            return(ledger.registered_por_models[i].total_bytes == total_bytes
+                and { ledger.registered_por_models[i].total_chunks == total_chunks }, @ledger_register_por_model)
+        };
+    };
+    if(Vec::len(&ledger.registered_por_models) >= MAX_ONCHAIN_REG_ENTRIES) {
+        return(false, @ledger_register_por_model)
+    };
+    Vec::push(&mut ledger.registered_por_models, LedgerPorModel {
+        model_id: *model_id,
+        total_bytes: total_bytes,
+        total_chunks: total_chunks,
+        reg_height: ledger.height,
+    });
+    true
+}
+
+pub fn ledger_find_por_model(ledger: &Ledger, model_id: &[u8; 32]) -> Option<usize> {
+    for(0..Vec::len(&ledger.registered_por_models)) { i =>
+        if(ct_eq_32(&ledger.registered_por_models[i].model_id, model_id)) {
+            return(Some(i), @ledger_find_por_model)
+        };
+    };
+    None
+}
+
+pub fn ledger_register_por_replica(
+    ledger: &mut Ledger,
+    provider_pk: &[u8; 32],
+    model_id: &[u8; 32],
+    shard_idx: u64,
+    replica_root: &[u8; 32],
+    key_roots: &Vec<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    let z = bytes32_zero();
+    if(ct_eq_32(provider_pk, &z) or { ct_eq_32(replica_root, &z) } or { Vec::len(key_roots) != SEAL_LAYERS }) {
+        return(None, @ledger_register_por_replica)
+    };
+    match(ledger_find_por_model(ledger, model_id)) {
+        None => return(None, @ledger_register_por_replica),
+        Some(_) => ()
+    };
+    let d_pk = Digest { bytes: *provider_pk };
+    let d_mid = Digest { bytes: *model_id };
+    let rid = compute_replica_id(&d_pk, &d_mid, shard_idx).bytes;
+    for(0..Vec::len(&ledger.registered_por_replicas)) { i =>
+        if(ct_eq_32(&ledger.registered_por_replicas[i].replica_id, &rid)) {
+            if(ct_eq_32(&ledger.registered_por_replicas[i].replica_root, replica_root)) {
+                return(Some(rid), @ledger_register_por_replica)
+            } else {
+                return(None, @ledger_register_por_replica)
+            }
+        };
+    };
+    if(Vec::len(&ledger.registered_por_replicas) >= MAX_ONCHAIN_REG_ENTRIES) {
+        return(None, @ledger_register_por_replica)
+    };
+    let mut krs: Vec<[u8; 32]> = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { l => Vec::push(&mut krs, key_roots[l]) };
+    Vec::push(&mut ledger.registered_por_replicas, LedgerPorReplica {
+        provider_pk: *provider_pk,
+        model_id: *model_id,
+        shard_idx: shard_idx,
+        replica_id: rid,
+        replica_root: *replica_root,
+        key_roots: krs,
+        reg_height: ledger.height,
+    });
+    Some(rid)
+}
+
+pub fn ledger_find_por_replica(ledger: &Ledger, replica_id: &[u8; 32]) -> Option<usize> {
+    for(0..Vec::len(&ledger.registered_por_replicas)) { i =>
+        if(ct_eq_32(&ledger.registered_por_replicas[i].replica_id, replica_id)) {
+            return(Some(i), @ledger_find_por_replica)
+        };
+    };
+    None
+}
+
+pub fn ledger_register_vrf_key(
+    ledger: &mut Ledger,
+    provider_pk: &[u8; 32],
+    vrf_root: &[u8; 32],
+    vrf_num_slots: u64,
+    vrf_reg_slot: u64,
+    pop_sig: &Vec<u8>,
+) -> Bool {
+    let z = bytes32_zero();
+    if(ct_eq_32(provider_pk, &z) or { ct_eq_32(vrf_root, &z) }
+        or { vrf_num_slots < 2u64 } or { vrf_num_slots > 16777216u64 }
+        or { Vec::len(pop_sig) != SLH_SIG_BYTES }) {
+        return(false, @ledger_register_vrf_key)
+    };
+    let pop_dig = compute_vrf_proposer_pop_digest(provider_pk, vrf_root, vrf_num_slots, vrf_reg_slot);
+    let pop_v = Vec::from_array(pop_dig);
+    if(not(slh_verify(provider_pk, Vec::as_slice(&pop_v), Vec::as_slice(pop_sig)))) {
+        return(false, @ledger_register_vrf_key)
+    };
+    for(0..Vec::len(&ledger.registered_vrf_keys)) { i =>
+        if(ct_eq_32(&ledger.registered_vrf_keys[i].provider_pk, provider_pk)
+            and { ct_eq_32(&ledger.registered_vrf_keys[i].vrf_root, vrf_root) }
+            and { ledger.registered_vrf_keys[i].vrf_num_slots == vrf_num_slots }
+            and { ledger.registered_vrf_keys[i].vrf_reg_slot == vrf_reg_slot }) {
+            return(true, @ledger_register_vrf_key)
+        };
+    };
+    if(Vec::len(&ledger.registered_vrf_keys) >= MAX_ONCHAIN_REG_ENTRIES) {
+        return(false, @ledger_register_vrf_key)
+    };
+    Vec::push(&mut ledger.registered_vrf_keys, LedgerVrfKey {
+        provider_pk: *provider_pk,
+        vrf_root: *vrf_root,
+        vrf_num_slots: vrf_num_slots,
+        vrf_reg_slot: vrf_reg_slot,
+        reg_height: ledger.height,
+    });
+    true
+}
+
+pub fn ledger_find_vrf_key(
+    ledger: &Ledger,
+    provider_pk: &[u8; 32],
+    vrf_root: &[u8; 32],
+    vrf_num_slots: u64,
+    vrf_reg_slot: u64,
+) -> Option<usize> {
+    for(0..Vec::len(&ledger.registered_vrf_keys)) { i =>
+        let k = &ledger.registered_vrf_keys[i];
+        if(ct_eq_32(&k.provider_pk, provider_pk)
+            and { ct_eq_32(&k.vrf_root, vrf_root) }
+            and { k.vrf_num_slots == vrf_num_slots }
+            and { k.vrf_reg_slot == vrf_reg_slot }) {
+            return(Some(i), @ledger_find_vrf_key)
+        };
+    };
+    None
+}
+
+pub fn ledger_set_por_eligibility_target(ledger: &mut Ledger, target: u64) {
+    ledger.por_eligibility_target = target
+}
+
+pub fn ledger_has_slash_nullifier(ledger: &Ledger, nullifier: &[u8; 32]) -> Bool {
+    for(0..Vec::len(&ledger.consumed_slash_nullifiers)) { i =>
+        if(ct_eq_32(&ledger.consumed_slash_nullifiers[i], nullifier)) {
+            return(true, @ledger_has_slash_nullifier)
+        };
+    };
+    false
+}
+
+pub fn compute_slash_offense_nullifier(
+    reason_code: u8,
+    provider_pk: &[u8; 32],
+    offense_key: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(96);
+    push_ascii_tag(&mut buf, "QUOD-SLASH-NULLIFIER");
+    Vec::push(&mut buf, reason_code);
+    push_bytes32(&mut buf, provider_pk);
+    push_bytes32(&mut buf, offense_key);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn compute_slash_evidence_nullifier(
+    reason_code: u8,
+    provider_pk: &[u8; 32],
+    evidence_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(96);
+    push_ascii_tag(&mut buf, "QUOD-SLASH-EV-NULLIFIER");
+    Vec::push(&mut buf, reason_code);
+    push_bytes32(&mut buf, provider_pk);
+    push_bytes32(&mut buf, evidence_hash);
+    b3_hash(Vec::as_slice(&buf))
+}
+
 // ---- Genesis Initialization ----
+
+fn hex_nibble_l(c: u8) -> u8 {
+    if(c >= 48u8 and { c <= 57u8 }) { c - 48u8 }
+    else if(c >= 97u8 and { c <= 102u8 }) { c - 87u8 }
+    else if(c >= 65u8 and { c <= 70u8 }) { c - 55u8 }
+    else { 0u8 }
+}
+
+fn hex32_const_l(s: &str) -> [u8; 32] {
+    let bs = s.as_bytes();
+    let mut out: [u8; 32] = [0u8; 32];
+    if(bs.len() == 64usize) {
+        for(0..32) { i =>
+            out[i] = int_or(int_shl(hex_nibble_l(bs[i * 2]), 4u8), hex_nibble_l(bs[i * 2 + 1]))
+        }
+    };
+    out
+}
 
 pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
     let mut ledger = Ledger {
@@ -670,6 +1111,43 @@ pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
         utxos: Vec::new(),
         smt: SparseMerkleTree::new(),
         blocks: Vec::new(),
+        slash_seq: 0u64,
+        por_eligibility_target: 18446744073709551615u64,
+        consumed_slash_nullifiers: Vec::new(),
+        epoch_beacons: Vec::new(),
+        approved_models: Vec::new(),
+        registered_por_models: Vec::new(),
+        registered_por_replicas: Vec::new(),
+        registered_vrf_keys: Vec::new(),
+    };
+
+    // Archive genesis beacon at epoch 0 & pre-register canonical genesis approved models!
+    let z = bytes32_zero();
+    if(not(ct_eq_32(&cfg.initial_beacon, &z))) {
+        let _ = ledger_archive_epoch_beacon(&mut ledger, 0u32, cfg.initial_beacon);
+    };
+    let qwen_id = hex32_const_l("143d58ef57dbf480b0112a527545a66cab5c91ea890e32025ab6b968dd56bca4");
+    let tiny_id = hex32_const_l("c7b7594def99ac9c8bf7a4c8128f21e192f278195b4246a89dfd0d4b5417b157");
+    let _ = ledger_register_approved_model(&mut ledger, &qwen_id, 152064u32, 8700000000u64);
+    let _ = ledger_register_approved_model(&mut ledger, &tiny_id, 50257u32, 33554432u64);
+
+    // Pre-register canonical local-node 1-sector PoR bootstrap model + founder replica ONLY for
+    // local-node single-day wallet RPC genesis (`fair_launch=false, vest_days=1, interval=0`)!
+    if(not(cfg.fair_launch)
+        and { cfg.founder_vest_days == 1u64 }
+        and { cfg.founder_vest_interval_blocks == 0u64 }
+        and { not(ct_eq_32(&cfg.founder_pk, &z)) }) {
+        let mut por_model_data = Vec::with_capacity(SECTOR_BYTES);
+        for(0..SECTOR_BYTES) { i => Vec::push(&mut por_model_data, int_and((i * 17 + 13) as u32, 0xffu32) as u8) };
+        let por_tree = compute_model_root(&por_model_data);
+        let mid_arr = por_tree.model_id.bytes;
+        let _ = ledger_register_por_model(&mut ledger, &mid_arr, por_tree.total_bytes, por_tree.total_chunks as u64);
+        let por_rep = seal_sector(&Digest { bytes: cfg.founder_pk }, &por_tree.model_id, 0u64, &por_model_data);
+        let krs_d = replica_key_roots(&por_rep);
+        let mut krs_a: Vec<[u8; 32]> = Vec::with_capacity(SEAL_LAYERS);
+        for(0..SEAL_LAYERS) { l => Vec::push(&mut krs_a, krs_d[l].bytes) };
+        let rroot_a = por_rep.replica_tree.model_id.bytes;
+        let _ = ledger_register_por_replica(&mut ledger, &cfg.founder_pk, &mid_arr, 0u64, &rroot_a, &krs_a);
     };
 
     let mut genesis_txs: Vec<Transaction> = Vec::new();
@@ -684,12 +1162,17 @@ pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
         let mut outs: Vec<TxOut> = Vec::with_capacity(n_days);
         for(0..n_days) { d =>
             let amt = if(d == 0usize) { daily_base + dust } else { daily_base };
-            let unlock_h = (d as u64) * cfg.founder_vest_interval_blocks;
+            // MED-1: Checked multiplication for unlock_height (never wraps on huge vest intervals!)
+            let unlock_h = match(checked_mul_u64(d as u64, cfg.founder_vest_interval_blocks)) {
+                Some(v) => v,
+                None => 18446744073709551615u64
+            };
             Vec::push(&mut outs, TxOut {
                 amount: amt,
                 owner_pk: cfg.founder_pk,
                 unlock_height: unlock_h,
                 is_bond: false,
+                bond_workload_id: bytes32_zero(),
             })
         };
         let gtx = Transaction {
@@ -818,15 +1301,22 @@ pub fn validate_spend_tx(ledger: &Ledger, tx: &Transaction, spend_height: u64) -
 
     // 3. Validate all outputs > 0, strict unbonding lock on any newly created bond output,
     //    and conservation of value: sum_in >= sum_out + burn
+    let z = bytes32_zero();
     let mut sum_out = 0u128;
     for(0..n_out) { i =>
         let o = &tx.outputs[i];
         if(o.amount == 0u128) {
             return(false, @validate_spend_tx)
         };
-        // CRITICAL-2: Reject instantly-spendable fake bond outputs!
-        if(o.is_bond and { not(is_active_bond_utxo(o, spend_height)) }) {
+        // A-CRIT-6: Non-bond output MUST NOT carry a workload_id
+        if(not(o.is_bond) and { not(ct_eq_32(&o.bond_workload_id, &z)) }) {
             return(false, @validate_spend_tx)
+        };
+        // CRITICAL-2 & A-CRIT-6: Reject instantly-spendable fake bond outputs (provider OR curator)!
+        if(o.is_bond) {
+            if(o.unlock_height <= spend_height or { (o.unlock_height - spend_height) < MIN_BOND_UNBOND_LOCK_BLOCKS }) {
+                return(false, @validate_spend_tx)
+            };
         };
         sum_out = match(checked_add_u128(sum_out, o.amount)) {
             None => return(false, @validate_spend_tx),
@@ -855,6 +1345,7 @@ pub fn validate_coinbase_tx(
         or { tx.nonce != expected_height }) {
         return(false, @validate_coinbase_tx)
     };
+    let z = bytes32_zero();
     let mut minted = 0u128;
     for(0..Vec::len(&tx.outputs)) { i =>
         let o = &tx.outputs[i];
@@ -865,13 +1356,17 @@ pub fn validate_coinbase_tx(
         if(not(ct_eq_32(&o.owner_pk, proposer_pk))) {
             return(false, @validate_coinbase_tx)
         };
+        // A-CRIT-6: Non-bond output MUST NOT carry a workload_id
+        if(not(o.is_bond) and { not(ct_eq_32(&o.bond_workload_id, &z)) }) {
+            return(false, @validate_coinbase_tx)
+        };
         // CRITICAL-1: Coinbase maturity (never spendable in same block!)
         if(o.unlock_height <= expected_height
             or { (o.unlock_height - expected_height) < COINBASE_MATURITY_BLOCKS }) {
             return(false, @validate_coinbase_tx)
         };
-        // CRITICAL-2: Bond coinbase outputs must obey MIN_BOND_UNBOND_LOCK_BLOCKS
-        if(o.is_bond and { not(is_active_bond_utxo(o, expected_height)) }) {
+        // CRITICAL-2 & A-CRIT-6: Bond coinbase outputs (provider or curator) must obey MIN_BOND_UNBOND_LOCK_BLOCKS
+        if(o.is_bond and { (o.unlock_height - expected_height) < MIN_BOND_UNBOND_LOCK_BLOCKS }) {
             return(false, @validate_coinbase_tx)
         };
         minted = match(checked_add_u128(minted, o.amount)) {
@@ -959,20 +1454,100 @@ fn apply_validated_tx(ledger: &mut Ledger, tx: &Transaction) -> Bool {
 
 pub fn slash_bounty_txid(
     block_height: u64,
-    slash_idx: u32,
+    slash_seq: u64,
     provider_pk: &[u8; 32],
     requester_pk: &[u8; 32],
     evidence_hash: &[u8; 32]
 ) -> [u8; 32] {
-    let dom = "QUOD-SLASH-BOUNTY-V1".as_bytes();
-    let mut buf = Vec::with_capacity(dom.len() + 108);
+    let dom = "QUOD-SLASH-BOUNTY-V2".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 112);
     for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
     push_u64_le_buf(&mut buf, block_height);
-    push_u32_le_buf(&mut buf, slash_idx);
+    push_u64_le_buf(&mut buf, slash_seq);
     push_bytes32(&mut buf, provider_pk);
     push_bytes32(&mut buf, requester_pk);
     push_bytes32(&mut buf, evidence_hash);
     b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn ledger_total_provider_bond_utxos(ledger: &Ledger, provider_pk: &[u8; 32]) -> u128 {
+    let mut sum = 0u128;
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let o = &ledger.utxos[i].out;
+        if(is_provider_bond_utxo(o) and { ct_eq_32(&o.owner_pk, provider_pk) }) {
+            sum = match(checked_add_u128(sum, o.amount)) {
+                Some(v) => v,
+                None => u128_max()
+            }
+        };
+    };
+    sum
+}
+
+pub fn ledger_total_active_bond(ledger: &Ledger) -> u128 {
+    let mut sum = 0u128;
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let o = &ledger.utxos[i].out;
+        if(is_active_bond_utxo(o, ledger.height)) {
+            sum = match(checked_add_u128(sum, o.amount)) {
+                Some(v) => v,
+                None => u128_max()
+            }
+        };
+    };
+    sum
+}
+
+// Compute dedicated curator bond UTXOs bound to `(curator_pk, workload_id)` with
+// `unlock_height >= current_height + min_lock_blocks`, returning `(sum, min_unlock_height)`!
+pub fn ledger_curator_bond_for_workload(
+    ledger: &Ledger,
+    curator_pk: &[u8; 32],
+    workload_id: &[u8; 32],
+    current_height: u64,
+    min_lock_blocks: u64,
+) -> (u128, u64) {
+    let min_req_unlock = match(checked_add_u64(current_height, min_lock_blocks)) {
+        Some(v) => v,
+        None => return((0u128, 0u64), @ledger_curator_bond_for_workload)
+    };
+    let mut sum = 0u128;
+    let mut min_unlock = 18446744073709551615u64;
+    let mut found_any = false;
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let o = &ledger.utxos[i].out;
+        if(is_curator_bond_for_workload(o, workload_id)
+            and { ct_eq_32(&o.owner_pk, curator_pk) }
+            and { o.unlock_height >= min_req_unlock }) {
+            sum = match(checked_add_u128(sum, o.amount)) {
+                Some(v) => v,
+                None => return((0u128, 0u64), @ledger_curator_bond_for_workload)
+            };
+            if(o.unlock_height < min_unlock) {
+                min_unlock = o.unlock_height
+            };
+            found_any = true
+        };
+    };
+    if(found_any) { (sum, min_unlock) } else { (0u128, 0u64) }
+}
+
+pub fn ledger_total_curator_bond_utxos_for_workload(
+    ledger: &Ledger,
+    curator_pk: &[u8; 32],
+    workload_id: &[u8; 32],
+) -> u128 {
+    let mut sum = 0u128;
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let o = &ledger.utxos[i].out;
+        if(is_curator_bond_for_workload(o, workload_id) and { ct_eq_32(&o.owner_pk, curator_pk) }) {
+            sum = match(checked_add_u128(sum, o.amount)) {
+                Some(v) => v,
+                None => u128_max()
+            }
+        };
+    };
+    sum
 }
 
 fn slash_bond_utxos_raw(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amount: u128) -> u128 {
@@ -980,7 +1555,9 @@ fn slash_bond_utxos_raw(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amoun
     let mut slashed = 0u128;
     let mut i = 0usize;
     while({ remaining > 0u128 and { i < Vec::len(&ledger.utxos) } }) {
-        let is_target = ledger.utxos[i].out.is_bond and { ct_eq_32(&ledger.utxos[i].out.owner_pk, provider_pk) };
+        // A-CRIT-6: ONLY slash dedicated PROVIDER bond UTXOs (never curator bond UTXOs!)
+        let is_target = is_provider_bond_utxo(&ledger.utxos[i].out)
+            and { ct_eq_32(&ledger.utxos[i].out.owner_pk, provider_pk) };
         if(is_target) {
             let amt = ledger.utxos[i].out.amount;
             if(amt <= remaining) {
@@ -990,6 +1567,43 @@ fn slash_bond_utxos_raw(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amoun
                 // Do NOT increment i because swap-remove put a new element at i
             } else {
                 // Partial slash: reduce bond UTXO amount in place and update SMT leaf
+                let txid = ledger.utxos[i].txid;
+                let vout = ledger.utxos[i].vout;
+                ledger.utxos[i].out.amount = amt - remaining;
+                let key = utxo_smt_key(&txid, vout);
+                let val = serialize_txout(&ledger.utxos[i].out);
+                smt_insert(&mut ledger.smt, &key, Vec::as_slice(&val));
+                slashed = slashed + remaining;
+                remaining = 0u128;
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    };
+    slashed
+}
+
+fn slash_curator_bond_utxos_raw(
+    ledger: &mut Ledger,
+    curator_pk: &[u8; 32],
+    workload_id: &[u8; 32],
+    slash_amount: u128,
+) -> u128 {
+    let mut remaining = slash_amount;
+    let mut slashed = 0u128;
+    let mut i = 0usize;
+    while({ remaining > 0u128 and { i < Vec::len(&ledger.utxos) } }) {
+        // A-CRIT-6: ONLY slash dedicated CURATOR bond UTXOs bound to `workload_id`!
+        let is_target = is_curator_bond_for_workload(&ledger.utxos[i].out, workload_id)
+            and { ct_eq_32(&ledger.utxos[i].out.owner_pk, curator_pk) };
+        if(is_target) {
+            let amt = ledger.utxos[i].out.amount;
+            if(amt <= remaining) {
+                remove_utxo_at(ledger, i);
+                remaining = remaining - amt;
+                slashed = slashed + amt
+            } else {
                 let txid = ledger.utxos[i].txid;
                 let vout = ledger.utxos[i].vout;
                 ledger.utxos[i].out.amount = amt - remaining;
@@ -1035,8 +1649,10 @@ pub fn encode_por_consensus_proof(expected_num_challenges: u32, proof: &PorProof
 }
 
 pub fn verify_por_consensus_proof(
+    ledger: &Ledger,
     prev_beacon_eta: &[u8; 32],
     proposer_pk: &[u8; 32],
+    expected_height: u64,
     proof_bytes: &Vec<u8>,
 ) -> Bool {
     let total = Vec::len(proof_bytes);
@@ -1058,25 +1674,78 @@ pub fn verify_por_consensus_proof(
         None => return(false, @verify_por_consensus_proof)
     };
     let z = bytes32_zero();
-    if(proof.total_model_bytes < (CHUNK_SIZE as u64)
+    // A-CRIT-4: Reject arbitrary tiny dummy files (< SECTOR_BYTES) & zero roots!
+    if(proof.total_model_bytes < (SECTOR_BYTES as u64)
         or { Vec::len(&proof.key_roots) != SEAL_LAYERS }
         or { ct_eq_32(&proof.model_id.bytes, &z) }
         or { ct_eq_32(&proof.replica_root.bytes, &z) }) {
         return(false, @verify_por_consensus_proof)
     };
-    let d_eta = Digest { bytes: *prev_beacon_eta };
+
+    // A-CRIT-4: Anchor `model_id` & `total_model_bytes` strictly to pre-registered on-chain PoR models!
+    let m_idx = match(ledger_find_por_model(ledger, &proof.model_id.bytes)) {
+        Some(i) => i,
+        None => return(false, @verify_por_consensus_proof)
+    };
+    let reg_m = &ledger.registered_por_models[m_idx];
+    if(reg_m.reg_height >= expected_height or { reg_m.total_bytes != proof.total_model_bytes }) {
+        return(false, @verify_por_consensus_proof)
+    };
+
+    // A-CRIT-4: Anchor `(proposer_pk, model_id, shard_idx, replica_root, key_roots)` strictly to
+    // pre-registered on-chain PoR replicas (`reg_height < expected_height`)!
     let d_pk  = Digest { bytes: *proposer_pk };
-    verify_por(
+    let exp_rid = compute_replica_id(&d_pk, &proof.model_id, proof.shard_idx).bytes;
+    if(not(ct_eq_32(&exp_rid, &proof.replica_id.bytes))) {
+        return(false, @verify_por_consensus_proof)
+    };
+    let r_idx = match(ledger_find_por_replica(ledger, &exp_rid)) {
+        Some(i) => i,
+        None => return(false, @verify_por_consensus_proof)
+    };
+    let reg_r = &ledger.registered_por_replicas[r_idx];
+    if(reg_r.reg_height >= expected_height
+        or { not(ct_eq_32(&reg_r.provider_pk, proposer_pk)) }
+        or { not(ct_eq_32(&reg_r.model_id, &proof.model_id.bytes)) }
+        or { reg_r.shard_idx != proof.shard_idx }
+        or { not(ct_eq_32(&reg_r.replica_root, &proof.replica_root.bytes)) }
+        or { Vec::len(&reg_r.key_roots) != SEAL_LAYERS }) {
+        return(false, @verify_por_consensus_proof)
+    };
+    for(0..SEAL_LAYERS) { l =>
+        let expected_kr = reg_r.key_roots[l];
+        let actual_kr = proof.key_roots[l].bytes;
+        if(not(ct_eq_32(&expected_kr, &actual_kr))) {
+            return(false, @verify_por_consensus_proof)
+        };
+    };
+
+    let d_eta = Digest { bytes: *prev_beacon_eta };
+    if(not(verify_por(
         &d_eta,
         &d_pk,
         &proof.model_id,
         proof.shard_idx,
-        proof.total_model_bytes,
+        reg_m.total_bytes,
         &proof.replica_root,
         &proof.key_roots,
         num_ch,
         &proof,
-    )
+    ))) {
+        return(false, @verify_por_consensus_proof)
+    };
+
+    // A-CRIT-4: Deterministic PoR eligibility check bound to `(prev_beacon_eta || replica_id || proof_hash)`!
+    let proof_hash = b3_hash(Vec::as_slice(proof_bytes));
+    let mut ebuf = Vec::with_capacity(120);
+    push_ascii_tag(&mut ebuf, "QUOD-POR-ELIG-V1");
+    push_bytes32(&mut ebuf, prev_beacon_eta);
+    push_bytes32(&mut ebuf, &exp_rid);
+    push_bytes32(&mut ebuf, &proof_hash);
+    let elig_h = b3_hash(Vec::as_slice(&ebuf));
+    let elig_v = Vec::from_array(elig_h);
+    let elig_score = read_u64_le_buf(&elig_v, 0);
+    elig_score <= ledger.por_eligibility_target
 }
 
 // ---- 2. Block Consensus Proof: `CONSENSUS_KIND_BONDED_VRF` (2u8) ----
@@ -1146,8 +1815,10 @@ pub fn verify_bonded_vrf_consensus_proof(
     expected_height: u64,
     proof_bytes: &Vec<u8>,
 ) -> Bool {
-    // 1. Proposer MUST hold active slashable bond >= MIN_PROPOSER_BOND in `ledger`!
-    if(ledger_active_bond(ledger, proposer_pk) < MIN_PROPOSER_BOND) {
+    // 1. Proposer MUST hold active slashable provider bond >= MIN_PROPOSER_BOND in `ledger`!
+    let proposer_bond = ledger_active_bond(ledger, proposer_pk);
+    let total_active_bond = ledger_total_active_bond(ledger);
+    if(proposer_bond < MIN_PROPOSER_BOND or { total_active_bond < proposer_bond }) {
         return(false, @verify_bonded_vrf_consensus_proof)
     };
     let total = Vec::len(proof_bytes);
@@ -1168,11 +1839,20 @@ pub fn verify_bonded_vrf_consensus_proof(
     let op_score      = read_u64_le_buf(proof_bytes, 129);
     let br_len        = read_u32_le_buf(proof_bytes, 137) as usize;
     let mut cur = 141usize;
+    // A-CRIT-4: Reject ad-hoc 1-slot trees & verify pre-registration in `ledger.registered_vrf_keys`!
     if(global_slot != expected_height
-        or { vrf_num_slots == 0u64 } or { vrf_num_slots > 16777216u64 }
+        or { vrf_num_slots < 2u64 } or { vrf_num_slots > 16777216u64 }
         or { br_len > 24usize } or { total - cur < br_len * 32usize + 4usize }) {
         return(false, @verify_bonded_vrf_consensus_proof)
     };
+    let k_idx = match(ledger_find_vrf_key(ledger, proposer_pk, &vrf_root, vrf_num_slots, vrf_reg_slot)) {
+        Some(i) => i,
+        None => return(false, @verify_bonded_vrf_consensus_proof)
+    };
+    if(ledger.registered_vrf_keys[k_idx].reg_height >= expected_height) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+
     let mut branch: Vec<[u8; 32]> = Vec::with_capacity(br_len);
     for(0..br_len) { _ =>
         Vec::push(&mut branch, read_bytes32_buf(proof_bytes, cur));
@@ -1202,7 +1882,7 @@ pub fn verify_bonded_vrf_consensus_proof(
         score_u64: op_score,
         branch: branch,
     };
-    vrf_verify_opening_at_global_slot(
+    if(not(vrf_verify_opening_at_global_slot(
         &vrf_root,
         &miner_pk,
         &ledger.beacon_eta,
@@ -1210,7 +1890,22 @@ pub fn verify_bonded_vrf_consensus_proof(
         vrf_reg_slot,
         global_slot,
         vrf_num_slots as usize,
-    )
+    ))) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+
+    // 4. A-CRIT-4: Enforce deterministic overflow-free stake-weighted VRF eligibility target:
+    //      score_u64 / u64::MAX <= proposer_bond / total_active_bond!
+    let mut prop_s = proposer_bond;
+    let mut tot_s  = total_active_bond;
+    while({ tot_s > 1000000000000000000u128 }) {
+        tot_s  = int_shr(tot_s, 1u128);
+        prop_s = int_shr(prop_s, 1u128)
+    };
+    if(tot_s == 0u128) {
+        return(false, @verify_bonded_vrf_consensus_proof)
+    };
+    (op_score as u128) * tot_s <= 18446744073709551615u128 * prop_s
 }
 
 pub fn verify_block_consensus_proof(ledger: &Ledger, blk: &Block) -> Bool {
@@ -1226,7 +1921,7 @@ pub fn verify_block_consensus_proof(ledger: &Ledger, blk: &Block) -> Bool {
         return(false, @verify_block_consensus_proof)
     };
     if(blk.consensus_kind == CONSENSUS_KIND_POR) {
-        verify_por_consensus_proof(&ledger.beacon_eta, &blk.header.proposer_pk, &blk.consensus_proof_bytes)
+        verify_por_consensus_proof(ledger, &ledger.beacon_eta, &blk.header.proposer_pk, blk.header.height, &blk.consensus_proof_bytes)
     } else if(blk.consensus_kind == CONSENSUS_KIND_BONDED_VRF) {
         verify_bonded_vrf_consensus_proof(ledger, &blk.header.proposer_pk, blk.header.height, &blk.consensus_proof_bytes)
     } else {
@@ -1579,6 +2274,7 @@ pub fn encode_spotzk_r2_r3_conflict_evidence(
 }
 
 pub fn verify_spotzk_fraud_evidence_bytes(
+    ledger: &Ledger,
     provider_pk: &[u8; 32],
     evidence_bytes: &Vec<u8>,
 ) -> Bool {
@@ -1654,10 +2350,24 @@ pub fn verify_spotzk_fraud_evidence_bytes(
     if(subtype == SPOTZK_FRAUD_RECEIPT_VIOLATION) {
         if(total - cur < 48usize) { return(false, @verify_spotzk_fraud_evidence_bytes) };
         let client_salt  = read_u64_le_buf(evidence_bytes, cur);
-        let epoch_beacon = read_bytes32_buf(evidence_bytes, cur + 8);
-        let vocab_size   = read_u32_le_buf(evidence_bytes, cur + 40);
+        let wit_beacon   = read_bytes32_buf(evidence_bytes, cur + 8);
+        let wit_vocab    = read_u32_le_buf(evidence_bytes, cur + 40);
         let n_toks       = read_u32_le_buf(evidence_bytes, cur + 44) as usize;
         cur = cur + 48usize;
+        // A-CRIT-3: NEVER trust witness-supplied `epoch_beacon` or `vocab_size`!
+        // Look up BOTH strictly from canonical on-chain `ledger` state and reject if missing or mismatched!
+        let epoch_beacon = match(ledger_lookup_epoch_beacon(ledger, epoch_id)) {
+            Some(b) => b,
+            None => return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+        let canon_model = match(ledger_lookup_approved_model(ledger, &model_id)) {
+            Some(m) => m,
+            None => return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
+        let vocab_size = canon_model.vocab_size;
+        if(not(ct_eq_32(&wit_beacon, &epoch_beacon)) or { wit_vocab != vocab_size }) {
+            return(false, @verify_spotzk_fraud_evidence_bytes)
+        };
         if(vocab_size == 0u32 or { seq_len < 48u64 } or { seq_len > 64u64 }
             or { (n_toks as u64) != seq_len } or { prefill_len == 0u64 } or { prefill_len > seq_len }
             or { total - cur != n_toks * 4usize }) {
@@ -1796,7 +2506,30 @@ pub fn verify_spotzk_fraud_evidence_bytes(
     }
 }
 
-pub fn verify_slash_record_evidence(rec: &SlashRecord) -> Bool {
+fn extract_slash_offense_key(rec: &SlashRecord) -> Option<[u8; 32]> {
+    let ev_len = Vec::len(&rec.evidence_bytes);
+    if(rec.reason_code == SLASH_REASON_SPOTZK) {
+        // Canonical offense key for Spot-ZK = `session_id` at bytes [6..38]
+        if(ev_len < 38usize) { None } else { Some(read_bytes32_buf(&rec.evidence_bytes, 6)) }
+    } else if(rec.reason_code == SLASH_REASON_EQUIVOCATION) {
+        // Canonical offense key for XMSS equivocation = H("QUOD-EQ-KEY" || xmss_root || pre_a.epoch)
+        if(ev_len < 81usize) {
+            None
+        } else {
+            let xmss_root = read_bytes32_buf(&rec.evidence_bytes, 5);
+            let eq_epoch = read_u32_le_buf(&rec.evidence_bytes, 77);
+            let mut buf = Vec::with_capacity(52);
+            push_ascii_tag(&mut buf, "QUOD-EQ-KEY-V1");
+            push_bytes32(&mut buf, &xmss_root);
+            push_u32_le_buf(&mut buf, eq_epoch);
+            Some(b3_hash(Vec::as_slice(&buf)))
+        }
+    } else {
+        None
+    }
+}
+
+pub fn verify_slash_record_evidence(ledger: &Ledger, rec: &SlashRecord) -> Bool {
     let ev_len = Vec::len(&rec.evidence_bytes);
     if(ev_len == 0usize or { ev_len > MAX_SLASH_EVIDENCE_BYTES }) {
         return(false, @verify_slash_record_evidence)
@@ -1806,7 +2539,7 @@ pub fn verify_slash_record_evidence(rec: &SlashRecord) -> Bool {
         return(false, @verify_slash_record_evidence)
     };
     if(rec.reason_code == SLASH_REASON_SPOTZK) {
-        verify_spotzk_fraud_evidence_bytes(&rec.provider_pk, &rec.evidence_bytes)
+        verify_spotzk_fraud_evidence_bytes(ledger, &rec.provider_pk, &rec.evidence_bytes)
     } else if(rec.reason_code == SLASH_REASON_EQUIVOCATION) {
         verify_xmss_equivocation_evidence_bytes(&rec.provider_pk, &rec.evidence_bytes)
     } else {
@@ -1815,13 +2548,18 @@ pub fn verify_slash_record_evidence(rec: &SlashRecord) -> Bool {
 }
 
 // Deterministically apply an on-chain `SlashRecord` inside block execution (updates utxos, SMT,
-// total_burned (90%), and mints the real 10% requester bounty UTXO when `requester_pk != 0`!)
-// FINAL-CRIT-1: Verifies self-contained cryptographic fraud evidence BEFORE slashing a single unit!
+// total_burned (90%), consumed_slash_nullifiers, slash_seq, and mints the real 10% requester
+// bounty UTXO when `requester_pk != 0`!)
+// FINAL-CRIT-1 + A-CRIT-5:
+//   - Verifies self-contained cryptographic fraud evidence against on-chain `ledger` state
+//   - Enforces on-chain replay nullifiers (blocks within-block AND cross-block replay 100%)
+//   - Enforces canonical protocol `slash_amount == full_eligible_bond` (no partial 1-quod splits!)
+//   - 100% ATOMIC: validates ALL overflow, nullifier, & bounty txid guards BEFORE mutating `ledger`!
 pub fn ledger_apply_slash_record(
     ledger: &mut Ledger,
     rec: &SlashRecord,
     block_height: u64,
-    slash_idx: u32
+    _slash_idx: u32
 ) -> (Bool, u128, u128, u128) {
     let z = bytes32_zero();
     if(rec.slash_amount == 0u128
@@ -1830,38 +2568,64 @@ pub fn ledger_apply_slash_record(
         or { rec.reason_code != SLASH_REASON_SPOTZK and { rec.reason_code != SLASH_REASON_EQUIVOCATION } }) {
         return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
     };
-    // FINAL-CRIT-1: Cryptographically verify self-contained fraud proof (NO fabricated SlashRecords!)
-    if(not(verify_slash_record_evidence(rec))) {
+    // 1. Cryptographically verify self-contained fraud proof against on-chain `ledger` state!
+    if(not(verify_slash_record_evidence(ledger, rec))) {
         return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
     };
-    // Only slashes `is_bond == true` UTXOs; enforce `rec.slash_amount <= actual_slashed` strictly!
-    let slashed = slash_bond_utxos_raw(ledger, &rec.provider_pk, rec.slash_amount);
-    if(slashed == 0u128 or { rec.slash_amount > slashed }) {
+    // 2. A-CRIT-5: Extract canonical offense key & check replay nullifiers BEFORE any mutation!
+    let offense_key = match(extract_slash_offense_key(rec)) {
+        Some(k) => k,
+        None => return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
+    };
+    let off_nul = compute_slash_offense_nullifier(rec.reason_code, &rec.provider_pk, &offense_key);
+    let ev_nul  = compute_slash_evidence_nullifier(rec.reason_code, &rec.provider_pk, &rec.evidence_hash);
+    if(ledger_has_slash_nullifier(ledger, &off_nul) or { ledger_has_slash_nullifier(ledger, &ev_nul) }) {
         return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
     };
+    // 3. A-CRIT-5: Enforce canonical protocol `slash_amount == full_eligible_bond` (no partial splits)!
+    let full_bond = ledger_total_provider_bond_utxos(ledger, &rec.provider_pk);
+    if(full_bond == 0u128 or { rec.slash_amount != full_bond }) {
+        return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
+    };
+    // 4. Pre-validate ALL arithmetic & bounty txid uniqueness BEFORE mutating `ledger` (100% ATOMIC)!
     let has_requester = not(ct_eq_32(&rec.requester_pk, &z));
-    let bounty = if(has_requester) { slashed / 10u128 } else { 0u128 };
-    let burned = slashed - bounty;
+    let bounty = if(has_requester) { full_bond / 10u128 } else { 0u128 };
+    let burned = full_bond - bounty;
+    let next_burned = match(checked_add_u128(ledger.total_burned, burned)) {
+        Some(v) => v,
+        None => return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
+    };
+    let next_seq = match(checked_add_u64(ledger.slash_seq, 1u64)) {
+        Some(v) => v,
+        None => return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
+    };
+    let unlock_h = match(checked_add_u64(block_height, COINBASE_MATURITY_BLOCKS)) {
+        Some(v) => v,
+        None => return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
+    };
+    let b_txid = slash_bounty_txid(block_height, ledger.slash_seq, &rec.provider_pk, &rec.requester_pk, &rec.evidence_hash);
+    if(bounty > 0u128 and { find_utxo_index(ledger, &b_txid, 0u32).is_some() }) {
+        return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
+    };
+
+    // 5. Commit mutations atomically (all preconditions verified!)
+    let slashed = slash_bond_utxos_raw(ledger, &rec.provider_pk, full_bond);
+    if(slashed != full_bond) {
+        return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
+    };
     if(bounty > 0u128) {
-        let b_txid = slash_bounty_txid(block_height, slash_idx, &rec.provider_pk, &rec.requester_pk, &rec.evidence_hash);
-        let unlock_h = match(checked_add_u64(block_height, COINBASE_MATURITY_BLOCKS)) {
-            Some(v) => v,
-            None => return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
-        };
-        let ok_ins = insert_utxo_internal(ledger, &b_txid, 0u32, TxOut {
+        let _ = insert_utxo_internal(ledger, &b_txid, 0u32, TxOut {
             amount: bounty,
             owner_pk: rec.requester_pk,
             unlock_height: unlock_h,
             is_bond: false,
+            bond_workload_id: bytes32_zero(),
         });
-        if(not(ok_ins)) {
-            return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
-        };
     };
-    ledger.total_burned = match(checked_add_u128(ledger.total_burned, burned)) {
-        Some(v) => v,
-        None => return((false, 0u128, 0u128, 0u128), @ledger_apply_slash_record)
-    };
+    ledger.total_burned = next_burned;
+    ledger.slash_seq = next_seq;
+    Vec::push(&mut ledger.consumed_slash_nullifiers, off_nul);
+    Vec::push(&mut ledger.consumed_slash_nullifiers, ev_nul);
     (true, slashed, bounty, burned)
 }
 
@@ -1987,6 +2751,8 @@ pub fn ledger_produce_block_with_version_bits(
     ledger.smt = scratch.smt;
     ledger.total_minted = scratch.total_minted;
     ledger.total_burned = scratch.total_burned;
+    ledger.consumed_slash_nullifiers = scratch.consumed_slash_nullifiers;
+    ledger.slash_seq = scratch.slash_seq;
     ledger.height = next_height;
     ledger.tip_hash = block_header_hash(&blk.header);
     ledger.beacon_eta = eta;
@@ -2093,6 +2859,8 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
     ledger.smt = scratch.smt;
     ledger.total_minted = scratch.total_minted;
     ledger.total_burned = scratch.total_burned;
+    ledger.consumed_slash_nullifiers = scratch.consumed_slash_nullifiers;
+    ledger.slash_seq = scratch.slash_seq;
     ledger.height = expected_height;
     ledger.tip_hash = block_header_hash(&blk.header);
     ledger.beacon_eta = expected_eta;
@@ -2376,8 +3144,9 @@ fn trace_lineage_to_genesis(cm: &ChainManager, blk: &Block) -> LineageTrace {
     LineageTrace::ReachedGenesis(asc)
 }
 
-fn validate_branch_from_genesis(genesis: &GenesisConfig, branch: &Vec<Block>) -> Option<Ledger> {
+fn validate_branch_from_genesis(genesis: &GenesisConfig, base_ledger: &Ledger, branch: &Vec<Block>) -> Option<Ledger> {
     let mut scratch = ledger_from_genesis(genesis);
+    ledger_copy_registries(&mut scratch, base_ledger);
     for(0..Vec::len(branch)) { i =>
         if(not(ledger_apply_block(&mut scratch, &branch[i]))) {
             return(None, @validate_branch_from_genesis)
@@ -2510,7 +3279,7 @@ fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
             let blk_copy = clone_block(&cm.all_blocks[i]);
             match(trace_lineage_to_genesis(cm, &blk_copy)) {
                 LineageTrace::ReachedGenesis(branch) =>
-                    match(validate_branch_from_genesis(&cm.genesis, &branch)) {
+                    match(validate_branch_from_genesis(&cm.genesis, &cm.active, &branch)) {
                         Some(scratch) =>
                             best_height = scratch.height;
                             best_tip = scratch.tip_hash;
@@ -2589,7 +3358,7 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
             },
         LineageTrace::ReachedGenesis(branch) =>
             // Validate EVERY block on the candidate branch from genesis on a fresh scratch Ledger BEFORE touching cm.active!
-            let scratch = match(validate_branch_from_genesis(&cm.genesis, &branch)) {
+            let scratch = match(validate_branch_from_genesis(&cm.genesis, &cm.active, &branch)) {
                 None => return(ChainSubmitResult::Rejected, @chain_submit_block),
                 Some(l) => l
             };
@@ -2614,44 +3383,75 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
     }
 }
 
-// Atomically slash up to `slash_amount` from a dishonest curator's bonded UTXOs
+// Atomically slash 100% of a dishonest curator's DEDICATED bond UTXOs bound to `workload_id`
 // after verifying an objective on-chain workload fraud proof (sparsity, low-rank, or unavailability),
-// minting a real 10% challenger bounty UTXO and burning 90% while preserving exact SMT & supply conservation!
+// minting a real 10% challenger bounty UTXO and burning 90% while preserving exact SMT, nullifiers, & supply conservation!
 pub fn ledger_slash_curator_bond_with_bounty(
     ledger: &mut Ledger,
     curator_pk: &[u8; 32],
+    workload_id: &[u8; 32],
     challenger_pk: &[u8; 32],
     slash_amount: u128,
     evidence_hash: &[u8; 32]
 ) -> (Bool, u128, u128, u128) {
     let z = bytes32_zero();
-    if(slash_amount == 0u128 or { ct_eq_32(curator_pk, &z) } or { ct_eq_32(evidence_hash, &z) }) {
+    if(slash_amount == 0u128
+        or { ct_eq_32(curator_pk, &z) }
+        or { ct_eq_32(workload_id, &z) }
+        or { ct_eq_32(evidence_hash, &z) }) {
         return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
     };
-    let slashed = slash_bond_utxos_raw(ledger, curator_pk, slash_amount);
-    if(slashed == 0u128) {
+    // A-CRIT-5: Replay nullifier guard on `(SLASH_REASON_CURATOR, curator_pk, workload_id)` & `evidence_hash`!
+    let off_nul = compute_slash_offense_nullifier(SLASH_REASON_CURATOR, curator_pk, workload_id);
+    let ev_nul  = compute_slash_evidence_nullifier(SLASH_REASON_CURATOR, curator_pk, evidence_hash);
+    if(ledger_has_slash_nullifier(ledger, &off_nul) or { ledger_has_slash_nullifier(ledger, &ev_nul) }) {
         return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
     };
+    // A-CRIT-6: Check dedicated curator bond UTXOs bound strictly to `workload_id` BEFORE mutating!
+    let avail = ledger_total_curator_bond_utxos_for_workload(ledger, curator_pk, workload_id);
+    if(avail == 0u128) {
+        return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
+    };
+    let target_slash = if(slash_amount > avail) { avail } else { slash_amount };
     let has_challenger = not(ct_eq_32(challenger_pk, &z));
-    let bounty = if(has_challenger) { slashed / 10u128 } else { 0u128 };
-    let burned = slashed - bounty;
+    let bounty = if(has_challenger) { target_slash / 10u128 } else { 0u128 };
+    let burned = target_slash - bounty;
+    // A-CRIT-5: Validate ALL arithmetic & non-colliding bounty txid BEFORE mutating `ledger` (100% ATOMIC)!
+    let next_burned = match(checked_add_u128(ledger.total_burned, burned)) {
+        Some(v) => v,
+        None => return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
+    };
+    let next_seq = match(checked_add_u64(ledger.slash_seq, 1u64)) {
+        Some(v) => v,
+        None => return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
+    };
+    let unlock_h = match(checked_add_u64(ledger.height, COINBASE_MATURITY_BLOCKS)) {
+        Some(v) => v,
+        None => return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
+    };
+    let b_txid = slash_bounty_txid(ledger.height, ledger.slash_seq, curator_pk, challenger_pk, evidence_hash);
+    if(bounty > 0u128 and { find_utxo_index(ledger, &b_txid, 0u32).is_some() }) {
+        return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
+    };
+
+    // Commit atomically after all preconditions succeeded!
+    let slashed = slash_curator_bond_utxos_raw(ledger, curator_pk, workload_id, target_slash);
+    if(slashed != target_slash) {
+        return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
+    };
     if(bounty > 0u128) {
-        let b_txid = slash_bounty_txid(ledger.height, 9999u32, curator_pk, challenger_pk, evidence_hash);
-        let unlock_h = match(checked_add_u64(ledger.height, COINBASE_MATURITY_BLOCKS)) {
-            Some(v) => v,
-            None => return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
-        };
-        let ok_ins = insert_utxo_internal(ledger, &b_txid, 0u32, TxOut {
+        let _ = insert_utxo_internal(ledger, &b_txid, 0u32, TxOut {
             amount: bounty,
             owner_pk: *challenger_pk,
             unlock_height: unlock_h,
             is_bond: false,
+            bond_workload_id: bytes32_zero(),
         });
-        if(not(ok_ins)) {
-            return((false, 0u128, 0u128, 0u128), @ledger_slash_curator_bond_with_bounty)
-        };
     };
-    ledger.total_burned = ledger.total_burned + burned;
+    ledger.total_burned = next_burned;
+    ledger.slash_seq = next_seq;
+    Vec::push(&mut ledger.consumed_slash_nullifiers, off_nul);
+    Vec::push(&mut ledger.consumed_slash_nullifiers, ev_nul);
     (true, slashed, bounty, burned)
 }
 

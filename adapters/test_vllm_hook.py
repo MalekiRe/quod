@@ -118,6 +118,7 @@ def main() -> None:
             wallet_file=wallet_path,
             wallet_pass=wallet_pass,
             state_dir=state_dir,
+            trusted_epoch=100,
             timeout=30.0,
         )
 
@@ -474,10 +475,18 @@ def main() -> None:
         bad_env = dict(os.environ)
         bad_env["QUOD_WALLET_PASS"] = "wrong-passphrase"
         p_badp = subprocess.run(
-            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, req_file_ok],
+            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, "--trusted-epoch", str(epoch_id), req_file_ok],
             capture_output=True, text=True, timeout=30, env=bad_env,
         )
         assert_eq(p_badp.returncode, 2, "Wrong wallet passphrase rejected with exit 2")
+
+        # 13b2. [A-MED-2] Omitted `--trusted-epoch` -> MUST fail closed (exit 2, reason='missing_trusted_epoch')!
+        p_note = subprocess.run(
+            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, req_file_ok],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        assert_eq(p_note.returncode, 2, "Omitted --trusted-epoch rejected with exit 2")
+        assert_eq(json.loads(p_note.stdout)["reason"], "missing_trusted_epoch", "Omitted --trusted-epoch reason")
 
         # 13c. `provider_seed_hex` in CLI argv -> MUST fail closed (exit 2)!
         p_seed_cli = subprocess.run(
@@ -493,7 +502,7 @@ def main() -> None:
         with open(req_file_seed, "w", encoding="utf-8") as f:
             json.dump(seed_req, f)
         p_seed_req = subprocess.run(
-            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, req_file_seed],
+            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, "--trusted-epoch", str(epoch_id), req_file_seed],
             capture_output=True, text=True, timeout=30, env=env,
         )
         assert_eq(p_seed_req.returncode, 2, "provider_seed_hex in request file rejected with exit 2")
@@ -512,7 +521,7 @@ def main() -> None:
         with open(dup_json_path, "w", encoding="utf-8") as f:
             f.write(dup_raw)
         p_dup = subprocess.run(
-            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, dup_json_path],
+            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, "--trusted-epoch", str(epoch_id), dup_json_path],
             capture_output=True, text=True, timeout=30, env=env,
         )
         assert_eq(p_dup.returncode, 2, "Duplicate JSON keys rejected with exit 2")
@@ -522,7 +531,7 @@ def main() -> None:
         with open(trail_json_path, "w", encoding="utf-8") as f:
             f.write(raw_ok + " trailing_garbage")
         p_trail = subprocess.run(
-            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, trail_json_path],
+            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, "--trusted-epoch", str(epoch_id), trail_json_path],
             capture_output=True, text=True, timeout=30, env=env,
         )
         assert_eq(p_trail.returncode, 2, "Trailing garbage after JSON '}' rejected with exit 2")
@@ -540,7 +549,7 @@ def main() -> None:
                 sv = ("true" if v else "false") if isinstance(v, bool) else str(v)
                 f.write(f"{k}={sv}\r\n".encode("utf-8"))
         p_cr = subprocess.run(
-            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, kv_cr_path],
+            [quod_bin, "sidecar-verify", "--wallet-file", wallet_path, "--state-dir", state_dir, "--trusted-epoch", str(epoch_id), kv_cr_path],
             capture_output=True, text=True, timeout=30, env=env,
         )
         assert_eq(p_cr.returncode, 2, "KV CR injection rejected with exit 2")
