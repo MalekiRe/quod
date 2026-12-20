@@ -1,0 +1,2742 @@
+// ============================================================================
+// Glorious-Binius v3 Turbo: Zero-Knowledge O(log^2 N) Multiplicative-Coset
+//   BaseFold FRI PCS over BabyBear / BB4 (Post-Quantum Hash-Only BLAKE3!)
+//
+//   Features:
+//     - Exact Zero-Knowledge Blinding (2 extra variables: X_0 masks all
+//       Sumcheck rounds & folded layers; X_{m-1} adds >= 512 random BB4
+//       coefficients masking all q=64 Layer-0 FRI coset queries!)
+//     - Native RTX 3080 DIF Coset NTT (Rate 1/4) -> bit-reversed evaluations
+//       so every 4 consecutive BB4s [4c..4c+3] are an exact FRI coset
+//       {x, -x, J*x, -J*x} = 64 bytes = 1 single BLAKE3 leaf block!
+//     - Reuses exact RFC BLAKE3 GPU Merkle & Query-Gather kernels from v2
+//     - Single-point & Multi-point Batched ZK BaseFold Openings
+//     - 100% Standalone CPU Verifier (O(q * log^2 N) time, ZERO private witness)
+// ============================================================================
+
+use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
+use std::fingerprint::{blake3, Digest256};
+use std::gpu::{
+    global_id_x, gpu_tid_x, gpu_bid_x, gpu_bdim_x, gpu_gdim_x, gpu_brev_u32,
+    gpu_ld_global_u32, gpu_st_global_u32, gpu_ld_shared_u32, gpu_st_shared_u32,
+    gpu_syncthreads,
+};
+use std::host::{eprintln, exit};
+use std::intrinsics::{
+    int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_add, int_wrapping_mul,
+    ptr_address, ptr_const,
+};
+use std::vec::{Vec};
+
+use crate::bb31::{
+    BB_P, BB_P_U64, BB_COSET_G, BB_INV2,
+    bb_add, bb_sub, bb_mul, bb_pow, bb_inv, bb_root_of_unity,
+    BB4, bb4_zero, bb4_one, bb4_from_bb, bb4_new, bb4_eq,
+    bb4_add, bb4_sub, bb4_scale, bb4_mul,
+    Transcript31, Blake3Rng31, bb4_eq_table, bb4_eq_eval, bb4_lagrange_deg2,
+    hash_bb4_coset4,
+};
+use crate::transcript::{digest_eq, hash_merkle_node};
+use crate::pcs::{PcsGpuFuncs, merkle_cap_bits};
+
+fn check_cu31<T>(label: &str, r: Result<T, i32>) -> T / {std::host::Console, std::host::Process} {
+    r else { rc => eprintln(("CUDA error in " + label + ": " + rc as i64).as_str()); exit(71i32) }
+}
+
+fn clone_digest_vec31(v: &Vec<Digest256>) -> Vec<Digest256> {
+    let mut out = Vec::with_capacity(v.len());
+    for(0..v.len()) { i => Vec::push(&mut out, v[i]) };
+    out
+}
+
+fn words_to_digest31(words: &Vec<u32>, base: usize) -> Digest256 {
+    let mut bs = Vec::with_capacity(32);
+    for(0..8) { i =>
+        let w = words[base + i];
+        Vec::push(&mut bs, int_and(w, 255u32) as u8);
+        Vec::push(&mut bs, int_and(int_shr(w, 8u32), 255u32) as u8);
+        Vec::push(&mut bs, int_and(int_shr(w, 16u32), 255u32) as u8);
+        Vec::push(&mut bs, int_and(int_shr(w, 24u32), 255u32) as u8)
+    };
+    Digest256::from_bytes(Vec::as_slice(&bs)) else { _ => blake3(Vec::as_slice(&Vec::new())) }
+}
+
+// Canonical coset shift for any log_n <= 26:
+//   g(log_n) = 31^{2^{27 - log_n}} mod P
+// Satisfies g(log_n)^4 == g(log_n - 2) automatically across ALL sizes,
+// so polynomials of different sizes align seamlessly in ONE single Radix-4 FRI chain!
+pub fn bb_canon_coset_g(log_n: usize) -> u32 {
+    let shift = 27 - log_n;
+    bb_pow(BB_COSET_G, int_shl(1u64, shift as u64))
+}
+
+// Compute even ZK-blinded variable count >= max(n_vars + 2, 10)
+// Ensures upper half has >= 512 random BB4s > 256 (4 * q for q = 64) for perfect ZK!
+pub fn bb4_zk_vars(n_vars: usize) -> usize {
+    let mut v = n_vars + 2;
+    if(v < 10) { v = 10 };
+    if(v % 2 == 1) { v = v + 1 };
+    v
+}
+
+// Map original query point r (len n_vars) -> ZK query point r_zk (len zk_vars):
+//   r_zk[0] = 0 (X_0 = 0 selects real poly, X_0 = 1 is Sumcheck mask)
+//   r_zk[1..1+n_vars] = r[0..n_vars]
+//   r_zk[1+n_vars..zk_vars] = 0 (X_{zk-1} = 0 selects real half, 1 is FRI mask)
+pub fn map_point_to_zk(r: &Vec<BB4>, zk_vars: usize) -> Vec<BB4> {
+    let mut r_zk = Vec::filled(zk_vars, bb4_zero());
+    for(0..r.len()) { i => r_zk[1 + i] = r[i] };
+    r_zk
+}
+
+// ============================================================================
+// 1. RTX 3080 (sm_86) GPU Kernels for BabyBear/BB4 ZK BaseFold PCS
+// ============================================================================
+
+// Fast GPU counter-mode PRNG (4-round Murmur/SplitMix-style mixer keyed by 128-bit BLAKE3 seed)
+#[inline(always)]
+fn gpu_prng_u32(s0: u32, s1: u32, idx: u32, lane: u32) -> u32 {
+    let mut x = int_xor(idx, s0);
+    x = int_wrapping_mul(int_xor(x, int_shr(x, 16u32)), 0x85EBCA6Bu32);
+    x = int_xor(x, int_wrapping_add(s1, int_wrapping_mul(lane, 0x9E3779B9u32)));
+    x = int_wrapping_mul(int_xor(x, int_shr(x, 13u32)), 0xC2B2AE35u32);
+    x = int_xor(x, int_shr(x, 16u32));
+    // Reduce to [0, BB_P - 1]
+    let v = int_and(x, 0x7FFFFFFFu32);
+    if(v >= BB_P) { v - BB_P } else { v }
+}
+
+// Build ZK-blinded BB4 polynomial F[0..M_zk) from base-field BB vector f[0..K)
+#[gpu_kernel]
+pub fn bb4_zk_blind_from_bb_kernel(
+    src_bb_ptr: u64,
+    dst_bb4_ptr: u64,
+    k_len: u32,
+    m_zk: u32,
+    seed0: u32,
+    seed1: u32,
+) {
+    let j = global_id_x();
+    if(j < m_zk) {
+        let half = int_shr(m_zk, 1u32);
+        let dst = (j as u64) * 4u64;
+        if(j < half and { int_and(j, 1u32) == 0u32 }) {
+            let idx = int_shr(j, 1u32);
+            let v = if(idx < k_len) { unsafe { gpu_ld_global_u32(src_bb_ptr, idx as u64) } } else { 0u32 };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 0u64, v) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 1u64, 0u32) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 2u64, 0u32) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 3u64, 0u32) }
+        } else {
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 0u64, gpu_prng_u32(seed0, seed1, j, 0u32)) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 1u64, gpu_prng_u32(seed0, seed1, j, 1u32)) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 2u64, gpu_prng_u32(seed0, seed1, j, 2u32)) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 3u64, gpu_prng_u32(seed0, seed1, j, 3u32)) }
+        }
+    };
+}
+
+// Build ZK-blinded BB4 polynomial F[0..M_zk) from BB4 vector f[0..K)
+#[gpu_kernel]
+pub fn bb4_zk_blind_from_bb4_kernel(
+    src_bb4_ptr: u64,
+    dst_bb4_ptr: u64,
+    k_len: u32,
+    m_zk: u32,
+    seed0: u32,
+    seed1: u32,
+) {
+    let j = global_id_x();
+    if(j < m_zk) {
+        let half = int_shr(m_zk, 1u32);
+        let dst = (j as u64) * 4u64;
+        if(j < half and { int_and(j, 1u32) == 0u32 }) {
+            let idx = int_shr(j, 1u32);
+            if(idx < k_len) {
+                let src = (idx as u64) * 4u64;
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 0u64, gpu_ld_global_u32(src_bb4_ptr, src + 0u64)) };
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 1u64, gpu_ld_global_u32(src_bb4_ptr, src + 1u64)) };
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 2u64, gpu_ld_global_u32(src_bb4_ptr, src + 2u64)) };
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 3u64, gpu_ld_global_u32(src_bb4_ptr, src + 3u64)) }
+            } else {
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 0u64, 0u32) };
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 1u64, 0u32) };
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 2u64, 0u32) };
+                unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 3u64, 0u32) }
+            }
+        } else {
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 0u64, gpu_prng_u32(seed0, seed1, j, 0u32)) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 1u64, gpu_prng_u32(seed0, seed1, j, 1u32)) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 2u64, gpu_prng_u32(seed0, seed1, j, 2u32)) };
+            unsafe { gpu_st_global_u32(dst_bb4_ptr, dst + 3u64, gpu_prng_u32(seed0, seed1, j, 3u32)) }
+        }
+    };
+}
+
+// Compute twiddle table tw[k] = w_n^k for k in 0..half_n
+#[gpu_kernel]
+pub fn bb_twiddle_table_kernel(tw_ptr: u64, w_n: u32, half_n: u32) {
+    let k = global_id_x();
+    if(k < half_n) {
+        let w = bb_pow(w_n, k as u64);
+        unsafe { gpu_st_global_u32(tw_ptr, k as u64, w) }
+    };
+}
+
+// Scale polynomial F[0..M) by coset shift g^j and zero-pad [M..N) into d_code[0..N)
+#[gpu_kernel]
+pub fn bb4_coset_scale_pad_kernel(
+    poly_ptr: u64,
+    code_ptr: u64,
+    m_len: u32,
+    n_len: u32,
+    coset_g: u32,
+) {
+    let j = global_id_x();
+    if(j < n_len) {
+        let base = (j as u64) * 4u64;
+        if(j < m_len) {
+            let gp = bb_pow(coset_g, j as u64);
+            let v = BB4 {
+                c0: unsafe { gpu_ld_global_u32(poly_ptr, base + 0u64) },
+                c1: unsafe { gpu_ld_global_u32(poly_ptr, base + 1u64) },
+                c2: unsafe { gpu_ld_global_u32(poly_ptr, base + 2u64) },
+                c3: unsafe { gpu_ld_global_u32(poly_ptr, base + 3u64) },
+            };
+            let s = bb4_scale(v, gp);
+            unsafe { gpu_st_global_u32(code_ptr, base + 0u64, s.c0) };
+            unsafe { gpu_st_global_u32(code_ptr, base + 1u64, s.c1) };
+            unsafe { gpu_st_global_u32(code_ptr, base + 2u64, s.c2) };
+            unsafe { gpu_st_global_u32(code_ptr, base + 3u64, s.c3) }
+        } else {
+            unsafe { gpu_st_global_u32(code_ptr, base + 0u64, 0u32) };
+            unsafe { gpu_st_global_u32(code_ptr, base + 1u64, 0u32) };
+            unsafe { gpu_st_global_u32(code_ptr, base + 2u64, 0u32) };
+            unsafe { gpu_st_global_u32(code_ptr, base + 3u64, 0u32) }
+        }
+    };
+}
+
+// Single stage of in-place DIF Cooley-Tukey NTT on BB4 array of length N
+// Produces exact bit-reversed evaluations P(g * w_N^{bitrev(i)}) with ZERO bitrev pass!
+#[gpu_kernel]
+pub fn bb4_dif_ntt_stage_kernel(
+    code_ptr: u64,
+    tw_ptr: u64,
+    half_n: u32,
+    half_shift: u32,
+    stage: u32,
+) {
+    let tid = global_id_x();
+    if(tid < half_n) {
+        let half = int_shl(1u32, half_shift);
+        let mask = half - 1u32;
+        let k = int_and(tid, mask);
+        let blk = int_shr(tid, half_shift);
+        let i0 = int_shl(blk, half_shift + 1u32) + k;
+        let i1 = i0 + half;
+
+        let b0 = (i0 as u64) * 4u64;
+        let b1 = (i1 as u64) * 4u64;
+        let u = BB4 {
+            c0: unsafe { gpu_ld_global_u32(code_ptr, b0 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(code_ptr, b0 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(code_ptr, b0 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(code_ptr, b0 + 3u64) },
+        };
+        let v = BB4 {
+            c0: unsafe { gpu_ld_global_u32(code_ptr, b1 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(code_ptr, b1 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(code_ptr, b1 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(code_ptr, b1 + 3u64) },
+        };
+        let w = unsafe { gpu_ld_global_u32(tw_ptr, (int_shl(k, stage)) as u64) };
+        let sum = bb4_add(u, v);
+        let diff = bb4_scale(bb4_sub(u, v), w);
+        unsafe { gpu_st_global_u32(code_ptr, b0 + 0u64, sum.c0) };
+        unsafe { gpu_st_global_u32(code_ptr, b0 + 1u64, sum.c1) };
+        unsafe { gpu_st_global_u32(code_ptr, b0 + 2u64, sum.c2) };
+        unsafe { gpu_st_global_u32(code_ptr, b0 + 3u64, sum.c3) };
+        unsafe { gpu_st_global_u32(code_ptr, b1 + 0u64, diff.c0) };
+        unsafe { gpu_st_global_u32(code_ptr, b1 + 1u64, diff.c1) };
+        unsafe { gpu_st_global_u32(code_ptr, b1 + 2u64, diff.c2) };
+        unsafe { gpu_st_global_u32(code_ptr, b1 + 3u64, diff.c3) }
+    };
+}
+
+// Radix-4 BaseFold FRI Fold Kernel (2 rounds at once on 4-element coset [4c..4c+3]):
+//   Exact match to 2 LSB-first multilinear bindings (X_0 = a0, X_1 = a1)!
+#[gpu_kernel]
+pub fn bb4_basefold_fold4_kernel(
+    in_ptr: u64,
+    out_ptr: u64,
+    n_cosets: u32,
+    log_cosets: u32,
+    inv_g: u32,
+    inv_w: u32,
+    inv_j: u32,
+    a0_0: u32, a0_1: u32, a0_2: u32, a0_3: u32,
+    a1_0: u32, a1_1: u32, a1_2: u32, a1_3: u32,
+    corrupt_flag: u32,
+) {
+    let c = global_id_x();
+    if(c < n_cosets) {
+        let base = ((c * 4u32) as u64) * 4u64;
+        let y0 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(in_ptr, base + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(in_ptr, base + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(in_ptr, base + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(in_ptr, base + 3u64) },
+        };
+        let y1 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(in_ptr, base + 4u64) },
+            c1: unsafe { gpu_ld_global_u32(in_ptr, base + 5u64) },
+            c2: unsafe { gpu_ld_global_u32(in_ptr, base + 6u64) },
+            c3: unsafe { gpu_ld_global_u32(in_ptr, base + 7u64) },
+        };
+        let y2 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(in_ptr, base + 8u64) },
+            c1: unsafe { gpu_ld_global_u32(in_ptr, base + 9u64) },
+            c2: unsafe { gpu_ld_global_u32(in_ptr, base + 10u64) },
+            c3: unsafe { gpu_ld_global_u32(in_ptr, base + 11u64) },
+        };
+        let y3 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(in_ptr, base + 12u64) },
+            c1: unsafe { gpu_ld_global_u32(in_ptr, base + 13u64) },
+            c2: unsafe { gpu_ld_global_u32(in_ptr, base + 14u64) },
+            c3: unsafe { gpu_ld_global_u32(in_ptr, base + 15u64) },
+        };
+
+        let rev_c = if(log_cosets == 0u32) { 0u32 } else { int_shr(gpu_brev_u32(c), 32u32 - log_cosets) };
+        let inv_x = bb_mul(inv_g, bb_pow(inv_w, rev_c as u64));
+        let inv_jx = bb_mul(inv_x, inv_j);
+        let inv_x2 = bb_mul(inv_x, inv_x);
+
+        let a0 = bb4_new(a0_0, a0_1, a0_2, a0_3);
+        let a1 = bb4_new(a1_0, a1_1, a1_2, a1_3);
+        let one = bb4_one();
+        let om_a0 = bb4_sub(one, a0);
+        let om_a1 = bb4_sub(one, a1);
+
+        let e0 = bb4_scale(bb4_add(y0, y1), BB_INV2);
+        let o0 = bb4_scale(bb4_sub(y0, y1), bb_mul(BB_INV2, inv_x));
+        let z0 = bb4_add(bb4_mul(om_a0, e0), bb4_mul(a0, o0));
+
+        let e1 = bb4_scale(bb4_add(y2, y3), BB_INV2);
+        let o1 = bb4_scale(bb4_sub(y2, y3), bb_mul(BB_INV2, inv_jx));
+        let z1 = bb4_add(bb4_mul(om_a0, e1), bb4_mul(a0, o1));
+
+        let e2 = bb4_scale(bb4_add(z0, z1), BB_INV2);
+        let o2 = bb4_scale(bb4_sub(z0, z1), bb_mul(BB_INV2, inv_x2));
+        let mut out_v = bb4_add(bb4_mul(om_a1, e2), bb4_mul(a1, o2));
+
+        if(corrupt_flag != 0u32) {
+            out_v = bb4_add(out_v, bb4_one())
+        };
+
+        let ob = (c as u64) * 4u64;
+        unsafe { gpu_st_global_u32(out_ptr, ob + 0u64, out_v.c0) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 1u64, out_v.c1) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 2u64, out_v.c2) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 3u64, out_v.c3) }
+    };
+}
+
+// LSB-First Degree-2 Sumcheck Round over BB4 arrays F[0..2*half) and E[0..2*half)
+// Computes s0 = sum F[2j]*E[2j], s1 = sum F[2j+1]*E[2j+1], s2 = sum (2F[2j+1]-F[2j])*(2E[2j+1]-E[2j])
+// Shared memory: 256 threads * 12 u32s = 12,288 bytes!
+#[gpu_kernel]
+pub fn bb4_sc2_lsb_round_kernel(
+    f_ptr: u64,
+    e_ptr: u64,
+    out_ptr: u64,
+    half: u32,
+) {
+    let tid = gpu_tid_x();
+    let stride = gpu_gdim_x() * gpu_bdim_x();
+    let mut i = gpu_bid_x() * gpu_bdim_x() + tid;
+
+    let mut s0 = bb4_zero();
+    let mut s1 = bb4_zero();
+    let mut s2 = bb4_zero();
+
+    while({ i < half }) {
+        let b0 = ((i * 2u32) as u64) * 4u64;
+        let b1 = ((i * 2u32 + 1u32) as u64) * 4u64;
+        let f0 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(f_ptr, b0 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(f_ptr, b0 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(f_ptr, b0 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(f_ptr, b0 + 3u64) },
+        };
+        let f1 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(f_ptr, b1 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(f_ptr, b1 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(f_ptr, b1 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(f_ptr, b1 + 3u64) },
+        };
+        let e0 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(e_ptr, b0 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(e_ptr, b0 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(e_ptr, b0 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(e_ptr, b0 + 3u64) },
+        };
+        let e1 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(e_ptr, b1 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(e_ptr, b1 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(e_ptr, b1 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(e_ptr, b1 + 3u64) },
+        };
+        let f2 = bb4_sub(bb4_add(f1, f1), f0);
+        let e2 = bb4_sub(bb4_add(e1, e1), e0);
+        s0 = bb4_add(s0, bb4_mul(f0, e0));
+        s1 = bb4_add(s1, bb4_mul(f1, e1));
+        s2 = bb4_add(s2, bb4_mul(f2, e2));
+        i = i + stride
+    };
+
+    let sb = tid * 48u32;
+    unsafe { gpu_st_shared_u32(sb + 0u32, s0.c0) };
+    unsafe { gpu_st_shared_u32(sb + 4u32, s0.c1) };
+    unsafe { gpu_st_shared_u32(sb + 8u32, s0.c2) };
+    unsafe { gpu_st_shared_u32(sb + 12u32, s0.c3) };
+    unsafe { gpu_st_shared_u32(sb + 16u32, s1.c0) };
+    unsafe { gpu_st_shared_u32(sb + 20u32, s1.c1) };
+    unsafe { gpu_st_shared_u32(sb + 24u32, s1.c2) };
+    unsafe { gpu_st_shared_u32(sb + 28u32, s1.c3) };
+    unsafe { gpu_st_shared_u32(sb + 32u32, s2.c0) };
+    unsafe { gpu_st_shared_u32(sb + 36u32, s2.c1) };
+    unsafe { gpu_st_shared_u32(sb + 40u32, s2.c2) };
+    unsafe { gpu_st_shared_u32(sb + 44u32, s2.c3) };
+    unsafe { gpu_syncthreads() };
+
+    let mut off = int_shr(gpu_bdim_x(), 1u32);
+    while({ off > 0u32 }) {
+        if(tid < off) {
+            let ob = (tid + off) * 48u32;
+            let a0 = bb4_new(
+                unsafe { gpu_ld_shared_u32(sb + 0u32) }, unsafe { gpu_ld_shared_u32(sb + 4u32) },
+                unsafe { gpu_ld_shared_u32(sb + 8u32) }, unsafe { gpu_ld_shared_u32(sb + 12u32) },
+            );
+            let b0 = bb4_new(
+                unsafe { gpu_ld_shared_u32(ob + 0u32) }, unsafe { gpu_ld_shared_u32(ob + 4u32) },
+                unsafe { gpu_ld_shared_u32(ob + 8u32) }, unsafe { gpu_ld_shared_u32(ob + 12u32) },
+            );
+            let r0 = bb4_add(a0, b0);
+            unsafe { gpu_st_shared_u32(sb + 0u32, r0.c0) }; unsafe { gpu_st_shared_u32(sb + 4u32, r0.c1) };
+            unsafe { gpu_st_shared_u32(sb + 8u32, r0.c2) }; unsafe { gpu_st_shared_u32(sb + 12u32, r0.c3) };
+
+            let a1 = bb4_new(
+                unsafe { gpu_ld_shared_u32(sb + 16u32) }, unsafe { gpu_ld_shared_u32(sb + 20u32) },
+                unsafe { gpu_ld_shared_u32(sb + 24u32) }, unsafe { gpu_ld_shared_u32(sb + 28u32) },
+            );
+            let b1 = bb4_new(
+                unsafe { gpu_ld_shared_u32(ob + 16u32) }, unsafe { gpu_ld_shared_u32(ob + 20u32) },
+                unsafe { gpu_ld_shared_u32(ob + 24u32) }, unsafe { gpu_ld_shared_u32(ob + 28u32) },
+            );
+            let r1 = bb4_add(a1, b1);
+            unsafe { gpu_st_shared_u32(sb + 16u32, r1.c0) }; unsafe { gpu_st_shared_u32(sb + 20u32, r1.c1) };
+            unsafe { gpu_st_shared_u32(sb + 24u32, r1.c2) }; unsafe { gpu_st_shared_u32(sb + 28u32, r1.c3) };
+
+            let a2 = bb4_new(
+                unsafe { gpu_ld_shared_u32(sb + 32u32) }, unsafe { gpu_ld_shared_u32(sb + 36u32) },
+                unsafe { gpu_ld_shared_u32(sb + 40u32) }, unsafe { gpu_ld_shared_u32(sb + 44u32) },
+            );
+            let b2 = bb4_new(
+                unsafe { gpu_ld_shared_u32(ob + 32u32) }, unsafe { gpu_ld_shared_u32(ob + 36u32) },
+                unsafe { gpu_ld_shared_u32(ob + 40u32) }, unsafe { gpu_ld_shared_u32(ob + 44u32) },
+            );
+            let r2 = bb4_add(a2, b2);
+            unsafe { gpu_st_shared_u32(sb + 32u32, r2.c0) }; unsafe { gpu_st_shared_u32(sb + 36u32, r2.c1) };
+            unsafe { gpu_st_shared_u32(sb + 40u32, r2.c2) }; unsafe { gpu_st_shared_u32(sb + 44u32, r2.c3) }
+        };
+        unsafe { gpu_syncthreads() };
+        off = int_shr(off, 1u32)
+    };
+
+    if(tid == 0u32) {
+        let g = (gpu_bid_x() as u64) * 12u64;
+        for(0u64..12u64) { w =>
+            unsafe { gpu_st_global_u32(out_ptr, g + w, gpu_ld_shared_u32((w as u32) * 4u32)) }
+        }
+    };
+}
+
+// LSB-First Multilinear Fold: out[j] = in[2j] + c * (in[2j+1] - in[2j])
+#[gpu_kernel]
+pub fn bb4_fold_lsb_kernel(
+    in_ptr: u64,
+    out_ptr: u64,
+    half: u32,
+    c0: u32, c1: u32, c2: u32, c3: u32,
+) {
+    let j = global_id_x();
+    if(j < half) {
+        let b0 = ((j * 2u32) as u64) * 4u64;
+        let b1 = ((j * 2u32 + 1u32) as u64) * 4u64;
+        let v0 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(in_ptr, b0 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(in_ptr, b0 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(in_ptr, b0 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(in_ptr, b0 + 3u64) },
+        };
+        let v1 = BB4 {
+            c0: unsafe { gpu_ld_global_u32(in_ptr, b1 + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(in_ptr, b1 + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(in_ptr, b1 + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(in_ptr, b1 + 3u64) },
+        };
+        let ch = bb4_new(c0, c1, c2, c3);
+        let res = bb4_add(v0, bb4_mul(ch, bb4_sub(v1, v0)));
+        let ob = (j as u64) * 4u64;
+        unsafe { gpu_st_global_u32(out_ptr, ob + 0u64, res.c0) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 1u64, res.c1) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 2u64, res.c2) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 3u64, res.c3) }
+    };
+}
+
+// Build eq(r) table on GPU via outer product of lo & hi halves
+#[gpu_kernel]
+pub fn bb4_eq_outer_kernel(
+    lo_ptr: u64,
+    hi_ptr: u64,
+    out_ptr: u64,
+    len_lo: u32,
+    total: u32,
+) {
+    let i = global_id_x();
+    if(i < total) {
+        let lo_i = i % len_lo;
+        let hi_i = i / len_lo;
+        let lb = (lo_i as u64) * 4u64;
+        let hb = (hi_i as u64) * 4u64;
+        let a = BB4 {
+            c0: unsafe { gpu_ld_global_u32(lo_ptr, lb + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(lo_ptr, lb + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(lo_ptr, lb + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(lo_ptr, lb + 3u64) },
+        };
+        let b = BB4 {
+            c0: unsafe { gpu_ld_global_u32(hi_ptr, hb + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(hi_ptr, hb + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(hi_ptr, hb + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(hi_ptr, hb + 3u64) },
+        };
+        let p = bb4_mul(a, b);
+        let ob = (i as u64) * 4u64;
+        unsafe { gpu_st_global_u32(out_ptr, ob + 0u64, p.c0) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 1u64, p.c1) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 2u64, p.c2) };
+        unsafe { gpu_st_global_u32(out_ptr, ob + 3u64, p.c3) }
+    };
+}
+
+// Accumulate y[i] += alpha * x[i] (for multi-point batched eq table)
+#[gpu_kernel]
+pub fn bb4_axpy_kernel(
+    y_ptr: u64,
+    x_ptr: u64,
+    n: u32,
+    a0: u32, a1: u32, a2: u32, a3: u32,
+) {
+    let i = global_id_x();
+    if(i < n) {
+        let b = (i as u64) * 4u64;
+        let y = BB4 {
+            c0: unsafe { gpu_ld_global_u32(y_ptr, b + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(y_ptr, b + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(y_ptr, b + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(y_ptr, b + 3u64) },
+        };
+        let x = BB4 {
+            c0: unsafe { gpu_ld_global_u32(x_ptr, b + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(x_ptr, b + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(x_ptr, b + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(x_ptr, b + 3u64) },
+        };
+        let res = bb4_add(y, bb4_mul(bb4_new(a0, a1, a2, a3), x));
+        unsafe { gpu_st_global_u32(y_ptr, b + 0u64, res.c0) };
+        unsafe { gpu_st_global_u32(y_ptr, b + 1u64, res.c1) };
+        unsafe { gpu_st_global_u32(y_ptr, b + 2u64, res.c2) };
+        unsafe { gpu_st_global_u32(y_ptr, b + 3u64, res.c3) }
+    };
+}
+
+// Zero n BB4 elements on GPU
+#[gpu_kernel]
+pub fn bb4_zero_kernel(dst_ptr: u64, n: u32) {
+    let i = global_id_x();
+    if(i < n) {
+        let b = (i as u64) * 4u64;
+        unsafe { gpu_st_global_u32(dst_ptr, b + 0u64, 0u32) };
+        unsafe { gpu_st_global_u32(dst_ptr, b + 1u64, 0u32) };
+        unsafe { gpu_st_global_u32(dst_ptr, b + 2u64, 0u32) };
+        unsafe { gpu_st_global_u32(dst_ptr, b + 3u64, 0u32) }
+    };
+}
+
+// Copy n BB4 elements on GPU
+#[gpu_kernel]
+pub fn bb4_copy_kernel(src_ptr: u64, dst_ptr: u64, n: u32) {
+    let i = global_id_x();
+    if(i < n) {
+        let b = (i as u64) * 4u64;
+        unsafe { gpu_st_global_u32(dst_ptr, b + 0u64, gpu_ld_global_u32(src_ptr, b + 0u64)) };
+        unsafe { gpu_st_global_u32(dst_ptr, b + 1u64, gpu_ld_global_u32(src_ptr, b + 1u64)) };
+        unsafe { gpu_st_global_u32(dst_ptr, b + 2u64, gpu_ld_global_u32(src_ptr, b + 2u64)) };
+        unsafe { gpu_st_global_u32(dst_ptr, b + 3u64, gpu_ld_global_u32(src_ptr, b + 3u64)) }
+    };
+}
+
+// Add lam * eq_lo[lo] * eq_hi[hi] directly into ZK eq-table dst[2 * (off + i)] (ZERO temp buffer!)
+#[gpu_kernel]
+pub fn bb4_eq_add_slice_kernel(
+    lo_ptr: u64,
+    hi_ptr: u64,
+    dst_ptr: u64,
+    len_lo: u32,
+    n_free_len: u32,
+    off_elems: u32,
+    l0: u32, l1: u32, l2: u32, l3: u32,
+) {
+    let i = global_id_x();
+    if(i < n_free_len) {
+        let lo_i = i % len_lo;
+        let hi_i = i / len_lo;
+        let lb = (lo_i as u64) * 4u64;
+        let hb = (hi_i as u64) * 4u64;
+        let a = BB4 {
+            c0: unsafe { gpu_ld_global_u32(lo_ptr, lb + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(lo_ptr, lb + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(lo_ptr, lb + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(lo_ptr, lb + 3u64) },
+        };
+        let b = BB4 {
+            c0: unsafe { gpu_ld_global_u32(hi_ptr, hb + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(hi_ptr, hb + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(hi_ptr, hb + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(hi_ptr, hb + 3u64) },
+        };
+        let term = bb4_mul(bb4_new(l0, l1, l2, l3), bb4_mul(a, b));
+        let db = (((off_elems + i) * 2u32) as u64) * 4u64;
+        let cur = BB4 {
+            c0: unsafe { gpu_ld_global_u32(dst_ptr, db + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(dst_ptr, db + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(dst_ptr, db + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(dst_ptr, db + 3u64) },
+        };
+        let res = bb4_add(cur, term);
+        unsafe { gpu_st_global_u32(dst_ptr, db + 0u64, res.c0) };
+        unsafe { gpu_st_global_u32(dst_ptr, db + 1u64, res.c1) };
+        unsafe { gpu_st_global_u32(dst_ptr, db + 2u64, res.c2) };
+        unsafe { gpu_st_global_u32(dst_ptr, db + 3u64, res.c3) }
+    };
+}
+
+// ============================================================================
+// 2. Host GPU Function Handles & Helpers
+// ============================================================================
+
+pub struct BB4PcsGpuFuncs {
+    pub zk_bb_fn: CudaFunc,
+    pub zk_bb4_fn: CudaFunc,
+    pub tw_tbl_fn: CudaFunc,
+    pub coset_pad_fn: CudaFunc,
+    pub ntt_stage_fn: CudaFunc,
+    pub fold4_fn: CudaFunc,
+    pub sc2_round_fn: CudaFunc,
+    pub fold_lsb_fn: CudaFunc,
+    pub eq_outer_fn: CudaFunc,
+    pub axpy_fn: CudaFunc,
+    pub zero_fn: CudaFunc,
+    pub copy_fn: CudaFunc,
+    pub eq_add_slice_fn: CudaFunc,
+    // Reused RFC BLAKE3 Merkle kernels (64-byte leaf = 4x BB4!)
+    pub leaf4_b3_fn: CudaFunc,
+    pub b3_merkle_fn: CudaFunc,
+    pub gather_q_fn: CudaFunc,
+}
+impl Use<[0, *]> for BB4PcsGpuFuncs {}
+
+pub fn load_bb4_pcs_gpu_funcs(module: &CudaModule, pcs_v2: &PcsGpuFuncs) -> BB4PcsGpuFuncs / {std::host::Console, std::host::Process} {
+    BB4PcsGpuFuncs {
+        zk_bb_fn: check_cu31("get bb4_zk_blind_from_bb", module.get_func("bb4_zk_blind_from_bb_kernel")),
+        zk_bb4_fn: check_cu31("get bb4_zk_blind_from_bb4", module.get_func("bb4_zk_blind_from_bb4_kernel")),
+        tw_tbl_fn: check_cu31("get bb_twiddle_table", module.get_func("bb_twiddle_table_kernel")),
+        coset_pad_fn: check_cu31("get bb4_coset_scale_pad", module.get_func("bb4_coset_scale_pad_kernel")),
+        ntt_stage_fn: check_cu31("get bb4_dif_ntt_stage", module.get_func("bb4_dif_ntt_stage_kernel")),
+        fold4_fn: check_cu31("get bb4_basefold_fold4", module.get_func("bb4_basefold_fold4_kernel")),
+        sc2_round_fn: check_cu31("get bb4_sc2_lsb_round", module.get_func("bb4_sc2_lsb_round_kernel")),
+        fold_lsb_fn: check_cu31("get bb4_fold_lsb", module.get_func("bb4_fold_lsb_kernel")),
+        eq_outer_fn: check_cu31("get bb4_eq_outer", module.get_func("bb4_eq_outer_kernel")),
+        axpy_fn: check_cu31("get bb4_axpy", module.get_func("bb4_axpy_kernel")),
+        zero_fn: check_cu31("get bb4_zero", module.get_func("bb4_zero_kernel")),
+        copy_fn: check_cu31("get bb4_copy", module.get_func("bb4_copy_kernel")),
+        eq_add_slice_fn: check_cu31("get bb4_eq_add_slice", module.get_func("bb4_eq_add_slice_kernel")),
+        leaf4_b3_fn: pcs_v2.leaf4_b3_fn,
+        b3_merkle_fn: pcs_v2.b3_merkle_fn,
+        gather_q_fn: pcs_v2.gather_q_fn,
+    }
+}
+
+pub fn upload_bb4_vec(v: &Vec<BB4>) -> DeviceBuf / {std::host::Console, std::host::Process} {
+    let n = v.len();
+    let mut raw = Vec::with_capacity(n * 4);
+    for(0..n) { i =>
+        Vec::push(&mut raw, v[i].c0);
+        Vec::push(&mut raw, v[i].c1);
+        Vec::push(&mut raw, v[i].c2);
+        Vec::push(&mut raw, v[i].c3)
+    };
+    let d = check_cu31("alloc bb4", DeviceBuf::alloc(n * 16));
+    let _ = check_cu31("upload bb4", d.upload_u32(&raw));
+    d
+}
+
+pub fn download_bb4_vec(d: &DeviceBuf, n: usize) -> Vec<BB4> / {std::host::Console, std::host::Process} {
+    let mut raw = Vec::filled(n * 4, 0u32);
+    let _ = check_cu31("dl bb4", d.download_u32(&mut raw));
+    let mut out = Vec::with_capacity(n);
+    for(0..n) { i =>
+        let b = i * 4;
+        Vec::push(&mut out, bb4_new(raw[b], raw[b + 1], raw[b + 2], raw[b + 3]))
+    };
+    out
+}
+
+pub fn build_bb4_eq_table_gpu(funcs: &BB4PcsGpuFuncs, r: &Vec<BB4>) -> DeviceBuf / {std::host::Console, std::host::Process} {
+    let n_vars = r.len();
+    if(n_vars <= 11) {
+        let eq = bb4_eq_table(r);
+        upload_bb4_vec(&eq)
+    } else {
+        let n_lo = n_vars / 2;
+        let n_hi = n_vars - n_lo;
+        let mut r_lo = Vec::with_capacity(n_lo);
+        for(0..n_lo) { i => Vec::push(&mut r_lo, r[i]) };
+        let mut r_hi = Vec::with_capacity(n_hi);
+        for(0..n_hi) { i => Vec::push(&mut r_hi, r[n_lo + i]) };
+        let eq_lo = bb4_eq_table(&r_lo);
+        let eq_hi = bb4_eq_table(&r_hi);
+        let len_lo = eq_lo.len();
+        let total = len_lo * eq_hi.len();
+        let d_lo = upload_bb4_vec(&eq_lo);
+        let d_hi = upload_bb4_vec(&eq_hi);
+        let d_out = check_cu31("alloc eq_out", DeviceBuf::alloc(total * 16));
+        let block = 256u32;
+        let grid = ((total as u32) + block - 1u32) / block;
+        let mut params = Vec::from_array([d_lo.dptr(), d_hi.dptr(), d_out.dptr(), len_lo as u64, total as u64]);
+        let _ = check_cu31("launch bb4_eq_outer", unsafe { funcs.eq_outer_fn.launch_1d(grid, block, 0u32, &mut params) });
+        let _ = d_lo.free();
+        let _ = d_hi.free();
+        d_out
+    }
+}
+
+// Build 4-element-coset BLAKE3 Merkle tree in VRAM over BB4 codeword `d_code`
+fn build_bb4_gpu_merkle4(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    d_code: &DeviceBuf,
+    n_elems: usize,
+) -> (DeviceBuf, Digest256, Vec<Digest256>, usize) / {std::host::Console, std::host::Process} {
+    let n_leaves = n_elems / 4;
+    let mut depth = 0usize;
+    let mut tmp = n_leaves;
+    while({ tmp > 1 }) { tmp = tmp / 2; depth = depth + 1 };
+
+    let d_tree = check_cu31("alloc bb4 mtree", DeviceBuf::alloc(n_leaves * 2 * 32));
+    let leaves_ptr = d_tree.dptr() + ((n_leaves * 32) as u64);
+    let block = 256u32;
+    let lgrid = ((n_leaves as u32) + block - 1u32) / block;
+    let mut lparams = Vec::from_array([d_code.dptr(), leaves_ptr, n_leaves as u64]);
+    let _ = check_cu31("launch bb4 leaf4_b3", unsafe { funcs.leaf4_b3_fn.launch_1d(lgrid, block, 0u32, &mut lparams) });
+
+    let mut level_sz = n_leaves / 2;
+    while({ level_sz >= 1 }) {
+        let children_ptr = d_tree.dptr() + ((level_sz * 2 * 32) as u64);
+        let parents_ptr = d_tree.dptr() + ((level_sz * 32) as u64);
+        let pgrid = ((level_sz as u32) + block - 1u32) / block;
+        let mut mparams = Vec::from_array([children_ptr, parents_ptr, level_sz as u64]);
+        let _ = check_cu31("launch bb4 b3_merkle", unsafe { funcs.b3_merkle_fn.launch_1d(pgrid, block, 0u32, &mut mparams) });
+        level_sz = level_sz / 2
+    };
+    let _ = check_cu31("sync bb4 merkle4", ctx.sync());
+
+    let top_nodes = if(n_leaves * 2 < 32) { n_leaves * 2 } else { 32usize };
+    let mut top_words = Vec::filled(top_nodes * 8, 0u32);
+    let _ = check_cu31("dl bb4 merkle top", unsafe {
+        d_tree.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&top_words))), top_nodes * 32)
+    });
+
+    let root = words_to_digest31(&top_words, 8);
+    let cb = merkle_cap_bits(depth);
+    let cap_sz = int_shl(1u64, cb as u64) as usize;
+    let mut cap = Vec::with_capacity(cap_sz);
+    for(0..cap_sz) { i => Vec::push(&mut cap, words_to_digest31(&top_words, (cap_sz + i) * 8)) };
+    (d_tree, root, cap, depth)
+}
+
+fn gather_bb4_queries_gpu(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    d_code: &DeviceBuf,
+    d_tree: &DeviceBuf,
+    n_leaves: usize,
+    path_len: usize,
+    q_indices: &Vec<u32>,
+) -> (Vec<Vec<BB4>>, Vec<Vec<Digest256>>) / {std::host::Console, std::host::Process} {
+    let q = q_indices.len();
+    let d_qidx = check_cu31("alloc bb4 qidx", DeviceBuf::alloc(q * 4));
+    let _ = check_cu31("up bb4 qidx", d_qidx.upload_u32(q_indices));
+    let d_cosets = check_cu31("alloc bb4 qcosets", DeviceBuf::alloc(q * 64));
+    let path_bytes = if(path_len == 0) { 32usize } else { q * path_len * 32 };
+    let d_paths = check_cu31("alloc bb4 qpaths", DeviceBuf::alloc(path_bytes));
+
+    let block = 64u32;
+    let grid = ((q as u32) + block - 1u32) / block;
+    let mut gp = Vec::from_array([
+        d_code.dptr(), d_tree.dptr(), d_qidx.dptr(), d_cosets.dptr(), d_paths.dptr(),
+        n_leaves as u64, path_len as u64, q as u64,
+    ]);
+    let _ = check_cu31("launch bb4 gather_q", unsafe { funcs.gather_q_fn.launch_1d(grid, block, 0u32, &mut gp) });
+    let _ = check_cu31("sync bb4 gather_q", ctx.sync());
+
+    let mut coset_u32 = Vec::filled(q * 16, 0u32);
+    let _ = check_cu31("dl bb4 qcosets", d_cosets.download_u32(&mut coset_u32));
+    let mut path_u32 = Vec::filled(if(path_len == 0) { 8usize } else { q * path_len * 8 }, 0u32);
+    if(path_len > 0) {
+        let _ = check_cu31("dl bb4 qpaths", d_paths.download_u32(&mut path_u32));
+    };
+    let _ = d_qidx.free(); let _ = d_cosets.free(); let _ = d_paths.free();
+
+    let mut cosets: Vec<Vec<BB4>> = Vec::with_capacity(q);
+    for(0..q) { qi =>
+        let cb = qi * 16;
+        let mut c4 = Vec::with_capacity(4);
+        for(0..4) { j =>
+            let jb = cb + j * 4;
+            Vec::push(&mut c4, bb4_new(coset_u32[jb], coset_u32[jb + 1], coset_u32[jb + 2], coset_u32[jb + 3]))
+        };
+        Vec::push(&mut cosets, c4)
+    };
+    let mut paths: Vec<Vec<Digest256>> = Vec::with_capacity(q);
+    for(0..q) { qi =>
+        let mut pq = Vec::with_capacity(path_len);
+        for(0..path_len) { d =>
+            Vec::push(&mut pq, words_to_digest31(&path_u32, (qi * path_len + d) * 8))
+        };
+        Vec::push(&mut paths, pq)
+    };
+    (cosets, paths)
+}
+
+// ============================================================================
+// 3. CPU Helpers for Tiny Final Polynomial Verification (N_final = 16)
+// ============================================================================
+
+fn bitrev_usize(mut x: usize, bits: usize) -> usize {
+    let mut r = 0usize;
+    for(0..bits) { _ =>
+        r = int_or(int_shl(r as u64, 1u64) as usize, int_and(x as u64, 1u64) as usize);
+        x = int_shr(x as u64, 1u64) as usize
+    };
+    r
+}
+
+// Tiny CPU DIF Coset NTT on BB4 polynomial (used only for final_poly len 4 -> code len 16!)
+pub fn bb4_dif_ntt_coset_cpu(coeffs: &Vec<BB4>, log_n: usize, coset_g: u32) -> Vec<BB4> {
+    let n = int_shl(1u64, log_n as u64) as usize;
+    let mut a = Vec::filled(n, bb4_zero());
+    let mut gp = 1u32;
+    for(0..coeffs.len()) { j =>
+        a[j] = bb4_scale(coeffs[j], gp);
+        gp = bb_mul(gp, coset_g)
+    };
+    let w_n = bb_root_of_unity(log_n);
+    let mut half = n / 2;
+    let mut stage = 0usize;
+    while({ half >= 1 }) {
+        let step = half * 2;
+        let w_step = bb_pow(w_n, int_shl(1u64, stage as u64));
+        let mut base = 0usize;
+        while({ base < n }) {
+            let mut w = 1u32;
+            for(0..half) { k =>
+                let u = a[base + k];
+                let v = a[base + k + half];
+                a[base + k] = bb4_add(u, v);
+                a[base + k + half] = bb4_scale(bb4_sub(u, v), w);
+                w = bb_mul(w, w_step)
+            };
+            base = base + step
+        };
+        half = half / 2;
+        stage = stage + 1
+    };
+    a
+}
+
+fn verify_merkle_cap_root31(cap: &Vec<Digest256>, expected_root: &Digest256) -> Bool {
+    if(cap.len() == 0) { false }
+    else {
+        let mut level = clone_digest_vec31(cap);
+        while({ level.len() > 1 }) {
+            let mut next = Vec::with_capacity(level.len() / 2);
+            for(0..(level.len() / 2)) { i =>
+                Vec::push(&mut next, hash_merkle_node(&level[i * 2], &level[i * 2 + 1]))
+            };
+            level = next
+        };
+        digest_eq(&level[0], expected_root)
+    }
+}
+
+fn verify_merkle_cap_path31(
+    leaf: &Digest256,
+    leaf_idx: usize,
+    path: &Vec<Digest256>,
+    cap: &Vec<Digest256>,
+) -> Bool {
+    let mut cur = *leaf;
+    let mut idx = leaf_idx;
+    for(0..path.len()) { d =>
+        let sib = &path[d];
+        if(int_and(idx as u64, 1u64) == 0u64) {
+            cur = hash_merkle_node(&cur, sib)
+        } else {
+            cur = hash_merkle_node(sib, &cur)
+        };
+        idx = int_shr(idx as u64, 1u64) as usize
+    };
+    idx < cap.len() and { digest_eq(&cur, &cap[idx]) }
+}
+
+// ============================================================================
+// 4. Zero-Knowledge BB4 BaseFold PCS: Commit, Open (Single & Multi), Verify
+// ============================================================================
+
+pub struct BB4BaseFoldCommit {
+    pub n_vars: usize,     // Original polynomial variables (len = 2^n_vars)
+    pub zk_vars: usize,    // Blinded polynomial variables (even, >= max(n_vars + 2, 10))
+    pub log_n: usize,      // zk_vars + 2 (Rate 1/4)
+    pub root: Digest256,
+    pub cap: Vec<Digest256>,
+    pub d_poly: DeviceBuf, // VRAM: ZK-blinded BB4 polynomial [2^zk_vars]
+    pub d_code: DeviceBuf, // VRAM: Rate-1/4 DIF coset codeword [2^(zk_vars+2)]
+    pub d_tree: DeviceBuf, // VRAM: 4-element-coset BLAKE3 Merkle tree
+}
+
+pub struct BB4BaseFoldProof {
+    pub n_vars: usize,
+    pub zk_vars: usize,
+    pub sc_rounds: Vec<BB4>,               // 3 * zk_vars: (s0, s1, s2) per round
+    pub layer_roots: Vec<Digest256>,       // (n_layers - 1) intermediate FRI roots
+    pub layer_caps: Vec<Vec<Digest256>>,   // n_layers caps (cap[0] + intermediate caps)
+    pub final_poly: Vec<BB4>,              // Length 4 (rem_vars = 2)
+    pub layer_cosets: Vec<Vec<Vec<BB4>>>,  // n_layers x q x 4
+    pub layer_paths: Vec<Vec<Vec<Digest256>>>,
+}
+
+pub struct BB4MultiOpenProof {
+    pub evals: Vec<BB4>,
+    pub bf: BB4BaseFoldProof,
+}
+
+pub fn bb4_basefold_proof_bytes(p: &BB4BaseFoldProof) -> usize {
+    let mut b = p.sc_rounds.len() * 16 + p.layer_roots.len() * 32 + p.final_poly.len() * 16;
+    for(0..p.layer_caps.len()) { s => b = b + p.layer_caps[s].len() * 32 };
+    for(0..p.layer_cosets.len()) { s =>
+        for(0..p.layer_cosets[s].len()) { q => b = b + p.layer_cosets[s][q].len() * 16 }
+    };
+    for(0..p.layer_paths.len()) { s =>
+        for(0..p.layer_paths[s].len()) { q => b = b + p.layer_paths[s][q].len() * 32 }
+    };
+    b
+}
+
+pub fn bb4_basefold_free(c: BB4BaseFoldCommit) {
+    let _ = c.d_poly.free();
+    let _ = c.d_code.free();
+    let _ = c.d_tree.free();
+}
+
+// Internal: encode already-blinded d_poly (length 2^zk_vars) -> DIF Coset NTT + Merkle tree
+fn bb4_basefold_encode_and_merkle(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    d_poly: DeviceBuf,
+    n_vars: usize,
+    zk_vars: usize,
+) -> BB4BaseFoldCommit / {std::host::Console, std::host::Process} {
+    let m_zk = int_shl(1u64, zk_vars as u64) as usize;
+    let log_n = zk_vars + 2;
+    let n_code = int_shl(1u64, log_n as u64) as usize;
+    let half_n = n_code / 2;
+
+    let d_code = check_cu31("alloc bb4 code", DeviceBuf::alloc(n_code * 16));
+    let d_tw = check_cu31("alloc bb4 tw", DeviceBuf::alloc(half_n * 4));
+
+    let block = 256u32;
+    let w_n = bb_root_of_unity(log_n);
+    let tw_grid = ((half_n as u32) + block - 1u32) / block;
+    let mut tw_p = Vec::from_array([d_tw.dptr(), w_n as u64, half_n as u64]);
+    let _ = check_cu31("launch bb_tw", unsafe { funcs.tw_tbl_fn.launch_1d(tw_grid, block, 0u32, &mut tw_p) });
+
+    let pad_grid = ((n_code as u32) + block - 1u32) / block;
+    let coset_g0 = bb_canon_coset_g(log_n);
+    let mut pad_p = Vec::from_array([d_poly.dptr(), d_code.dptr(), m_zk as u64, n_code as u64, coset_g0 as u64]);
+    let _ = check_cu31("launch bb4_coset_pad", unsafe { funcs.coset_pad_fn.launch_1d(pad_grid, block, 0u32, &mut pad_p) });
+
+    let ntt_grid = ((half_n as u32) + block - 1u32) / block;
+    for(0..log_n) { s =>
+        let half_shift = (log_n - 1 - s) as u32;
+        let mut np = Vec::from_array([d_code.dptr(), d_tw.dptr(), half_n as u64, half_shift as u64, s as u64]);
+        let _ = check_cu31("launch bb4_ntt_stage", unsafe { funcs.ntt_stage_fn.launch_1d(ntt_grid, block, 0u32, &mut np) });
+    };
+    let _ = d_tw.free();
+
+    let (d_tree, root, cap, _depth) = build_bb4_gpu_merkle4(ctx, funcs, &d_code, n_code);
+    BB4BaseFoldCommit {
+        n_vars: n_vars,
+        zk_vars: zk_vars,
+        log_n: log_n,
+        root: root,
+        cap: cap,
+        d_poly: d_poly,
+        d_code: d_code,
+        d_tree: d_tree,
+    }
+}
+
+// Commit a base-field BabyBear vector (length <= 2^n_vars) with full ZK blinding!
+pub fn bb4_basefold_commit_bb(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    evals_bb: &Vec<u32>,
+    n_vars: usize,
+    zk_nonce: u64,
+) -> BB4BaseFoldCommit / {std::host::Console, std::host::Process} {
+    let zk_vars = bb4_zk_vars(n_vars);
+    let m_zk = int_shl(1u64, zk_vars as u64) as usize;
+    let k_len = evals_bb.len();
+    let d_src = check_cu31("alloc src_bb", DeviceBuf::alloc(if(k_len == 0) { 4usize } else { k_len * 4 }));
+    if(k_len > 0) { let _ = check_cu31("up src_bb", d_src.upload_u32(evals_bb)); };
+    let d_poly = check_cu31("alloc zk_poly", DeviceBuf::alloc(m_zk * 16));
+
+    let mut rng = Blake3Rng31::from_seed("BB_COMMIT", zk_nonce);
+    let s0 = rng.next_u32_seed();
+    let s1 = rng.next_u32_seed();
+
+    let block = 256u32;
+    let grid = ((m_zk as u32) + block - 1u32) / block;
+    let mut bp = Vec::from_array([d_src.dptr(), d_poly.dptr(), k_len as u64, m_zk as u64, s0 as u64, s1 as u64]);
+    let _ = check_cu31("launch zk_bb", unsafe { funcs.zk_bb_fn.launch_1d(grid, block, 0u32, &mut bp) });
+    let _ = check_cu31("sync zk_bb", ctx.sync());
+    let _ = d_src.free();
+    bb4_basefold_encode_and_merkle(ctx, funcs, d_poly, n_vars, zk_vars)
+}
+
+// Commit a BB4 extension vector (length <= 2^n_vars) with full ZK blinding!
+pub fn bb4_basefold_commit_bb4(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    evals_bb4: &Vec<BB4>,
+    n_vars: usize,
+    zk_nonce: u64,
+) -> BB4BaseFoldCommit / {std::host::Console, std::host::Process} {
+    let zk_vars = bb4_zk_vars(n_vars);
+    let m_zk = int_shl(1u64, zk_vars as u64) as usize;
+    let k_len = evals_bb4.len();
+    let d_src = upload_bb4_vec(evals_bb4);
+    let d_poly = check_cu31("alloc zk_poly4", DeviceBuf::alloc(m_zk * 16));
+
+    let mut rng = Blake3Rng31::from_seed("BB4_COMMIT", zk_nonce);
+    let s0 = rng.next_u32_seed();
+    let s1 = rng.next_u32_seed();
+
+    let block = 256u32;
+    let grid = ((m_zk as u32) + block - 1u32) / block;
+    let mut bp = Vec::from_array([d_src.dptr(), d_poly.dptr(), k_len as u64, m_zk as u64, s0 as u64, s1 as u64]);
+    let _ = check_cu31("launch zk_bb4", unsafe { funcs.zk_bb4_fn.launch_1d(grid, block, 0u32, &mut bp) });
+    let _ = check_cu31("sync zk_bb4", ctx.sync());
+    let _ = d_src.free();
+    bb4_basefold_encode_and_merkle(ctx, funcs, d_poly, n_vars, zk_vars)
+}
+
+// Commit a BB4 polynomial already in VRAM (`d_src_bb4`, length `k_len`) with full ZK blinding!
+pub fn bb4_basefold_commit_dev_bb4(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    d_src_bb4: &DeviceBuf,
+    k_len: usize,
+    n_vars: usize,
+    zk_nonce: u64,
+) -> BB4BaseFoldCommit / {std::host::Console, std::host::Process} {
+    let zk_vars = bb4_zk_vars(n_vars);
+    let m_zk = int_shl(1u64, zk_vars as u64) as usize;
+    let d_poly = check_cu31("alloc zk_poly_d", DeviceBuf::alloc(m_zk * 16));
+    let mut rng = Blake3Rng31::from_seed("BB4_DEV_COMMIT", zk_nonce);
+    let s0 = rng.next_u32_seed();
+    let s1 = rng.next_u32_seed();
+    let block = 256u32;
+    let grid = ((m_zk as u32) + block - 1u32) / block;
+    let mut bp = Vec::from_array([d_src_bb4.dptr(), d_poly.dptr(), k_len as u64, m_zk as u64, s0 as u64, s1 as u64]);
+    let _ = check_cu31("launch zk_bb4_d", unsafe { funcs.zk_bb4_fn.launch_1d(grid, block, 0u32, &mut bp) });
+    bb4_basefold_encode_and_merkle(ctx, funcs, d_poly, n_vars, zk_vars)
+}
+
+// Core weighted BaseFold opener (supports single-point, multi-point batched, and adversarial forgery test!)
+pub fn bb4_basefold_open_weighted_ext(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    comm: &BB4BaseFoldCommit,
+    d_eq_init: &DeviceBuf,
+    claimed_val: BB4,
+    q_queries: usize,
+    adversarial_corrupt_layer: usize, // 0 = honest; >0 = corrupt layer s before committing root_s
+    tr: &mut Transcript31,
+) -> (BB4BaseFoldProof, Vec<BB4>) / {std::host::Console, std::host::Process} {
+    let zk_vars = comm.zk_vars;
+    let n_layers = (zk_vars - 2) / 2; // Fold 2 vars/layer down to rem_vars = 2 (final_poly len = 4!)
+
+    tr.absorb_digest("bf31_root0", &comm.root);
+    tr.absorb_bb4("bf31_claim", claimed_val);
+
+    let m_zk = int_shl(1u64, zk_vars as u64) as usize;
+    let mut sc_rounds = Vec::with_capacity(zk_vars * 3);
+    let mut chals = Vec::with_capacity(zk_vars);
+
+    let mut d_f_owned = check_cu31("alloc bf31 f", DeviceBuf::alloc(m_zk * 16));
+    let mut d_e_owned = check_cu31("alloc bf31 e", DeviceBuf::alloc(m_zk * 16));
+    // Copy d_poly -> d_f_owned, d_eq_init -> d_e_owned via identity fold or download/upload?
+    // Even cleaner: use a tiny GPU copy via axpy on zeroed buffers? No, use raw memcpy or just keep d_f_ptr = comm.d_poly.dptr() on round 0!
+    // Wait: using d_f_ptr pointing to comm.d_poly on round 0 avoids allocating an extra copy!
+    let _ = d_f_owned.free();
+    let _ = d_e_owned.free();
+
+    let mut cur_len = m_zk;
+    let mut d_f_cur: Vec<DeviceBuf> = Vec::new();
+    let mut d_e_cur: Vec<DeviceBuf> = Vec::new();
+    let mut d_f_ptr = comm.d_poly.dptr();
+    let mut d_e_ptr = d_eq_init.dptr();
+    let mut on_cpu = false;
+    let mut f_cpu: Vec<BB4> = Vec::new();
+    let mut e_cpu: Vec<BB4> = Vec::new();
+
+    let mut layer_codes: Vec<DeviceBuf> = Vec::new();
+    let mut layer_trees: Vec<DeviceBuf> = Vec::new();
+    let mut layer_roots: Vec<Digest256> = Vec::with_capacity(n_layers);
+    let mut layer_caps: Vec<Vec<Digest256>> = Vec::with_capacity(n_layers);
+    Vec::push(&mut layer_caps, clone_digest_vec31(&comm.cap));
+
+    let d_sc_out = check_cu31("alloc bf31 sc_out", DeviceBuf::alloc(256 * 48));
+    let mut cur_code_ptr = comm.d_code.dptr();
+    let mut cur_log_n = comm.log_n;
+    let mut cur_g = bb_canon_coset_g(comm.log_n);
+    let mut layer_idx = 0usize;
+    let mut final_poly: Vec<BB4> = Vec::new();
+
+    // Run 2 Sumcheck rounds per FRI layer (n_layers layers -> 2 * n_layers = zk_vars - 2 rounds)
+    // Automatically switches Sumcheck to zero-overhead CPU once cur_len <= 4096 (eliminates 20+ GPU syncs/open!)
+    let mut round = 0usize;
+    while({ round < zk_vars - 2 }) {
+        let block = 256u32;
+        if(not(on_cpu) and { cur_len <= 4096 }) {
+            let _ = check_cu31("sync switch cpu", ctx.sync());
+            f_cpu = if(d_f_cur.len() == 0) { download_bb4_vec(&comm.d_poly, cur_len) } else { download_bb4_vec(&d_f_cur[d_f_cur.len() - 1], cur_len) };
+            e_cpu = if(d_e_cur.len() == 0) { download_bb4_vec(d_eq_init, cur_len) } else { download_bb4_vec(&d_e_cur[d_e_cur.len() - 1], cur_len) };
+            on_cpu = true
+        };
+
+        let mut a0 = bb4_zero();
+        let mut a1 = bb4_zero();
+
+        if(on_cpu) {
+            // Fast CPU Sumcheck Rounds `round` and `round + 1` (ZERO CUDA launch/sync latency!)
+            for(0..2) { sub =>
+                let half = f_cpu.len() / 2;
+                let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+                for(0..half) { j =>
+                    let f0 = f_cpu[2 * j]; let f1 = f_cpu[2 * j + 1];
+                    let e0 = e_cpu[2 * j]; let e1 = e_cpu[2 * j + 1];
+                    let f2 = bb4_sub(bb4_add(f1, f1), f0);
+                    let e2 = bb4_sub(bb4_add(e1, e1), e0);
+                    s0 = bb4_add(s0, bb4_mul(f0, e0));
+                    s1 = bb4_add(s1, bb4_mul(f1, e1));
+                    s2 = bb4_add(s2, bb4_mul(f2, e2))
+                };
+                Vec::push(&mut sc_rounds, s0); Vec::push(&mut sc_rounds, s1); Vec::push(&mut sc_rounds, s2);
+                tr.absorb_bb4("s0", s0); tr.absorb_bb4("s1", s1); tr.absorb_bb4("s2", s2);
+                let alpha = tr.squeeze_bb4("alpha");
+                Vec::push(&mut chals, alpha);
+                if(sub == 0) { a0 = alpha } else { a1 = alpha };
+                let mut nf = Vec::with_capacity(half);
+                let mut ne = Vec::with_capacity(half);
+                for(0..half) { j =>
+                    Vec::push(&mut nf, bb4_add(f_cpu[2 * j], bb4_mul(alpha, bb4_sub(f_cpu[2 * j + 1], f_cpu[2 * j]))));
+                    Vec::push(&mut ne, bb4_add(e_cpu[2 * j], bb4_mul(alpha, bb4_sub(e_cpu[2 * j + 1], e_cpu[2 * j]))))
+                };
+                f_cpu = nf; e_cpu = ne;
+                cur_len = half
+            }
+        } else {
+            // ---- GPU Sumcheck Round `round` (even) ----
+            let half0 = cur_len / 2;
+            let mut grid0 = ((half0 as u32) + block - 1u32) / block;
+            if(grid0 > 256u32) { grid0 = 256u32 };
+            if(grid0 == 0u32) { grid0 = 1u32 };
+            let mut p0 = Vec::from_array([d_f_ptr, d_e_ptr, d_sc_out.dptr(), half0 as u64]);
+            let _ = check_cu31("launch sc2 r0", unsafe { funcs.sc2_round_fn.launch_1d(grid0, block, 12288u32, &mut p0) });
+            let _ = check_cu31("sync sc2 r0", ctx.sync());
+            let mut raw0 = Vec::filled((grid0 as usize) * 12, 0u32);
+            let _ = check_cu31("dl sc2 r0", unsafe {
+                d_sc_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&raw0))), (grid0 as usize) * 48)
+            });
+            let mut s0_0 = bb4_zero(); let mut s0_1 = bb4_zero(); let mut s0_2 = bb4_zero();
+            for(0..(grid0 as usize)) { g =>
+                let b = g * 12;
+                s0_0 = bb4_add(s0_0, bb4_new(raw0[b], raw0[b + 1], raw0[b + 2], raw0[b + 3]));
+                s0_1 = bb4_add(s0_1, bb4_new(raw0[b + 4], raw0[b + 5], raw0[b + 6], raw0[b + 7]));
+                s0_2 = bb4_add(s0_2, bb4_new(raw0[b + 8], raw0[b + 9], raw0[b + 10], raw0[b + 11]))
+            };
+            Vec::push(&mut sc_rounds, s0_0); Vec::push(&mut sc_rounds, s0_1); Vec::push(&mut sc_rounds, s0_2);
+            tr.absorb_bb4("s0", s0_0); tr.absorb_bb4("s1", s0_1); tr.absorb_bb4("s2", s0_2);
+            a0 = tr.squeeze_bb4("alpha");
+            Vec::push(&mut chals, a0);
+
+            let d_f1 = check_cu31("alloc f1", DeviceBuf::alloc(half0 * 16));
+            let d_e1 = check_cu31("alloc e1", DeviceBuf::alloc(half0 * 16));
+            let fg0 = ((half0 as u32) + block - 1u32) / block;
+            let mut fp0 = Vec::from_array([d_f_ptr, d_f1.dptr(), half0 as u64, a0.c0 as u64, a0.c1 as u64, a0.c2 as u64, a0.c3 as u64]);
+            let mut ep0 = Vec::from_array([d_e_ptr, d_e1.dptr(), half0 as u64, a0.c0 as u64, a0.c1 as u64, a0.c2 as u64, a0.c3 as u64]);
+            let _ = check_cu31("launch fold f0", unsafe { funcs.fold_lsb_fn.launch_1d(fg0, block, 0u32, &mut fp0) });
+            let _ = check_cu31("launch fold e0", unsafe { funcs.fold_lsb_fn.launch_1d(fg0, block, 0u32, &mut ep0) });
+            d_f_ptr = d_f1.dptr(); d_e_ptr = d_e1.dptr();
+            Vec::push(&mut d_f_cur, d_f1); Vec::push(&mut d_e_cur, d_e1);
+            cur_len = half0;
+
+            // ---- GPU Sumcheck Round `round + 1` (odd) ----
+            let half1 = cur_len / 2;
+            let mut grid1 = ((half1 as u32) + block - 1u32) / block;
+            if(grid1 > 256u32) { grid1 = 256u32 };
+            if(grid1 == 0u32) { grid1 = 1u32 };
+            let mut p1 = Vec::from_array([d_f_ptr, d_e_ptr, d_sc_out.dptr(), half1 as u64]);
+            let _ = check_cu31("launch sc2 r1", unsafe { funcs.sc2_round_fn.launch_1d(grid1, block, 12288u32, &mut p1) });
+            let _ = check_cu31("sync sc2 r1", ctx.sync());
+            let mut raw1 = Vec::filled((grid1 as usize) * 12, 0u32);
+            let _ = check_cu31("dl sc2 r1", unsafe {
+                d_sc_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&raw1))), (grid1 as usize) * 48)
+            });
+            let mut s1_0 = bb4_zero(); let mut s1_1 = bb4_zero(); let mut s1_2 = bb4_zero();
+            for(0..(grid1 as usize)) { g =>
+                let b = g * 12;
+                s1_0 = bb4_add(s1_0, bb4_new(raw1[b], raw1[b + 1], raw1[b + 2], raw1[b + 3]));
+                s1_1 = bb4_add(s1_1, bb4_new(raw1[b + 4], raw1[b + 5], raw1[b + 6], raw1[b + 7]));
+                s1_2 = bb4_add(s1_2, bb4_new(raw1[b + 8], raw1[b + 9], raw1[b + 10], raw1[b + 11]))
+            };
+            Vec::push(&mut sc_rounds, s1_0); Vec::push(&mut sc_rounds, s1_1); Vec::push(&mut sc_rounds, s1_2);
+            tr.absorb_bb4("s0", s1_0); tr.absorb_bb4("s1", s1_1); tr.absorb_bb4("s2", s1_2);
+            a1 = tr.squeeze_bb4("alpha");
+            Vec::push(&mut chals, a1);
+
+            let d_f2 = check_cu31("alloc f2", DeviceBuf::alloc(half1 * 16));
+            let d_e2 = check_cu31("alloc e2", DeviceBuf::alloc(half1 * 16));
+            let fg1 = ((half1 as u32) + block - 1u32) / block;
+            let mut fp1 = Vec::from_array([d_f_ptr, d_f2.dptr(), half1 as u64, a1.c0 as u64, a1.c1 as u64, a1.c2 as u64, a1.c3 as u64]);
+            let mut ep1 = Vec::from_array([d_e_ptr, d_e2.dptr(), half1 as u64, a1.c0 as u64, a1.c1 as u64, a1.c2 as u64, a1.c3 as u64]);
+            let _ = check_cu31("launch fold f1", unsafe { funcs.fold_lsb_fn.launch_1d(fg1, block, 0u32, &mut fp1) });
+            let _ = check_cu31("launch fold e1", unsafe { funcs.fold_lsb_fn.launch_1d(fg1, block, 0u32, &mut ep1) });
+            d_f_ptr = d_f2.dptr(); d_e_ptr = d_e2.dptr();
+            Vec::push(&mut d_f_cur, d_f2); Vec::push(&mut d_e_cur, d_e2);
+            cur_len = half1
+        };
+
+        // ---- Radix-4 FRI Fold for Layer `layer_idx` -> `layer_idx + 1` ----
+        let next_log_n = cur_log_n - 2;
+        let n_cosets = int_shl(1u64, next_log_n as u64) as usize;
+        let w_cur = bb_root_of_unity(cur_log_n);
+        let inv_w = bb_inv(w_cur);
+        let inv_g = bb_inv(cur_g);
+        let j_root = bb_pow(w_cur, int_shl(1u64, (cur_log_n - 2) as u64));
+        let inv_j = bb_inv(j_root);
+
+        if(layer_idx + 1 < n_layers) {
+            let d_next_code = check_cu31("alloc next_code", DeviceBuf::alloc(n_cosets * 16));
+            let cgrid = ((n_cosets as u32) + block - 1u32) / block;
+            let corrupt = if(adversarial_corrupt_layer == layer_idx + 1) { 1u32 } else { 0u32 };
+            let mut f4p = Vec::from_array([
+                cur_code_ptr, d_next_code.dptr(),
+                n_cosets as u64, next_log_n as u64,
+                inv_g as u64, inv_w as u64, inv_j as u64,
+                a0.c0 as u64, a0.c1 as u64, a0.c2 as u64, a0.c3 as u64,
+                a1.c0 as u64, a1.c1 as u64, a1.c2 as u64, a1.c3 as u64,
+                corrupt as u64,
+            ]);
+            let _ = check_cu31("launch fold4", unsafe { funcs.fold4_fn.launch_1d(cgrid, block, 0u32, &mut f4p) });
+            let (d_ntree, nroot, ncap, _nd) = build_bb4_gpu_merkle4(ctx, funcs, &d_next_code, n_cosets);
+            tr.absorb_digest("bf31_lroot", &nroot);
+            Vec::push(&mut layer_roots, nroot);
+            Vec::push(&mut layer_caps, ncap);
+            cur_code_ptr = d_next_code.dptr();
+            Vec::push(&mut layer_codes, d_next_code);
+            Vec::push(&mut layer_trees, d_ntree)
+        };
+        cur_log_n = next_log_n;
+        cur_g = bb_mul(bb_mul(cur_g, cur_g), bb_mul(cur_g, cur_g)); // g^4
+        layer_idx = layer_idx + 1;
+        round = round + 2
+    };
+
+    // ---- Download final length-4 polynomial F_final and E_final if still on GPU ----
+    if(not(on_cpu)) {
+        let _ = check_cu31("sync bf31 final", ctx.sync());
+        f_cpu = download_bb4_vec(&d_f_cur[d_f_cur.len() - 1], 4);
+        e_cpu = download_bb4_vec(&d_e_cur[d_e_cur.len() - 1], 4)
+    };
+    final_poly = f_cpu.clone();
+    tr.absorb_bb4_vec("bf31_final_poly", &final_poly);
+
+    // Free temporary Sumcheck VRAM buffers immediately
+    let _ = d_sc_out.free();
+    while({ d_f_cur.len() > 0 }) { let b = Vec::pop(&mut d_f_cur); match(b) { Some(buf) => { let _ = buf.free(); }, None => () } };
+    while({ d_e_cur.len() > 0 }) { let b = Vec::pop(&mut d_e_cur); match(b) { Some(buf) => { let _ = buf.free(); }, None => () } };
+
+    // Last 2 Sumcheck rounds (len 4 -> 2 -> 1) on CPU
+    for(0..2) { _ =>
+        let half = f_cpu.len() / 2;
+        let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+        for(0..half) { j =>
+            let f0 = f_cpu[2 * j]; let f1 = f_cpu[2 * j + 1];
+            let e0 = e_cpu[2 * j]; let e1 = e_cpu[2 * j + 1];
+            let f2 = bb4_sub(bb4_add(f1, f1), f0);
+            let e2 = bb4_sub(bb4_add(e1, e1), e0);
+            s0 = bb4_add(s0, bb4_mul(f0, e0));
+            s1 = bb4_add(s1, bb4_mul(f1, e1));
+            s2 = bb4_add(s2, bb4_mul(f2, e2))
+        };
+        Vec::push(&mut sc_rounds, s0); Vec::push(&mut sc_rounds, s1); Vec::push(&mut sc_rounds, s2);
+        tr.absorb_bb4("s0", s0); tr.absorb_bb4("s1", s1); tr.absorb_bb4("s2", s2);
+        let alpha = tr.squeeze_bb4("alpha");
+        Vec::push(&mut chals, alpha);
+        let mut nf = Vec::with_capacity(half);
+        let mut ne = Vec::with_capacity(half);
+        for(0..half) { j =>
+            Vec::push(&mut nf, bb4_add(f_cpu[2 * j], bb4_mul(alpha, bb4_sub(f_cpu[2 * j + 1], f_cpu[2 * j]))));
+            Vec::push(&mut ne, bb4_add(e_cpu[2 * j], bb4_mul(alpha, bb4_sub(e_cpu[2 * j + 1], e_cpu[2 * j]))))
+        };
+        f_cpu = nf; e_cpu = ne
+    };
+
+    // ---- Query Phase: q_queries random coset indices ----
+    let n_cosets0 = int_shl(1u64, (comm.log_n - 2) as u64) as usize;
+    let mut cur_q = Vec::with_capacity(q_queries);
+    for(0..q_queries) { _ => Vec::push(&mut cur_q, tr.squeeze_usize("bf31_q", n_cosets0) as u32) };
+
+    let mut layer_cosets: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(n_layers);
+    let mut layer_paths: Vec<Vec<Vec<Digest256>>> = Vec::with_capacity(n_layers);
+
+    for(0..n_layers) { s =>
+        let l_log_n = comm.log_n - 2 * s;
+        let l_leaves = int_shl(1u64, (l_log_n - 2) as u64) as usize;
+        let depth = l_log_n - 2;
+        let cb = merkle_cap_bits(depth);
+        let path_len = depth - cb;
+
+        let (cs, ps) = if(s == 0) {
+            gather_bb4_queries_gpu(ctx, funcs, &comm.d_code, &comm.d_tree, l_leaves, path_len, &cur_q)
+        } else {
+            gather_bb4_queries_gpu(ctx, funcs, &layer_codes[s - 1], &layer_trees[s - 1], l_leaves, path_len, &cur_q)
+        };
+        Vec::push(&mut layer_cosets, cs);
+        Vec::push(&mut layer_paths, ps);
+
+        for(0..q_queries) { qi => cur_q[qi] = int_shr(cur_q[qi], 2u32) }
+    };
+
+    // Free intermediate FRI layer VRAM buffers
+    while({ layer_codes.len() > 0 }) { let b = Vec::pop(&mut layer_codes); match(b) { Some(buf) => { let _ = buf.free(); }, None => () } };
+    while({ layer_trees.len() > 0 }) { let b = Vec::pop(&mut layer_trees); match(b) { Some(buf) => { let _ = buf.free(); }, None => () } };
+
+    let proof = BB4BaseFoldProof {
+        n_vars: comm.n_vars,
+        zk_vars: zk_vars,
+        sc_rounds: sc_rounds,
+        layer_roots: layer_roots,
+        layer_caps: layer_caps,
+        final_poly: final_poly,
+        layer_cosets: layer_cosets,
+        layer_paths: layer_paths,
+    };
+    (proof, chals)
+}
+
+// Single-point ZK BaseFold Open
+pub fn bb4_basefold_open(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    comm: &BB4BaseFoldCommit,
+    r_pt: &Vec<BB4>,
+    claimed_val: BB4,
+    q_queries: usize,
+    tr: &mut Transcript31,
+) -> BB4BaseFoldProof / {std::host::Console, std::host::Process} {
+    let r_zk = map_point_to_zk(r_pt, comm.zk_vars);
+    let d_eq = build_bb4_eq_table_gpu(funcs, &r_zk);
+    let (proof, _) = bb4_basefold_open_weighted_ext(ctx, funcs, comm, &d_eq, claimed_val, q_queries, 0, tr);
+    let _ = d_eq.free();
+    proof
+}
+
+// Multi-point Batched ZK BaseFold Open (opens L points in ONE BaseFold proof!)
+pub fn bb4_basefold_open_multi(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    comm: &BB4BaseFoldCommit,
+    pts: &Vec<Vec<BB4>>,
+    evals: &Vec<BB4>,
+    q_queries: usize,
+    tr: &mut Transcript31,
+) -> BB4MultiOpenProof / {std::host::Console, std::host::Process} {
+    let l = pts.len();
+    for(0..l) { i => tr.absorb_bb4("mp_ev", evals[i]) };
+    let lam = tr.squeeze_bb4("mp_lam");
+
+    let m_zk = int_shl(1u64, comm.zk_vars as u64) as usize;
+    let r0_zk = map_point_to_zk(&pts[0], comm.zk_vars);
+    let d_eq_comb = build_bb4_eq_table_gpu(funcs, &r0_zk);
+    let mut comb_val = evals[0];
+    let mut lam_pow = lam;
+
+    let block = 256u32;
+    let grid = ((m_zk as u32) + block - 1u32) / block;
+    for(1..l) { i =>
+        let ri_zk = map_point_to_zk(&pts[i], comm.zk_vars);
+        let d_eq_i = build_bb4_eq_table_gpu(funcs, &ri_zk);
+        let mut ap = Vec::from_array([
+            d_eq_comb.dptr(), d_eq_i.dptr(), m_zk as u64,
+            lam_pow.c0 as u64, lam_pow.c1 as u64, lam_pow.c2 as u64, lam_pow.c3 as u64,
+        ]);
+        let _ = check_cu31("launch mp axpy", unsafe { funcs.axpy_fn.launch_1d(grid, block, 0u32, &mut ap) });
+        let _ = check_cu31("sync mp axpy", ctx.sync());
+        let _ = d_eq_i.free();
+        comb_val = bb4_add(comb_val, bb4_mul(lam_pow, evals[i]));
+        lam_pow = bb4_mul(lam_pow, lam)
+    };
+
+    let (bf, _) = bb4_basefold_open_weighted_ext(ctx, funcs, comm, &d_eq_comb, comb_val, q_queries, 0, tr);
+    let _ = d_eq_comb.free();
+    BB4MultiOpenProof { evals: evals.clone(), bf: bf }
+}
+
+// ============================================================================
+// 5. 100% Standalone CPU Verifier (Single-Point & Multi-Point Batched)
+// ============================================================================
+
+fn bb4_basefold_verify_core(
+    root: &Digest256,
+    n_vars: usize,
+    pts: &Vec<Vec<BB4>>,
+    weights: &Vec<BB4>,
+    claimed_comb: BB4,
+    q_queries: usize,
+    proof: &BB4BaseFoldProof,
+    tr: &mut Transcript31,
+) -> Bool {
+    let zk_vars = bb4_zk_vars(n_vars);
+    let n_layers = (zk_vars - 2) / 2;
+    let log_n0 = zk_vars + 2;
+
+    if(proof.n_vars != n_vars or { proof.zk_vars != zk_vars }) { false }
+    else if(proof.sc_rounds.len() != zk_vars * 3 or { proof.final_poly.len() != 4 }) { false }
+    else if(proof.layer_roots.len() + 1 != n_layers or { proof.layer_caps.len() != n_layers }) { false }
+    else if(proof.layer_cosets.len() != n_layers or { proof.layer_paths.len() != n_layers }) { false }
+    else {
+        tr.absorb_digest("bf31_root0", root);
+        tr.absorb_bb4("bf31_claim", claimed_comb);
+
+        let mut ok = true;
+        let mut claim = claimed_comb;
+        let mut chals = Vec::with_capacity(zk_vars);
+
+        // Replay Sumcheck rounds 0 .. zk_vars - 3 interleaved with intermediate FRI roots
+        for(0..n_layers) { s =>
+            let r0 = s * 2;
+            let s0_0 = proof.sc_rounds[r0 * 3];
+            let s0_1 = proof.sc_rounds[r0 * 3 + 1];
+            let s0_2 = proof.sc_rounds[r0 * 3 + 2];
+            if(not(bb4_eq(bb4_add(s0_0, s0_1), claim))) { ok = false };
+            tr.absorb_bb4("s0", s0_0); tr.absorb_bb4("s1", s0_1); tr.absorb_bb4("s2", s0_2);
+            let a0 = tr.squeeze_bb4("alpha");
+            Vec::push(&mut chals, a0);
+            claim = bb4_lagrange_deg2(s0_0, s0_1, s0_2, a0);
+
+            let r1 = s * 2 + 1;
+            let s1_0 = proof.sc_rounds[r1 * 3];
+            let s1_1 = proof.sc_rounds[r1 * 3 + 1];
+            let s1_2 = proof.sc_rounds[r1 * 3 + 2];
+            if(not(bb4_eq(bb4_add(s1_0, s1_1), claim))) { ok = false };
+            tr.absorb_bb4("s0", s1_0); tr.absorb_bb4("s1", s1_1); tr.absorb_bb4("s2", s1_2);
+            let a1 = tr.squeeze_bb4("alpha");
+            Vec::push(&mut chals, a1);
+            claim = bb4_lagrange_deg2(s1_0, s1_1, s1_2, a1);
+
+            if(s + 1 < n_layers) {
+                tr.absorb_digest("bf31_lroot", &proof.layer_roots[s])
+            };
+        };
+
+        tr.absorb_bb4_vec("bf31_final_poly", &proof.final_poly);
+
+        // Replay last 2 Sumcheck rounds (zk_vars - 2, zk_vars - 1)
+        for(0..2) { k =>
+            let r = zk_vars - 2 + k;
+            let s0 = proof.sc_rounds[r * 3];
+            let s1 = proof.sc_rounds[r * 3 + 1];
+            let s2 = proof.sc_rounds[r * 3 + 2];
+            if(not(bb4_eq(bb4_add(s0, s1), claim))) { ok = false };
+            tr.absorb_bb4("s0", s0); tr.absorb_bb4("s1", s1); tr.absorb_bb4("s2", s2);
+            let alpha = tr.squeeze_bb4("alpha");
+            Vec::push(&mut chals, alpha);
+            claim = bb4_lagrange_deg2(s0, s1, s2, alpha)
+        };
+
+        // Check final Sumcheck claim == final_poly(c_{m-2}, c_{m-1}) * sum_t w_t * eq(r_zk^(t), chals)!
+        let c_m2 = chals[zk_vars - 2];
+        let c_m1 = chals[zk_vars - 1];
+        let f_0 = bb4_add(proof.final_poly[0], bb4_mul(c_m2, bb4_sub(proof.final_poly[1], proof.final_poly[0])));
+        let f_1 = bb4_add(proof.final_poly[2], bb4_mul(c_m2, bb4_sub(proof.final_poly[3], proof.final_poly[2])));
+        let f_final = bb4_add(f_0, bb4_mul(c_m1, bb4_sub(f_1, f_0)));
+
+        let mut eq_comb = bb4_zero();
+        for(0..pts.len()) { t =>
+            let rt_zk = map_point_to_zk(&pts[t], zk_vars);
+            eq_comb = bb4_add(eq_comb, bb4_mul(weights[t], bb4_eq_eval(&rt_zk, &chals)))
+        };
+        if(not(bb4_eq(claim, bb4_mul(f_final, eq_comb)))) { ok = false };
+
+        // Compute final_code (length 16) from final_poly (length 4) on CPU
+        let g_final = bb_canon_coset_g(4);
+        let final_code = bb4_dif_ntt_coset_cpu(&proof.final_poly, 4, g_final);
+
+        // Replay FRI query indices & verify all q_queries coset Merkle paths + Radix-4 folds!
+        let n_cosets0 = int_shl(1u64, (log_n0 - 2) as u64) as usize;
+        let mut q_idx = Vec::with_capacity(q_queries);
+        for(0..q_queries) { _ => Vec::push(&mut q_idx, tr.squeeze_usize("bf31_q", n_cosets0)) };
+
+        // Precompute per-layer domain constants
+        let mut g_layers = Vec::with_capacity(n_layers);
+        for(0..n_layers) { s =>
+            Vec::push(&mut g_layers, bb_canon_coset_g(log_n0 - 2 * s))
+        };
+
+        let one = bb4_one();
+        for(0..n_layers) { s =>
+            if(proof.layer_cosets[s].len() != q_queries or { proof.layer_paths[s].len() != q_queries }) {
+                ok = false
+            } else {
+                let l_log_n = log_n0 - 2 * s;
+                let log_cosets = l_log_n - 2;
+                let w_cur = bb_root_of_unity(l_log_n);
+                let inv_w = bb_inv(w_cur);
+                let inv_g = bb_inv(g_layers[s]);
+                let j_root = bb_pow(w_cur, int_shl(1u64, log_cosets as u64));
+                let inv_j = bb_inv(j_root);
+
+                let a0 = chals[s * 2];
+                let a1 = chals[s * 2 + 1];
+                let om_a0 = bb4_sub(one, a0);
+                let om_a1 = bb4_sub(one, a1);
+                let exp_root = if(s == 0) { root } else { &proof.layer_roots[s - 1] };
+                if(not(verify_merkle_cap_root31(&proof.layer_caps[s], exp_root))) { ok = false };
+
+                for(0..q_queries) { qi =>
+                    let c = q_idx[qi];
+                    let coset = &proof.layer_cosets[s][qi];
+                    if(coset.len() != 4) { ok = false }
+                    else {
+                        let y0 = coset[0]; let y1 = coset[1]; let y2 = coset[2]; let y3 = coset[3];
+                        let leaf = hash_bb4_coset4(y0, y1, y2, y3);
+                        if(not(verify_merkle_cap_path31(&leaf, c, &proof.layer_paths[s][qi], &proof.layer_caps[s]))) {
+                            ok = false
+                        };
+
+                        let rev_c = bitrev_usize(c, log_cosets);
+                        let inv_x = bb_mul(inv_g, bb_pow(inv_w, rev_c as u64));
+                        let inv_jx = bb_mul(inv_x, inv_j);
+                        let inv_x2 = bb_mul(inv_x, inv_x);
+
+                        let e0 = bb4_scale(bb4_add(y0, y1), BB_INV2);
+                        let o0 = bb4_scale(bb4_sub(y0, y1), bb_mul(BB_INV2, inv_x));
+                        let z0 = bb4_add(bb4_mul(om_a0, e0), bb4_mul(a0, o0));
+
+                        let e1 = bb4_scale(bb4_add(y2, y3), BB_INV2);
+                        let o1 = bb4_scale(bb4_sub(y2, y3), bb_mul(BB_INV2, inv_jx));
+                        let z1 = bb4_add(bb4_mul(om_a0, e1), bb4_mul(a0, o1));
+
+                        let e2 = bb4_scale(bb4_add(z0, z1), BB_INV2);
+                        let o2 = bb4_scale(bb4_sub(z0, z1), bb_mul(BB_INV2, inv_x2));
+                        let folded = bb4_add(bb4_mul(om_a1, e2), bb4_mul(a1, o2));
+
+                        if(s + 1 < n_layers) {
+                            let next_c = int_shr(c as u64, 2u64) as usize;
+                            let slot = int_and(c as u64, 3u64) as usize;
+                            if(proof.layer_cosets[s + 1][qi].len() != 4 or { not(bb4_eq(folded, proof.layer_cosets[s + 1][qi][slot])) }) {
+                                ok = false
+                            };
+                            q_idx[qi] = next_c
+                        } else {
+                            if(c >= final_code.len() or { not(bb4_eq(folded, final_code[c])) }) {
+                                ok = false
+                            };
+                        }
+                    }
+                }
+            }
+        };
+        ok
+    }
+}
+
+pub fn bb4_basefold_verify(
+    root: &Digest256,
+    n_vars: usize,
+    r_pt: &Vec<BB4>,
+    claimed_val: BB4,
+    q_queries: usize,
+    proof: &BB4BaseFoldProof,
+    tr: &mut Transcript31,
+) -> Bool {
+    let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(1);
+    Vec::push(&mut pts, r_pt.clone());
+    let weights = Vec::from_array([bb4_one()]);
+    bb4_basefold_verify_core(root, n_vars, &pts, &weights, claimed_val, q_queries, proof, tr)
+}
+
+pub fn bb4_basefold_verify_multi(
+    root: &Digest256,
+    n_vars: usize,
+    pts: &Vec<Vec<BB4>>,
+    q_queries: usize,
+    proof: &BB4MultiOpenProof,
+    tr: &mut Transcript31,
+) -> Bool {
+    let l = pts.len();
+    if(proof.evals.len() != l or { l == 0 }) { false }
+    else {
+        for(0..l) { i => tr.absorb_bb4("mp_ev", proof.evals[i]) };
+        let lam = tr.squeeze_bb4("mp_lam");
+        let mut weights = Vec::with_capacity(l);
+        let mut comb_val = bb4_zero();
+        let mut lam_pow = bb4_one();
+        for(0..l) { i =>
+            Vec::push(&mut weights, lam_pow);
+            comb_val = bb4_add(comb_val, bb4_mul(lam_pow, proof.evals[i]));
+            lam_pow = bb4_mul(lam_pow, lam)
+        };
+        bb4_basefold_verify_core(root, n_vars, pts, &weights, comb_val, q_queries, &proof.bf, tr)
+    }
+}
+
+
+// ============================================================================
+// 6. Glorious-Binius v4: Batched Multi-Polynomial Single-FRI ZK BaseFold PCS
+//    - bb31_pcs_batch_commit_bb / bb31_pcs_batch_commit_bb4:
+//        Packs K polynomials of arbitrary power-of-2 sizes into ONE aligned
+//        ZK-blinded BaseFold commitment (ZERO alignment waste, 1 Merkle tree!)
+//    - bb31_pcs_batch_open / bb31_pcs_batch_verify:
+//        Opens B commitments {C_0, ..., C_{B-1}} of POSSIBLY DIFFERENT SIZES
+//        and multiple arbitrary evaluation points each inside ONE SINGLE
+//        shared Radix-4 BaseFold FRI folding chain + ONE SINGLE set of
+//        q = 64 query openings!
+//    - 2-Phase 124-Bit Sound Fiat-Shamir:
+//        Phase 1: Batched multi-poly Sumcheck (beta^k) -> common suffix point z
+//                 and B scalar evaluations u_k = F_k(z_[start_k..]).
+//        Phase 2: Absorb u_k, squeeze FRESH alpha, run ONE shared Radix-4
+//                 BaseFold FRI at z combining all B commitments at matching
+//                 layers s_k = (max_zk_vars - zk_vars_k) / 2!
+// ============================================================================
+
+pub struct BB4BatchPolySlot {
+    pub n_vars: usize,
+    pub offset: usize,
+    pub slot_idx: usize,
+}
+impl Use<[0, *]> for BB4BatchPolySlot {}
+impl Clone for BB4BatchPolySlot { fn clone(x: &BB4BatchPolySlot) -> BB4BatchPolySlot { *x } }
+
+pub struct BB4BatchLayout {
+    pub total_vars: usize,
+    pub slots: Vec<BB4BatchPolySlot>,
+}
+
+fn ceil_log2_pcs(x: usize) -> usize {
+    let mut p = 0usize;
+    let mut v = 1usize;
+    while({ v < x }) { v = v * 2; p = p + 1 };
+    p
+}
+
+// Compute tight power-of-2-aligned slot layout for K polynomials (ZERO alignment waste!)
+pub fn bb4_compute_batch_layout(poly_vars: &Vec<usize>) -> BB4BatchLayout {
+    let k = poly_vars.len();
+    let mut order = Vec::with_capacity(k);
+    for(0..k) { i => Vec::push(&mut order, i) };
+    // Stable insertion sort by descending poly_vars
+    for(1..k) { i =>
+        let cur = order[i];
+        let cur_v = poly_vars[cur];
+        let mut j = i;
+        while({ j > 0 and { poly_vars[order[j - 1]] < cur_v } }) {
+            order[j] = order[j - 1];
+            j = j - 1
+        };
+        order[j] = cur
+    };
+
+    let mut slots = Vec::filled(k, BB4BatchPolySlot { n_vars: 0, offset: 0, slot_idx: 0 });
+    let mut cursor = 0usize;
+    for(0..k) { idx =>
+        let pi = order[idx];
+        let nv = poly_vars[pi];
+        let sz = int_shl(1u64, nv as u64) as usize;
+        let slot_idx = int_shr(cursor as u64, nv as u64) as usize;
+        slots[pi] = BB4BatchPolySlot { n_vars: nv, offset: cursor, slot_idx: slot_idx };
+        cursor = cursor + sz
+    };
+    let total_vars = ceil_log2_pcs(if(cursor < 2) { 2usize } else { cursor });
+    BB4BatchLayout { total_vars: total_vars, slots: slots }
+}
+
+// Map evaluation point r_pt (len n_vars_k) for sub-polynomial `poly_idx` into batch point (len total_vars)
+pub fn bb4_map_batch_slot_point(
+    layout: &BB4BatchLayout,
+    poly_idx: usize,
+    r_pt: &Vec<BB4>,
+) -> Vec<BB4> {
+    let sl = layout.slots[poly_idx];
+    let mut pt = Vec::filled(layout.total_vars, bb4_zero());
+    for(0..sl.n_vars) { i => pt[i] = r_pt[i] };
+    let sel_bits = layout.total_vars - sl.n_vars;
+    for(0..sel_bits) { b =>
+        if(int_and(int_shr(sl.slot_idx as u64, b as u64), 1u64) == 1u64) {
+            pt[sl.n_vars + b] = bb4_one()
+        };
+    };
+    pt
+}
+
+// Commit K base-field BabyBear polynomials together into ONE ZK BaseFold commitment!
+pub fn bb31_pcs_batch_commit_bb(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    polys: &Vec<Vec<u32>>,
+    poly_vars: &Vec<usize>,
+    zk_nonce: u64,
+) -> (BB4BaseFoldCommit, BB4BatchLayout) / {std::host::Console, std::host::Process} {
+    let layout = bb4_compute_batch_layout(poly_vars);
+    let total_len = int_shl(1u64, layout.total_vars as u64) as usize;
+    let mut packed = Vec::filled(total_len, 0u32);
+    for(0..polys.len()) { k =>
+        let off = layout.slots[k].offset;
+        let len_k = polys[k].len();
+        for(0..len_k) { j => packed[off + j] = polys[k][j] }
+    };
+    let comm = bb4_basefold_commit_bb(ctx, funcs, &packed, layout.total_vars, zk_nonce);
+    (comm, layout)
+}
+
+// Commit K BB4 extension polynomials together into ONE ZK BaseFold commitment!
+pub fn bb31_pcs_batch_commit_bb4(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    polys: &Vec<Vec<BB4>>,
+    poly_vars: &Vec<usize>,
+    zk_nonce: u64,
+) -> (BB4BaseFoldCommit, BB4BatchLayout) / {std::host::Console, std::host::Process} {
+    let layout = bb4_compute_batch_layout(poly_vars);
+    let total_len = int_shl(1u64, layout.total_vars as u64) as usize;
+    let mut packed = Vec::filled(total_len, bb4_zero());
+    for(0..polys.len()) { k =>
+        let off = layout.slots[k].offset;
+        let len_k = polys[k].len();
+        for(0..len_k) { j => packed[off + j] = polys[k][j] }
+    };
+    let comm = bb4_basefold_commit_bb4(ctx, funcs, &packed, layout.total_vars, zk_nonce);
+    (comm, layout)
+}
+
+pub struct BB4BatchPolyClaim {
+    pub n_vars: usize,
+    pub root: Digest256,
+    pub pts: Vec<Vec<BB4>>,
+    pub evals: Vec<BB4>,
+}
+
+pub struct BB4BatchBaseFoldProof {
+    pub max_zk_vars: usize,
+    pub poly_n_vars: Vec<usize>,
+    pub poly_zk_vars: Vec<usize>,
+    pub phase1_sc_rounds: Vec<BB4>,             // 3 * max_zk_vars
+    pub phase1_evals: Vec<BB4>,                 // B scalars: u_k = F_k(z_[start_k..])
+    pub phase2_sc_rounds: Vec<BB4>,             // 3 * max_zk_vars
+    pub layer_roots: Vec<Digest256>,            // (n_layers - 1) folded FRI roots (s = 1 .. n_layers-1)
+    pub layer_caps: Vec<Vec<Digest256>>,        // (n_layers - 1) folded FRI caps
+    pub final_poly: Vec<BB4>,                   // length 4
+    pub fri_cosets: Vec<Vec<Vec<BB4>>>,         // (n_layers - 1) x q x 4
+    pub fri_paths: Vec<Vec<Vec<Digest256>>>,    // (n_layers - 1) x q x path_len
+    pub comm_caps: Vec<Vec<Digest256>>,         // B caps
+    pub comm_cosets: Vec<Vec<Vec<BB4>>>,        // B x q x 4
+    pub comm_paths: Vec<Vec<Vec<Digest256>>>,   // B x q x path_len
+}
+
+pub fn bb4_batch_proof_bytes(p: &BB4BatchBaseFoldProof) -> usize {
+    let mut b = p.phase1_sc_rounds.len() * 16
+        + p.phase1_evals.len() * 16
+        + p.phase2_sc_rounds.len() * 16
+        + p.layer_roots.len() * 32
+        + p.final_poly.len() * 16;
+    for(0..p.layer_caps.len()) { s => b = b + p.layer_caps[s].len() * 32 };
+    for(0..p.fri_cosets.len()) { s =>
+        for(0..p.fri_cosets[s].len()) { q => b = b + p.fri_cosets[s][q].len() * 16 }
+    };
+    for(0..p.fri_paths.len()) { s =>
+        for(0..p.fri_paths[s].len()) { q => b = b + p.fri_paths[s][q].len() * 32 }
+    };
+    for(0..p.comm_caps.len()) { k => b = b + p.comm_caps[k].len() * 32 };
+    for(0..p.comm_cosets.len()) { k =>
+        for(0..p.comm_cosets[k].len()) { q => b = b + p.comm_cosets[k][q].len() * 16 }
+    };
+    for(0..p.comm_paths.len()) { k =>
+        for(0..p.comm_paths[k].len()) { q => b = b + p.comm_paths[k][q].len() * 32 }
+    };
+    b
+}
+
+#[inline(always)]
+fn bb4_eq1(z: BB4, a: BB4) -> BB4 {
+    let one = bb4_one();
+    bb4_add(bb4_mul(z, a), bb4_mul(bb4_sub(one, z), bb4_sub(one, a)))
+}
+
+// Zero-Sync GPU Sparse-Slice Multi-Point ZK eq-table builder:
+// Strips trailing boolean selector bits (0/1) per point and launches ONLY 2^{n_free} threads
+// directly into d_eq[2*(off+i)] with ZERO temp full-size allocations and ZERO intermediate syncs!
+fn build_combined_eq_gpu(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    pts: &Vec<Vec<BB4>>,
+    zk_vars: usize,
+    lam: BB4,
+) -> DeviceBuf / {std::host::Console, std::host::Process} {
+    let n_vars = pts[0].len();
+    let m_zk = int_shl(1u64, zk_vars as u64) as usize;
+    let d_eq = check_cu31("alloc comb eq", DeviceBuf::alloc(m_zk * 16));
+    let block = 256u32;
+    let zgrid = ((m_zk as u32) + block - 1u32) / block;
+    let mut zp = Vec::from_array([d_eq.dptr(), m_zk as u64]);
+    let _ = check_cu31("zero comb eq", unsafe { funcs.zero_fn.launch_1d(zgrid, block, 0u32, &mut zp) });
+
+    let zero = bb4_zero();
+    let one = bb4_one();
+    let mut lam_pow = one;
+    let mut tmp_bufs: Vec<DeviceBuf> = Vec::with_capacity(pts.len() * 2);
+
+    for(0..pts.len()) { t =>
+        let pt = &pts[t];
+        let mut n_free = n_vars;
+        let mut off = 0usize;
+        while({ n_free > 0 and { bb4_eq(pt[n_free - 1], zero) or { bb4_eq(pt[n_free - 1], one) } } }) {
+            n_free = n_free - 1;
+            if(bb4_eq(pt[n_free], one)) {
+                off = off + (int_shl(1u64, n_free as u64) as usize)
+            };
+        };
+        let n_lo = n_free / 2;
+        let n_hi = n_free - n_lo;
+        let mut r_lo = Vec::with_capacity(n_lo);
+        for(0..n_lo) { i => Vec::push(&mut r_lo, pt[i]) };
+        let mut r_hi = Vec::with_capacity(n_hi);
+        for(0..n_hi) { i => Vec::push(&mut r_hi, pt[n_lo + i]) };
+        let eq_lo = bb4_eq_table(&r_lo);
+        let eq_hi = bb4_eq_table(&r_hi);
+        let len_lo = eq_lo.len();
+        let n_free_len = len_lo * eq_hi.len();
+        let d_lo = upload_bb4_vec(&eq_lo);
+        let d_hi = upload_bb4_vec(&eq_hi);
+        let sgrid = ((n_free_len as u32) + block - 1u32) / block;
+        let mut sp = Vec::from_array([
+            d_lo.dptr(), d_hi.dptr(), d_eq.dptr(),
+            len_lo as u64, n_free_len as u64, off as u64,
+            lam_pow.c0 as u64, lam_pow.c1 as u64, lam_pow.c2 as u64, lam_pow.c3 as u64,
+        ]);
+        let _ = check_cu31("launch eq_add_slice", unsafe { funcs.eq_add_slice_fn.launch_1d(sgrid, block, 0u32, &mut sp) });
+        Vec::push(&mut tmp_bufs, d_lo);
+        Vec::push(&mut tmp_bufs, d_hi);
+        lam_pow = bb4_mul(lam_pow, lam)
+    };
+    let _ = check_cu31("sync comb eq", ctx.sync());
+    free_buf_vec(&mut tmp_bufs);
+    d_eq
+}
+
+// Build combined multi-point ZK eq-table on CPU (fast when zk_vars <= 12)
+fn build_combined_eq_cpu(
+    pts: &Vec<Vec<BB4>>,
+    zk_vars: usize,
+    lam: BB4,
+) -> Vec<BB4> {
+    let r0_zk = map_point_to_zk(&pts[0], zk_vars);
+    let mut eq = bb4_eq_table(&r0_zk);
+    let mut lam_pow = lam;
+    for(1..pts.len()) { t =>
+        let rt_zk = map_point_to_zk(&pts[t], zk_vars);
+        let eq_t = bb4_eq_table(&rt_zk);
+        for(0..eq.len()) { i => eq[i] = bb4_add(eq[i], bb4_mul(lam_pow, eq_t[i])) };
+        lam_pow = bb4_mul(lam_pow, lam)
+    };
+    eq
+}
+
+fn free_buf_vec(v: &mut Vec<DeviceBuf>) {
+    while({ v.len() > 0 }) {
+        let b = Vec::pop(v);
+        match(b) { Some(buf) => { let _ = buf.free(); }, None => () }
+    };
+}
+
+// Core Batched Multi-Polynomial Single-FRI Opener (supports arbitrary sizes & adversarial test!)
+pub fn bb31_pcs_batch_open_ext(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    comms: &Vec<BB4BaseFoldCommit>,
+    all_pts: &Vec<Vec<Vec<BB4>>>,
+    all_evals: &Vec<Vec<BB4>>,
+    q_queries: usize,
+    adversarial_corrupt_layer: usize,
+    tr: &mut Transcript31,
+) -> BB4BatchBaseFoldProof / {std::host::Console, std::host::Process} {
+    let b_cnt = comms.len();
+    let mut max_zk_vars = 0usize;
+    let mut poly_n_vars = Vec::with_capacity(b_cnt);
+    let mut poly_zk_vars = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        let ck = &comms[k];
+        Vec::push(&mut poly_n_vars, ck.n_vars);
+        Vec::push(&mut poly_zk_vars, ck.zk_vars);
+        if(ck.zk_vars > max_zk_vars) { max_zk_vars = ck.zk_vars };
+        tr.absorb_digest("b31_root", &ck.root);
+        tr.absorb_bb("b31_nv", ck.n_vars as u32);
+        for(0..all_evals[k].len()) { t => tr.absorb_bb4("b31_ev", all_evals[k][t]) }
+    };
+    let lam = tr.squeeze_bb4("b31_lam");
+    let beta = tr.squeeze_bb4("b31_beta");
+
+    let n_layers = (max_zk_vars - 2) / 2;
+    let mut beta_pows = Vec::with_capacity(b_cnt);
+    let mut bp = bb4_one();
+    let mut start_round = Vec::with_capacity(b_cnt);
+    let mut entry_layer = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        Vec::push(&mut beta_pows, bp);
+        bp = bb4_mul(bp, beta);
+        let sr = max_zk_vars - comms[k].zk_vars;
+        Vec::push(&mut start_round, sr);
+        Vec::push(&mut entry_layer, sr / 2)
+    };
+
+    // ========================================================================
+    // PHASE 1: Batched Multi-Poly Sumcheck -> Common Suffix Point z & u_k
+    // ========================================================================
+    let mut phase1_sc_rounds = Vec::with_capacity(max_zk_vars * 3);
+    let mut z_chals = Vec::with_capacity(max_zk_vars);
+    let d_sc_out = check_cu31("alloc b31 sc_out", DeviceBuf::alloc(256 * 48));
+
+    let mut active_flag = Vec::filled(b_cnt, false);
+    let mut f_ptrs = Vec::filled(b_cnt, 0u64);
+    let mut e_ptrs = Vec::filled(b_cnt, 0u64);
+    let mut f_bufs: Vec<DeviceBuf> = Vec::new();
+    let mut e_bufs: Vec<DeviceBuf> = Vec::new();
+    let mut p1_retired: Vec<DeviceBuf> = Vec::new();
+    let mut f_cpu_all: Vec<Vec<BB4>> = Vec::with_capacity(b_cnt);
+    let mut e_cpu_all: Vec<Vec<BB4>> = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { _ => Vec::push(&mut f_cpu_all, Vec::new()); Vec::push(&mut e_cpu_all, Vec::new()) };
+    let mut p1_on_cpu = false;
+
+    let block = 256u32;
+    for(0..max_zk_vars) { round =>
+        let cur_len = int_shl(1u64, (max_zk_vars - round) as u64) as usize;
+        let half = cur_len / 2;
+
+        // Switch active GPU buffers to CPU once cur_len <= 1024
+        if(not(p1_on_cpu) and { cur_len <= 1024 }) {
+            let _ = check_cu31("sync p1 cpu", ctx.sync());
+            // Download any already-active GPU polynomials
+            let mut f_idx = 0usize;
+            let mut e_idx = 0usize;
+            for(0..b_cnt) { k =>
+                if(active_flag[k]) {
+                    if(start_round[k] == round) {
+                        // Will be activated below directly on CPU
+                    } else {
+                        // Look up its current GPU buffer: if round == start_round[k] + 0 it was comm.d_poly,
+                        // otherwise it is in f_bufs[f_idx]
+                        f_cpu_all[k] = download_bb4_vec(&f_bufs[f_idx], cur_len);
+                        f_idx = f_idx + 1;
+                        e_cpu_all[k] = download_bb4_vec(&e_bufs[e_idx], cur_len);
+                        e_idx = e_idx + 1
+                    }
+                };
+            };
+            free_buf_vec(&mut f_bufs);
+            free_buf_vec(&mut e_bufs);
+            p1_on_cpu = true
+        };
+
+        // Activate any commitments starting at `round`
+        for(0..b_cnt) { k =>
+            if(start_round[k] == round) {
+                active_flag[k] = true;
+                let ck = &comms[k];
+                if(p1_on_cpu) {
+                    f_cpu_all[k] = download_bb4_vec(&ck.d_poly, cur_len);
+                    e_cpu_all[k] = build_combined_eq_cpu(&all_pts[k], ck.zk_vars, lam)
+                } else {
+                    // Copy d_poly pointer directly? Better: allocate a small tracking or copy on round 0 so f_bufs aligns 1:1!
+                    let d_fc = check_cu31("alloc p1 fc", DeviceBuf::alloc(cur_len * 16));
+                    let cgrid = ((cur_len as u32) + block - 1u32) / block;
+                    let mut cp = Vec::from_array([ck.d_poly.dptr(), d_fc.dptr(), cur_len as u64]);
+                    let _ = check_cu31("launch p1 copy", unsafe { funcs.copy_fn.launch_1d(cgrid, block, 0u32, &mut cp) });
+                    let d_ec = build_combined_eq_gpu(ctx, funcs, &all_pts[k], ck.zk_vars, lam);
+                    f_ptrs[k] = d_fc.dptr();
+                    e_ptrs[k] = d_ec.dptr();
+                    Vec::push(&mut f_bufs, d_fc);
+                    Vec::push(&mut e_bufs, d_ec)
+                }
+            };
+        };
+
+        let mut s0 = bb4_zero();
+        let mut s1 = bb4_zero();
+        let mut s2 = bb4_zero();
+
+        if(p1_on_cpu) {
+            for(0..b_cnt) { k =>
+                if(active_flag[k]) {
+                    let mut k0 = bb4_zero(); let mut k1 = bb4_zero(); let mut k2 = bb4_zero();
+                    let fk = &f_cpu_all[k]; let ek = &e_cpu_all[k];
+                    for(0..half) { j =>
+                        let f0 = fk[2 * j]; let f1 = fk[2 * j + 1];
+                        let e0 = ek[2 * j]; let e1 = ek[2 * j + 1];
+                        let f2 = bb4_sub(bb4_add(f1, f1), f0);
+                        let e2 = bb4_sub(bb4_add(e1, e1), e0);
+                        k0 = bb4_add(k0, bb4_mul(f0, e0));
+                        k1 = bb4_add(k1, bb4_mul(f1, e1));
+                        k2 = bb4_add(k2, bb4_mul(f2, e2))
+                    };
+                    let bk = beta_pows[k];
+                    s0 = bb4_add(s0, bb4_mul(bk, k0));
+                    s1 = bb4_add(s1, bb4_mul(bk, k1));
+                    s2 = bb4_add(s2, bb4_mul(bk, k2))
+                };
+            }
+        } else {
+            let mut grid = ((half as u32) + block - 1u32) / block;
+            if(grid > 256u32) { grid = 256u32 };
+            if(grid == 0u32) { grid = 1u32 };
+            let mut raw = Vec::filled((grid as usize) * 12, 0u32);
+            for(0..b_cnt) { k =>
+                if(active_flag[k]) {
+                    let mut p = Vec::from_array([f_ptrs[k], e_ptrs[k], d_sc_out.dptr(), half as u64]);
+                    let _ = check_cu31("launch p1 sc2", unsafe { funcs.sc2_round_fn.launch_1d(grid, block, 12288u32, &mut p) });
+                    let _ = check_cu31("sync p1 sc2", ctx.sync());
+                    let _ = check_cu31("dl p1 sc2", unsafe {
+                        d_sc_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&raw))), (grid as usize) * 48)
+                    });
+                    let mut k0 = bb4_zero(); let mut k1 = bb4_zero(); let mut k2 = bb4_zero();
+                    for(0..(grid as usize)) { g =>
+                        let b = g * 12;
+                        k0 = bb4_add(k0, bb4_new(raw[b], raw[b + 1], raw[b + 2], raw[b + 3]));
+                        k1 = bb4_add(k1, bb4_new(raw[b + 4], raw[b + 5], raw[b + 6], raw[b + 7]));
+                        k2 = bb4_add(k2, bb4_new(raw[b + 8], raw[b + 9], raw[b + 10], raw[b + 11]))
+                    };
+                    let bk = beta_pows[k];
+                    s0 = bb4_add(s0, bb4_mul(bk, k0));
+                    s1 = bb4_add(s1, bb4_mul(bk, k1));
+                    s2 = bb4_add(s2, bb4_mul(bk, k2))
+                };
+            }
+        };
+
+        Vec::push(&mut phase1_sc_rounds, s0);
+        Vec::push(&mut phase1_sc_rounds, s1);
+        Vec::push(&mut phase1_sc_rounds, s2);
+        tr.absorb_bb4("p1_s0", s0); tr.absorb_bb4("p1_s1", s1); tr.absorb_bb4("p1_s2", s2);
+        let zr = tr.squeeze_bb4("b31_z");
+        Vec::push(&mut z_chals, zr);
+
+        // Fold all active commitments by zr
+        if(p1_on_cpu) {
+            for(0..b_cnt) { k =>
+                if(active_flag[k]) {
+                    let fk = &f_cpu_all[k]; let ek = &e_cpu_all[k];
+                    let mut nf = Vec::with_capacity(half);
+                    let mut ne = Vec::with_capacity(half);
+                    for(0..half) { j =>
+                        Vec::push(&mut nf, bb4_add(fk[2 * j], bb4_mul(zr, bb4_sub(fk[2 * j + 1], fk[2 * j]))));
+                        Vec::push(&mut ne, bb4_add(ek[2 * j], bb4_mul(zr, bb4_sub(ek[2 * j + 1], ek[2 * j]))))
+                    };
+                    f_cpu_all[k] = nf; e_cpu_all[k] = ne
+                };
+            }
+        } else {
+            let mut next_f_bufs: Vec<DeviceBuf> = Vec::new();
+            let mut next_e_bufs: Vec<DeviceBuf> = Vec::new();
+            let fgrid = ((half as u32) + block - 1u32) / block;
+            for(0..b_cnt) { k =>
+                if(active_flag[k]) {
+                    let d_nf = check_cu31("alloc p1 nf", DeviceBuf::alloc(half * 16));
+                    let d_ne = check_cu31("alloc p1 ne", DeviceBuf::alloc(half * 16));
+                    let mut fp = Vec::from_array([f_ptrs[k], d_nf.dptr(), half as u64, zr.c0 as u64, zr.c1 as u64, zr.c2 as u64, zr.c3 as u64]);
+                    let mut ep = Vec::from_array([e_ptrs[k], d_ne.dptr(), half as u64, zr.c0 as u64, zr.c1 as u64, zr.c2 as u64, zr.c3 as u64]);
+                    let _ = check_cu31("launch p1 fold f", unsafe { funcs.fold_lsb_fn.launch_1d(fgrid, block, 0u32, &mut fp) });
+                    let _ = check_cu31("launch p1 fold e", unsafe { funcs.fold_lsb_fn.launch_1d(fgrid, block, 0u32, &mut ep) });
+                    f_ptrs[k] = d_nf.dptr();
+                    e_ptrs[k] = d_ne.dptr();
+                    Vec::push(&mut next_f_bufs, d_nf);
+                    Vec::push(&mut next_e_bufs, d_ne)
+                };
+            };
+            while({ f_bufs.len() > 0 }) { let b = Vec::pop(&mut f_bufs); match(b) { Some(buf) => Vec::push(&mut p1_retired, buf), None => () } };
+            while({ e_bufs.len() > 0 }) { let b = Vec::pop(&mut e_bufs); match(b) { Some(buf) => Vec::push(&mut p1_retired, buf), None => () } };
+            f_bufs = next_f_bufs;
+            e_bufs = next_e_bufs
+        }
+    };
+
+    free_buf_vec(&mut f_bufs);
+    free_buf_vec(&mut e_bufs);
+    free_buf_vec(&mut p1_retired);
+
+    let mut phase1_evals = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        let uk = f_cpu_all[k][0];
+        Vec::push(&mut phase1_evals, uk);
+        tr.absorb_bb4("b31_u", uk)
+    };
+    let alpha = tr.squeeze_bb4("b31_alpha");
+    let mut alpha_pows = Vec::with_capacity(b_cnt);
+    let mut ap_cur = bb4_one();
+    for(0..b_cnt) { _ => Vec::push(&mut alpha_pows, ap_cur); ap_cur = bb4_mul(ap_cur, alpha) };
+
+    // ========================================================================
+    // PHASE 2: ONE SINGLE Shared Radix-4 BaseFold FRI Opening at z_chals!
+    // ========================================================================
+    let m_max = int_shl(1u64, max_zk_vars as u64) as usize;
+    let n_max = m_max * 4;
+    let d_eq_fri = build_bb4_eq_table_gpu(funcs, &z_chals);
+    let mut p_bufs: Vec<DeviceBuf> = Vec::new();
+    let mut e_fri_bufs: Vec<DeviceBuf> = Vec::new();
+    let mut p2_retired: Vec<DeviceBuf> = Vec::new();
+    let d_p0 = check_cu31("alloc p2 p0", DeviceBuf::alloc(m_max * 16));
+    {
+        let zgrid = ((m_max as u32) + block - 1u32) / block;
+        let mut zp = Vec::from_array([d_p0.dptr(), m_max as u64]);
+        let _ = check_cu31("launch p2 zero p0", unsafe { funcs.zero_fn.launch_1d(zgrid, block, 0u32, &mut zp) });
+    };
+    let mut p_ptr = d_p0.dptr();
+    let mut e_ptr = d_eq_fri.dptr();
+    Vec::push(&mut p_bufs, d_p0);
+    Vec::push(&mut e_fri_bufs, d_eq_fri);
+
+    let mut p2_on_cpu = false;
+    let mut p_cpu: Vec<BB4> = Vec::new();
+    let mut e_cpu: Vec<BB4> = Vec::new();
+
+    let mut phase2_sc_rounds = Vec::with_capacity(max_zk_vars * 3);
+    let mut a_chals = Vec::with_capacity(max_zk_vars);
+
+    let mut layer_codes: Vec<DeviceBuf> = Vec::new();
+    let mut layer_trees: Vec<DeviceBuf> = Vec::new();
+    let mut layer_roots: Vec<Digest256> = Vec::with_capacity(n_layers);
+    let mut layer_caps: Vec<Vec<Digest256>> = Vec::with_capacity(n_layers);
+
+    let mut cur_len = m_max;
+    for(0..n_layers) { s =>
+        let cur_log_n = max_zk_vars + 2 - 2 * s;
+        let cur_n = int_shl(1u64, cur_log_n as u64) as usize;
+
+        // Check if any commitments enter at layer s
+        let mut has_entry = false;
+        for(0..b_cnt) { k => if(entry_layer[k] == s) { has_entry = true }; };
+
+        // Switch Sumcheck P/E to CPU once cur_len <= 1024
+        if(not(p2_on_cpu) and { cur_len <= 1024 }) {
+            let _ = check_cu31("sync p2 cpu", ctx.sync());
+            p_cpu = download_bb4_vec(&p_bufs[p_bufs.len() - 1], cur_len);
+            e_cpu = download_bb4_vec(&e_fri_bufs[e_fri_bufs.len() - 1], cur_len);
+            free_buf_vec(&mut p_bufs);
+            free_buf_vec(&mut e_fri_bufs);
+            p2_on_cpu = true
+        };
+
+        // Add any commitments entering at layer s into P_cur
+        if(has_entry) {
+            if(p2_on_cpu) {
+                for(0..b_cnt) { k =>
+                    if(entry_layer[k] == s) {
+                        let fk = download_bb4_vec(&comms[k].d_poly, cur_len);
+                        let ak = alpha_pows[k];
+                        for(0..cur_len) { j => p_cpu[j] = bb4_add(p_cpu[j], bb4_mul(ak, fk[j])) }
+                    };
+                }
+            } else {
+                let agrid = ((cur_len as u32) + block - 1u32) / block;
+                for(0..b_cnt) { k =>
+                    if(entry_layer[k] == s) {
+                        let ak = alpha_pows[k];
+                        let mut ap = Vec::from_array([
+                            p_ptr, comms[k].d_poly.dptr(), cur_len as u64,
+                            ak.c0 as u64, ak.c1 as u64, ak.c2 as u64, ak.c3 as u64,
+                        ]);
+                        let _ = check_cu31("launch p2 axpy P", unsafe { funcs.axpy_fn.launch_1d(agrid, block, 0u32, &mut ap) });
+                    };
+                }
+            }
+        };
+
+        // Run 2 Sumcheck rounds (2*s and 2*s + 1) -> (a0, a1)
+        let mut a0 = bb4_zero();
+        let mut a1 = bb4_zero();
+
+        if(p2_on_cpu) {
+            for(0..2) { sub =>
+                let half = p_cpu.len() / 2;
+                let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+                for(0..half) { j =>
+                    let f0 = p_cpu[2 * j]; let f1 = p_cpu[2 * j + 1];
+                    let e0 = e_cpu[2 * j]; let e1 = e_cpu[2 * j + 1];
+                    let f2 = bb4_sub(bb4_add(f1, f1), f0);
+                    let e2 = bb4_sub(bb4_add(e1, e1), e0);
+                    s0 = bb4_add(s0, bb4_mul(f0, e0));
+                    s1 = bb4_add(s1, bb4_mul(f1, e1));
+                    s2 = bb4_add(s2, bb4_mul(f2, e2))
+                };
+                Vec::push(&mut phase2_sc_rounds, s0); Vec::push(&mut phase2_sc_rounds, s1); Vec::push(&mut phase2_sc_rounds, s2);
+                tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+                let ch = tr.squeeze_bb4("b31_a");
+                Vec::push(&mut a_chals, ch);
+                if(sub == 0) { a0 = ch } else { a1 = ch };
+                let mut np = Vec::with_capacity(half);
+                let mut ne = Vec::with_capacity(half);
+                for(0..half) { j =>
+                    Vec::push(&mut np, bb4_add(p_cpu[2 * j], bb4_mul(ch, bb4_sub(p_cpu[2 * j + 1], p_cpu[2 * j]))));
+                    Vec::push(&mut ne, bb4_add(e_cpu[2 * j], bb4_mul(ch, bb4_sub(e_cpu[2 * j + 1], e_cpu[2 * j]))))
+                };
+                p_cpu = np; e_cpu = ne;
+                cur_len = half
+            }
+        } else {
+            for(0..2) { sub =>
+                let half = cur_len / 2;
+                let mut grid = ((half as u32) + block - 1u32) / block;
+                if(grid > 256u32) { grid = 256u32 };
+                if(grid == 0u32) { grid = 1u32 };
+                let mut rp = Vec::from_array([p_ptr, e_ptr, d_sc_out.dptr(), half as u64]);
+                let _ = check_cu31("launch p2 sc2", unsafe { funcs.sc2_round_fn.launch_1d(grid, block, 12288u32, &mut rp) });
+                let _ = check_cu31("sync p2 sc2", ctx.sync());
+                let mut raw = Vec::filled((grid as usize) * 12, 0u32);
+                let _ = check_cu31("dl p2 sc2", unsafe {
+                    d_sc_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&raw))), (grid as usize) * 48)
+                });
+                let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+                for(0..(grid as usize)) { g =>
+                    let b = g * 12;
+                    s0 = bb4_add(s0, bb4_new(raw[b], raw[b + 1], raw[b + 2], raw[b + 3]));
+                    s1 = bb4_add(s1, bb4_new(raw[b + 4], raw[b + 5], raw[b + 6], raw[b + 7]));
+                    s2 = bb4_add(s2, bb4_new(raw[b + 8], raw[b + 9], raw[b + 10], raw[b + 11]))
+                };
+                Vec::push(&mut phase2_sc_rounds, s0); Vec::push(&mut phase2_sc_rounds, s1); Vec::push(&mut phase2_sc_rounds, s2);
+                tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+                let ch = tr.squeeze_bb4("b31_a");
+                Vec::push(&mut a_chals, ch);
+                if(sub == 0) { a0 = ch } else { a1 = ch };
+
+                let d_np = check_cu31("alloc p2 np", DeviceBuf::alloc(half * 16));
+                let d_ne = check_cu31("alloc p2 ne", DeviceBuf::alloc(half * 16));
+                let fgrid = ((half as u32) + block - 1u32) / block;
+                let mut fp = Vec::from_array([p_ptr, d_np.dptr(), half as u64, ch.c0 as u64, ch.c1 as u64, ch.c2 as u64, ch.c3 as u64]);
+                let mut ep = Vec::from_array([e_ptr, d_ne.dptr(), half as u64, ch.c0 as u64, ch.c1 as u64, ch.c2 as u64, ch.c3 as u64]);
+                let _ = check_cu31("launch p2 fold p", unsafe { funcs.fold_lsb_fn.launch_1d(fgrid, block, 0u32, &mut fp) });
+                let _ = check_cu31("launch p2 fold e", unsafe { funcs.fold_lsb_fn.launch_1d(fgrid, block, 0u32, &mut ep) });
+                while({ p_bufs.len() > 0 }) { let b = Vec::pop(&mut p_bufs); match(b) { Some(buf) => Vec::push(&mut p2_retired, buf), None => () } };
+                while({ e_fri_bufs.len() > 0 }) { let b = Vec::pop(&mut e_fri_bufs); match(b) { Some(buf) => Vec::push(&mut p2_retired, buf), None => () } };
+                p_ptr = d_np.dptr(); e_ptr = d_ne.dptr();
+                Vec::push(&mut p_bufs, d_np);
+                Vec::push(&mut e_fri_bufs, d_ne);
+                cur_len = half
+            }
+        };
+
+        // Prepare combined codeword G_work at layer s -> Radix-4 FRI fold to layer s + 1!
+        if(s + 1 < n_layers) {
+            let mut tmp_g: Vec<DeviceBuf> = Vec::new();
+            let g_work_ptr = if(s == 0) {
+                let d_g0 = check_cu31("alloc p2 g0", DeviceBuf::alloc(cur_n * 16));
+                let ggrid = ((cur_n as u32) + block - 1u32) / block;
+                let mut zp = Vec::from_array([d_g0.dptr(), cur_n as u64]);
+                let _ = check_cu31("launch p2 zero g0", unsafe { funcs.zero_fn.launch_1d(ggrid, block, 0u32, &mut zp) });
+                for(0..b_cnt) { k =>
+                    if(entry_layer[k] == 0) {
+                        let ak = alpha_pows[k];
+                        let mut ap = Vec::from_array([
+                            d_g0.dptr(), comms[k].d_code.dptr(), cur_n as u64,
+                            ak.c0 as u64, ak.c1 as u64, ak.c2 as u64, ak.c3 as u64,
+                        ]);
+                        let _ = check_cu31("launch p2 axpy g0", unsafe { funcs.axpy_fn.launch_1d(ggrid, block, 0u32, &mut ap) });
+                    };
+                };
+                let ptr = d_g0.dptr();
+                Vec::push(&mut tmp_g, d_g0);
+                ptr
+            } else if(has_entry) {
+                // Copy layer_codes[s-1] so its Merkle oracle stays unmodified for query gathering!
+                let d_gw = check_cu31("alloc p2 gw", DeviceBuf::alloc(cur_n * 16));
+                let ggrid = ((cur_n as u32) + block - 1u32) / block;
+                let mut cp = Vec::from_array([layer_codes[s - 1].dptr(), d_gw.dptr(), cur_n as u64]);
+                let _ = check_cu31("launch p2 copy gw", unsafe { funcs.copy_fn.launch_1d(ggrid, block, 0u32, &mut cp) });
+                for(0..b_cnt) { k =>
+                    if(entry_layer[k] == s) {
+                        let ak = alpha_pows[k];
+                        let mut ap = Vec::from_array([
+                            d_gw.dptr(), comms[k].d_code.dptr(), cur_n as u64,
+                            ak.c0 as u64, ak.c1 as u64, ak.c2 as u64, ak.c3 as u64,
+                        ]);
+                        let _ = check_cu31("launch p2 axpy gw", unsafe { funcs.axpy_fn.launch_1d(ggrid, block, 0u32, &mut ap) });
+                    };
+                };
+                let ptr = d_gw.dptr();
+                Vec::push(&mut tmp_g, d_gw);
+                ptr
+            } else {
+                layer_codes[s - 1].dptr()
+            };
+
+            let next_log_n = cur_log_n - 2;
+            let n_cosets = int_shl(1u64, next_log_n as u64) as usize;
+            let w_cur = bb_root_of_unity(cur_log_n);
+            let inv_w = bb_inv(w_cur);
+            let inv_g = bb_inv(bb_canon_coset_g(cur_log_n));
+            let j_root = bb_pow(w_cur, int_shl(1u64, (cur_log_n - 2) as u64));
+            let inv_j = bb_inv(j_root);
+
+            let d_next_code = check_cu31("alloc p2 next_code", DeviceBuf::alloc(n_cosets * 16));
+            let cgrid = ((n_cosets as u32) + block - 1u32) / block;
+            let corrupt = if(adversarial_corrupt_layer == s + 1) { 1u32 } else { 0u32 };
+            let mut f4p = Vec::from_array([
+                g_work_ptr, d_next_code.dptr(),
+                n_cosets as u64, next_log_n as u64,
+                inv_g as u64, inv_w as u64, inv_j as u64,
+                a0.c0 as u64, a0.c1 as u64, a0.c2 as u64, a0.c3 as u64,
+                a1.c0 as u64, a1.c1 as u64, a1.c2 as u64, a1.c3 as u64,
+                corrupt as u64,
+            ]);
+            let _ = check_cu31("launch p2 fold4", unsafe { funcs.fold4_fn.launch_1d(cgrid, block, 0u32, &mut f4p) });
+            let (d_ntree, nroot, ncap, _nd) = build_bb4_gpu_merkle4(ctx, funcs, &d_next_code, n_cosets);
+            free_buf_vec(&mut tmp_g);
+
+            tr.absorb_digest("b31_lroot", &nroot);
+            Vec::push(&mut layer_roots, nroot);
+            Vec::push(&mut layer_caps, ncap);
+            Vec::push(&mut layer_codes, d_next_code);
+            Vec::push(&mut layer_trees, d_ntree)
+        };
+    };
+
+    if(not(p2_on_cpu)) {
+        let _ = check_cu31("sync p2 final", ctx.sync());
+        p_cpu = download_bb4_vec(&p_bufs[p_bufs.len() - 1], 4);
+        e_cpu = download_bb4_vec(&e_fri_bufs[e_fri_bufs.len() - 1], 4);
+        free_buf_vec(&mut p_bufs);
+        free_buf_vec(&mut e_fri_bufs)
+    };
+    free_buf_vec(&mut p2_retired);
+    let _ = d_sc_out.free();
+
+    let final_poly = p_cpu.clone();
+    tr.absorb_bb4_vec("b31_final_poly", &final_poly);
+
+    // Last 2 Sumcheck rounds (len 4 -> 2 -> 1)
+    for(0..2) { _ =>
+        let half = p_cpu.len() / 2;
+        let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+        for(0..half) { j =>
+            let f0 = p_cpu[2 * j]; let f1 = p_cpu[2 * j + 1];
+            let e0 = e_cpu[2 * j]; let e1 = e_cpu[2 * j + 1];
+            let f2 = bb4_sub(bb4_add(f1, f1), f0);
+            let e2 = bb4_sub(bb4_add(e1, e1), e0);
+            s0 = bb4_add(s0, bb4_mul(f0, e0));
+            s1 = bb4_add(s1, bb4_mul(f1, e1));
+            s2 = bb4_add(s2, bb4_mul(f2, e2))
+        };
+        Vec::push(&mut phase2_sc_rounds, s0); Vec::push(&mut phase2_sc_rounds, s1); Vec::push(&mut phase2_sc_rounds, s2);
+        tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+        let ch = tr.squeeze_bb4("b31_a");
+        Vec::push(&mut a_chals, ch);
+        let mut np = Vec::with_capacity(half);
+        let mut ne = Vec::with_capacity(half);
+        for(0..half) { j =>
+            Vec::push(&mut np, bb4_add(p_cpu[2 * j], bb4_mul(ch, bb4_sub(p_cpu[2 * j + 1], p_cpu[2 * j]))));
+            Vec::push(&mut ne, bb4_add(e_cpu[2 * j], bb4_mul(ch, bb4_sub(e_cpu[2 * j + 1], e_cpu[2 * j]))))
+        };
+        p_cpu = np; e_cpu = ne
+    };
+
+    // ========================================================================
+    // QUERY PHASE: ONE SINGLE set of q = 64 coset indices across ALL layers!
+    // ========================================================================
+    let n_cosets0 = n_max / 4;
+    let mut cur_q = Vec::with_capacity(q_queries);
+    for(0..q_queries) { _ => Vec::push(&mut cur_q, tr.squeeze_usize("b31_q", n_cosets0) as u32) };
+
+    let mut fri_cosets: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(n_layers);
+    let mut fri_paths: Vec<Vec<Vec<Digest256>>> = Vec::with_capacity(n_layers);
+    let mut comm_caps: Vec<Vec<Digest256>> = Vec::with_capacity(b_cnt);
+    let mut comm_cosets: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(b_cnt);
+    let mut comm_paths: Vec<Vec<Vec<Digest256>>> = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        let ck = &comms[k];
+        Vec::push(&mut comm_caps, clone_digest_vec31(&ck.cap));
+        Vec::push(&mut comm_cosets, Vec::new());
+        Vec::push(&mut comm_paths, Vec::new())
+    };
+
+    for(0..n_layers) { s =>
+        let l_log_n = max_zk_vars + 2 - 2 * s;
+        let l_leaves = int_shl(1u64, (l_log_n - 2) as u64) as usize;
+        let depth = l_log_n - 2;
+        let cb = merkle_cap_bits(depth);
+        let path_len = depth - cb;
+
+        if(s > 0) {
+            let (cs, ps) = gather_bb4_queries_gpu(ctx, funcs, &layer_codes[s - 1], &layer_trees[s - 1], l_leaves, path_len, &cur_q);
+            Vec::push(&mut fri_cosets, cs);
+            Vec::push(&mut fri_paths, ps)
+        };
+        for(0..b_cnt) { k =>
+            if(entry_layer[k] == s) {
+                let ck = &comms[k];
+                let (cs, ps) = gather_bb4_queries_gpu(ctx, funcs, &ck.d_code, &ck.d_tree, l_leaves, path_len, &cur_q);
+                comm_cosets[k] = cs;
+                comm_paths[k] = ps
+            };
+        };
+        for(0..q_queries) { qi => cur_q[qi] = int_shr(cur_q[qi], 2u32) }
+    };
+
+    free_buf_vec(&mut layer_codes);
+    free_buf_vec(&mut layer_trees);
+
+    BB4BatchBaseFoldProof {
+        max_zk_vars: max_zk_vars,
+        poly_n_vars: poly_n_vars,
+        poly_zk_vars: poly_zk_vars,
+        phase1_sc_rounds: phase1_sc_rounds,
+        phase1_evals: phase1_evals,
+        phase2_sc_rounds: phase2_sc_rounds,
+        layer_roots: layer_roots,
+        layer_caps: layer_caps,
+        final_poly: final_poly,
+        fri_cosets: fri_cosets,
+        fri_paths: fri_paths,
+        comm_caps: comm_caps,
+        comm_cosets: comm_cosets,
+        comm_paths: comm_paths,
+    }
+}
+
+pub fn bb31_pcs_batch_open(
+    ctx: &CudaCtx,
+    funcs: &BB4PcsGpuFuncs,
+    comms: &Vec<BB4BaseFoldCommit>,
+    all_pts: &Vec<Vec<Vec<BB4>>>,
+    all_evals: &Vec<Vec<BB4>>,
+    q_queries: usize,
+    tr: &mut Transcript31,
+) -> BB4BatchBaseFoldProof / {std::host::Console, std::host::Process} {
+    bb31_pcs_batch_open_ext(ctx, funcs, comms, all_pts, all_evals, q_queries, 0, tr)
+}
+
+// 100% Standalone CPU Verifier for Batched Multi-Polynomial Single-FRI BaseFold PCS!
+pub fn bb31_pcs_batch_verify(
+    claims: &Vec<BB4BatchPolyClaim>,
+    q_queries: usize,
+    proof: &BB4BatchBaseFoldProof,
+    tr: &mut Transcript31,
+) -> Bool {
+    let b_cnt = claims.len();
+    if(b_cnt == 0 or { proof.poly_n_vars.len() != b_cnt } or { proof.poly_zk_vars.len() != b_cnt }
+        or { proof.phase1_evals.len() != b_cnt }
+        or { proof.comm_caps.len() != b_cnt } or { proof.comm_cosets.len() != b_cnt } or { proof.comm_paths.len() != b_cnt }) {
+        false
+    } else {
+        let mut max_zk_vars = 0usize;
+        let mut shape_ok = true;
+        for(0..b_cnt) { k =>
+            let clk = &claims[k];
+            let zkv = bb4_zk_vars(clk.n_vars);
+            if(proof.poly_n_vars[k] != clk.n_vars or { proof.poly_zk_vars[k] != zkv }
+                or { clk.pts.len() == 0 } or { clk.pts.len() != clk.evals.len() }) {
+                shape_ok = false
+            };
+            if(zkv > max_zk_vars) { max_zk_vars = zkv };
+            tr.absorb_digest("b31_root", &clk.root);
+            tr.absorb_bb("b31_nv", clk.n_vars as u32);
+            for(0..clk.evals.len()) { t => tr.absorb_bb4("b31_ev", clk.evals[t]) }
+        };
+        let n_layers = if(max_zk_vars >= 4) { (max_zk_vars - 2) / 2 } else { 0usize };
+        if(not(shape_ok) or { proof.max_zk_vars != max_zk_vars } or { n_layers == 0 }
+            or { proof.phase1_sc_rounds.len() != max_zk_vars * 3 }
+            or { proof.phase2_sc_rounds.len() != max_zk_vars * 3 }
+            or { proof.final_poly.len() != 4 }
+            or { proof.layer_roots.len() + 1 != n_layers }
+            or { proof.layer_caps.len() + 1 != n_layers }
+            or { proof.fri_cosets.len() + 1 != n_layers }
+            or { proof.fri_paths.len() + 1 != n_layers }) {
+            false
+        } else {
+            let lam = tr.squeeze_bb4("b31_lam");
+            let beta = tr.squeeze_bb4("b31_beta");
+
+            let mut beta_pows = Vec::with_capacity(b_cnt);
+            let mut bp = bb4_one();
+            let mut start_round = Vec::with_capacity(b_cnt);
+            let mut entry_layer = Vec::with_capacity(b_cnt);
+            let mut comb_v = Vec::with_capacity(b_cnt);
+            for(0..b_cnt) { k =>
+                Vec::push(&mut beta_pows, bp);
+                bp = bb4_mul(bp, beta);
+                let sr = max_zk_vars - proof.poly_zk_vars[k];
+                Vec::push(&mut start_round, sr);
+                Vec::push(&mut entry_layer, sr / 2);
+                let mut vk = bb4_zero();
+                let mut lp = bb4_one();
+                for(0..claims[k].evals.len()) { t =>
+                    vk = bb4_add(vk, bb4_mul(lp, claims[k].evals[t]));
+                    lp = bb4_mul(lp, lam)
+                };
+                Vec::push(&mut comb_v, vk)
+            };
+
+            let mut ok = true;
+
+            // ---- Verify Phase 1 Sumcheck ----
+            let mut claim1 = bb4_zero();
+            let mut z_chals = Vec::with_capacity(max_zk_vars);
+            for(0..max_zk_vars) { r =>
+                for(0..b_cnt) { k =>
+                    if(start_round[k] == r) {
+                        claim1 = bb4_add(claim1, bb4_mul(beta_pows[k], comb_v[k]))
+                    };
+                };
+                let s0 = proof.phase1_sc_rounds[r * 3];
+                let s1 = proof.phase1_sc_rounds[r * 3 + 1];
+                let s2 = proof.phase1_sc_rounds[r * 3 + 2];
+                if(not(bb4_eq(bb4_add(s0, s1), claim1))) { ok = false };
+                tr.absorb_bb4("p1_s0", s0); tr.absorb_bb4("p1_s1", s1); tr.absorb_bb4("p1_s2", s2);
+                let zr = tr.squeeze_bb4("b31_z");
+                Vec::push(&mut z_chals, zr);
+                claim1 = bb4_lagrange_deg2(s0, s1, s2, zr)
+            };
+
+            // Check Phase 1 final evaluation identity
+            let mut rhs1 = bb4_zero();
+            for(0..b_cnt) { k =>
+                let sr = start_round[k];
+                let zkv = proof.poly_zk_vars[k];
+                let mut z_suf = Vec::with_capacity(zkv);
+                for(0..zkv) { i => Vec::push(&mut z_suf, z_chals[sr + i]) };
+                let mut eq_k = bb4_zero();
+                let mut lp = bb4_one();
+                for(0..claims[k].pts.len()) { t =>
+                    let rt_zk = map_point_to_zk(&claims[k].pts[t], zkv);
+                    eq_k = bb4_add(eq_k, bb4_mul(lp, bb4_eq_eval(&rt_zk, &z_suf)));
+                    lp = bb4_mul(lp, lam)
+                };
+                rhs1 = bb4_add(rhs1, bb4_mul(beta_pows[k], bb4_mul(proof.phase1_evals[k], eq_k)))
+            };
+            if(not(bb4_eq(claim1, rhs1))) { ok = false };
+
+            // Absorb Phase 1 u_k -> squeeze FRESH alpha
+            for(0..b_cnt) { k => tr.absorb_bb4("b31_u", proof.phase1_evals[k]) };
+            let alpha = tr.squeeze_bb4("b31_alpha");
+            let mut alpha_pows = Vec::with_capacity(b_cnt);
+            let mut ap = bb4_one();
+            for(0..b_cnt) { _ => Vec::push(&mut alpha_pows, ap); ap = bb4_mul(ap, alpha) };
+
+            // ---- Verify Phase 2 Shared BaseFold Sumcheck ----
+            let mut claim2 = bb4_zero();
+            let mut kappa = bb4_one();
+            let mut a_chals = Vec::with_capacity(max_zk_vars);
+
+            for(0..n_layers) { s =>
+                for(0..b_cnt) { k =>
+                    if(entry_layer[k] == s) {
+                        claim2 = bb4_add(claim2, bb4_mul(alpha_pows[k], bb4_mul(kappa, proof.phase1_evals[k])))
+                    };
+                };
+
+                let r0 = s * 2;
+                let s0_0 = proof.phase2_sc_rounds[r0 * 3];
+                let s0_1 = proof.phase2_sc_rounds[r0 * 3 + 1];
+                let s0_2 = proof.phase2_sc_rounds[r0 * 3 + 2];
+                if(not(bb4_eq(bb4_add(s0_0, s0_1), claim2))) { ok = false };
+                tr.absorb_bb4("p2_s0", s0_0); tr.absorb_bb4("p2_s1", s0_1); tr.absorb_bb4("p2_s2", s0_2);
+                let a0 = tr.squeeze_bb4("b31_a");
+                Vec::push(&mut a_chals, a0);
+                claim2 = bb4_lagrange_deg2(s0_0, s0_1, s0_2, a0);
+
+                let r1 = s * 2 + 1;
+                let s1_0 = proof.phase2_sc_rounds[r1 * 3];
+                let s1_1 = proof.phase2_sc_rounds[r1 * 3 + 1];
+                let s1_2 = proof.phase2_sc_rounds[r1 * 3 + 2];
+                if(not(bb4_eq(bb4_add(s1_0, s1_1), claim2))) { ok = false };
+                tr.absorb_bb4("p2_s0", s1_0); tr.absorb_bb4("p2_s1", s1_1); tr.absorb_bb4("p2_s2", s1_2);
+                let a1 = tr.squeeze_bb4("b31_a");
+                Vec::push(&mut a_chals, a1);
+                claim2 = bb4_lagrange_deg2(s1_0, s1_1, s1_2, a1);
+
+                kappa = bb4_mul(kappa, bb4_mul(bb4_eq1(z_chals[r0], a0), bb4_eq1(z_chals[r1], a1)));
+
+                if(s + 1 < n_layers) {
+                    tr.absorb_digest("b31_lroot", &proof.layer_roots[s])
+                };
+            };
+
+            tr.absorb_bb4_vec("b31_final_poly", &proof.final_poly);
+
+            for(0..2) { k =>
+                let r = max_zk_vars - 2 + k;
+                let s0 = proof.phase2_sc_rounds[r * 3];
+                let s1 = proof.phase2_sc_rounds[r * 3 + 1];
+                let s2 = proof.phase2_sc_rounds[r * 3 + 2];
+                if(not(bb4_eq(bb4_add(s0, s1), claim2))) { ok = false };
+                tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+                let a = tr.squeeze_bb4("b31_a");
+                Vec::push(&mut a_chals, a);
+                claim2 = bb4_lagrange_deg2(s0, s1, s2, a)
+            };
+
+            // Check Phase 2 final Sumcheck claim == final_poly(a_{m-2}, a_{m-1}) * eq(z, a)!
+            let c_m2 = a_chals[max_zk_vars - 2];
+            let c_m1 = a_chals[max_zk_vars - 1];
+            let f_0 = bb4_add(proof.final_poly[0], bb4_mul(c_m2, bb4_sub(proof.final_poly[1], proof.final_poly[0])));
+            let f_1 = bb4_add(proof.final_poly[2], bb4_mul(c_m2, bb4_sub(proof.final_poly[3], proof.final_poly[2])));
+            let f_final = bb4_add(f_0, bb4_mul(c_m1, bb4_sub(f_1, f_0)));
+            let eq_za = bb4_eq_eval(&z_chals, &a_chals);
+            if(not(bb4_eq(claim2, bb4_mul(f_final, eq_za)))) { ok = false };
+
+            // Compute final_code (len 16) from final_poly (len 4)
+            let final_code = bb4_dif_ntt_coset_cpu(&proof.final_poly, 4, bb_canon_coset_g(4));
+
+            // Verify all Merkle caps up front
+            for(0..b_cnt) { k =>
+                let clk = &claims[k];
+                if(not(verify_merkle_cap_root31(&proof.comm_caps[k], &clk.root))) { ok = false };
+                if(proof.comm_cosets[k].len() != q_queries or { proof.comm_paths[k].len() != q_queries }) { ok = false };
+            };
+            for(0..(n_layers - 1)) { s =>
+                if(not(verify_merkle_cap_root31(&proof.layer_caps[s], &proof.layer_roots[s]))) { ok = false };
+                if(proof.fri_cosets[s].len() != q_queries or { proof.fri_paths[s].len() != q_queries }) { ok = false };
+            };
+
+            // ---- Verify ONE SINGLE Shared FRI Query Chain (q = 64 queries!) ----
+            let log_n0 = max_zk_vars + 2;
+            let n_cosets0 = int_shl(1u64, max_zk_vars as u64) as usize;
+            let mut q_idx = Vec::with_capacity(q_queries);
+            for(0..q_queries) { _ => Vec::push(&mut q_idx, tr.squeeze_usize("b31_q", n_cosets0)) };
+            let mut prev_folded = Vec::filled(q_queries, bb4_zero());
+            let mut prev_slot = Vec::filled(q_queries, 0usize);
+
+            let one = bb4_one();
+            for(0..n_layers) { s =>
+                let l_log_n = log_n0 - 2 * s;
+                let log_cosets = l_log_n - 2;
+                let w_cur = bb_root_of_unity(l_log_n);
+                let inv_w = bb_inv(w_cur);
+                let inv_g = bb_inv(bb_canon_coset_g(l_log_n));
+                let j_root = bb_pow(w_cur, int_shl(1u64, log_cosets as u64));
+                let inv_j = bb_inv(j_root);
+
+                let a0 = a_chals[s * 2];
+                let a1 = a_chals[s * 2 + 1];
+                let om_a0 = bb4_sub(one, a0);
+                let om_a1 = bb4_sub(one, a1);
+
+                for(0..q_queries) { qi =>
+                    let c = q_idx[qi];
+                    let mut y0 = bb4_zero(); let mut y1 = bb4_zero();
+                    let mut y2 = bb4_zero(); let mut y3 = bb4_zero();
+
+                    if(s > 0) {
+                        if(qi < proof.fri_cosets[s - 1].len() and { proof.fri_cosets[s - 1][qi].len() == 4 }) {
+                            let fc = &proof.fri_cosets[s - 1][qi];
+                            let leaf = hash_bb4_coset4(fc[0], fc[1], fc[2], fc[3]);
+                            if(not(verify_merkle_cap_path31(&leaf, c, &proof.fri_paths[s - 1][qi], &proof.layer_caps[s - 1]))) {
+                                ok = false
+                            };
+                            if(not(bb4_eq(prev_folded[qi], fc[prev_slot[qi]]))) { ok = false };
+                            y0 = fc[0]; y1 = fc[1]; y2 = fc[2]; y3 = fc[3]
+                        } else { ok = false }
+                    };
+
+                    for(0..b_cnt) { k =>
+                        if(entry_layer[k] == s) {
+                            if(qi < proof.comm_cosets[k].len() and { proof.comm_cosets[k][qi].len() == 4 }) {
+                                let cc = &proof.comm_cosets[k][qi];
+                                let leaf = hash_bb4_coset4(cc[0], cc[1], cc[2], cc[3]);
+                                if(not(verify_merkle_cap_path31(&leaf, c, &proof.comm_paths[k][qi], &proof.comm_caps[k]))) {
+                                    ok = false
+                                };
+                                let ak = alpha_pows[k];
+                                y0 = bb4_add(y0, bb4_mul(ak, cc[0]));
+                                y1 = bb4_add(y1, bb4_mul(ak, cc[1]));
+                                y2 = bb4_add(y2, bb4_mul(ak, cc[2]));
+                                y3 = bb4_add(y3, bb4_mul(ak, cc[3]))
+                            } else { ok = false }
+                        };
+                    };
+
+                    let rev_c = bitrev_usize(c, log_cosets);
+                    let inv_x = bb_mul(inv_g, bb_pow(inv_w, rev_c as u64));
+                    let inv_jx = bb_mul(inv_x, inv_j);
+                    let inv_x2 = bb_mul(inv_x, inv_x);
+
+                    let e0 = bb4_scale(bb4_add(y0, y1), BB_INV2);
+                    let o0 = bb4_scale(bb4_sub(y0, y1), bb_mul(BB_INV2, inv_x));
+                    let z0 = bb4_add(bb4_mul(om_a0, e0), bb4_mul(a0, o0));
+
+                    let e1 = bb4_scale(bb4_add(y2, y3), BB_INV2);
+                    let o1 = bb4_scale(bb4_sub(y2, y3), bb_mul(BB_INV2, inv_jx));
+                    let z1 = bb4_add(bb4_mul(om_a0, e1), bb4_mul(a0, o1));
+
+                    let e2 = bb4_scale(bb4_add(z0, z1), BB_INV2);
+                    let o2 = bb4_scale(bb4_sub(z0, z1), bb_mul(BB_INV2, inv_x2));
+                    let folded = bb4_add(bb4_mul(om_a1, e2), bb4_mul(a1, o2));
+
+                    if(s + 1 < n_layers) {
+                        prev_folded[qi] = folded;
+                        prev_slot[qi] = int_and(c as u64, 3u64) as usize;
+                        q_idx[qi] = int_shr(c as u64, 2u64) as usize
+                    } else {
+                        if(c >= final_code.len() or { not(bb4_eq(folded, final_code[c])) }) {
+                            ok = false
+                        };
+                    }
+                }
+            };
+            ok
+        }
+    }
+}

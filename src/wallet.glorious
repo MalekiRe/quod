@@ -1,0 +1,309 @@
+// ============================================================================
+// Pure-Glorious Post-Quantum Wallet (`glorious-cli/src/wallet.glorious`)
+//   - Generates paired SLH-DSA-BLAKE3-128s + ML-KEM-768 keypairs + Iroh NodeId
+//   - Atomic binary keyfile save/load with BLAKE3 integrity checksum & FIPS 203
+//     ek/dk validation on reload
+//   - Live UTXO / balance / `unlock_height` ledger inspection
+//   - Real SLH-DSA-signed transfer, self-bonding, and `NodeIdBinding` builders
+// ============================================================================
+
+use std::fs::{read, write_file_atomic};
+use std::host::{FileRead, FileWrite};
+use std::intrinsics::{int_and, int_shr};
+use std::vec::{Vec};
+use hash::{b3_hash, b3_derive_key, ct_eq_32};
+use ml_kem::{
+    MLKEM_EK_BYTES, MLKEM_DK_BYTES, MlKemKeypair,
+    ml_kem_keygen_internal, validate_ek, validate_dk,
+};
+use slh_dsa::{
+    SLH_PK_BYTES, SLH_SK_BYTES, SlhKeypair, NodeIdBinding,
+    slh_keygen, sign_node_binding,
+};
+use ledger::{
+    TX_VERSION, TxIn, TxOut, Transaction, UtxoEntry, BalanceSummary, Ledger,
+    push_u32_le_buf, push_u64_le_buf, push_bytes32,
+    read_u32_le_buf, read_u64_le_buf, read_bytes32_buf, clone_u8_vec,
+    ledger_balance, ledger_utxos_for_owner, sign_transaction_all_inputs,
+};
+
+const WALLET_FILE_VERSION: u8 = 1u8;
+
+pub struct Wallet {
+    pub label: String,
+    pub network_id: u64,
+    pub slh: SlhKeypair,
+    pub kem: MlKemKeypair,
+    pub iroh_node_id: [u8; 32],
+    pub nonce_counter: u64,
+}
+
+pub struct WalletUtxoView {
+    pub txid: [u8; 32],
+    pub vout: u32,
+    pub amount: u64,
+    pub unlock_height: u64,
+    pub is_bond: Bool,
+    pub is_spendable_now: Bool,
+}
+
+fn derive_16(ctx: &str, seed: &[u8; 32]) -> [u8; 16] {
+    let sv = Vec::from_array(*seed);
+    let h = b3_derive_key(ctx, Vec::as_slice(&sv));
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = h[i] };
+    out
+}
+
+fn derive_32(ctx: &str, seed: &[u8; 32]) -> [u8; 32] {
+    let sv = Vec::from_array(*seed);
+    b3_derive_key(ctx, Vec::as_slice(&sv))
+}
+
+// Deterministically derive a complete PQ Wallet (SLH-DSA-BLAKE3-128s + ML-KEM-768 + Iroh NodeId)
+// from a 32-byte master seed using domain-separated BLAKE3-DeriveKey.
+pub fn wallet_generate(label: &str, network_id: u64, master_seed: &[u8; 32]) -> Wallet {
+    let slh_sk_seed = derive_16("glorious-wallet-v1-slh-sk-seed", master_seed);
+    let slh_sk_prf  = derive_16("glorious-wallet-v1-slh-sk-prf", master_seed);
+    let slh_pk_seed = derive_16("glorious-wallet-v1-slh-pk-seed", master_seed);
+    let slh = slh_keygen(&slh_sk_seed, &slh_sk_prf, &slh_pk_seed);
+
+    let kem_d = derive_32("glorious-wallet-v1-mlkem768-d", master_seed);
+    let kem_z = derive_32("glorious-wallet-v1-mlkem768-z", master_seed);
+    let kem = ml_kem_keygen_internal(&kem_d, &kem_z);
+
+    let iroh_node_id = derive_32("glorious-wallet-v1-iroh-node-id", master_seed);
+
+    Wallet {
+        label: String::from(label),
+        network_id: network_id,
+        slh: slh,
+        kem: kem,
+        iroh_node_id: iroh_node_id,
+        nonce_counter: 1u64,
+    }
+}
+
+fn wallet_next_opt_rand(w: &mut Wallet, purpose: &str) -> [u8; 16] {
+    let pb = purpose.as_bytes();
+    let mut buf = Vec::with_capacity(pb.len() + 40);
+    for(0..pb.len()) { i => Vec::push(&mut buf, pb[i]) };
+    push_bytes32(&mut buf, &w.slh.pk);
+    push_u64_le_buf(&mut buf, w.nonce_counter);
+    w.nonce_counter = w.nonce_counter + 1u64;
+    let h = b3_hash(Vec::as_slice(&buf));
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = h[i] };
+    out
+}
+
+// ---- Binary Keyfile Serialization & Atomic Disk Save/Load ----
+// Format: "GWLT" (4B) | ver(1B) | network_id(8B) | nonce(8B) | label_len(4B) | label |
+//         slh_pk(32B) | slh_sk(64B) | iroh_id(32B) | kem_ek(1184B) | kem_dk(2400B) | BLAKE3(32B)
+
+pub fn wallet_serialize(w: &Wallet) -> Vec<u8> {
+    let lb = w.label.as_bytes();
+    let mut out = Vec::with_capacity(25 + lb.len() + 128 + MLKEM_EK_BYTES + MLKEM_DK_BYTES + 32);
+    // Magic "GWLT"
+    Vec::push(&mut out, 71u8);
+    Vec::push(&mut out, 87u8);
+    Vec::push(&mut out, 76u8);
+    Vec::push(&mut out, 84u8);
+    Vec::push(&mut out, WALLET_FILE_VERSION);
+    push_u64_le_buf(&mut out, w.network_id);
+    push_u64_le_buf(&mut out, w.nonce_counter);
+    push_u32_le_buf(&mut out, lb.len() as u32);
+    for(0..lb.len()) { i => Vec::push(&mut out, lb[i]) };
+    for(0..SLH_PK_BYTES) { i => Vec::push(&mut out, w.slh.pk[i]) };
+    for(0..SLH_SK_BYTES) { i => Vec::push(&mut out, w.slh.sk[i]) };
+    push_bytes32(&mut out, &w.iroh_node_id);
+    for(0..MLKEM_EK_BYTES) { i => Vec::push(&mut out, w.kem.ek[i]) };
+    for(0..MLKEM_DK_BYTES) { i => Vec::push(&mut out, w.kem.dk[i]) };
+    let chk = b3_hash(Vec::as_slice(&out));
+    push_bytes32(&mut out, &chk);
+    out
+}
+
+pub fn wallet_deserialize(blob: &Vec<u8>) -> Option<Wallet> {
+    let total = Vec::len(blob);
+    let min_len = 25 + SLH_PK_BYTES + SLH_SK_BYTES + 32 + MLKEM_EK_BYTES + MLKEM_DK_BYTES + 32;
+    if(total < min_len) {
+        return(None, @wallet_deserialize)
+    };
+    if(blob[0] != 71u8 or { blob[1] != 87u8 } or { blob[2] != 76u8 } or { blob[3] != 84u8 }
+        or { blob[4] != WALLET_FILE_VERSION }) {
+        return(None, @wallet_deserialize)
+    };
+    let body_len = total - 32;
+    let mut body = Vec::with_capacity(body_len);
+    for(0..body_len) { i => Vec::push(&mut body, blob[i]) };
+    let exp_chk = b3_hash(Vec::as_slice(&body));
+    let got_chk = read_bytes32_buf(blob, body_len);
+    if(not(ct_eq_32(&exp_chk, &got_chk))) {
+        return(None, @wallet_deserialize)
+    };
+
+    let network_id = read_u64_le_buf(blob, 5);
+    let nonce_counter = read_u64_le_buf(blob, 13);
+    let llen = read_u32_le_buf(blob, 21) as usize;
+    let mut cur = 25usize;
+    if(llen > 256 or { cur + llen + SLH_PK_BYTES + SLH_SK_BYTES + 32 + MLKEM_EK_BYTES + MLKEM_DK_BYTES != body_len }) {
+        return(None, @wallet_deserialize)
+    };
+    let mut lbytes = Vec::with_capacity(llen);
+    for(0..llen) { i => Vec::push(&mut lbytes, blob[cur + i]) };
+    let label = match(String::from_utf8(lbytes)) {
+        Ok(s) => s,
+        Err(_) => return(None, @wallet_deserialize)
+    };
+    cur = cur + llen;
+
+    let slh_pk = read_bytes32_buf(blob, cur);
+    cur = cur + SLH_PK_BYTES;
+    let mut slh_sk: [u8; 64] = [0u8; 64];
+    for(0..SLH_SK_BYTES) { i => slh_sk[i] = blob[cur + i] };
+    cur = cur + SLH_SK_BYTES;
+    let iroh_node_id = read_bytes32_buf(blob, cur);
+    cur = cur + 32;
+
+    let mut kem_ek = Vec::with_capacity(MLKEM_EK_BYTES);
+    for(0..MLKEM_EK_BYTES) { i => Vec::push(&mut kem_ek, blob[cur + i]) };
+    cur = cur + MLKEM_EK_BYTES;
+    let mut kem_dk = Vec::with_capacity(MLKEM_DK_BYTES);
+    for(0..MLKEM_DK_BYTES) { i => Vec::push(&mut kem_dk, blob[cur + i]) };
+
+    if(not(validate_ek(Vec::as_slice(&kem_ek))) or { not(validate_dk(Vec::as_slice(&kem_dk))) }) {
+        return(None, @wallet_deserialize)
+    };
+
+    Some(Wallet {
+        label: label,
+        network_id: network_id,
+        slh: SlhKeypair { pk: slh_pk, sk: slh_sk },
+        kem: MlKemKeypair { ek: kem_ek, dk: kem_dk },
+        iroh_node_id: iroh_node_id,
+        nonce_counter: nonce_counter,
+    })
+}
+
+pub fn wallet_save(path: &str, w: &Wallet) -> Bool / {FileWrite} {
+    let bytes = wallet_serialize(w);
+    match(write_file_atomic(String::from(path), bytes)) {
+        Ok(_) => true,
+        Err(_) => false
+    }
+}
+
+pub fn wallet_load(path: &str) -> Option<Wallet> / {FileRead} {
+    match(read(path)) {
+        Err(_) => None,
+        Ok(bytes) => wallet_deserialize(&bytes)
+    }
+}
+
+// ---- Balance, UTXO, and `unlock_height` View ----
+
+pub fn wallet_balance_summary(w: &Wallet, ledger: &Ledger) -> BalanceSummary {
+    ledger_balance(ledger, &w.slh.pk)
+}
+
+pub fn wallet_list_utxos(w: &Wallet, ledger: &Ledger) -> Vec<WalletUtxoView> {
+    let entries = ledger_utxos_for_owner(ledger, &w.slh.pk);
+    let mut views: Vec<WalletUtxoView> = Vec::with_capacity(Vec::len(&entries));
+    for(0..Vec::len(&entries)) { i =>
+        let e = &entries[i];
+        Vec::push(&mut views, WalletUtxoView {
+            txid: e.txid,
+            vout: e.vout,
+            amount: e.out.amount,
+            unlock_height: e.out.unlock_height,
+            is_bond: e.out.is_bond,
+            is_spendable_now: (ledger.height + 1u64) >= e.out.unlock_height,
+        })
+    };
+    views
+}
+
+// ---- Signed Transaction & `NodeIdBinding` Builders ----
+
+pub fn wallet_sign_node_binding(w: &mut Wallet, expiry_epoch: u64) -> NodeIdBinding {
+    let opt = wallet_next_opt_rand(w, "node-binding");
+    sign_node_binding(&w.slh, &w.iroh_node_id, w.network_id, expiry_epoch, &opt)
+}
+
+// Build & sign a UTXO spend transaction using wallet's unlocked UTXOs (for transfer OR self-bonding!)
+pub fn wallet_build_signed_tx(
+    w: &mut Wallet,
+    ledger: &Ledger,
+    recipient_pk: &[u8; 32],
+    amount: u64,
+    recipient_unlock_height: u64,
+    recipient_is_bond: Bool,
+    burn: u64
+) -> Option<Transaction> {
+    if(amount == 0u64) { return(None, @wallet_build_signed_tx) };
+    let spend_height = ledger.height + 1u64;
+    let needed = amount + burn;
+    let owned = ledger_utxos_for_owner(ledger, &w.slh.pk);
+
+    let mut ins: Vec<TxIn> = Vec::new();
+    let mut gathered = 0u64;
+    for(0..Vec::len(&owned)) { i =>
+        if(gathered < needed) {
+            let e = &owned[i];
+            if(spend_height >= e.out.unlock_height and { not(e.out.is_bond) }) {
+                Vec::push(&mut ins, TxIn {
+                    prev_txid: e.txid,
+                    prev_vout: e.vout,
+                    sig: Vec::new(),
+                });
+                gathered = gathered + e.out.amount
+            };
+        };
+    };
+    if(gathered < needed or { Vec::len(&ins) == 0 }) {
+        return(None, @wallet_build_signed_tx)
+    };
+
+    let mut outs: Vec<TxOut> = Vec::new();
+    Vec::push(&mut outs, TxOut {
+        amount: amount,
+        owner_pk: *recipient_pk,
+        unlock_height: recipient_unlock_height,
+        is_bond: recipient_is_bond,
+    });
+    let change = gathered - needed;
+    if(change > 0u64) {
+        Vec::push(&mut outs, TxOut {
+            amount: change,
+            owner_pk: w.slh.pk,
+            unlock_height: spend_height,
+            is_bond: false,
+        })
+    };
+
+    let tx_nonce = w.nonce_counter;
+    let opt = wallet_next_opt_rand(w, "tx-sign");
+    let mut tx = Transaction {
+        version: TX_VERSION,
+        network_id: w.network_id,
+        is_coinbase: false,
+        inputs: ins,
+        outputs: outs,
+        burn: burn,
+        nonce: tx_nonce,
+    };
+    sign_transaction_all_inputs(&mut tx, &w.slh, &opt);
+    Some(tx)
+}
+
+pub fn wallet_build_self_bond_tx(
+    w: &mut Wallet,
+    ledger: &Ledger,
+    bond_amount: u64,
+    lock_blocks: u64
+) -> Option<Transaction> {
+    let pk = w.slh.pk;
+    let unlock_h = ledger.height + 1u64 + lock_blocks;
+    wallet_build_signed_tx(w, ledger, &pk, bond_amount, unlock_h, true, 0u64)
+}

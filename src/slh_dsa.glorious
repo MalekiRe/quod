@@ -1,0 +1,746 @@
+// ============================================================================
+// Pure-Glorious SLH-DSA-BLAKE3-128s (FIPS 205 SPHINCS+ Architecture w/ BLAKE3)
+//   - Parameters (FIPS 205 Table 2, 128-bit PQ security, stateless reusable):
+//       n=16, h=63, d=7 (h'=9), a=12, k=14, w=16 (len=35), m=30
+//   - Exact sizes: PK = 32 B, SK = 64 B, SIG = 7856 B
+//   - Zero-alloc single-block BLAKE3 tweakable hashes (F, H, PRF)
+//   - NodeIdBinding: cryptographically binds Iroh NodeId[32] + expiry_epoch
+//     to an on-chain SLH-DSA-BLAKE3-128s PQ public key.
+// ============================================================================
+
+use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr};
+use std::vec::{Vec};
+use hash::{
+    B3_CHUNK_START, B3_CHUNK_END, B3_ROOT, B3_KEYED_HASH,
+    b3_compress, b3_keyed, bytes16_from_words4, ct_eq_slice
+};
+
+pub const SLH_N: usize = 16;
+pub const SLH_H: usize = 63;
+pub const SLH_D: usize = 7;
+pub const SLH_HP: usize = 9;       // h / d = 9 (512 leaves per XMSS tree)
+pub const SLH_A: usize = 12;       // 4096 leaves per FORS tree
+pub const SLH_K: usize = 14;       // 14 FORS trees
+pub const SLH_WOTS_LEN: usize = 35; // len1=32 + len2=3
+pub const SLH_PK_BYTES: usize = 32;
+pub const SLH_SK_BYTES: usize = 64;
+pub const SLH_SIG_BYTES: usize = 7856; // 16 + 14*13*16 + (63 + 7*35)*16
+
+const ADRS_WOTS_HASH: u8 = 0u8;
+const ADRS_WOTS_PK: u8   = 1u8;
+const ADRS_TREE: u8      = 2u8;
+const ADRS_FORS_TREE: u8 = 3u8;
+const ADRS_FORS_ROOTS: u8 = 4u8;
+const ADRS_WOTS_PRF: u8  = 5u8;
+const ADRS_FORS_PRF: u8  = 6u8;
+
+// ---- 22-byte Compressed ADRS (FIPS 205 Section 11.2) ----
+// [0]: layer (1B), [1..9]: tree (8B BE), [9]: type (1B),
+// [10..14]: keypair (4B BE), [14..18]: chain/height (4B BE), [18..22]: hash/index (4B BE)
+
+#[inline(always)]
+fn adrs_zero() -> [u8; 22] { [0u8; 22] }
+
+#[inline(always)]
+fn put_u32_be(a: &mut [u8; 22], off: usize, v: u32) {
+    a[off]     = int_and(int_shr(v, 24u32), 0xffu32) as u8;
+    a[off + 1] = int_and(int_shr(v, 16u32), 0xffu32) as u8;
+    a[off + 2] = int_and(int_shr(v, 8u32),  0xffu32) as u8;
+    a[off + 3] = int_and(v,                 0xffu32) as u8
+}
+
+#[inline(always)]
+fn get_u32_be(a: &[u8; 22], off: usize) -> u32 {
+    int_or(
+        int_or(int_shl(a[off] as u32, 24u32), int_shl(a[off + 1] as u32, 16u32)),
+        int_or(int_shl(a[off + 2] as u32, 8u32), a[off + 3] as u32)
+    )
+}
+
+#[inline(always)]
+fn adrs_set_layer(a: &mut [u8; 22], layer: u32) {
+    a[0] = int_and(layer, 0xffu32) as u8
+}
+
+#[inline(always)]
+fn adrs_set_tree(a: &mut [u8; 22], tree: u64) {
+    a[1] = int_and(int_shr(tree, 56u64), 0xffu64) as u8;
+    a[2] = int_and(int_shr(tree, 48u64), 0xffu64) as u8;
+    a[3] = int_and(int_shr(tree, 40u64), 0xffu64) as u8;
+    a[4] = int_and(int_shr(tree, 32u64), 0xffu64) as u8;
+    a[5] = int_and(int_shr(tree, 24u64), 0xffu64) as u8;
+    a[6] = int_and(int_shr(tree, 16u64), 0xffu64) as u8;
+    a[7] = int_and(int_shr(tree, 8u64),  0xffu64) as u8;
+    a[8] = int_and(tree,                 0xffu64) as u8
+}
+
+#[inline(always)]
+fn adrs_set_type_and_clear(a: &mut [u8; 22], ty: u8) {
+    a[9] = ty;
+    for(10..22) { i => a[i] = 0u8 }
+}
+
+#[inline(always)]
+fn adrs_set_keypair(a: &mut [u8; 22], kp: u32) { put_u32_be(a, 10, kp) }
+#[inline(always)]
+fn adrs_get_keypair(a: &[u8; 22]) -> u32 { get_u32_be(a, 10) }
+#[inline(always)]
+fn adrs_set_chain(a: &mut [u8; 22], ch: u32) { put_u32_be(a, 14, ch) }
+#[inline(always)]
+fn adrs_set_tree_height(a: &mut [u8; 22], ht: u32) { put_u32_be(a, 14, ht) }
+#[inline(always)]
+fn adrs_set_hash(a: &mut [u8; 22], h: u32) { put_u32_be(a, 18, h) }
+#[inline(always)]
+fn adrs_set_tree_index(a: &mut [u8; 22], idx: u32) { put_u32_be(a, 18, idx) }
+
+// ---- Zero-Allocation Single-Block BLAKE3 Tweakable Hash Suite ----
+
+#[inline(always)]
+fn load_le32_arr64(b: &[u8; 64], off: usize) -> u32 {
+    int_or(
+        int_or(b[off] as u32, int_shl(b[off + 1] as u32, 8u32)),
+        int_or(int_shl(b[off + 2] as u32, 16u32), int_shl(b[off + 3] as u32, 24u32))
+    )
+}
+
+#[inline(always)]
+fn load_le32_arr16(b: &[u8; 16], off: usize) -> u32 {
+    int_or(
+        int_or(b[off] as u32, int_shl(b[off + 1] as u32, 8u32)),
+        int_or(int_shl(b[off + 2] as u32, 16u32), int_shl(b[off + 3] as u32, 24u32))
+    )
+}
+
+#[inline(always)]
+fn keyed_cv(seed16: &[u8; 16], t0: u32, t1: u32, t2: u32, t3: u32) -> [u32; 8] {
+    [
+        load_le32_arr16(seed16, 0),
+        load_le32_arr16(seed16, 4),
+        load_le32_arr16(seed16, 8),
+        load_le32_arr16(seed16, 12),
+        t0, t1, t2, t3
+    ]
+}
+
+#[inline(always)]
+fn b3_one_block_16(cv: &[u32; 8], buf: &[u8; 64], len: u32) -> [u8; 16] {
+    let mut blk: [u32; 16] = [0u32; 16];
+    for(0..16) { i => blk[i] = load_le32_arr64(buf, i * 4) };
+    let flags = int_or(int_or(B3_CHUNK_START, B3_CHUNK_END), int_or(B3_ROOT, B3_KEYED_HASH));
+    let res = b3_compress(cv, &blk, 0u64, len, flags);
+    bytes16_from_words4(&res)
+}
+
+// F(PK.seed, ADRS, M16): 22 + 16 = 38 B -> 1 compression, zero heap alloc
+#[inline(always)]
+fn slh_f(pk_seed: &[u8; 16], adrs: &[u8; 22], m16: &[u8; 16]) -> [u8; 16] {
+    let cv = keyed_cv(pk_seed, 0x33424c53u32, 0x3832312du32, 0x2d462d53u32, 0x2d2d2d2du32);
+    let mut buf: [u8; 64] = [0u8; 64];
+    for(0..22) { i => buf[i] = adrs[i] };
+    for(0..16) { i => buf[22 + i] = m16[i] };
+    b3_one_block_16(&cv, &buf, 38u32)
+}
+
+// H(PK.seed, ADRS, left16, right16): 22 + 32 = 54 B -> 1 compression, zero heap alloc
+#[inline(always)]
+fn slh_h(pk_seed: &[u8; 16], adrs: &[u8; 22], left: &[u8; 16], right: &[u8; 16]) -> [u8; 16] {
+    let cv = keyed_cv(pk_seed, 0x33424c53u32, 0x3832312du32, 0x2d482d53u32, 0x2d2d2d2du32);
+    let mut buf: [u8; 64] = [0u8; 64];
+    for(0..22) { i => buf[i] = adrs[i] };
+    for(0..16) { i => buf[22 + i] = left[i] };
+    for(0..16) { i => buf[38 + i] = right[i] };
+    b3_one_block_16(&cv, &buf, 54u32)
+}
+
+// PRF(PK.seed, SK.seed, ADRS): 22 + 16 = 38 B -> 1 compression, zero heap alloc
+#[inline(always)]
+fn slh_prf(pk_seed: &[u8; 16], sk_seed: &[u8; 16], adrs: &[u8; 22]) -> [u8; 16] {
+    let cv = keyed_cv(pk_seed, 0x33424c53u32, 0x3832312du32, 0x52502d53u32, 0x2d2d2d46u32);
+    let mut buf: [u8; 64] = [0u8; 64];
+    for(0..22) { i => buf[i] = adrs[i] };
+    for(0..16) { i => buf[22 + i] = sk_seed[i] };
+    b3_one_block_16(&cv, &buf, 38u32)
+}
+
+// T_l(PK.seed, ADRS, M) for WOTS+ pk (35*16=560 B) and FORS pk (14*16=224 B)
+fn slh_tl<'a>(pk_seed: &[u8; 16], adrs: &[u8; 22], data: &'a [u8]) -> [u8; 16] {
+    let mut key: [u8; 32] = [0u8; 32];
+    for(0..16) { i => key[i] = pk_seed[i] };
+    let tag = "SLH-B3-128S-TL--".as_bytes();
+    for(0..16) { i => key[16 + i] = tag[i] };
+
+    let mut inp = Vec::with_capacity(22 + data.len());
+    for(0..22) { i => Vec::push(&mut inp, adrs[i]) };
+    for(0..data.len()) { i => Vec::push(&mut inp, data[i]) };
+    let full = b3_keyed(&key, Vec::as_slice(&inp));
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = full[i] };
+    out
+}
+
+// PRF_msg(SK.prf, opt_rand, M) -> 16-byte randomizer R
+fn slh_prf_msg<'a>(sk_prf: &[u8; 16], opt_rand: &[u8; 16], msg: &'a [u8]) -> [u8; 16] {
+    let mut key: [u8; 32] = [0u8; 32];
+    for(0..16) { i => key[i] = sk_prf[i] };
+    let tag = "SLH-B3-128S-PRFM".as_bytes();
+    for(0..16) { i => key[16 + i] = tag[i] };
+
+    let mut inp = Vec::with_capacity(16 + msg.len());
+    for(0..16) { i => Vec::push(&mut inp, opt_rand[i]) };
+    for(0..msg.len()) { i => Vec::push(&mut inp, msg[i]) };
+    let full = b3_keyed(&key, Vec::as_slice(&inp));
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = full[i] };
+    out
+}
+
+// H_msg(R, PK.seed, PK.root, M) -> 30-byte digest
+fn slh_h_msg<'a>(r: &[u8; 16], pk_seed: &[u8; 16], pk_root: &[u8; 16], msg: &'a [u8]) -> [u8; 30] {
+    let mut key: [u8; 32] = [0u8; 32];
+    for(0..16) { i =>
+        key[i] = pk_seed[i];
+        key[16 + i] = pk_root[i]
+    };
+    let tag = "SLH-B3-128S-HMSG".as_bytes();
+    let mut inp = Vec::with_capacity(32 + msg.len());
+    for(0..16) { i => Vec::push(&mut inp, tag[i]) };
+    for(0..16) { i => Vec::push(&mut inp, r[i]) };
+    for(0..msg.len()) { i => Vec::push(&mut inp, msg[i]) };
+    let full = b3_keyed(&key, Vec::as_slice(&inp));
+    let mut out: [u8; 30] = [0u8; 30];
+    for(0..30) { i => out[i] = full[i] };
+    out
+}
+
+// ---- WOTS+ (w = 16, n = 16, len = 35) ----
+
+fn wots_chain(x_in: &[u8; 16], start: u32, steps: u32, pk_seed: &[u8; 16], adrs: &mut [u8; 22]) -> [u8; 16] {
+    let mut tmp = *x_in;
+    for(0u32..steps) { j =>
+        adrs_set_hash(adrs, start + j);
+        tmp = slh_f(pk_seed, adrs, &tmp)
+    };
+    tmp
+}
+
+fn wots_msg_digits(msg: &[u8; 16]) -> [u32; 35] {
+    let mut d: [u32; 35] = [0u32; 35];
+    let mut csum = 0u32;
+    for(0..16) { i =>
+        let hi = int_shr(msg[i], 4u8) as u32;
+        let lo = int_and(msg[i], 0x0fu8) as u32;
+        d[2 * i] = hi;
+        d[2 * i + 1] = lo;
+        csum = csum + (15u32 - hi) + (15u32 - lo)
+    };
+    d[32] = int_and(int_shr(csum, 8u32), 0x0fu32);
+    d[33] = int_and(int_shr(csum, 4u32), 0x0fu32);
+    d[34] = int_and(csum, 0x0fu32);
+    d
+}
+
+fn wots_pk_gen(sk_seed: &[u8; 16], pk_seed: &[u8; 16], adrs: &[u8; 22]) -> [u8; 16] {
+    let kp = adrs_get_keypair(adrs);
+    let mut sk_adrs = *adrs;
+    adrs_set_type_and_clear(&mut sk_adrs, ADRS_WOTS_PRF);
+    adrs_set_keypair(&mut sk_adrs, kp);
+
+    let mut ch_adrs = *adrs;
+    adrs_set_type_and_clear(&mut ch_adrs, ADRS_WOTS_HASH);
+    adrs_set_keypair(&mut ch_adrs, kp);
+
+    let mut tmp = Vec::with_capacity(SLH_WOTS_LEN * SLH_N);
+    for(0..SLH_WOTS_LEN) { i =>
+        adrs_set_chain(&mut sk_adrs, i as u32);
+        let sk_i = slh_prf(pk_seed, sk_seed, &sk_adrs);
+        adrs_set_chain(&mut ch_adrs, i as u32);
+        let pk_i = wots_chain(&sk_i, 0u32, 15u32, pk_seed, &mut ch_adrs);
+        for(0..16) { b => Vec::push(&mut tmp, pk_i[b]) }
+    };
+
+    let mut pk_adrs = *adrs;
+    adrs_set_type_and_clear(&mut pk_adrs, ADRS_WOTS_PK);
+    adrs_set_keypair(&mut pk_adrs, kp);
+    slh_tl(pk_seed, &pk_adrs, Vec::as_slice(&tmp))
+}
+
+fn wots_sign(msg: &[u8; 16], sk_seed: &[u8; 16], pk_seed: &[u8; 16], adrs: &[u8; 22], out: &mut Vec<u8>) {
+    let digits = wots_msg_digits(msg);
+    let kp = adrs_get_keypair(adrs);
+
+    let mut sk_adrs = *adrs;
+    adrs_set_type_and_clear(&mut sk_adrs, ADRS_WOTS_PRF);
+    adrs_set_keypair(&mut sk_adrs, kp);
+
+    let mut ch_adrs = *adrs;
+    adrs_set_type_and_clear(&mut ch_adrs, ADRS_WOTS_HASH);
+    adrs_set_keypair(&mut ch_adrs, kp);
+
+    for(0..SLH_WOTS_LEN) { i =>
+        adrs_set_chain(&mut sk_adrs, i as u32);
+        let sk_i = slh_prf(pk_seed, sk_seed, &sk_adrs);
+        adrs_set_chain(&mut ch_adrs, i as u32);
+        let sig_i = wots_chain(&sk_i, 0u32, digits[i], pk_seed, &mut ch_adrs);
+        for(0..16) { b => Vec::push(out, sig_i[b]) }
+    }
+}
+
+fn wots_pk_from_sig<'a>(sig: &'a [u8], sig_off: usize, msg: &[u8; 16], pk_seed: &[u8; 16], adrs: &[u8; 22]) -> [u8; 16] {
+    let digits = wots_msg_digits(msg);
+    let kp = adrs_get_keypair(adrs);
+
+    let mut ch_adrs = *adrs;
+    adrs_set_type_and_clear(&mut ch_adrs, ADRS_WOTS_HASH);
+    adrs_set_keypair(&mut ch_adrs, kp);
+
+    let mut tmp = Vec::with_capacity(SLH_WOTS_LEN * SLH_N);
+    for(0..SLH_WOTS_LEN) { i =>
+        let mut s_i: [u8; 16] = [0u8; 16];
+        let base = sig_off + i * 16;
+        for(0..16) { b => s_i[b] = sig[base + b] };
+        adrs_set_chain(&mut ch_adrs, i as u32);
+        let pk_i = wots_chain(&s_i, digits[i], 15u32 - digits[i], pk_seed, &mut ch_adrs);
+        for(0..16) { b => Vec::push(&mut tmp, pk_i[b]) }
+    };
+
+    let mut pk_adrs = *adrs;
+    adrs_set_type_and_clear(&mut pk_adrs, ADRS_WOTS_PK);
+    adrs_set_keypair(&mut pk_adrs, kp);
+    slh_tl(pk_seed, &pk_adrs, Vec::as_slice(&tmp))
+}
+
+// ---- XMSS (h' = 9 -> 512 leaves, single-pass flat binary tree) ----
+
+fn xmss_build_tree(sk_seed: &[u8; 16], pk_seed: &[u8; 16], adrs: &[u8; 22]) -> Vec<[u8; 16]> {
+    let num_leaves = 512usize; // 2^9
+    let zero16: [u8; 16] = [0u8; 16];
+    let mut tree = Vec::filled(num_leaves * 2, zero16);
+
+    let mut leaf_adrs = *adrs;
+    adrs_set_type_and_clear(&mut leaf_adrs, ADRS_WOTS_HASH);
+    for(0..num_leaves) { leaf =>
+        adrs_set_keypair(&mut leaf_adrs, leaf as u32);
+        tree[num_leaves + leaf] = wots_pk_gen(sk_seed, pk_seed, &leaf_adrs)
+    };
+
+    let mut node_adrs = *adrs;
+    adrs_set_type_and_clear(&mut node_adrs, ADRS_TREE);
+    let mut level_size = num_leaves / 2;
+    let mut ht = 1u32;
+    while({ level_size >= 1 }) {
+        adrs_set_tree_height(&mut node_adrs, ht);
+        for(0..level_size) { idx =>
+            adrs_set_tree_index(&mut node_adrs, idx as u32);
+            let pos = level_size + idx;
+            let left = tree[pos * 2];
+            let right = tree[pos * 2 + 1];
+            tree[pos] = slh_h(pk_seed, &node_adrs, &left, &right)
+        };
+        level_size = level_size / 2;
+        ht = ht + 1u32
+    };
+    tree
+}
+
+// Signs `msg` at leaf `idx` in XMSS tree, appends WOTS+ sig (560B) + auth (144B), returns tree root
+fn xmss_sign_and_root(
+    msg: &[u8; 16],
+    sk_seed: &[u8; 16],
+    idx: u32,
+    pk_seed: &[u8; 16],
+    adrs: &[u8; 22],
+    sig_out: &mut Vec<u8>
+) -> [u8; 16] {
+    let mut w_adrs = *adrs;
+    adrs_set_type_and_clear(&mut w_adrs, ADRS_WOTS_HASH);
+    adrs_set_keypair(&mut w_adrs, idx);
+    wots_sign(msg, sk_seed, pk_seed, &w_adrs, sig_out);
+
+    let tree = xmss_build_tree(sk_seed, pk_seed, adrs);
+    let mut cur = 512usize + (idx as usize);
+    for(0..SLH_HP) { _ =>
+        let sib = int_xor(cur, 1usize);
+        let node = tree[sib];
+        for(0..16) { b => Vec::push(sig_out, node[b]) };
+        cur = cur / 2
+    };
+    tree[1]
+}
+
+fn xmss_pk_from_sig<'a>(
+    idx: u32,
+    sig: &'a [u8],
+    sig_off: usize,
+    msg: &[u8; 16],
+    pk_seed: &[u8; 16],
+    adrs: &[u8; 22]
+) -> [u8; 16] {
+    let mut w_adrs = *adrs;
+    adrs_set_type_and_clear(&mut w_adrs, ADRS_WOTS_HASH);
+    adrs_set_keypair(&mut w_adrs, idx);
+    let mut node = wots_pk_from_sig(sig, sig_off, msg, pk_seed, &w_adrs);
+
+    let mut t_adrs = *adrs;
+    adrs_set_type_and_clear(&mut t_adrs, ADRS_TREE);
+
+    let auth_base = sig_off + SLH_WOTS_LEN * SLH_N;
+    let mut cur_idx = idx;
+    for(0..SLH_HP) { k =>
+        let mut auth_k: [u8; 16] = [0u8; 16];
+        let off = auth_base + k * 16;
+        for(0..16) { b => auth_k[b] = sig[off + b] };
+        let is_right = int_and(cur_idx, 1u32) != 0u32;
+        cur_idx = int_shr(cur_idx, 1u32);
+        adrs_set_tree_height(&mut t_adrs, (k + 1) as u32);
+        adrs_set_tree_index(&mut t_adrs, cur_idx);
+        if(is_right) {
+            node = slh_h(pk_seed, &t_adrs, &auth_k, &node)
+        } else {
+            node = slh_h(pk_seed, &t_adrs, &node, &auth_k)
+        }
+    };
+    node
+}
+
+// ---- FORS (k = 14 trees, a = 12 -> 4096 leaves each) ----
+
+// Extract 14 12-bit big-endian indices from 21 bytes (FIPS 205 base_2b)
+fn fors_indices(md: &[u8; 21]) -> [u32; 14] {
+    let mut idx: [u32; 14] = [0u32; 14];
+    let mut bit_acc = 0u32;
+    let mut bits_in = 0u32;
+    let mut byte_pos = 0usize;
+    for(0..SLH_K) { i =>
+        while({ bits_in < 12u32 }) {
+            bit_acc = int_or(int_shl(int_and(bit_acc, 0xfffu32), 8u32), md[byte_pos] as u32);
+            byte_pos = byte_pos + 1;
+            bits_in = bits_in + 8u32
+        };
+        bits_in = bits_in - 12u32;
+        idx[i] = int_and(int_shr(bit_acc, bits_in), 0xfffu32)
+    };
+    idx
+}
+
+fn fors_sk_gen(sk_seed: &[u8; 16], pk_seed: &[u8; 16], adrs: &[u8; 22], global_idx: u32) -> [u8; 16] {
+    let kp = adrs_get_keypair(adrs);
+    let mut sk_adrs = *adrs;
+    adrs_set_type_and_clear(&mut sk_adrs, ADRS_FORS_PRF);
+    adrs_set_keypair(&mut sk_adrs, kp);
+    adrs_set_tree_index(&mut sk_adrs, global_idx);
+    slh_prf(pk_seed, sk_seed, &sk_adrs)
+}
+
+// Signs 21-byte md, appends SIG_FORS (14 * 13 * 16 = 2912 B), returns FORS public key (16 B)
+fn fors_sign_and_pk(
+    md: &[u8; 21],
+    sk_seed: &[u8; 16],
+    pk_seed: &[u8; 16],
+    adrs: &[u8; 22],
+    sig_out: &mut Vec<u8>
+) -> [u8; 16] {
+    let indices = fors_indices(md);
+    let num_leaves = 4096usize; // 2^12
+    let zero16: [u8; 16] = [0u8; 16];
+    let mut tree = Vec::filled(num_leaves * 2, zero16);
+    let mut roots = Vec::with_capacity(SLH_K * SLH_N);
+
+    let kp = adrs_get_keypair(adrs);
+    let mut f_adrs = *adrs;
+    adrs_set_type_and_clear(&mut f_adrs, ADRS_FORS_TREE);
+    adrs_set_keypair(&mut f_adrs, kp);
+
+    for(0..SLH_K) { t =>
+        let base_leaf = (t as u32) * 4096u32;
+        let sel = indices[t];
+
+        // 1. Output selected secret leaf
+        let sel_sk = fors_sk_gen(sk_seed, pk_seed, adrs, base_leaf + sel);
+        for(0..16) { b => Vec::push(sig_out, sel_sk[b]) };
+
+        // 2. Build all 4096 leaves for tree t
+        adrs_set_tree_height(&mut f_adrs, 0u32);
+        for(0..num_leaves) { j =>
+            let g_idx = base_leaf + (j as u32);
+            let sk_j = fors_sk_gen(sk_seed, pk_seed, adrs, g_idx);
+            adrs_set_tree_index(&mut f_adrs, g_idx);
+            tree[num_leaves + j] = slh_f(pk_seed, &f_adrs, &sk_j)
+        };
+
+        // 3. Fold up tree t
+        let mut level_size = num_leaves / 2;
+        let mut ht = 1u32;
+        while({ level_size >= 1 }) {
+            adrs_set_tree_height(&mut f_adrs, ht);
+            let base_idx = (t as u32) * (level_size as u32);
+            for(0..level_size) { j =>
+                adrs_set_tree_index(&mut f_adrs, base_idx + (j as u32));
+                let pos = level_size + j;
+                let left = tree[pos * 2];
+                let right = tree[pos * 2 + 1];
+                tree[pos] = slh_h(pk_seed, &f_adrs, &left, &right)
+            };
+            level_size = level_size / 2;
+            ht = ht + 1u32
+        };
+
+        // 4. Emit 12-node auth path for `sel`
+        let mut cur = num_leaves + (sel as usize);
+        for(0..SLH_A) { _ =>
+            let sib = int_xor(cur, 1usize);
+            let node = tree[sib];
+            for(0..16) { b => Vec::push(sig_out, node[b]) };
+            cur = cur / 2
+        };
+
+        // 5. Collect tree root
+        let r_t = tree[1];
+        for(0..16) { b => Vec::push(&mut roots, r_t[b]) }
+    };
+
+    let mut pk_adrs = *adrs;
+    adrs_set_type_and_clear(&mut pk_adrs, ADRS_FORS_ROOTS);
+    adrs_set_keypair(&mut pk_adrs, kp);
+    slh_tl(pk_seed, &pk_adrs, Vec::as_slice(&roots))
+}
+
+fn fors_pk_from_sig<'a>(
+    sig: &'a [u8],
+    sig_off: usize,
+    md: &[u8; 21],
+    pk_seed: &[u8; 16],
+    adrs: &[u8; 22]
+) -> [u8; 16] {
+    let indices = fors_indices(md);
+    let kp = adrs_get_keypair(adrs);
+    let mut f_adrs = *adrs;
+    adrs_set_type_and_clear(&mut f_adrs, ADRS_FORS_TREE);
+    adrs_set_keypair(&mut f_adrs, kp);
+
+    let mut roots = Vec::with_capacity(SLH_K * SLH_N);
+    let stride = (1 + SLH_A) * SLH_N; // 13 * 16 = 208 B per FORS tree
+
+    for(0..SLH_K) { t =>
+        let base = sig_off + t * stride;
+        let mut sk: [u8; 16] = [0u8; 16];
+        for(0..16) { b => sk[b] = sig[base + b] };
+
+        let mut cur_idx = (t as u32) * 4096u32 + indices[t];
+        adrs_set_tree_height(&mut f_adrs, 0u32);
+        adrs_set_tree_index(&mut f_adrs, cur_idx);
+        let mut node = slh_f(pk_seed, &f_adrs, &sk);
+
+        for(0..SLH_A) { k =>
+            let mut auth_k: [u8; 16] = [0u8; 16];
+            let a_off = base + 16 + k * 16;
+            for(0..16) { b => auth_k[b] = sig[a_off + b] };
+            let is_right = int_and(cur_idx, 1u32) != 0u32;
+            cur_idx = int_shr(cur_idx, 1u32);
+            adrs_set_tree_height(&mut f_adrs, (k + 1) as u32);
+            adrs_set_tree_index(&mut f_adrs, cur_idx);
+            if(is_right) {
+                node = slh_h(pk_seed, &f_adrs, &auth_k, &node)
+            } else {
+                node = slh_h(pk_seed, &f_adrs, &node, &auth_k)
+            }
+        };
+        for(0..16) { b => Vec::push(&mut roots, node[b]) }
+    };
+
+    let mut pk_adrs = *adrs;
+    adrs_set_type_and_clear(&mut pk_adrs, ADRS_FORS_ROOTS);
+    adrs_set_keypair(&mut pk_adrs, kp);
+    slh_tl(pk_seed, &pk_adrs, Vec::as_slice(&roots))
+}
+
+// ---- Public SLH-DSA-BLAKE3-128s Keypair, Sign, Verify ----
+
+pub struct SlhKeypair {
+    pub pk: [u8; 32], // PK.seed (16) || PK.root (16)
+    pub sk: [u8; 64], // SK.seed (16) || SK.prf (16) || PK.seed (16) || PK.root (16)
+}
+
+fn split_digest(digest: &[u8; 30]) -> ([u8; 21], u64, u32) {
+    let mut md: [u8; 21] = [0u8; 21];
+    for(0..21) { i => md[i] = digest[i] };
+
+    // 7 bytes big-endian masked to 54 bits (h - h' = 54)
+    let mut idx_tree = 0u64;
+    for(21..28) { i =>
+        idx_tree = int_or(int_shl(idx_tree, 8u64), digest[i] as u64)
+    };
+    idx_tree = int_and(idx_tree, 0x003fffffffffffffu64);
+
+    // 2 bytes big-endian masked to 9 bits (h' = 9)
+    let idx_leaf_raw = int_or(int_shl(digest[28] as u32, 8u32), digest[29] as u32);
+    let idx_leaf = int_and(idx_leaf_raw, 0x1ffu32);
+
+    (md, idx_tree, idx_leaf)
+}
+
+pub fn slh_keygen(sk_seed: &[u8; 16], sk_prf: &[u8; 16], pk_seed: &[u8; 16]) -> SlhKeypair {
+    let mut adrs = adrs_zero();
+    adrs_set_layer(&mut adrs, (SLH_D - 1) as u32);
+    let top_tree = xmss_build_tree(sk_seed, pk_seed, &adrs);
+    let pk_root = top_tree[1];
+
+    let mut pk: [u8; 32] = [0u8; 32];
+    let mut sk: [u8; 64] = [0u8; 64];
+    for(0..16) { i =>
+        pk[i] = pk_seed[i];
+        pk[16 + i] = pk_root[i];
+        sk[i] = sk_seed[i];
+        sk[16 + i] = sk_prf[i];
+        sk[32 + i] = pk_seed[i];
+        sk[48 + i] = pk_root[i]
+    };
+    SlhKeypair { pk: pk, sk: sk }
+}
+
+pub fn slh_sign<'a>(sk: &[u8; 64], msg: &'a [u8], opt_rand: &[u8; 16]) -> Vec<u8> {
+    let mut sk_seed: [u8; 16] = [0u8; 16];
+    let mut sk_prf: [u8; 16] = [0u8; 16];
+    let mut pk_seed: [u8; 16] = [0u8; 16];
+    let mut pk_root: [u8; 16] = [0u8; 16];
+    for(0..16) { i =>
+        sk_seed[i] = sk[i];
+        sk_prf[i]  = sk[16 + i];
+        pk_seed[i] = sk[32 + i];
+        pk_root[i] = sk[48 + i]
+    };
+
+    let mut sig = Vec::with_capacity(SLH_SIG_BYTES);
+    let r = slh_prf_msg(&sk_prf, opt_rand, msg);
+    for(0..16) { i => Vec::push(&mut sig, r[i]) };
+
+    let digest = slh_h_msg(&r, &pk_seed, &pk_root, msg);
+    let (md, mut idx_tree, mut idx_leaf) = split_digest(&digest);
+
+    // FORS signature at layer 0, tree = idx_tree, keypair = idx_leaf
+    let mut adrs = adrs_zero();
+    adrs_set_tree(&mut adrs, idx_tree);
+    adrs_set_type_and_clear(&mut adrs, ADRS_FORS_TREE);
+    adrs_set_keypair(&mut adrs, idx_leaf);
+    let mut cur_root = fors_sign_and_pk(&md, &sk_seed, &pk_seed, &adrs, &mut sig);
+
+    // Hypertree signature across d = 7 layers
+    for(0..SLH_D) { layer =>
+        let mut ht_adrs = adrs_zero();
+        adrs_set_layer(&mut ht_adrs, layer as u32);
+        adrs_set_tree(&mut ht_adrs, idx_tree);
+        cur_root = xmss_sign_and_root(&cur_root, &sk_seed, idx_leaf, &pk_seed, &ht_adrs, &mut sig);
+        idx_leaf = int_and(idx_tree, 0x1ffu64) as u32;
+        idx_tree = int_shr(idx_tree, 9u64)
+    };
+    sig
+}
+
+pub fn slh_verify<'a, 'b>(pk: &[u8; 32], msg: &'a [u8], sig: &'b [u8]) -> Bool {
+    if(sig.len() != SLH_SIG_BYTES) {
+        false
+    } else {
+        let mut pk_seed: [u8; 16] = [0u8; 16];
+        let mut pk_root: [u8; 16] = [0u8; 16];
+        let mut r: [u8; 16] = [0u8; 16];
+        for(0..16) { i =>
+            pk_seed[i] = pk[i];
+            pk_root[i] = pk[16 + i];
+            r[i] = sig[i]
+        };
+
+        let digest = slh_h_msg(&r, &pk_seed, &pk_root, msg);
+        let (md, mut idx_tree, mut idx_leaf) = split_digest(&digest);
+
+        let mut adrs = adrs_zero();
+        adrs_set_tree(&mut adrs, idx_tree);
+        adrs_set_type_and_clear(&mut adrs, ADRS_FORS_TREE);
+        adrs_set_keypair(&mut adrs, idx_leaf);
+        let mut cur_node = fors_pk_from_sig(sig, 16, &md, &pk_seed, &adrs);
+
+        let mut off = 16 + SLH_K * (1 + SLH_A) * SLH_N; // 16 + 2912 = 2928
+        let xmss_sig_len = (SLH_WOTS_LEN + SLH_HP) * SLH_N; // 44 * 16 = 704 B
+        for(0..SLH_D) { layer =>
+            let mut ht_adrs = adrs_zero();
+            adrs_set_layer(&mut ht_adrs, layer as u32);
+            adrs_set_tree(&mut ht_adrs, idx_tree);
+            cur_node = xmss_pk_from_sig(idx_leaf, sig, off, &cur_node, &pk_seed, &ht_adrs);
+            off = off + xmss_sig_len;
+            idx_leaf = int_and(idx_tree, 0x1ffu64) as u32;
+            idx_tree = int_shr(idx_tree, 9u64)
+        };
+
+        let v1 = Vec::from_array(cur_node);
+        let v2 = Vec::from_array(pk_root);
+        ct_eq_slice(Vec::as_slice(&v1), Vec::as_slice(&v2))
+    }
+}
+
+// ---- Iroh NodeId <-> PQ Public Key Cryptographic Binding ----
+
+pub const NETWORK_MAINNET: u64 = 1u64;
+pub const NETWORK_TESTNET: u64 = 2u64;
+pub const NETWORK_DEVNET: u64  = 3u64;
+
+pub struct NodeIdBinding {
+    pub pq_pk: [u8; 32],
+    pub iroh_node_id: [u8; 32],
+    pub network_id: u64,
+    pub expiry_epoch: u64,
+    pub slh_dsa_sig: Vec<u8>,
+}
+
+fn encode_node_binding_payload(
+    pq_pk: &[u8; 32],
+    iroh_node_id: &[u8; 32],
+    network_id: u64,
+    expiry_epoch: u64
+) -> Vec<u8> {
+    let dom = "GLORIOUS-IROH-NODE-BINDING-v2".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 80);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    for(0..32) { i => Vec::push(&mut buf, pq_pk[i]) };
+    for(0..32) { i => Vec::push(&mut buf, iroh_node_id[i]) };
+    for(0u32..8u32) { i =>
+        Vec::push(&mut buf, int_and(int_shr(network_id, (i * 8u32) as u64), 0xffu64) as u8)
+    };
+    for(0u32..8u32) { i =>
+        Vec::push(&mut buf, int_and(int_shr(expiry_epoch, (i * 8u32) as u64), 0xffu64) as u8)
+    };
+    buf
+}
+
+pub fn sign_node_binding(
+    kp: &SlhKeypair,
+    iroh_node_id: &[u8; 32],
+    network_id: u64,
+    expiry_epoch: u64,
+    opt_rand: &[u8; 16]
+) -> NodeIdBinding {
+    let payload = encode_node_binding_payload(&kp.pk, iroh_node_id, network_id, expiry_epoch);
+    let sig = slh_sign(&kp.sk, Vec::as_slice(&payload), opt_rand);
+    NodeIdBinding {
+        pq_pk: kp.pk,
+        iroh_node_id: *iroh_node_id,
+        network_id: network_id,
+        expiry_epoch: expiry_epoch,
+        slh_dsa_sig: sig,
+    }
+}
+
+pub fn verify_node_binding(
+    binding: &NodeIdBinding,
+    expected_network_id: u64,
+    current_epoch: u64
+) -> Bool {
+    if(binding.network_id != expected_network_id or { current_epoch > binding.expiry_epoch }) {
+        false
+    } else {
+        let payload = encode_node_binding_payload(
+            &binding.pq_pk,
+            &binding.iroh_node_id,
+            binding.network_id,
+            binding.expiry_epoch
+        );
+        slh_verify(&binding.pq_pk, Vec::as_slice(&payload), Vec::as_slice(&binding.slh_dsa_sig))
+    }
+}

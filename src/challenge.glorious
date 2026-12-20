@@ -1,0 +1,369 @@
+// ============================================================================
+// Random-Beacon Proof-of-Replication (PoR) Audit Prover & Standalone Verifier
+//   - Derives k deterministic challenges from:
+//       BLAKE3("SPOTZK-POR-CHAL-V1" || eta || replica_id || u32_le(j))
+//   - Proves for each challenged page c and spot node u:
+//       1) Sealed page inclusion in R_replica
+//       2) Canonical raw page inclusion in model_id
+//       3) Full L-layer DRG + Feistel-Expander parent-consistency spot proof
+//       4) Invertible XOR consistency: sealed_node[u] ^ raw_node[u] == K[L-1][u]
+//   - Standalone verifier checks everything in milliseconds WITHOUT the model!
+// ============================================================================
+
+use std::intrinsics::{int_and, int_xor, int_shr};
+use std::vec::{Vec};
+use crate::b3::{
+    Digest, digest_copy, digest_eq, digest_u64_le, b3_hash_buf512,
+};
+use crate::merkle::{
+    CHUNK_SIZE, MerkleTree, ChunkProof,
+    prove_chunk, verify_chunk, verify_digest_leaf, extract_chunk,
+};
+use crate::seal::{
+    NODE_SIZE, PAGE_SIZE, NODES_PER_PAGE, SECTOR_PAGES, SECTOR_BYTES, SEAL_LAYERS,
+    SealedReplica, compute_replica_id, drg_parents_for, exp_parents_for, compute_node_label,
+};
+
+pub struct ParentOpening {
+    pub parent_idx: u32,
+    pub label: Digest,
+    pub proof: ChunkProof,
+}
+
+pub struct LayerSpotProof {
+    pub layer: u32,
+    pub label: Digest,
+    pub label_proof: ChunkProof,
+    pub drg_openings: Vec<ParentOpening>,
+    pub exp_openings: Vec<ParentOpening>,
+}
+
+pub struct SingleChallengeProof {
+    pub challenge_j: u32,
+    pub page_idx: u32,
+    pub node_in_page: u32,
+    pub sealed_page: Vec<u8>,
+    pub sealed_proof: ChunkProof,
+    pub raw_page: Vec<u8>,
+    pub model_proof: ChunkProof,
+    pub layer_proofs: Vec<LayerSpotProof>,
+}
+
+pub struct PorProof {
+    pub eta: Digest,
+    pub replica_id: Digest,
+    pub model_id: Digest,
+    pub shard_idx: u64,
+    pub total_model_bytes: u64,
+    pub replica_root: Digest,
+    pub key_roots: Vec<Digest>,
+    pub challenges: Vec<SingleChallengeProof>,
+}
+
+pub fn page_byte_len(sector_bytes: usize, page_idx: usize) -> usize {
+    let off = page_idx * PAGE_SIZE;
+    let rem = if(sector_bytes > off) { sector_bytes - off } else { 0usize };
+    if(rem > PAGE_SIZE) { PAGE_SIZE } else { rem }
+}
+
+// Deterministically derive (page_idx, node_in_page) from random beacon eta and replica_id
+pub fn derive_challenge(
+    eta: &Digest,
+    replica_id: &Digest,
+    j: u32,
+    num_pages: usize,
+    sector_bytes: usize
+) -> (usize, usize) {
+    let mut buf = [0u8; 512];
+    let tag = "SPOTZK-POR-CHAL-V1".as_bytes(); // 18 bytes
+    let mut pos = 0usize;
+    for(0..tag.len()) { i =>
+        buf[pos] = tag[i];
+        pos = pos + 1
+    };
+    for(0..32) { i =>
+        buf[pos] = eta.bytes[i];
+        pos = pos + 1
+    };
+    for(0..32) { i =>
+        buf[pos] = replica_id.bytes[i];
+        pos = pos + 1
+    };
+    buf[pos]     = int_and(j, 255u32) as u8;
+    buf[pos + 1] = int_and(int_shr(j, 8u32), 255u32) as u8;
+    buf[pos + 2] = int_and(int_shr(j, 16u32), 255u32) as u8;
+    buf[pos + 3] = int_and(int_shr(j, 24u32), 255u32) as u8;
+    pos = pos + 4;
+
+    let h = b3_hash_buf512(&buf, pos);
+    let page_idx = (digest_u64_le(&h, 0) as usize) % num_pages;
+    let plen = page_byte_len(sector_bytes, page_idx);
+    let nodes_in_page = if(plen == 0) { 1usize } else { (plen + NODE_SIZE - 1) / NODE_SIZE };
+    let node_in_page = (digest_u64_le(&h, 8) as usize) % nodes_in_page;
+    (page_idx, node_in_page)
+}
+
+pub fn prove_por(
+    replica: &SealedReplica,
+    model_tree: &MerkleTree,
+    raw_model_data: &Vec<u8>,
+    eta: &Digest,
+    num_challenges: u32
+) -> PorProof {
+    let mut key_roots = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { l =>
+        let lt = &replica.layer_trees[l];
+        let kr = digest_copy(&lt.model_id);
+        Vec::push(&mut key_roots, kr)
+    };
+
+    let mut challenges = Vec::with_capacity(num_challenges as usize);
+    for(0u32..num_challenges) { j =>
+        let (page_idx, node_in_page) = derive_challenge(
+            eta,
+            &replica.replica_id,
+            j,
+            replica.num_pages,
+            replica.raw_len
+        );
+
+        let sealed_page = extract_chunk(&replica.sealed_bytes, page_idx);
+        let sealed_proof = prove_chunk(&replica.replica_tree, page_idx);
+
+        let global_chunk_idx = (replica.shard_idx as usize) * SECTOR_PAGES + page_idx;
+        let raw_page = extract_chunk(raw_model_data, global_chunk_idx);
+        let model_proof = prove_chunk(model_tree, global_chunk_idx);
+
+        let u = page_idx * NODES_PER_PAGE + node_in_page;
+        let mut layer_proofs = Vec::with_capacity(SEAL_LAYERS);
+        for(0..SEAL_LAYERS) { l =>
+            let lbl = digest_copy(&replica.layer_labels[l][u]);
+            let lbl_proof = prove_chunk(&replica.layer_trees[l], u);
+
+            let drg_idx = drg_parents_for(&replica.replica_id, l as u32, u);
+            let mut drg_openings = Vec::with_capacity(Vec::len(&drg_idx));
+            for(0..Vec::len(&drg_idx)) { k =>
+                let pidx = drg_idx[k];
+                Vec::push(&mut drg_openings, ParentOpening {
+                    parent_idx: pidx as u32,
+                    label: digest_copy(&replica.layer_labels[l][pidx]),
+                    proof: prove_chunk(&replica.layer_trees[l], pidx),
+                })
+            };
+
+            let exp_idx = exp_parents_for(&replica.replica_id, l as u32, u, replica.num_nodes);
+            let mut exp_openings = Vec::with_capacity(Vec::len(&exp_idx));
+            if(l > 0) {
+                for(0..Vec::len(&exp_idx)) { m =>
+                    let pidx = exp_idx[m];
+                    Vec::push(&mut exp_openings, ParentOpening {
+                        parent_idx: pidx as u32,
+                        label: digest_copy(&replica.layer_labels[l - 1][pidx]),
+                        proof: prove_chunk(&replica.layer_trees[l - 1], pidx),
+                    })
+                }
+            };
+
+            Vec::push(&mut layer_proofs, LayerSpotProof {
+                layer: l as u32,
+                label: lbl,
+                label_proof: lbl_proof,
+                drg_openings: drg_openings,
+                exp_openings: exp_openings,
+            })
+        };
+
+        Vec::push(&mut challenges, SingleChallengeProof {
+            challenge_j: j,
+            page_idx: page_idx as u32,
+            node_in_page: node_in_page as u32,
+            sealed_page: sealed_page,
+            sealed_proof: sealed_proof,
+            raw_page: raw_page,
+            model_proof: model_proof,
+            layer_proofs: layer_proofs,
+        })
+    };
+
+    PorProof {
+        eta: digest_copy(eta),
+        replica_id: digest_copy(&replica.replica_id),
+        model_id: digest_copy(&replica.model_id),
+        shard_idx: replica.shard_idx,
+        total_model_bytes: model_tree.total_bytes,
+        replica_root: digest_copy(&replica.replica_tree.model_id),
+        key_roots: key_roots,
+        challenges: challenges,
+    }
+}
+
+// Standalone PoR Audit Verifier: requires ZERO model weight files!
+pub fn verify_por(
+    expected_eta: &Digest,
+    expected_provider_pk: &Digest,
+    expected_model_id: &Digest,
+    expected_shard_idx: u64,
+    expected_total_model_bytes: u64,
+    expected_replica_root: &Digest,
+    expected_key_roots: &Vec<Digest>,
+    expected_num_challenges: u32,
+    proof: &PorProof
+) -> Bool {
+    // 1. Validate top-level commitments and recompute canonical replica_id
+    if(expected_num_challenges == 0u32) {
+        return(false, @verify_por)
+    };
+    if(Vec::len(expected_key_roots) != SEAL_LAYERS or { Vec::len(&proof.key_roots) != SEAL_LAYERS }) {
+        return(false, @verify_por)
+    };
+    let expected_replica_id = compute_replica_id(expected_provider_pk, expected_model_id, expected_shard_idx);
+    if(not(digest_eq(&proof.replica_id, &expected_replica_id))) {
+        return(false, @verify_por)
+    };
+    if(not(digest_eq(&proof.eta, expected_eta))) {
+        return(false, @verify_por)
+    };
+    if(not(digest_eq(&proof.model_id, expected_model_id))) {
+        return(false, @verify_por)
+    };
+    if(proof.shard_idx != expected_shard_idx or { proof.total_model_bytes != expected_total_model_bytes }) {
+        return(false, @verify_por)
+    };
+    if(not(digest_eq(&proof.replica_root, expected_replica_root))) {
+        return(false, @verify_por)
+    };
+    for(0..SEAL_LAYERS) { l =>
+        if(not(digest_eq(&proof.key_roots[l], &expected_key_roots[l]))) {
+            return(false, @verify_por)
+        };
+    };
+    if(Vec::len(&proof.challenges) != (expected_num_challenges as usize)) {
+        return(false, @verify_por)
+    };
+
+    // 2. Trustlessly derive exact model and sector geometry from expected_total_model_bytes
+    //    Guard against expected_shard_idx * SECTOR_BYTES overflow BEFORE multiplying!
+    let total_bytes_u = expected_total_model_bytes as usize;
+    let total_model_chunks = if(total_bytes_u == 0) {
+        1usize
+    } else {
+        (total_bytes_u + CHUNK_SIZE - 1) / CHUNK_SIZE
+    };
+    if(total_bytes_u == 0) {
+        if(expected_shard_idx != 0u64) {
+            return(false, @verify_por)
+        };
+    } else {
+        let max_shard_idx = ((total_bytes_u - 1) / SECTOR_BYTES) as u64;
+        if(expected_shard_idx > max_shard_idx) {
+            return(false, @verify_por)
+        };
+    };
+    let sector_start = (expected_shard_idx as usize) * SECTOR_BYTES;
+    let rem_model = if(total_bytes_u > sector_start) { total_bytes_u - sector_start } else { 0usize };
+    let sector_bytes = if(rem_model > SECTOR_BYTES) { SECTOR_BYTES } else { rem_model };
+    let sector_pages = if(sector_bytes == 0) { 1usize } else { (sector_bytes + PAGE_SIZE - 1) / PAGE_SIZE };
+    let sector_nodes = if(sector_bytes == 0) { 1usize } else { (sector_bytes + NODE_SIZE - 1) / NODE_SIZE };
+
+    // 3. Verify every random-beacon challenge
+    for(0u32..expected_num_challenges) { j =>
+        let ch = &proof.challenges[j as usize];
+        if(ch.challenge_j != j) {
+            return(false, @verify_por)
+        };
+        let (exp_page, exp_node_in_page) = derive_challenge(
+            expected_eta,
+            &expected_replica_id,
+            j,
+            sector_pages,
+            sector_bytes
+        );
+        if((ch.page_idx as usize) != exp_page or { (ch.node_in_page as usize) != exp_node_in_page }) {
+            return(false, @verify_por)
+        };
+
+        let exp_plen = page_byte_len(sector_bytes, exp_page);
+        if(Vec::len(&ch.sealed_page) != exp_plen or { Vec::len(&ch.raw_page) != exp_plen }) {
+            return(false, @verify_por)
+        };
+
+        // 3a. Verify sealed page Merkle inclusion against R_replica
+        if(not(verify_chunk(expected_replica_root, sector_pages, exp_page, &ch.sealed_page, &ch.sealed_proof))) {
+            return(false, @verify_por)
+        };
+
+        // 3b. Verify canonical raw page Merkle inclusion against model_id
+        let global_chunk_idx = (expected_shard_idx as usize) * SECTOR_PAGES + exp_page;
+        if(not(verify_chunk(expected_model_id, total_model_chunks, global_chunk_idx, &ch.raw_page, &ch.model_proof))) {
+            return(false, @verify_por)
+        };
+
+        // 3c. Verify full L-layer DRG + Expander parent-consistency spot proof at node u
+        let u = exp_page * NODES_PER_PAGE + exp_node_in_page;
+        if(Vec::len(&ch.layer_proofs) != SEAL_LAYERS) {
+            return(false, @verify_por)
+        };
+        for(0..SEAL_LAYERS) { l =>
+            let lp = &ch.layer_proofs[l];
+            if(lp.layer != (l as u32)) {
+                return(false, @verify_por)
+            };
+            if(not(verify_digest_leaf(&expected_key_roots[l], sector_nodes, u, &lp.label, &lp.label_proof))) {
+                return(false, @verify_por)
+            };
+
+            let exp_drg = drg_parents_for(&expected_replica_id, l as u32, u);
+            if(Vec::len(&lp.drg_openings) != Vec::len(&exp_drg)) {
+                return(false, @verify_por)
+            };
+            let mut drg_labels = Vec::with_capacity(Vec::len(&exp_drg));
+            for(0..Vec::len(&exp_drg)) { k =>
+                let op = &lp.drg_openings[k];
+                if((op.parent_idx as usize) != exp_drg[k]) {
+                    return(false, @verify_por)
+                };
+                if(not(verify_digest_leaf(&expected_key_roots[l], sector_nodes, exp_drg[k], &op.label, &op.proof))) {
+                    return(false, @verify_por)
+                };
+                Vec::push(&mut drg_labels, digest_copy(&op.label))
+            };
+
+            let exp_exp = exp_parents_for(&expected_replica_id, l as u32, u, sector_nodes);
+            if(Vec::len(&lp.exp_openings) != Vec::len(&exp_exp)) {
+                return(false, @verify_por)
+            };
+            let mut exp_labels = Vec::with_capacity(Vec::len(&exp_exp));
+            if(l > 0) {
+                for(0..Vec::len(&exp_exp)) { m =>
+                    let op = &lp.exp_openings[m];
+                    if((op.parent_idx as usize) != exp_exp[m]) {
+                        return(false, @verify_por)
+                    };
+                    if(not(verify_digest_leaf(&expected_key_roots[l - 1], sector_nodes, exp_exp[m], &op.label, &op.proof))) {
+                        return(false, @verify_por)
+                    };
+                    Vec::push(&mut exp_labels, digest_copy(&op.label))
+                }
+            };
+
+            let recomputed = compute_node_label(&expected_replica_id, l as u32, u, &drg_labels, &exp_labels);
+            if(not(digest_eq(&recomputed, &lp.label))) {
+                return(false, @verify_por)
+            };
+        };
+
+        // 3d. Verify invertible XOR consistency: sealed_node[u] ^ raw_node[u] == K[L-1][u]
+        let final_key = &ch.layer_proofs[SEAL_LAYERS - 1].label;
+        let base = exp_node_in_page * NODE_SIZE;
+        let rem_p = if(exp_plen > base) { exp_plen - base } else { 0usize };
+        let check_len = if(rem_p > NODE_SIZE) { NODE_SIZE } else { rem_p };
+        for(0..check_len) { b =>
+            let xored = int_xor(ch.sealed_page[base + b] as u32, ch.raw_page[base + b] as u32) as u8;
+            if(xored != final_key.bytes[b]) {
+                return(false, @verify_por)
+            };
+        }
+    };
+
+    true
+}

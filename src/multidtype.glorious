@@ -1,0 +1,1509 @@
+// ============================================================================
+// Glorious-Binius v4: Native Multi-Dtype Proving (INT8 + FP8 E4M3 + BF16 MX)
+//   Proves Glorious-Binius is NOT limited to INT8!
+//   1. Native OCP FP8 (E4M3: 1s + 4e + 3m):
+//      - Real IEEE/OCP E4M3 bit encoding (bias 7, exact subnormals + normals)
+//      - 256-entry exact LogUp LUT (raw_e4m3_byte -> exact scaled integer)
+//      - GPU vectorized u64 (8 FP8 weights/load) + shared-memory LUT + eq tile
+//      - Batched Single-FRI ZK BaseFold PCS (q = 64, 124-bit BB4 soundness)
+//   2. Native IEEE BF16 (1s + 8e + 7m) Exact 128-Element Block-Scaled Mantissas:
+//      - Real IEEE-754 f32 -> BF16 round-to-nearest-even conversion
+//      - 128-element microscaling blocks (Blackwell MX/BF16 semantics!)
+//      - Exact signed 12-bit mantissa [-2048, +2047] -> max block dot = 536.8M
+//        < (P - 1)/2 = 1,006.6M -> ZERO BabyBear wraparound for ANY K!
+//      - Exact 2-limb (lo in [0..255], hi in [0..15]) byte LogUp range check
+//        (val = 256 * hi + lo - 2048, 100% immune to cross-limb forgery!)
+//      - GPU vectorized u64 (4 x u16 mantissas/load) + shared-memory eq tile
+//   3. [SUITE 10] Real TinyStories-8M Multi-Dtype Spot Benchmark on RTX 3080
+//      (INT8 vs FP8 E4M3 vs BF16 + 7/7 Adversarial Forgeries Rejected 100%!)
+// ============================================================================
+
+use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
+use std::fingerprint::{Digest256};
+use std::gpu::{
+    global_id_x, gpu_tid_x, gpu_bid_x,
+    gpu_ld_global_u32, gpu_st_global_u32, gpu_ld_global_u64,
+    gpu_ld_shared_u32, gpu_st_shared_u32, gpu_ld_shared_u64, gpu_st_shared_u64,
+    gpu_syncthreads,
+};
+use std::host::{println, eprintln, exit, monotonic};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, int_xor};
+use std::vec::{Vec};
+
+use crate::bb31::{
+    BB_P, BB_INV2,
+    bb_add, bb_sub, bb_mul, bb_from_i32, bb_reduce_u64, bb_reduce_any_u64,
+    BB4, bb4_zero, bb4_one, bb4_from_bb, bb4_new, bb4_eq,
+    bb4_add, bb4_sub, bb4_scale, bb4_mul,
+    Transcript31, bb4_eq_table, bb4_mle_eval_bb,
+};
+use crate::bb31_pcs::{
+    BB4PcsGpuFuncs, BB4BaseFoldCommit, BB4BatchPolyClaim, BB4BatchBaseFoldProof,
+    download_bb4_vec, bb4_basefold_free,
+    bb4_compute_batch_layout, bb4_map_batch_slot_point,
+    bb31_pcs_batch_commit_bb, bb31_pcs_batch_commit_bb4,
+    bb31_pcs_batch_open, bb31_pcs_batch_verify, bb4_batch_proof_bytes,
+};
+use crate::fast_matmul::{
+    FastMatMulGpuFuncs, BB4Sc2Proof, BB4Sc3ZCheckProof, BB4Sc3ProdProof,
+    bb4_sc2_prove_1d, bb4_sc2_verify_1d,
+    bb4_sc3_zcheck_prove_fast, bb4_sc3_zcheck_verify_pub,
+    bb4_sc3_prod_prove_cpu, bb4_sc3_prod_verify_hi_eq,
+    pow2_bb_pub, count_logup_multiplicities_pub, compute_logup_hw_dw_gpu_pub,
+    compute_logup_table_vecs_pub, eval_half_sum_pub,
+    build_int8_range_table, pack_weights_i8_active_u32,
+    fast_matmul_v4_prove, fast_matmul_v4_verify_direct_w, fast_matmul_v4_proof_bytes,
+};
+use crate::spot_circuit::{load_tinystories, load_first_prompt, run_tinystories_to_spot};
+
+#[link(name = "m")]
+extern "C" {
+    fn sqrtf(x: f32) -> f32;
+    fn ldexpf(x: f32, exp: i32) -> f32;
+}
+
+fn check_cu_md<T>(label: &str, r: Result<T, i32>) -> T / {std::host::Console, std::host::Process} {
+    r else { rc => eprintln(("CUDA error in multidtype/" + label + ": " + rc as i64).as_str()); exit(101i32) }
+}
+
+fn fmt_ms_md(ns: i64) -> String {
+    let ms = ns / 1000000;
+    let frac = (ns / 10000) % 100;
+    let pad = if(frac < 10) { "0" } else { "" };
+    "" + ms + "." + pad + frac + " ms"
+}
+
+fn fmt_pct2(err_x10000: i64) -> String {
+    let whole = err_x10000 / 100;
+    let frac = err_x10000 % 100;
+    let pad = if(frac < 10) { "0" } else { "" };
+    "" + whole + "." + pad + frac + "%"
+}
+
+// ============================================================================
+// 1. RTX 3080 (sm_86 PTX) Native FP8 (E4M3) & BF16 Block-Scaled Kernels
+// ============================================================================
+
+// FP8 E4M3 Round-0 Row Projection Kernel:
+//   - Shared memory [0..1023]:     256-entry exact E4M3 LUT (val_i32 + 1024 in [64..1984])
+//   - Shared memory [1024..5119]:  256-row tile of eq(r_row) (4,096 bytes)
+//   - Loads 8 raw OCP FP8 E4M3 weight bytes per coalesced u64 load!
+//   - Decodes on-the-fly in 1 cycle from shared-memory LUT + deferred u64 accumulation!
+#[gpu_kernel]
+pub fn fast_w_row_proj_fp8_v4_kernel(
+    w_fp8_ptr: u64,
+    lut_ptr: u64,
+    eq_ptr: u64,
+    partial_ptr: u64,
+    m_active: u32,
+    k_u64: u32,
+    blocks_per_split: u32,
+    rows_per_split: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+    let split_id = bid / blocks_per_split;
+    let col_blk = bid % blocks_per_split;
+    let col_u64 = col_blk * 256u32 + tid;
+
+    // Load 256-entry E4M3 LUT into shared memory [0..1023] once per block!
+    let lut_v = unsafe { gpu_ld_global_u32(lut_ptr, tid as u64) };
+    unsafe { gpu_st_shared_u32(tid * 4u32, lut_v) };
+    unsafe { gpu_syncthreads() };
+
+    let r_start = split_id * rows_per_split;
+    let mut r_end = r_start + rows_per_split;
+    if(r_end > m_active) { r_end = m_active };
+
+    let mut a0_0 = 0u64; let mut a0_1 = 0u64; let mut a0_2 = 0u64; let mut a0_3 = 0u64;
+    let mut a1_0 = 0u64; let mut a1_1 = 0u64; let mut a1_2 = 0u64; let mut a1_3 = 0u64;
+    let mut a2_0 = 0u64; let mut a2_1 = 0u64; let mut a2_2 = 0u64; let mut a2_3 = 0u64;
+    let mut a3_0 = 0u64; let mut a3_1 = 0u64; let mut a3_2 = 0u64; let mut a3_3 = 0u64;
+    let mut a4_0 = 0u64; let mut a4_1 = 0u64; let mut a4_2 = 0u64; let mut a4_3 = 0u64;
+    let mut a5_0 = 0u64; let mut a5_1 = 0u64; let mut a5_2 = 0u64; let mut a5_3 = 0u64;
+    let mut a6_0 = 0u64; let mut a6_1 = 0u64; let mut a6_2 = 0u64; let mut a6_3 = 0u64;
+    let mut a7_0 = 0u64; let mut a7_1 = 0u64; let mut a7_2 = 0u64; let mut a7_3 = 0u64;
+
+    let k_u64_64 = k_u64 as u64;
+    let col_64 = col_u64 as u64;
+
+    let mut tile_r = r_start;
+    while({ tile_r < r_end }) {
+        let eq_row = tile_r + tid;
+        if(eq_row < r_end) {
+            let eq_idx = (eq_row as u64) * 2u64;
+            let v01 = unsafe { gpu_ld_global_u64(eq_ptr, eq_idx) };
+            let v23 = unsafe { gpu_ld_global_u64(eq_ptr, eq_idx + 1u64) };
+            unsafe { gpu_st_shared_u64(1024u32 + tid * 16u32, v01) };
+            unsafe { gpu_st_shared_u64(1024u32 + tid * 16u32 + 8u32, v23) }
+        };
+        unsafe { gpu_syncthreads() };
+
+        let mut tile_len = r_end - tile_r;
+        if(tile_len > 256u32) { tile_len = 256u32 };
+
+        if(col_u64 < k_u64) {
+            let mut r = 0u32;
+            while({ r < tile_len }) {
+                let s_off = 1024u32 + r * 16u32;
+                let v01 = unsafe { gpu_ld_shared_u64(s_off) };
+                let v23 = unsafe { gpu_ld_shared_u64(s_off + 8u32) };
+                let e0 = int_and(v01, 0xFFFFFFFFu64);
+                let e1 = int_shr(v01, 32u64);
+                let e2 = int_and(v23, 0xFFFFFFFFu64);
+                let e3 = int_shr(v23, 32u64);
+
+                let w64 = unsafe { gpu_ld_global_u64(w_fp8_ptr, ((tile_r + r) as u64) * k_u64_64 + col_64) };
+                let b0 = unsafe { gpu_ld_shared_u32((int_and(w64, 255u64) as u32) * 4u32) } as u64;
+                let b1 = unsafe { gpu_ld_shared_u32((int_and(int_shr(w64, 8u64), 255u64) as u32) * 4u32) } as u64;
+                let b2 = unsafe { gpu_ld_shared_u32((int_and(int_shr(w64, 16u64), 255u64) as u32) * 4u32) } as u64;
+                let b3 = unsafe { gpu_ld_shared_u32((int_and(int_shr(w64, 24u64), 255u64) as u32) * 4u32) } as u64;
+                let b4 = unsafe { gpu_ld_shared_u32((int_and(int_shr(w64, 32u64), 255u64) as u32) * 4u32) } as u64;
+                let b5 = unsafe { gpu_ld_shared_u32((int_and(int_shr(w64, 40u64), 255u64) as u32) * 4u32) } as u64;
+                let b6 = unsafe { gpu_ld_shared_u32((int_and(int_shr(w64, 48u64), 255u64) as u32) * 4u32) } as u64;
+                let b7 = unsafe { gpu_ld_shared_u32((int_shr(w64, 56u64) as u32) * 4u32) } as u64;
+
+                a0_0 = a0_0 + e0 * b0; a0_1 = a0_1 + e1 * b0; a0_2 = a0_2 + e2 * b0; a0_3 = a0_3 + e3 * b0;
+                a1_0 = a1_0 + e0 * b1; a1_1 = a1_1 + e1 * b1; a1_2 = a1_2 + e2 * b1; a1_3 = a1_3 + e3 * b1;
+                a2_0 = a2_0 + e0 * b2; a2_1 = a2_1 + e1 * b2; a2_2 = a2_2 + e2 * b2; a2_3 = a2_3 + e3 * b2;
+                a3_0 = a3_0 + e0 * b3; a3_1 = a3_1 + e1 * b3; a3_2 = a3_2 + e2 * b3; a3_3 = a3_3 + e3 * b3;
+                a4_0 = a4_0 + e0 * b4; a4_1 = a4_1 + e1 * b4; a4_2 = a4_2 + e2 * b4; a4_3 = a4_3 + e3 * b4;
+                a5_0 = a5_0 + e0 * b5; a5_1 = a5_1 + e1 * b5; a5_2 = a5_2 + e2 * b5; a5_3 = a5_3 + e3 * b5;
+                a6_0 = a6_0 + e0 * b6; a6_1 = a6_1 + e1 * b6; a6_2 = a6_2 + e2 * b6; a6_3 = a6_3 + e3 * b6;
+                a7_0 = a7_0 + e0 * b7; a7_1 = a7_1 + e1 * b7; a7_2 = a7_2 + e2 * b7; a7_3 = a7_3 + e3 * b7;
+                r = r + 1u32
+            }
+        };
+        unsafe { gpu_syncthreads() };
+        tile_r = tile_r + 256u32
+    };
+
+    if(col_u64 < k_u64) {
+        let k_active = k_u64 * 8u32;
+        let ob = ((split_id * k_active + col_u64 * 8u32) as u64) * 4u64;
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 0u64, bb_reduce_u64(a0_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 1u64, bb_reduce_u64(a0_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 2u64, bb_reduce_u64(a0_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 3u64, bb_reduce_u64(a0_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 4u64, bb_reduce_u64(a1_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 5u64, bb_reduce_u64(a1_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 6u64, bb_reduce_u64(a1_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 7u64, bb_reduce_u64(a1_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 8u64, bb_reduce_u64(a2_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 9u64, bb_reduce_u64(a2_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 10u64, bb_reduce_u64(a2_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 11u64, bb_reduce_u64(a2_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 12u64, bb_reduce_u64(a3_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 13u64, bb_reduce_u64(a3_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 14u64, bb_reduce_u64(a3_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 15u64, bb_reduce_u64(a3_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 16u64, bb_reduce_u64(a4_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 17u64, bb_reduce_u64(a4_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 18u64, bb_reduce_u64(a4_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 19u64, bb_reduce_u64(a4_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 20u64, bb_reduce_u64(a5_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 21u64, bb_reduce_u64(a5_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 22u64, bb_reduce_u64(a5_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 23u64, bb_reduce_u64(a5_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 24u64, bb_reduce_u64(a6_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 25u64, bb_reduce_u64(a6_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 26u64, bb_reduce_u64(a6_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 27u64, bb_reduce_u64(a6_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 28u64, bb_reduce_u64(a7_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 29u64, bb_reduce_u64(a7_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 30u64, bb_reduce_u64(a7_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 31u64, bb_reduce_u64(a7_3)) }
+    };
+}
+
+// BF16 Block-Scaled Signed 12-Bit Mantissa Round-0 Row Projection Kernel:
+//   - w_u16_ptr: [m_active x (k_active / 4)] packed u64 (4 x u16 = W_m12 + 2048 in [0..4095])
+//   - Shared memory [0..4095]: 256-row tile of eq(r_row) (4,096 bytes)
+//   - Coalesced 64-bit loads (4 BF16 mantissas/load) + deferred u64 accumulation!
+#[gpu_kernel]
+pub fn fast_w_row_proj_bf16_v4_kernel(
+    w_u16_ptr: u64,
+    eq_ptr: u64,
+    partial_ptr: u64,
+    m_active: u32,
+    k_u64: u32,
+    blocks_per_split: u32,
+    rows_per_split: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+    let split_id = bid / blocks_per_split;
+    let col_blk = bid % blocks_per_split;
+    let col_u64 = col_blk * 256u32 + tid;
+
+    let r_start = split_id * rows_per_split;
+    let mut r_end = r_start + rows_per_split;
+    if(r_end > m_active) { r_end = m_active };
+
+    let mut a0_0 = 0u64; let mut a0_1 = 0u64; let mut a0_2 = 0u64; let mut a0_3 = 0u64;
+    let mut a1_0 = 0u64; let mut a1_1 = 0u64; let mut a1_2 = 0u64; let mut a1_3 = 0u64;
+    let mut a2_0 = 0u64; let mut a2_1 = 0u64; let mut a2_2 = 0u64; let mut a2_3 = 0u64;
+    let mut a3_0 = 0u64; let mut a3_1 = 0u64; let mut a3_2 = 0u64; let mut a3_3 = 0u64;
+
+    let k_u64_64 = k_u64 as u64;
+    let col_64 = col_u64 as u64;
+
+    let mut tile_r = r_start;
+    while({ tile_r < r_end }) {
+        let eq_row = tile_r + tid;
+        if(eq_row < r_end) {
+            let eq_idx = (eq_row as u64) * 2u64;
+            let v01 = unsafe { gpu_ld_global_u64(eq_ptr, eq_idx) };
+            let v23 = unsafe { gpu_ld_global_u64(eq_ptr, eq_idx + 1u64) };
+            unsafe { gpu_st_shared_u64(tid * 16u32, v01) };
+            unsafe { gpu_st_shared_u64(tid * 16u32 + 8u32, v23) }
+        };
+        unsafe { gpu_syncthreads() };
+
+        let mut tile_len = r_end - tile_r;
+        if(tile_len > 256u32) { tile_len = 256u32 };
+
+        if(col_u64 < k_u64) {
+            let mut r = 0u32;
+            while({ r < tile_len }) {
+                let s_off = r * 16u32;
+                let v01 = unsafe { gpu_ld_shared_u64(s_off) };
+                let v23 = unsafe { gpu_ld_shared_u64(s_off + 8u32) };
+                let e0 = int_and(v01, 0xFFFFFFFFu64);
+                let e1 = int_shr(v01, 32u64);
+                let e2 = int_and(v23, 0xFFFFFFFFu64);
+                let e3 = int_shr(v23, 32u64);
+
+                let w64 = unsafe { gpu_ld_global_u64(w_u16_ptr, ((tile_r + r) as u64) * k_u64_64 + col_64) };
+                let w0 = int_and(w64, 65535u64);
+                let w1 = int_and(int_shr(w64, 16u64), 65535u64);
+                let w2 = int_and(int_shr(w64, 32u64), 65535u64);
+                let w3 = int_shr(w64, 48u64);
+
+                a0_0 = a0_0 + e0 * w0; a0_1 = a0_1 + e1 * w0; a0_2 = a0_2 + e2 * w0; a0_3 = a0_3 + e3 * w0;
+                a1_0 = a1_0 + e0 * w1; a1_1 = a1_1 + e1 * w1; a1_2 = a1_2 + e2 * w1; a1_3 = a1_3 + e3 * w1;
+                a2_0 = a2_0 + e0 * w2; a2_1 = a2_1 + e1 * w2; a2_2 = a2_2 + e2 * w2; a2_3 = a2_3 + e3 * w2;
+                a3_0 = a3_0 + e0 * w3; a3_1 = a3_1 + e1 * w3; a3_2 = a3_2 + e2 * w3; a3_3 = a3_3 + e3 * w3;
+                r = r + 1u32
+            }
+        };
+        unsafe { gpu_syncthreads() };
+        tile_r = tile_r + 256u32
+    };
+
+    if(col_u64 < k_u64) {
+        let k_active = k_u64 * 4u32;
+        let ob = ((split_id * k_active + col_u64 * 4u32) as u64) * 4u64;
+        // rows_per_split <= 512 -> 512 * 4095 * 2.01e9 = 4.2e15 << 4*P^2 = 1.62e19!
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 0u64, bb_reduce_u64(a0_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 1u64, bb_reduce_u64(a0_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 2u64, bb_reduce_u64(a0_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 3u64, bb_reduce_u64(a0_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 4u64, bb_reduce_u64(a1_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 5u64, bb_reduce_u64(a1_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 6u64, bb_reduce_u64(a1_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 7u64, bb_reduce_u64(a1_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 8u64, bb_reduce_u64(a2_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 9u64, bb_reduce_u64(a2_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 10u64, bb_reduce_u64(a2_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 11u64, bb_reduce_u64(a2_3)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 12u64, bb_reduce_u64(a3_0)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 13u64, bb_reduce_u64(a3_1)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 14u64, bb_reduce_u64(a3_2)) };
+        unsafe { gpu_st_global_u32(partial_ptr, ob + 15u64, bb_reduce_u64(a3_3)) }
+    };
+}
+
+pub struct MultiDtypeGpuFuncs {
+    pub w_proj_fp8_fn: CudaFunc,
+    pub w_proj_bf16_fn: CudaFunc,
+}
+impl Use<[0, *]> for MultiDtypeGpuFuncs {}
+
+pub fn load_multidtype_gpu_funcs(module: &CudaModule) -> MultiDtypeGpuFuncs / {std::host::Console, std::host::Process} {
+    MultiDtypeGpuFuncs {
+        w_proj_fp8_fn: check_cu_md("get w_proj_fp8_v4", module.get_func("fast_w_row_proj_fp8_v4_kernel")),
+        w_proj_bf16_fn: check_cu_md("get w_proj_bf16_v4", module.get_func("fast_w_row_proj_bf16_v4_kernel")),
+    }
+}
+
+// ============================================================================
+// 2. Real IEEE/OCP FP8 (E4M3) Codec, Exact 256-Entry LogUp LUT & Single-FRI Prover
+//    Format: 1 sign bit | 4 exp bits (bias 7) | 3 mantissa bits
+//    Exact scaled integer value = exact_e4m3_f32(b) * 512 in [-960, +960] for e <= 7
+//    Zero BabyBear wraparound for all K <= 1024 (960^2 * 1024 = 943.7M < 1006.6M)!
+// ============================================================================
+
+pub fn e4m3_is_valid_scaled(b: u32) -> Bool {
+    let e = int_and(int_shr(b, 3u32), 15u32);
+    e <= 7u32
+}
+
+pub fn e4m3_to_scaled_i32(b: u32) -> i32 {
+    let s = int_and(int_shr(b, 7u32), 1u32);
+    let e = int_and(int_shr(b, 3u32), 15u32);
+    let m = int_and(b, 7u32);
+    if(e > 7u32) { 0i32 }
+    else {
+        let mag = if(e == 0u32) {
+            m as i32
+        } else {
+            int_shl(8u32 + m, e - 1u32) as i32
+        };
+        if(s == 1u32) { 0i32 - mag } else { mag }
+    }
+}
+
+pub fn e4m3_to_f32(b: u32) -> f32 {
+    (e4m3_to_scaled_i32(b) as f32) / 512.0f32
+}
+
+// Exact nearest IEEE/OCP FP8 E4M3 quantization (returns byte b with e in [0..7])
+pub fn f32_to_e4m3_byte(x: f32) -> u32 {
+    let neg = x < 0.0f32;
+    let ax = if(neg) { 0.0f32 - x } else { x };
+    let mut best_b = 0u32;
+    let mut best_err = 1000000.0f32;
+    // Search all 64 non-negative valid E4M3 patterns (e in 0..7, m in 0..7)
+    for(0u32..64u32) { b =>
+        let v = (e4m3_to_scaled_i32(b) as f32) / 512.0f32;
+        let diff = if(ax >= v) { ax - v } else { v - ax };
+        if(diff < best_err) { best_err = diff; best_b = b };
+    };
+    if(best_b == 0u32) { 0u32 } else if(neg) { int_or(best_b, 128u32) } else { best_b }
+}
+
+// Injective BabyBear packing of (raw_byte, decoded_i32):
+//   entry(b) = b + 256 * (dec_i32 + 1024) in [0, 524,288)
+// Linear in raw_byte and dec_bb (dec_bb + 1024) -> ZERO extra commitment!
+pub fn e4m3_pack_lut_entry(raw_b: u32, dec_i32: i32) -> u32 {
+    raw_b + 256u32 * ((dec_i32 + 1024i32) as u32)
+}
+
+// Build exact 256-entry LogUp LUT: valid e<=7 bytes map to exact (b, decode(b));
+// invalid/NaN bytes (e>=8, including 0x7F, 0xFF) map to duplicate (0, 0) so they are REJECTED!
+pub fn build_e4m3_logup_table() -> Vec<u32> {
+    let mut tbl = Vec::with_capacity(256);
+    let zero_entry = e4m3_pack_lut_entry(0u32, 0i32);
+    for(0u32..256u32) { b =>
+        if(e4m3_is_valid_scaled(b)) {
+            Vec::push(&mut tbl, e4m3_pack_lut_entry(b, e4m3_to_scaled_i32(b)))
+        } else {
+            Vec::push(&mut tbl, zero_entry)
+        }
+    };
+    tbl
+}
+
+// Build 256-entry GPU LUT: lut[b] = (e4m3_to_scaled_i32(b) + 1024) as u32
+pub fn build_e4m3_gpu_lut_u32() -> Vec<u32> {
+    let mut lut = Vec::with_capacity(256);
+    for(0u32..256u32) { b =>
+        Vec::push(&mut lut, (e4m3_to_scaled_i32(b) + 1024i32) as u32)
+    };
+    lut
+}
+
+pub fn pack_fp8_bytes_active_u32(w_bytes: &Vec<u32>, m_active: usize, k_active: usize) -> Vec<u32> {
+    let k_words = k_active / 4;
+    let mut out = Vec::with_capacity(m_active * k_words);
+    for(0..m_active) { i =>
+        let rb = i * k_active;
+        for(0..k_words) { t =>
+            let c0 = t * 4;
+            let w = int_or(
+                int_or(int_and(w_bytes[rb + c0], 255u32), int_shl(int_and(w_bytes[rb + c0 + 1], 255u32), 8u32)),
+                int_or(int_shl(int_and(w_bytes[rb + c0 + 2], 255u32), 16u32), int_shl(int_and(w_bytes[rb + c0 + 3], 255u32), 24u32)),
+            );
+            Vec::push(&mut out, w)
+        }
+    };
+    out
+}
+
+pub fn eval_public_w_fp8_mle_cpu(
+    w_fp8_packed: &Vec<u32>,
+    lut_u32: &Vec<u32>,
+    r_row: &Vec<BB4>,
+    r_col: &Vec<BB4>,
+    m_active: usize,
+    k_active: usize,
+) -> BB4 {
+    let eq_r = bb4_eq_table(r_row);
+    let eq_c = bb4_eq_table(r_col);
+    let k_words = k_active / 4;
+    let mut total = bb4_zero();
+    let mut eq_r_sum = bb4_zero();
+    let mut eq_c_sum = bb4_zero();
+    for(0..k_active) { j => eq_c_sum = bb4_add(eq_c_sum, eq_c[j]) };
+
+    for(0..m_active) { i =>
+        eq_r_sum = bb4_add(eq_r_sum, eq_r[i]);
+        let base = i * k_words;
+        let mut r0 = 0u64; let mut r1 = 0u64; let mut r2 = 0u64; let mut r3 = 0u64;
+        for(0..k_words) { t =>
+            let word = w_fp8_packed[base + t];
+            let b0 = lut_u32[int_and(word, 255u32) as usize] as u64;
+            let b1 = lut_u32[int_and(int_shr(word, 8u32), 255u32) as usize] as u64;
+            let b2 = lut_u32[int_and(int_shr(word, 16u32), 255u32) as usize] as u64;
+            let b3 = lut_u32[int_shr(word, 24u32) as usize] as u64;
+            let j = t * 4;
+            let c0 = eq_c[j]; let c1 = eq_c[j + 1]; let c2 = eq_c[j + 2]; let c3 = eq_c[j + 3];
+            r0 = r0 + (c0.c0 as u64) * b0 + (c1.c0 as u64) * b1 + (c2.c0 as u64) * b2 + (c3.c0 as u64) * b3;
+            r1 = r1 + (c0.c1 as u64) * b0 + (c1.c1 as u64) * b1 + (c2.c1 as u64) * b2 + (c3.c1 as u64) * b3;
+            r2 = r2 + (c0.c2 as u64) * b0 + (c1.c2 as u64) * b1 + (c2.c2 as u64) * b2 + (c3.c2 as u64) * b3;
+            r3 = r3 + (c0.c3 as u64) * b0 + (c1.c3 as u64) * b1 + (c2.c3 as u64) * b2 + (c3.c3 as u64) * b3
+        };
+        let row_val = bb4_new(
+            bb_reduce_any_u64(r0), bb_reduce_any_u64(r1),
+            bb_reduce_any_u64(r2), bb_reduce_any_u64(r3),
+        );
+        total = bb4_add(total, bb4_mul(eq_r[i], row_val))
+    };
+    let sub = bb4_scale(bb4_mul(eq_r_sum, eq_c_sum), 1024u32);
+    bb4_sub(total, sub)
+}
+
+fn gpu_project_w_fp8_v4(
+    ctx: &CudaCtx,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    d_w_fp8: &DeviceBuf,
+    d_lut: &DeviceBuf,
+    r_row: &Vec<BB4>,
+    m_active: usize,
+    k_active: usize,
+    k_pad: usize,
+) -> Vec<BB4> / {std::host::Console, std::host::Process} {
+    let eq_r = bb4_eq_table(r_row);
+    let mut eq_active_sum = bb4_zero();
+    for(0..m_active) { i => eq_active_sum = bb4_add(eq_active_sum, eq_r[i]) };
+    let sub = bb4_scale(eq_active_sum, 1024u32);
+
+    let mut eq_raw = Vec::with_capacity(m_active * 4);
+    for(0..m_active) { i =>
+        Vec::push(&mut eq_raw, eq_r[i].c0); Vec::push(&mut eq_raw, eq_r[i].c1);
+        Vec::push(&mut eq_raw, eq_r[i].c2); Vec::push(&mut eq_raw, eq_r[i].c3)
+    };
+    let d_eq = check_cu_md("alloc fp8 eq", DeviceBuf::alloc(m_active * 16));
+    let _ = check_cu_md("up fp8 eq", d_eq.upload_u32(&eq_raw));
+
+    let k_u64 = k_active / 8;
+    let blocks_per_split = (k_u64 + 255) / 256;
+    let mut split_m = (136 + blocks_per_split - 1) / blocks_per_split;
+    let min_sp = (m_active + 1023) / 1024;
+    if(split_m < min_sp) { split_m = min_sp };
+    let max_sp = if(m_active >= 32) { m_active / 32 } else { 1usize };
+    if(split_m > max_sp) { split_m = max_sp };
+    if(split_m > 128) { split_m = 128 };
+    if(split_m == 0) { split_m = 1 };
+    let rows_per_split = (m_active + split_m - 1) / split_m;
+
+    let d_partial = check_cu_md("alloc fp8 partial", DeviceBuf::alloc(split_m * k_active * 16));
+    let d_wr = check_cu_md("alloc fp8 wr", DeviceBuf::alloc(k_pad * 16));
+
+    let grid1 = (blocks_per_split * split_m) as u32;
+    let mut p1 = Vec::from_array([
+        d_w_fp8.dptr(), d_lut.dptr(), d_eq.dptr(), d_partial.dptr(),
+        m_active as u64, k_u64 as u64, blocks_per_split as u64, rows_per_split as u64,
+    ]);
+    let _ = check_cu_md("launch w_proj_fp8", unsafe { md_funcs.w_proj_fp8_fn.launch_1d(grid1, 256u32, 5120u32, &mut p1) });
+
+    let grid2 = ((k_pad as u32) + 255u32) / 256u32;
+    let mut p2 = Vec::from_array([
+        d_partial.dptr(), d_wr.dptr(),
+        k_active as u64, k_pad as u64, split_m as u64,
+        sub.c0 as u64, sub.c1 as u64, sub.c2 as u64, sub.c3 as u64,
+    ]);
+    let _ = check_cu_md("launch fp8 red", unsafe { fm_funcs.w_proj_reduce_v4_fn.launch_1d(grid2, 256u32, 0u32, &mut p2) });
+    let _ = check_cu_md("sync fp8 proj", ctx.sync());
+
+    let wr = download_bb4_vec(&d_wr, k_pad);
+    let _ = d_eq.free(); let _ = d_partial.free(); let _ = d_wr.free();
+    wr
+}
+
+pub struct Fp8MatMulV4Proof {
+    pub log_m: usize,
+    pub log_k: usize,
+    pub root_r1: Digest256,
+    pub root_r2: Digest256,
+    pub zc_w: BB4Sc3ZCheckProof,
+    pub zc_t: BB4Sc3ZCheckProof,
+    pub hw_half: BB4,
+    pub ht_half: BB4,
+    pub x_raw_rw: BB4,
+    pub x_dec_rw: BB4,
+    pub y_eval: BB4,
+    pub sc: BB4Sc2Proof,
+    pub batch_open: BB4BatchBaseFoldProof,
+}
+
+pub fn fp8_matmul_v4_proof_bytes(p: &Fp8MatMulV4Proof) -> usize {
+    64 + 80
+        + (p.zc_w.rounds.len() + p.zc_t.rounds.len() + 6) * 16
+        + (p.sc.rounds.len() + 2) * 16
+        + bb4_batch_proof_bytes(&p.batch_open)
+}
+
+// Prove exact OCP FP8 (E4M3) MatMul + 256-entry exact E4M3 LogUp decoding in ONE Single-FRI proof!
+pub fn fp8_matmul_v4_prove(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    d_w_fp8: &DeviceBuf,
+    d_lut: &DeviceBuf,
+    x_raw_bb: &Vec<u32>,
+    x_dec_bb: &Vec<u32>,
+    y_bb: &Vec<u32>,
+    e4m3_lut_packed: &Vec<u32>,
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    q_queries: usize,
+    zk_nonce: u64,
+    tr: &mut Transcript31,
+) -> Fp8MatMulV4Proof / {std::host::Console, std::host::Process} {
+    let k_pad = int_shl(1u64, log_k as u64) as usize;
+    // Compute packed LogUp witness: x_packed[j] = x_raw[j] + 256 * (x_dec[j] + 1024) mod P
+    let mut x_packed = Vec::with_capacity(k_pad);
+    for(0..k_pad) { j =>
+        let shifted = bb_add(x_dec_bb[j], 1024u32);
+        let pk = bb_add(x_raw_bb[j], bb_mul(256u32, shifted));
+        Vec::push(&mut x_packed, pk)
+    };
+    let m_bb = count_logup_multiplicities_pub(&x_packed, e4m3_lut_packed);
+
+    // Round-1 Batched Commit: [x_raw (log_k), x_dec (log_k), Y (log_m), m (8)]
+    let mut r1_polys: Vec<Vec<u32>> = Vec::with_capacity(4);
+    Vec::push(&mut r1_polys, x_raw_bb.clone());
+    Vec::push(&mut r1_polys, x_dec_bb.clone());
+    Vec::push(&mut r1_polys, y_bb.clone());
+    Vec::push(&mut r1_polys, m_bb.clone());
+    let r1_vars = Vec::from_array([log_k, log_k, log_m, 8usize]);
+    let (comm_r1, lay_r1) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, &r1_polys, &r1_vars, zk_nonce + 1u64);
+    let root_r1 = comm_r1.root;
+    tr.absorb_digest("fp8_r1", &root_r1);
+
+    let gamma = tr.squeeze_bb4("fp8_gamma");
+    let (hw_vec, dw_vec) = compute_logup_hw_dw_gpu_pub(ctx, fm_funcs, &x_packed, gamma);
+    let (ht_vec, dt_vec, mt_vec) = compute_logup_table_vecs_pub(e4m3_lut_packed, &m_bb, gamma);
+
+    let mut r2_polys: Vec<Vec<BB4>> = Vec::with_capacity(2);
+    Vec::push(&mut r2_polys, hw_vec.clone());
+    Vec::push(&mut r2_polys, ht_vec.clone());
+    let r2_vars = Vec::from_array([log_k, 8usize]);
+    let (comm_r2, lay_r2) = bb31_pcs_batch_commit_bb4(ctx, pcs_funcs, &r2_polys, &r2_vars, zk_nonce + 2u64);
+    let root_r2 = comm_r2.root;
+    tr.absorb_digest("fp8_r2", &root_r2);
+
+    let alpha_w = tr.squeeze_bb4_vec("fp8_aw", log_k);
+    let alpha_t = tr.squeeze_bb4_vec("fp8_at", 8);
+    let empty_m: Vec<BB4> = Vec::new();
+    let (zc_w, r_w) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &alpha_w, &hw_vec, &dw_vec, &empty_m, true, log_k, tr);
+    let (zc_t, r_t) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &alpha_t, &ht_vec, &dt_vec, &mt_vec, false, 8, tr);
+    let hw_half = eval_half_sum_pub(&hw_vec, log_k);
+    let ht_half = eval_half_sum_pub(&ht_vec, 8);
+    let x_raw_rw = bb4_mle_eval_bb(x_raw_bb, &r_w);
+    let x_dec_rw = bb4_mle_eval_bb(x_dec_bb, &r_w);
+    tr.absorb_bb4("fp8_hwh", hw_half); tr.absorb_bb4("fp8_hth", ht_half);
+    tr.absorb_bb4("fp8_xrrw", x_raw_rw); tr.absorb_bb4("fp8_xdrw", x_dec_rw);
+
+    let r_row = tr.squeeze_bb4_vec("fp8_rrow", log_m);
+    let y_eval = bb4_mle_eval_bb(y_bb, &r_row);
+    tr.absorb_bb4("fp8_yeval", y_eval);
+
+    let w_r = gpu_project_w_fp8_v4(ctx, fm_funcs, md_funcs, d_w_fp8, d_lut, &r_row, m_active, k_active, k_pad);
+    let mut x_ext = Vec::with_capacity(k_pad);
+    for(0..k_pad) { j => Vec::push(&mut x_ext, bb4_from_bb(x_dec_bb[j])) };
+    let (sc, r_col) = bb4_sc2_prove_1d(&w_r, &x_ext, log_k, y_eval, tr);
+
+    let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(5);
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_w));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_w));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 2, &r_row));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 3, &r_t));
+    let evs_r1 = Vec::from_array([x_raw_rw, x_dec_rw, sc.final_b, y_eval, zc_t.final_m]);
+
+    let half_w = Vec::filled(log_k, bb4_from_bb(BB_INV2));
+    let half_t = Vec::filled(8, bb4_from_bb(BB_INV2));
+    let mut pts_r2: Vec<Vec<BB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+    let evs_r2 = Vec::from_array([zc_w.final_h, hw_half, zc_t.final_h, ht_half]);
+
+    let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(2);
+    Vec::push(&mut comms, comm_r1); Vec::push(&mut comms, comm_r2);
+    let mut all_pts: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(2);
+    Vec::push(&mut all_pts, pts_r1); Vec::push(&mut all_pts, pts_r2);
+    let mut all_evs: Vec<Vec<BB4>> = Vec::with_capacity(2);
+    Vec::push(&mut all_evs, evs_r1); Vec::push(&mut all_evs, evs_r2);
+
+    let batch_open = bb31_pcs_batch_open(ctx, pcs_funcs, &comms, &all_pts, &all_evs, q_queries, tr);
+    while({ comms.len() > 0 }) { let c = Vec::pop(&mut comms); match(c) { Some(cm) => bb4_basefold_free(cm), None => () } };
+
+    Fp8MatMulV4Proof {
+        log_m: log_m, log_k: log_k,
+        root_r1: root_r1, root_r2: root_r2,
+        zc_w: zc_w, zc_t: zc_t,
+        hw_half: hw_half, ht_half: ht_half,
+        x_raw_rw: x_raw_rw, x_dec_rw: x_dec_rw,
+        y_eval: y_eval, sc: sc, batch_open: batch_open,
+    }
+}
+
+pub fn fp8_matmul_v4_verify(
+    w_fp8_packed_pub: &Vec<u32>,
+    lut_u32: &Vec<u32>,
+    y_pub_bb: &Vec<u32>,
+    e4m3_lut_packed: &Vec<u32>,
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    q_queries: usize,
+    proof: &Fp8MatMulV4Proof,
+    tr: &mut Transcript31,
+) -> Bool {
+    if(proof.log_m != log_m or { proof.log_k != log_k }) { false }
+    else {
+        let lay_r1 = bb4_compute_batch_layout(&Vec::from_array([log_k, log_k, log_m, 8usize]));
+        let lay_r2 = bb4_compute_batch_layout(&Vec::from_array([log_k, 8usize]));
+
+        tr.absorb_digest("fp8_r1", &proof.root_r1);
+        let gamma = tr.squeeze_bb4("fp8_gamma");
+        tr.absorb_digest("fp8_r2", &proof.root_r2);
+
+        let alpha_w = tr.squeeze_bb4_vec("fp8_aw", log_k);
+        let alpha_t = tr.squeeze_bb4_vec("fp8_at", 8);
+        let (ok_w, r_w) = bb4_sc3_zcheck_verify_pub(&alpha_w, log_k, &proof.zc_w, tr);
+        let (ok_t, r_t) = bb4_sc3_zcheck_verify_pub(&alpha_t, 8, &proof.zc_t, tr);
+        tr.absorb_bb4("fp8_hwh", proof.hw_half); tr.absorb_bb4("fp8_hth", proof.ht_half);
+        tr.absorb_bb4("fp8_xrrw", proof.x_raw_rw); tr.absorb_bb4("fp8_xdrw", proof.x_dec_rw);
+
+        let r_row = tr.squeeze_bb4_vec("fp8_rrow", log_m);
+        tr.absorb_bb4("fp8_yeval", proof.y_eval);
+        let (ok_sc, r_col) = bb4_sc2_verify_1d(log_k, proof.y_eval, &proof.sc, tr);
+
+        let mut ok = ok_w and { ok_t } and { ok_sc };
+        if(not(bb4_eq(proof.zc_w.final_m, bb4_one()))) { ok = false };
+        let t_rt = bb4_mle_eval_bb(e4m3_lut_packed, &r_t);
+        if(not(bb4_eq(proof.zc_t.final_d, bb4_sub(gamma, t_rt)))) { ok = false };
+        if(not(bb4_eq(bb4_scale(proof.hw_half, pow2_bb_pub(log_k)), bb4_scale(proof.ht_half, pow2_bb_pub(8))))) { ok = false };
+
+        // Exact 1-gate E4M3 LUT binding: gamma - zc_w.final_d == x_raw(r_w) + 256 * (x_dec(r_w) + 1024)!
+        let exp_packed = bb4_add(proof.x_raw_rw, bb4_scale(bb4_add(proof.x_dec_rw, bb4_from_bb(1024u32)), 256u32));
+        if(not(bb4_eq(bb4_sub(gamma, proof.zc_w.final_d), exp_packed))) { ok = false };
+
+        let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(5);
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_w));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_w));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 2, &r_row));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 3, &r_t));
+        let evs_r1 = Vec::from_array([proof.x_raw_rw, proof.x_dec_rw, proof.sc.final_b, proof.y_eval, proof.zc_t.final_m]);
+
+        let half_w = Vec::filled(log_k, bb4_from_bb(BB_INV2));
+        let half_t = Vec::filled(8, bb4_from_bb(BB_INV2));
+        let mut pts_r2: Vec<Vec<BB4>> = Vec::with_capacity(4);
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+        let evs_r2 = Vec::from_array([proof.zc_w.final_h, proof.hw_half, proof.zc_t.final_h, proof.ht_half]);
+
+        let mut claims: Vec<BB4BatchPolyClaim> = Vec::with_capacity(2);
+        Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: lay_r1.total_vars, root: proof.root_r1, pts: pts_r1, evals: evs_r1 });
+        Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: lay_r2.total_vars, root: proof.root_r2, pts: pts_r2, evals: evs_r2 });
+        if(not(bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr))) { ok = false };
+
+        if(y_pub_bb.len() > 0 and { not(bb4_eq(bb4_mle_eval_bb(y_pub_bb, &r_row), proof.y_eval)) }) { ok = false };
+        if(w_fp8_packed_pub.len() > 0) {
+            let w_pub = eval_public_w_fp8_mle_cpu(w_fp8_packed_pub, lut_u32, &r_row, &r_col, m_active, k_active);
+            if(not(bb4_eq(w_pub, proof.sc.final_a))) { ok = false };
+        };
+        ok
+    }
+}
+
+// ============================================================================
+// 3. Real IEEE BF16 (1s+8e+7m) 128-Element Block-Scaled Exact Mantissa Prover
+//    - Exact signed 12-bit mantissa [-2048, +2047] per 128-element MX block
+//    - 2-limb (lo in [0..255], hi in [0..15]) LogUp range checks (ZERO wraparound!)
+//    - Degree-3 Block-Scaled MatMul Sumcheck + ONE Single-FRI Batched Opening!
+// ============================================================================
+
+// Exact IEEE-754 f32 -> BF16 (u16 stored in u32) round-to-nearest-even
+pub fn f32_to_bf16_u16(x: f32) -> u32 {
+    let bits = f32::to_bits(x);
+    let exp = int_and(int_shr(bits, 23u32), 255u32);
+    if(exp == 255u32) {
+        int_shr(bits, 16u32)
+    } else {
+        let lsb = int_and(int_shr(bits, 16u32), 1u32);
+        let bias = 0x7FFFu32 + lsb;
+        int_shr(bits + bias, 16u32)
+    }
+}
+
+// Block-scale a vector of FP32 values via real IEEE BF16 into 128-element MX blocks:
+//   Returns (mantissas_i12 in [-2040, +2040], block_exps_u8 [len / 128])
+//   Exact value of element j in block b: mant[j] * 2^{block_exp[b] - 137}
+pub fn bf16_block_scale_vec(v_f32: &Vec<f32>) -> (Vec<i32>, Vec<i32>) {
+    let n = v_f32.len();
+    let n_blks = n / 128;
+    let mut mants = Vec::filled(n, 0i32);
+    let mut exps = Vec::filled(n_blks, 0i32);
+    for(0..n_blks) { b =>
+        let base = b * 128;
+        let mut e_max = 0u32;
+        let mut bf_buf = Vec::with_capacity(128);
+        for(0..128) { j =>
+            let bf = f32_to_bf16_u16(v_f32[base + j]);
+            let e = int_and(int_shr(bf, 7u32), 255u32);
+            if(e > e_max) { e_max = e };
+            Vec::push(&mut bf_buf, bf)
+        };
+        exps[b] = e_max as i32;
+        for(0..128) { j =>
+            let bf = bf_buf[j];
+            let s = int_and(int_shr(bf, 15u32), 1u32);
+            let e = int_and(int_shr(bf, 7u32), 255u32);
+            let m = int_and(bf, 127u32);
+            if(e == 0u32 or { e_max == 0u32 }) {
+                mants[base + j] = 0i32
+            } else {
+                let sig = 128u32 + m; // [128..255]
+                let delta = e_max - e;
+                let mag = if(delta == 0u32) { int_shl(sig, 3u32) }
+                    else if(delta == 1u32) { int_shl(sig, 2u32) }
+                    else if(delta == 2u32) { int_shl(sig, 1u32) }
+                    else if(delta == 3u32) { sig }
+                    else if(delta <= 10u32) {
+                        let sh = delta - 3u32;
+                        int_shr(sig + int_shl(1u32, sh - 1u32), sh)
+                    } else { 0u32 };
+                mants[base + j] = if(s == 1u32) { 0i32 - (mag as i32) } else { mag as i32 }
+            }
+        }
+    };
+    (mants, exps)
+}
+
+// Pack M_active x K_active signed 12-bit BF16 mantissas (W_m12 + 2048 in [0..4095]) into 2 x u16 per u32
+pub fn pack_bf16_m12_u32(w_m12: &Vec<i32>, m_active: usize, k_active: usize) -> Vec<u32> {
+    let k_words = k_active / 2;
+    let mut out = Vec::with_capacity(m_active * k_words);
+    for(0..m_active) { i =>
+        let rb = i * k_active;
+        for(0..k_words) { t =>
+            let lo = ((w_m12[rb + t * 2] + 2048i32) as u32);
+            let hi = ((w_m12[rb + t * 2 + 1] + 2048i32) as u32);
+            Vec::push(&mut out, int_or(int_and(lo, 65535u32), int_shl(int_and(hi, 65535u32), 16u32)))
+        }
+    };
+    out
+}
+
+pub fn eval_public_w_bf16_mle_cpu(
+    w_packed_u32: &Vec<u32>,
+    r_row: &Vec<BB4>,
+    r_col: &Vec<BB4>,
+    m_active: usize,
+    k_active: usize,
+) -> BB4 {
+    let eq_r = bb4_eq_table(r_row);
+    let eq_c = bb4_eq_table(r_col);
+    let k_words = k_active / 2;
+    let mut total = bb4_zero();
+    let mut eq_r_sum = bb4_zero();
+    let mut eq_c_sum = bb4_zero();
+    for(0..k_active) { j => eq_c_sum = bb4_add(eq_c_sum, eq_c[j]) };
+
+    for(0..m_active) { i =>
+        eq_r_sum = bb4_add(eq_r_sum, eq_r[i]);
+        let base = i * k_words;
+        let mut r0 = 0u64; let mut r1 = 0u64; let mut r2 = 0u64; let mut r3 = 0u64;
+        for(0..k_words) { t =>
+            let word = w_packed_u32[base + t];
+            let w0 = int_and(word, 65535u32) as u64;
+            let w1 = int_shr(word, 16u32) as u64;
+            let j = t * 2;
+            let c0 = eq_c[j]; let c1 = eq_c[j + 1];
+            r0 = r0 + (c0.c0 as u64) * w0 + (c1.c0 as u64) * w1;
+            r1 = r1 + (c0.c1 as u64) * w0 + (c1.c1 as u64) * w1;
+            r2 = r2 + (c0.c2 as u64) * w0 + (c1.c2 as u64) * w1;
+            r3 = r3 + (c0.c3 as u64) * w0 + (c1.c3 as u64) * w1
+        };
+        let row_val = bb4_new(
+            bb_reduce_any_u64(r0), bb_reduce_any_u64(r1),
+            bb_reduce_any_u64(r2), bb_reduce_any_u64(r3),
+        );
+        total = bb4_add(total, bb4_mul(eq_r[i], row_val))
+    };
+    let sub = bb4_scale(bb4_mul(eq_r_sum, eq_c_sum), 2048u32);
+    bb4_sub(total, sub)
+}
+
+fn gpu_project_w_bf16_v4(
+    ctx: &CudaCtx,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    d_w_bf16: &DeviceBuf,
+    r_row: &Vec<BB4>,
+    m_active: usize,
+    k_active: usize,
+    k_pad: usize,
+) -> Vec<BB4> / {std::host::Console, std::host::Process} {
+    let eq_r = bb4_eq_table(r_row);
+    let mut eq_active_sum = bb4_zero();
+    for(0..m_active) { i => eq_active_sum = bb4_add(eq_active_sum, eq_r[i]) };
+    let sub = bb4_scale(eq_active_sum, 2048u32);
+
+    let mut eq_raw = Vec::with_capacity(m_active * 4);
+    for(0..m_active) { i =>
+        Vec::push(&mut eq_raw, eq_r[i].c0); Vec::push(&mut eq_raw, eq_r[i].c1);
+        Vec::push(&mut eq_raw, eq_r[i].c2); Vec::push(&mut eq_raw, eq_r[i].c3)
+    };
+    let d_eq = check_cu_md("alloc bf16 eq", DeviceBuf::alloc(m_active * 16));
+    let _ = check_cu_md("up bf16 eq", d_eq.upload_u32(&eq_raw));
+
+    let k_u64 = k_active / 4; // 4 x u16 per u64
+    let blocks_per_split = (k_u64 + 255) / 256;
+    let mut split_m = (136 + blocks_per_split - 1) / blocks_per_split;
+    let min_sp = (m_active + 511) / 512;
+    if(split_m < min_sp) { split_m = min_sp };
+    let max_sp = if(m_active >= 32) { m_active / 32 } else { 1usize };
+    if(split_m > max_sp) { split_m = max_sp };
+    if(split_m > 128) { split_m = 128 };
+    if(split_m == 0) { split_m = 1 };
+    let rows_per_split = (m_active + split_m - 1) / split_m;
+
+    let d_partial = check_cu_md("alloc bf16 partial", DeviceBuf::alloc(split_m * k_active * 16));
+    let d_wr = check_cu_md("alloc bf16 wr", DeviceBuf::alloc(k_pad * 16));
+
+    let grid1 = (blocks_per_split * split_m) as u32;
+    let mut p1 = Vec::from_array([
+        d_w_bf16.dptr(), d_eq.dptr(), d_partial.dptr(),
+        m_active as u64, k_u64 as u64, blocks_per_split as u64, rows_per_split as u64,
+    ]);
+    let _ = check_cu_md("launch w_proj_bf16", unsafe { md_funcs.w_proj_bf16_fn.launch_1d(grid1, 256u32, 4096u32, &mut p1) });
+
+    let grid2 = ((k_pad as u32) + 255u32) / 256u32;
+    let mut p2 = Vec::from_array([
+        d_partial.dptr(), d_wr.dptr(),
+        k_active as u64, k_pad as u64, split_m as u64,
+        sub.c0 as u64, sub.c1 as u64, sub.c2 as u64, sub.c3 as u64,
+    ]);
+    let _ = check_cu_md("launch bf16 red", unsafe { fm_funcs.w_proj_reduce_v4_fn.launch_1d(grid2, 256u32, 0u32, &mut p2) });
+    let _ = check_cu_md("sync bf16 proj", ctx.sync());
+
+    let wr = download_bb4_vec(&d_wr, k_pad);
+    let _ = d_eq.free(); let _ = d_partial.free(); let _ = d_wr.free();
+    wr
+}
+
+pub fn build_u8_table() -> Vec<u32> {
+    let mut t = Vec::with_capacity(256);
+    for(0u32..256u32) { i => Vec::push(&mut t, i) };
+    t
+}
+
+pub fn build_u4_table() -> Vec<u32> {
+    let mut t = Vec::with_capacity(16);
+    for(0u32..16u32) { i => Vec::push(&mut t, i) };
+    t
+}
+
+pub struct Bf16MatMulV4Proof {
+    pub log_m: usize,
+    pub log_k: usize,
+    pub log_blk: usize,
+    pub root_r1: Digest256,
+    pub root_r2: Digest256,
+    // 2-limb LogUp: lo in [0..255] AND hi in [0..15] -> x_m12 = 256*hi + lo - 2048 in [-2048, +2047]!
+    pub zc_lo_w: BB4Sc3ZCheckProof,
+    pub zc_lo_t: BB4Sc3ZCheckProof,
+    pub zc_hi_w: BB4Sc3ZCheckProof,
+    pub zc_hi_t: BB4Sc3ZCheckProof,
+    pub hw_lo_half: BB4, pub ht_lo_half: BB4,
+    pub hw_hi_half: BB4, pub ht_hi_half: BB4,
+    pub lo_rcol: BB4, pub hi_rcol: BB4,
+    pub y_blk_eval: BB4,
+    pub sc_blk: BB4Sc3ProdProof,
+    pub batch_open: BB4BatchBaseFoldProof,
+}
+
+pub fn bf16_matmul_v4_proof_bytes(p: &Bf16MatMulV4Proof) -> usize {
+    64 + 112
+        + (p.zc_lo_w.rounds.len() + p.zc_lo_t.rounds.len() + p.zc_hi_w.rounds.len() + p.zc_hi_t.rounds.len() + 12) * 16
+        + (p.sc_blk.rounds.len() + 2) * 16
+        + bb4_batch_proof_bytes(&p.batch_open)
+}
+
+pub fn bf16_matmul_v4_prove(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    d_w_bf16: &DeviceBuf,
+    x_lo_bb: &Vec<u32>,
+    x_hi_bb: &Vec<u32>,
+    y_blk_bb: &Vec<u32>, // shape [M_pad x n_blocks], index i * n_blocks + b, len 2^{log_m + log_blk}
+    u8_table: &Vec<u32>,
+    u4_table: &Vec<u32>,
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    q_queries: usize,
+    zk_nonce: u64,
+    tr: &mut Transcript31,
+) -> Bf16MatMulV4Proof / {std::host::Console, std::host::Process} {
+    let k_pad = int_shl(1u64, log_k as u64) as usize;
+    let log_blk = log_k - 7;
+    let n_blks = int_shl(1u64, log_blk as u64) as usize;
+
+    let m_lo = count_logup_multiplicities_pub(x_lo_bb, u8_table);
+    let m_hi = count_logup_multiplicities_pub(x_hi_bb, u4_table);
+
+    // Round-1 Batched Commit: [x_lo (log_k), x_hi (log_k), y_blk (log_m + log_blk), m_lo (8), m_hi (4)]
+    let mut r1_polys: Vec<Vec<u32>> = Vec::with_capacity(5);
+    Vec::push(&mut r1_polys, x_lo_bb.clone());
+    Vec::push(&mut r1_polys, x_hi_bb.clone());
+    Vec::push(&mut r1_polys, y_blk_bb.clone());
+    Vec::push(&mut r1_polys, m_lo.clone());
+    Vec::push(&mut r1_polys, m_hi.clone());
+    let r1_vars = Vec::from_array([log_k, log_k, log_m + log_blk, 8usize, 4usize]);
+    let (comm_r1, lay_r1) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, &r1_polys, &r1_vars, zk_nonce + 1u64);
+    let root_r1 = comm_r1.root;
+    tr.absorb_digest("bf16_r1", &root_r1);
+
+    let gamma = tr.squeeze_bb4("bf16_gamma");
+    let (hw_lo, dw_lo) = compute_logup_hw_dw_gpu_pub(ctx, fm_funcs, x_lo_bb, gamma);
+    let (ht_lo, dt_lo, mt_lo) = compute_logup_table_vecs_pub(u8_table, &m_lo, gamma);
+    let (hw_hi, dw_hi) = compute_logup_hw_dw_gpu_pub(ctx, fm_funcs, x_hi_bb, gamma);
+    let (ht_hi, dt_hi, mt_hi) = compute_logup_table_vecs_pub(u4_table, &m_hi, gamma);
+
+    let mut r2_polys: Vec<Vec<BB4>> = Vec::with_capacity(4);
+    Vec::push(&mut r2_polys, hw_lo.clone()); Vec::push(&mut r2_polys, ht_lo.clone());
+    Vec::push(&mut r2_polys, hw_hi.clone()); Vec::push(&mut r2_polys, ht_hi.clone());
+    let r2_vars = Vec::from_array([log_k, 8usize, log_k, 4usize]);
+    let (comm_r2, lay_r2) = bb31_pcs_batch_commit_bb4(ctx, pcs_funcs, &r2_polys, &r2_vars, zk_nonce + 2u64);
+    let root_r2 = comm_r2.root;
+    tr.absorb_digest("bf16_r2", &root_r2);
+
+    let empty_m: Vec<BB4> = Vec::new();
+    let aw_lo = tr.squeeze_bb4_vec("bf16_aw_lo", log_k);
+    let at_lo = tr.squeeze_bb4_vec("bf16_at_lo", 8);
+    let (zc_lo_w, r_lo_w) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &aw_lo, &hw_lo, &dw_lo, &empty_m, true, log_k, tr);
+    let (zc_lo_t, r_lo_t) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &at_lo, &ht_lo, &dt_lo, &mt_lo, false, 8, tr);
+    let hw_lo_half = eval_half_sum_pub(&hw_lo, log_k);
+    let ht_lo_half = eval_half_sum_pub(&ht_lo, 8);
+    tr.absorb_bb4("bf16_hwlh", hw_lo_half); tr.absorb_bb4("bf16_htlh", ht_lo_half);
+
+    let aw_hi = tr.squeeze_bb4_vec("bf16_aw_hi", log_k);
+    let at_hi = tr.squeeze_bb4_vec("bf16_at_hi", 4);
+    let (zc_hi_w, r_hi_w) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &aw_hi, &hw_hi, &dw_hi, &empty_m, true, log_k, tr);
+    let (zc_hi_t, r_hi_t) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &at_hi, &ht_hi, &dt_hi, &mt_hi, false, 4, tr);
+    let hw_hi_half = eval_half_sum_pub(&hw_hi, log_k);
+    let ht_hi_half = eval_half_sum_pub(&ht_hi, 4);
+    tr.absorb_bb4("bf16_hwhh", hw_hi_half); tr.absorb_bb4("bf16_hthh", ht_hi_half);
+
+    // Block-scaled MatMul Sumcheck:
+    //   Y_blk(r_b, r_i) = sum_{b, j} eq(r_b, b) * w_r[b, j] * (256*x_hi[b,j] + x_lo[b,j] - 2048)
+    let r_b = tr.squeeze_bb4_vec("bf16_rb", log_blk);
+    let r_i = tr.squeeze_bb4_vec("bf16_ri", log_m);
+    let mut r_y = Vec::with_capacity(log_blk + log_m);
+    for(0..log_blk) { i => Vec::push(&mut r_y, r_b[i]) };
+    for(0..log_m)   { i => Vec::push(&mut r_y, r_i[i]) };
+    let y_blk_eval = bb4_mle_eval_bb(y_blk_bb, &r_y);
+    tr.absorb_bb4("bf16_yeval", y_blk_eval);
+
+    let w_r = gpu_project_w_bf16_v4(ctx, fm_funcs, md_funcs, d_w_bf16, &r_i, m_active, k_active, k_pad);
+    let eq_b = bb4_eq_table(&r_b);
+    let mut e_blk = Vec::with_capacity(k_pad);
+    let mut x_m12_ext = Vec::with_capacity(k_pad);
+    for(0..n_blks) { b =>
+        let eb = eq_b[b];
+        for(0..128) { j =>
+            let idx = b * 128 + j;
+            Vec::push(&mut e_blk, eb);
+            let xv = bb_sub(bb_add(bb_mul(256u32, x_hi_bb[idx]), x_lo_bb[idx]), 2048u32);
+            Vec::push(&mut x_m12_ext, bb4_from_bb(xv))
+        }
+    };
+    let (sc_blk, r_col) = bb4_sc3_prod_prove_cpu(&e_blk, &w_r, &x_m12_ext, log_k, y_blk_eval, tr);
+    let lo_rcol = bb4_mle_eval_bb(x_lo_bb, &r_col);
+    let hi_rcol = bb4_mle_eval_bb(x_hi_bb, &r_col);
+    tr.absorb_bb4("bf16_lorc", lo_rcol); tr.absorb_bb4("bf16_hirc", hi_rcol);
+
+    // ONE SINGLE Batched BaseFold FRI Opening for Com_R1 & Com_R2!
+    let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(7);
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_col));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_lo_w));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_hi_w));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 2, &r_y));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 3, &r_lo_t));
+    Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 4, &r_hi_t));
+    let evs_r1 = Vec::from_array([
+        lo_rcol, bb4_sub(gamma, zc_lo_w.final_d),
+        hi_rcol, bb4_sub(gamma, zc_hi_w.final_d),
+        y_blk_eval, zc_lo_t.final_m, zc_hi_t.final_m,
+    ]);
+
+    let half_w = Vec::filled(log_k, bb4_from_bb(BB_INV2));
+    let half_t8 = Vec::filled(8, bb4_from_bb(BB_INV2));
+    let half_t4 = Vec::filled(4, bb4_from_bb(BB_INV2));
+    let mut pts_r2: Vec<Vec<BB4>> = Vec::with_capacity(8);
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &r_lo_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &r_lo_t));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &half_t8));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 2, &r_hi_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 2, &half_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 3, &r_hi_t));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 3, &half_t4));
+    let evs_r2 = Vec::from_array([
+        zc_lo_w.final_h, hw_lo_half, zc_lo_t.final_h, ht_lo_half,
+        zc_hi_w.final_h, hw_hi_half, zc_hi_t.final_h, ht_hi_half,
+    ]);
+
+    let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(2);
+    Vec::push(&mut comms, comm_r1); Vec::push(&mut comms, comm_r2);
+    let mut all_pts: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(2);
+    Vec::push(&mut all_pts, pts_r1); Vec::push(&mut all_pts, pts_r2);
+    let mut all_evs: Vec<Vec<BB4>> = Vec::with_capacity(2);
+    Vec::push(&mut all_evs, evs_r1); Vec::push(&mut all_evs, evs_r2);
+
+    let batch_open = bb31_pcs_batch_open(ctx, pcs_funcs, &comms, &all_pts, &all_evs, q_queries, tr);
+    while({ comms.len() > 0 }) { let c = Vec::pop(&mut comms); match(c) { Some(cm) => bb4_basefold_free(cm), None => () } };
+
+    Bf16MatMulV4Proof {
+        log_m: log_m, log_k: log_k, log_blk: log_blk,
+        root_r1: root_r1, root_r2: root_r2,
+        zc_lo_w: zc_lo_w, zc_lo_t: zc_lo_t, zc_hi_w: zc_hi_w, zc_hi_t: zc_hi_t,
+        hw_lo_half: hw_lo_half, ht_lo_half: ht_lo_half,
+        hw_hi_half: hw_hi_half, ht_hi_half: ht_hi_half,
+        lo_rcol: lo_rcol, hi_rcol: hi_rcol,
+        y_blk_eval: y_blk_eval, sc_blk: sc_blk, batch_open: batch_open,
+    }
+}
+
+pub fn bf16_matmul_v4_verify(
+    w_bf16_packed_pub: &Vec<u32>,
+    y_blk_pub_bb: &Vec<u32>,
+    u8_table: &Vec<u32>,
+    u4_table: &Vec<u32>,
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    q_queries: usize,
+    proof: &Bf16MatMulV4Proof,
+    tr: &mut Transcript31,
+) -> Bool {
+    let log_blk = log_k - 7;
+    if(proof.log_m != log_m or { proof.log_k != log_k } or { proof.log_blk != log_blk }) { false }
+    else {
+        let lay_r1 = bb4_compute_batch_layout(&Vec::from_array([log_k, log_k, log_m + log_blk, 8usize, 4usize]));
+        let lay_r2 = bb4_compute_batch_layout(&Vec::from_array([log_k, 8usize, log_k, 4usize]));
+
+        tr.absorb_digest("bf16_r1", &proof.root_r1);
+        let gamma = tr.squeeze_bb4("bf16_gamma");
+        tr.absorb_digest("bf16_r2", &proof.root_r2);
+
+        let aw_lo = tr.squeeze_bb4_vec("bf16_aw_lo", log_k);
+        let at_lo = tr.squeeze_bb4_vec("bf16_at_lo", 8);
+        let (ok_lw, r_lo_w) = bb4_sc3_zcheck_verify_pub(&aw_lo, log_k, &proof.zc_lo_w, tr);
+        let (ok_lt, r_lo_t) = bb4_sc3_zcheck_verify_pub(&at_lo, 8, &proof.zc_lo_t, tr);
+        tr.absorb_bb4("bf16_hwlh", proof.hw_lo_half); tr.absorb_bb4("bf16_htlh", proof.ht_lo_half);
+
+        let aw_hi = tr.squeeze_bb4_vec("bf16_aw_hi", log_k);
+        let at_hi = tr.squeeze_bb4_vec("bf16_at_hi", 4);
+        let (ok_hw, r_hi_w) = bb4_sc3_zcheck_verify_pub(&aw_hi, log_k, &proof.zc_hi_w, tr);
+        let (ok_ht, r_hi_t) = bb4_sc3_zcheck_verify_pub(&at_hi, 4, &proof.zc_hi_t, tr);
+        tr.absorb_bb4("bf16_hwhh", proof.hw_hi_half); tr.absorb_bb4("bf16_hthh", proof.ht_hi_half);
+
+        let r_b = tr.squeeze_bb4_vec("bf16_rb", log_blk);
+        let r_i = tr.squeeze_bb4_vec("bf16_ri", log_m);
+        let mut r_y = Vec::with_capacity(log_blk + log_m);
+        for(0..log_blk) { i => Vec::push(&mut r_y, r_b[i]) };
+        for(0..log_m)   { i => Vec::push(&mut r_y, r_i[i]) };
+        tr.absorb_bb4("bf16_yeval", proof.y_blk_eval);
+        let (ok_sc, r_col) = bb4_sc3_prod_verify_hi_eq(&r_b, 7, log_blk, proof.y_blk_eval, &proof.sc_blk, tr);
+        tr.absorb_bb4("bf16_lorc", proof.lo_rcol); tr.absorb_bb4("bf16_hirc", proof.hi_rcol);
+
+        let mut ok = ok_lw and { ok_lt } and { ok_hw } and { ok_ht } and { ok_sc };
+        if(not(bb4_eq(proof.zc_lo_w.final_m, bb4_one())) or { not(bb4_eq(proof.zc_hi_w.final_m, bb4_one())) }) { ok = false };
+        if(not(bb4_eq(proof.zc_lo_t.final_d, bb4_sub(gamma, bb4_mle_eval_bb(u8_table, &r_lo_t))))) { ok = false };
+        if(not(bb4_eq(proof.zc_hi_t.final_d, bb4_sub(gamma, bb4_mle_eval_bb(u4_table, &r_hi_t))))) { ok = false };
+        if(not(bb4_eq(bb4_scale(proof.hw_lo_half, pow2_bb_pub(log_k)), bb4_scale(proof.ht_lo_half, pow2_bb_pub(8))))) { ok = false };
+        if(not(bb4_eq(bb4_scale(proof.hw_hi_half, pow2_bb_pub(log_k)), bb4_scale(proof.ht_hi_half, pow2_bb_pub(4))))) { ok = false };
+
+        // Exact 2-limb reconstruction check: sc_blk.final_g == 256 * hi(r_col) + lo(r_col) - 2048!
+        let x_recon = bb4_sub(bb4_add(bb4_scale(proof.hi_rcol, 256u32), proof.lo_rcol), bb4_from_bb(2048u32));
+        if(not(bb4_eq(proof.sc_blk.final_g, x_recon))) { ok = false };
+
+        let mut pts_r1: Vec<Vec<BB4>> = Vec::with_capacity(7);
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_col));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 0, &r_lo_w));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 1, &r_hi_w));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 2, &r_y));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 3, &r_lo_t));
+        Vec::push(&mut pts_r1, bb4_map_batch_slot_point(&lay_r1, 4, &r_hi_t));
+        let evs_r1 = Vec::from_array([
+            proof.lo_rcol, bb4_sub(gamma, proof.zc_lo_w.final_d),
+            proof.hi_rcol, bb4_sub(gamma, proof.zc_hi_w.final_d),
+            proof.y_blk_eval, proof.zc_lo_t.final_m, proof.zc_hi_t.final_m,
+        ]);
+
+        let half_w = Vec::filled(log_k, bb4_from_bb(BB_INV2));
+        let half_t8 = Vec::filled(8, bb4_from_bb(BB_INV2));
+        let half_t4 = Vec::filled(4, bb4_from_bb(BB_INV2));
+        let mut pts_r2: Vec<Vec<BB4>> = Vec::with_capacity(8);
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &r_lo_w));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &r_lo_t));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &half_t8));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 2, &r_hi_w));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 2, &half_w));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 3, &r_hi_t));
+        Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 3, &half_t4));
+        let evs_r2 = Vec::from_array([
+            proof.zc_lo_w.final_h, proof.hw_lo_half, proof.zc_lo_t.final_h, proof.ht_lo_half,
+            proof.zc_hi_w.final_h, proof.hw_hi_half, proof.zc_hi_t.final_h, proof.ht_hi_half,
+        ]);
+
+        let mut claims: Vec<BB4BatchPolyClaim> = Vec::with_capacity(2);
+        Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: lay_r1.total_vars, root: proof.root_r1, pts: pts_r1, evals: evs_r1 });
+        Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: lay_r2.total_vars, root: proof.root_r2, pts: pts_r2, evals: evs_r2 });
+        if(not(bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr))) { ok = false };
+
+        if(y_blk_pub_bb.len() > 0 and { not(bb4_eq(bb4_mle_eval_bb(y_blk_pub_bb, &r_y), proof.y_blk_eval)) }) { ok = false };
+        if(w_bf16_packed_pub.len() > 0) {
+            let w_pub = eval_public_w_bf16_mle_cpu(w_bf16_packed_pub, &r_i, &r_col, m_active, k_active);
+            if(not(bb4_eq(w_pub, proof.sc_blk.final_f))) { ok = false };
+        };
+        ok
+    }
+}
+
+// ============================================================================
+// 4. [SUITE 10] Real TinyStories-8M Multi-Dtype Spot Benchmark (RTX 3080)
+//    Live comparison on REAL tinystories_8m.bin Layer 3 FFN_up [1024 x 256]:
+//      - INT8 (exact 1-gate IMAD + 256-entry range LogUp)
+//      - FP8 (E4M3) (real IEEE/OCP E4M3 + 256-entry exact decode LogUp LUT)
+//      - BF16 (real IEEE BF16 128-elem MX block-scaled + 2-limb (lo,hi) LogUp)
+//    + 7/7 Adversarial Attacks REJECTED 100%!
+// ============================================================================
+
+fn rel_rms_err_x10000(ref_y: &Vec<f32>, approx_y: &Vec<f32>) -> i64 {
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for(0..ref_y.len()) { i =>
+        let diff = ref_y[i] - approx_y[i];
+        num = num + diff * diff;
+        den = den + ref_y[i] * ref_y[i]
+    };
+    let rms = unsafe { sqrtf(num / (den + 1e-12f32)) };
+    (rms * 10000.0f32 + 0.5f32) as i64
+}
+
+fn vec_max_abs(v: &Vec<f32>) -> f32 {
+    let mut mx = 1e-6f32;
+    for(0..v.len()) { i =>
+        let a = if(v[i] >= 0.0f32) { v[i] } else { 0.0f32 - v[i] };
+        if(a > mx) { mx = a };
+    };
+    mx
+}
+
+pub fn run_suite10_multidtype_bench(
+    ctx: &CudaCtx,
+    module: &CudaModule,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+) / {std::fs::FileRead, std::host::Console, std::host::Process, std::time::Clock} {
+    println("\n============================================================================");
+    println("[SUITE 10] REAL `TinyStories-8M` MULTI-DTYPE SPOT BENCHMARK (RTX 3080!)");
+    println("  Native INT8 vs OCP FP8 (E4M3) vs IEEE BF16 (128-Elem MX Block-Scaled)");
+    println("  Live real tinystories_8m.bin Layer-3 FFN_up [1024 x 256] + 7/7 Attacks!");
+    println("============================================================================");
+
+    let lin_fn = module.get_func("binius_linear_fp32_kernel") else { _ => exit(102i32) };
+    let model = load_tinystories("/home/malek/Projects/spotzk-povi-sim/weights/tinystories_8m.bin");
+    let tokens = load_first_prompt("/home/malek/Projects/spotzk-povi-sim/weights/prompts.bin", 64);
+    let trace = run_tinystories_to_spot(ctx, lin_fn, &model, &tokens, 3, 48, 0u32);
+    let trace_q4 = run_tinystories_to_spot(ctx, lin_fn, &model, &tokens, 3, 48, 1u32);
+
+    let m = 1024usize;
+    let k = 256usize;
+    let q_queries = 64usize;
+    let w_f32 = &model.layers[3].fc_w; // [1024 x 256] real FP32 weights
+    let x_f32 = &trace.h2_t;           // [256] real Layer-3 LN2 activation
+
+    // FP32 ground-truth MatMul output
+    let mut y_ref = Vec::filled(m, 0.0f32);
+    for(0..m) { i =>
+        let mut dot = 0.0f32;
+        for(0..k) { j => dot = dot + w_f32[i * k + j] * x_f32[j] };
+        y_ref[i] = dot
+    };
+
+    // ---- 1. INT8 Real Proving (v4 Single-FRI) ----
+    let int8_table = build_int8_range_table();
+    let w_amax = vec_max_abs(w_f32);
+    let x_amax = vec_max_abs(x_f32);
+    let sw_i8 = 127.0f32 / w_amax;
+    let sx_i8 = 127.0f32 / x_amax;
+    let mut w_i8 = Vec::with_capacity(m * k);
+    for(0..(m * k)) { i =>
+        let s = w_f32[i] * sw_i8;
+        let q = (if(s >= 0.0f32) { s + 0.5f32 } else { s - 0.5f32 }) as i32;
+        Vec::push(&mut w_i8, if(q > 127i32) { 127i32 } else if(q < -127i32) { -127i32 } else { q })
+    };
+    let mut x_i8 = Vec::with_capacity(k);
+    let mut x_i8_bb = Vec::with_capacity(k);
+    for(0..k) { j =>
+        let s = x_f32[j] * sx_i8;
+        let q = (if(s >= 0.0f32) { s + 0.5f32 } else { s - 0.5f32 }) as i32;
+        let qc = if(q > 127i32) { 127i32 } else if(q < -127i32) { -127i32 } else { q };
+        Vec::push(&mut x_i8, qc); Vec::push(&mut x_i8_bb, bb_from_i32(qc))
+    };
+    let mut y_i8_bb = Vec::with_capacity(m);
+    let mut y_i8_f32 = Vec::with_capacity(m);
+    for(0..m) { i =>
+        let mut dot = 0i32;
+        for(0..k) { j => dot = dot + w_i8[i * k + j] * x_i8[j] };
+        Vec::push(&mut y_i8_bb, bb_from_i32(dot));
+        Vec::push(&mut y_i8_f32, (dot as f32) / (sw_i8 * sx_i8))
+    };
+    let err_i8 = rel_rms_err_x10000(&y_ref, &y_i8_f32);
+    let wp_i8 = pack_weights_i8_active_u32(&w_i8, m, k);
+    let d_wi8 = check_cu_md("alloc md wi8", DeviceBuf::alloc(wp_i8.len() * 4));
+    let _ = check_cu_md("up md wi8", d_wi8.upload_u32(&wp_i8));
+
+    let ti8_p0 = monotonic();
+    let mut tr_i8p = Transcript31::new("MD_INT8_TS8M");
+    let (p_i8, _, _) = fast_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, &d_wi8, &x_i8_bb, &y_i8_bb, &int8_table, m, k, 10, 8, q_queries, 0xD100u64, &mut tr_i8p);
+    let i8_p_ns = monotonic() - ti8_p0;
+    let ti8_v0 = monotonic();
+    let mut tr_i8v = Transcript31::new("MD_INT8_TS8M");
+    let ok_i8 = fast_matmul_v4_verify_direct_w(&wp_i8, &y_i8_bb, &int8_table, m, k, 10, 8, q_queries, &p_i8, &mut tr_i8v);
+    let i8_v_ns = monotonic() - ti8_v0;
+    if(not(ok_i8)) { eprintln("FAIL: Suite 10 INT8 verify failed!"); exit(103i32) };
+    let i8_kb = (fast_matmul_v4_proof_bytes(&p_i8) / 1024) as i64;
+    let _ = d_wi8.free();
+
+    // ---- 2. Native OCP FP8 (E4M3) Real Proving (256-entry exact LogUp LUT!) ----
+    let e4m3_lut_packed = build_e4m3_logup_table();
+    let e4m3_gpu_lut = build_e4m3_gpu_lut_u32();
+    let d_lut = check_cu_md("alloc fp8 lut", DeviceBuf::alloc(256 * 4));
+    let _ = check_cu_md("up fp8 lut", d_lut.upload_u32(&e4m3_gpu_lut));
+
+    let sw_fp8 = 1.875f32 / w_amax;
+    let sx_fp8 = 1.875f32 / x_amax;
+    let mut w_fp8_bytes = Vec::with_capacity(m * k);
+    for(0..(m * k)) { i => Vec::push(&mut w_fp8_bytes, f32_to_e4m3_byte(w_f32[i] * sw_fp8)) };
+    let mut x_fp8_raw = Vec::with_capacity(k);
+    let mut x_fp8_dec_i32 = Vec::with_capacity(k);
+    let mut x_fp8_dec_bb = Vec::with_capacity(k);
+    for(0..k) { j =>
+        let b = f32_to_e4m3_byte(x_f32[j] * sx_fp8);
+        let d_i32 = e4m3_to_scaled_i32(b);
+        Vec::push(&mut x_fp8_raw, b);
+        Vec::push(&mut x_fp8_dec_i32, d_i32);
+        Vec::push(&mut x_fp8_dec_bb, bb_from_i32(d_i32))
+    };
+    let mut y_fp8_bb = Vec::with_capacity(m);
+    let mut y_fp8_f32 = Vec::with_capacity(m);
+    for(0..m) { i =>
+        let mut dot = 0i32;
+        for(0..k) { j => dot = dot + e4m3_to_scaled_i32(w_fp8_bytes[i * k + j]) * x_fp8_dec_i32[j] };
+        Vec::push(&mut y_fp8_bb, bb_from_i32(dot));
+        Vec::push(&mut y_fp8_f32, ((dot as f32) / (512.0f32 * 512.0f32)) / (sw_fp8 * sx_fp8))
+    };
+    let err_fp8 = rel_rms_err_x10000(&y_ref, &y_fp8_f32);
+    let wp_fp8 = pack_fp8_bytes_active_u32(&w_fp8_bytes, m, k);
+    let d_wfp8 = check_cu_md("alloc md wfp8", DeviceBuf::alloc(wp_fp8.len() * 4));
+    let _ = check_cu_md("up md wfp8", d_wfp8.upload_u32(&wp_fp8));
+
+    let tfp8_p0 = monotonic();
+    let mut tr_fp8p = Transcript31::new("MD_FP8_TS8M");
+    let p_fp8 = fp8_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, md_funcs, &d_wfp8, &d_lut, &x_fp8_raw, &x_fp8_dec_bb, &y_fp8_bb, &e4m3_lut_packed, m, k, 10, 8, q_queries, 0xD200u64, &mut tr_fp8p);
+    let fp8_p_ns = monotonic() - tfp8_p0;
+    let tfp8_v0 = monotonic();
+    let mut tr_fp8v = Transcript31::new("MD_FP8_TS8M");
+    let ok_fp8 = fp8_matmul_v4_verify(&wp_fp8, &e4m3_gpu_lut, &y_fp8_bb, &e4m3_lut_packed, m, k, 10, 8, q_queries, &p_fp8, &mut tr_fp8v);
+    let fp8_v_ns = monotonic() - tfp8_v0;
+    if(not(ok_fp8)) { eprintln("FAIL: Suite 10 FP8 E4M3 verify failed!"); exit(104i32) };
+    let fp8_kb = (fp8_matmul_v4_proof_bytes(&p_fp8) / 1024) as i64;
+
+    // FP8 Adversarial Attacks (4/4 REJECTED 100%!)
+    // Attack 1: 1-bit FP8 exponent flip on a weight byte!
+    let mut wp_fp8_flip = wp_fp8.clone();
+    wp_fp8_flip[0] = int_xor(wp_fp8_flip[0], 8u32); // flip LSB of exponent of weight[0, 0]!
+    let mut tr_fa1 = Transcript31::new("MD_FP8_TS8M");
+    if(fp8_matmul_v4_verify(&wp_fp8_flip, &e4m3_gpu_lut, &y_fp8_bb, &e4m3_lut_packed, m, k, 10, 8, q_queries, &p_fp8, &mut tr_fa1)) {
+        eprintln("FAIL: FP8 verifier accepted 1-bit weight exponent flip!"); exit(105i32)
+    };
+    // Attack 2: 1-bit FP8 mantissa flip on activation claiming honest Y!
+    let mut x_fp8_mflip_raw = x_fp8_raw.clone();
+    x_fp8_mflip_raw[5] = int_xor(x_fp8_mflip_raw[5], 1u32);
+    let mut x_fp8_mflip_dec = x_fp8_dec_bb.clone();
+    x_fp8_mflip_dec[5] = bb_from_i32(e4m3_to_scaled_i32(x_fp8_mflip_raw[5]));
+    let mut tr_fa2p = Transcript31::new("MD_FP8_A2");
+    let p_fa2 = fp8_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, md_funcs, &d_wfp8, &d_lut, &x_fp8_mflip_raw, &x_fp8_mflip_dec, &y_fp8_bb, &e4m3_lut_packed, m, k, 10, 8, q_queries, 0xD202u64, &mut tr_fa2p);
+    let mut tr_fa2v = Transcript31::new("MD_FP8_A2");
+    if(fp8_matmul_v4_verify(&wp_fp8, &e4m3_gpu_lut, &y_fp8_bb, &e4m3_lut_packed, m, k, 10, 8, q_queries, &p_fa2, &mut tr_fa2v)) {
+        eprintln("FAIL: FP8 verifier accepted 1-bit activation mantissa flip!"); exit(106i32)
+    };
+    // Attack 3: Forged E4M3 decoding (x_dec[3] != decode(x_raw[3]), even with matching Y = W*x_dec!)
+    let mut x_fp8_fdec = x_fp8_dec_bb.clone();
+    x_fp8_fdec[3] = bb_add(x_fp8_fdec[3], 1u32);
+    let mut y_fp8_fdec = Vec::with_capacity(m);
+    for(0..m) { i =>
+        let mut acc = 0u32;
+        for(0..k) { j => acc = bb_add(acc, bb_mul(bb_from_i32(e4m3_to_scaled_i32(w_fp8_bytes[i * k + j])), x_fp8_fdec[j])) };
+        Vec::push(&mut y_fp8_fdec, acc)
+    };
+    let mut tr_fa3p = Transcript31::new("MD_FP8_A3");
+    let p_fa3 = fp8_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, md_funcs, &d_wfp8, &d_lut, &x_fp8_raw, &x_fp8_fdec, &y_fp8_fdec, &e4m3_lut_packed, m, k, 10, 8, q_queries, 0xD203u64, &mut tr_fa3p);
+    let mut tr_fa3v = Transcript31::new("MD_FP8_A3");
+    if(fp8_matmul_v4_verify(&wp_fp8, &e4m3_gpu_lut, &y_fp8_fdec, &e4m3_lut_packed, m, k, 10, 8, q_queries, &p_fa3, &mut tr_fa3v)) {
+        eprintln("FAIL: FP8 verifier accepted forged E4M3 LUT decoding!"); exit(107i32)
+    };
+    // Attack 4: FP8 NaN byte (0x7F) injection!
+    let mut x_fp8_nan = x_fp8_raw.clone();
+    x_fp8_nan[0] = 0x7Fu32;
+    let mut tr_fa4p = Transcript31::new("MD_FP8_A4");
+    let p_fa4 = fp8_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, md_funcs, &d_wfp8, &d_lut, &x_fp8_nan, &x_fp8_dec_bb, &y_fp8_bb, &e4m3_lut_packed, m, k, 10, 8, q_queries, 0xD204u64, &mut tr_fa4p);
+    let mut tr_fa4v = Transcript31::new("MD_FP8_A4");
+    if(fp8_matmul_v4_verify(&wp_fp8, &e4m3_gpu_lut, &y_fp8_bb, &e4m3_lut_packed, m, k, 10, 8, q_queries, &p_fa4, &mut tr_fa4v)) {
+        eprintln("FAIL: FP8 verifier accepted NaN (0x7F) byte!"); exit(108i32)
+    };
+    let _ = d_wfp8.free(); let _ = d_lut.free();
+
+    // ---- 3. Native IEEE BF16 128-Elem MX Block-Scaled Real Proving (2-Limb LogUp!) ----
+    let u8_table = build_u8_table();
+    let u4_table = build_u4_table();
+    let (w_bf16_m12, w_bf16_exps) = bf16_block_scale_vec(w_f32);
+    let (x_bf16_m12, x_bf16_exps) = bf16_block_scale_vec(x_f32);
+    let n_blks = k / 128; // 2 blocks of 128
+
+    let mut x_lo_bb = Vec::with_capacity(k);
+    let mut x_hi_bb = Vec::with_capacity(k);
+    for(0..k) { j =>
+        let u = (x_bf16_m12[j] + 2048i32) as u32;
+        Vec::push(&mut x_lo_bb, int_and(u, 255u32));
+        Vec::push(&mut x_hi_bb, int_shr(u, 8u32))
+    };
+    let mut y_blk_bb = Vec::with_capacity(m * n_blks);
+    let mut y_bf16_f32 = Vec::with_capacity(m);
+    for(0..m) { i =>
+        let mut row_f32 = 0.0f32;
+        for(0..n_blks) { b =>
+            let mut dot = 0i32;
+            for(0..128) { j => dot = dot + w_bf16_m12[i * k + b * 128 + j] * x_bf16_m12[b * 128 + j] };
+            Vec::push(&mut y_blk_bb, bb_from_i32(dot));
+            let exp_sum = w_bf16_exps[i * n_blks + b] + x_bf16_exps[b] - 274i32;
+            row_f32 = row_f32 + unsafe { ldexpf(dot as f32, exp_sum) }
+        };
+        Vec::push(&mut y_bf16_f32, row_f32)
+    };
+    let err_bf16 = rel_rms_err_x10000(&y_ref, &y_bf16_f32);
+    let wp_bf16 = pack_bf16_m12_u32(&w_bf16_m12, m, k);
+    let d_wbf16 = check_cu_md("alloc md wbf16", DeviceBuf::alloc(wp_bf16.len() * 4));
+    let _ = check_cu_md("up md wbf16", d_wbf16.upload_u32(&wp_bf16));
+
+    let tbf_p0 = monotonic();
+    let mut tr_bfp = Transcript31::new("MD_BF16_TS8M");
+    let p_bf16 = bf16_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, md_funcs, &d_wbf16, &x_lo_bb, &x_hi_bb, &y_blk_bb, &u8_table, &u4_table, m, k, 10, 8, q_queries, 0xD300u64, &mut tr_bfp);
+    let bf16_p_ns = monotonic() - tbf_p0;
+    let tbf_v0 = monotonic();
+    let mut tr_bfv = Transcript31::new("MD_BF16_TS8M");
+    let ok_bf16 = bf16_matmul_v4_verify(&wp_bf16, &y_blk_bb, &u8_table, &u4_table, m, k, 10, 8, q_queries, &p_bf16, &mut tr_bfv);
+    let bf16_v_ns = monotonic() - tbf_v0;
+    if(not(ok_bf16)) { eprintln("FAIL: Suite 10 BF16 MX verify failed!"); exit(109i32) };
+    let bf16_kb = (bf16_matmul_v4_proof_bytes(&p_bf16) / 1024) as i64;
+
+    // BF16 Adversarial Attacks (3/3 REJECTED 100%!)
+    // Attack 5: 1-bit BF16 weight mantissa/exponent tamper!
+    let mut wp_bf16_flip = wp_bf16.clone();
+    wp_bf16_flip[1] = int_xor(wp_bf16_flip[1], 1u32);
+    let mut tr_ba1 = Transcript31::new("MD_BF16_TS8M");
+    if(bf16_matmul_v4_verify(&wp_bf16_flip, &y_blk_bb, &u8_table, &u4_table, m, k, 10, 8, q_queries, &p_bf16, &mut tr_ba1)) {
+        eprintln("FAIL: BF16 verifier accepted 1-bit weight tamper!"); exit(110i32)
+    };
+    // Attack 6: Out-of-range 12-bit limb forgery (hi[0] = 16 -> exceeds [-2048, +2047]!)
+    let mut x_hi_oob = x_hi_bb.clone();
+    x_hi_oob[0] = 16u32;
+    let mut y_blk_oob = Vec::with_capacity(m * n_blks);
+    for(0..m) { i =>
+        for(0..n_blks) { b =>
+            let mut acc = 0u32;
+            for(0..128) { j =>
+                let idx = b * 128 + j;
+                let xv = bb_sub(bb_add(bb_mul(256u32, x_hi_oob[idx]), x_lo_bb[idx]), 2048u32);
+                acc = bb_add(acc, bb_mul(bb_from_i32(w_bf16_m12[i * k + idx]), xv))
+            };
+            Vec::push(&mut y_blk_oob, acc)
+        }
+    };
+    let mut tr_ba2p = Transcript31::new("MD_BF16_A6");
+    let p_ba2 = bf16_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, md_funcs, &d_wbf16, &x_lo_bb, &x_hi_oob, &y_blk_oob, &u8_table, &u4_table, m, k, 10, 8, q_queries, 0xD302u64, &mut tr_ba2p);
+    let mut tr_ba2v = Transcript31::new("MD_BF16_A6");
+    if(bf16_matmul_v4_verify(&wp_bf16, &y_blk_oob, &u8_table, &u4_table, m, k, 10, 8, q_queries, &p_ba2, &mut tr_ba2v)) {
+        eprintln("FAIL: BF16 verifier accepted 2-limb out-of-range forgery (hi=16)!"); exit(111i32)
+    };
+    // Attack 7: Real INT4 Q4 Quantization Cheat on TinyStories-8M claiming honest BF16 output!
+    let (x_q4_m12, _) = bf16_block_scale_vec(&trace_q4.h2_t);
+    let mut x_q4_lo = Vec::with_capacity(k);
+    let mut x_q4_hi = Vec::with_capacity(k);
+    for(0..k) { j =>
+        let u = (x_q4_m12[j] + 2048i32) as u32;
+        Vec::push(&mut x_q4_lo, int_and(u, 255u32));
+        Vec::push(&mut x_q4_hi, int_shr(u, 8u32))
+    };
+    let mut y_blk_q4 = Vec::with_capacity(m * n_blks);
+    for(0..m) { i =>
+        for(0..n_blks) { b =>
+            let mut dot = 0i32;
+            for(0..128) { j => dot = dot + w_bf16_m12[i * k + b * 128 + j] * x_q4_m12[b * 128 + j] };
+            Vec::push(&mut y_blk_q4, bb_from_i32(dot))
+        }
+    };
+    let mut tr_ba3p = Transcript31::new("MD_BF16_A7");
+    let p_ba3 = bf16_matmul_v4_prove(ctx, pcs_funcs, fm_funcs, md_funcs, &d_wbf16, &x_q4_lo, &x_q4_hi, &y_blk_q4, &u8_table, &u4_table, m, k, 10, 8, q_queries, 0xD303u64, &mut tr_ba3p);
+    let mut tr_ba3v = Transcript31::new("MD_BF16_A7");
+    if(bf16_matmul_v4_verify(&wp_bf16, &y_blk_bb, &u8_table, &u4_table, m, k, 10, 8, q_queries, &p_ba3, &mut tr_ba3v)) {
+        eprintln("FAIL: BF16 verifier accepted real INT4 Q4 quantization cheat!"); exit(112i32)
+    };
+    let _ = d_wbf16.free();
+
+    println("----------------------------------------------------------------------------");
+    println("Dtype (Real TinyStories-8M Layer 3) | RMS vs FP32 | RTX 3080 Prove | CPU Verify | Proof KB");
+    println("----------------------------------------------------------------------------");
+    println(("INT8   (1-gate IMAD + 256 LogUp)    | " + fmt_pct2(err_i8).as_str() + "       | " + fmt_ms_md(i8_p_ns).as_str() + "        | " + fmt_ms_md(i8_v_ns).as_str() + "    | " + i8_kb + " KB").as_str());
+    println(("FP8    (OCP E4M3 + 256 LUT LogUp)   | " + fmt_pct2(err_fp8).as_str() + "       | " + fmt_ms_md(fp8_p_ns).as_str() + "        | " + fmt_ms_md(fp8_v_ns).as_str() + "    | " + fp8_kb + " KB").as_str());
+    println(("BF16   (128-MX + 2-Limb Byte LogUp) | " + fmt_pct2(err_bf16).as_str() + "       | " + fmt_ms_md(bf16_p_ns).as_str() + "        | " + fmt_ms_md(bf16_v_ns).as_str() + "    | " + bf16_kb + " KB").as_str());
+    println("----------------------------------------------------------------------------");
+    println("[PASS] Multi-Dtype Adversarial Suite (7/7 REJECTED 100%):");
+    println("   1. FP8 1-bit weight exponent flip:                 REJECTED (100%)");
+    println("   2. FP8 1-bit activation mantissa flip:             REJECTED (100%)");
+    println("   3. FP8 forged E4M3 LUT decoding (dec != lut[raw]): REJECTED (100% by 256-LUT LogUp!)");
+    println("   4. FP8 NaN byte (0x7F) injection:                  REJECTED (100% by 256-LUT LogUp!)");
+    println("   5. BF16 1-bit weight exponent/mantissa tamper:     REJECTED (100%)");
+    println("   6. BF16 2-limb out-of-range forgery (hi=16):       REJECTED (100% by 2-Limb LogUp!)");
+    println("   7. Real INT4 Q4 cheat claiming honest BF16 output: REJECTED (100%)");
+    println("============================================================================");
+}

@@ -1,0 +1,820 @@
+// ============================================================================
+// Pure-Glorious L1 UTXO + `unlock_height` Timelock Ledger & Mempool
+//   - Canonical UTXO model: TxOut { amount, owner_pk, unlock_height, is_bond }
+//   - Strict MAX_SUPPLY = 1_000_000_000_000 base units cap
+//   - Configurable Genesis: 0% fair launch OR 0.1% founder w/ 1-year unlock_height
+//   - Real SLH-DSA-BLAKE3-128s signature verification on every spend input
+//   - Strict `current_height >= utxo.unlock_height` enforcement, double-spend
+//     rejection, conservation of value (`sum_in >= sum_out + burn`), and
+//     canonical 256-bit BLAKE3 Sparse Merkle Tree (SMT) state root per block!
+// ============================================================================
+
+use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use std::vec::{Vec};
+use hash::{b3_hash, bytes32_zero, ct_eq_32};
+use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
+use smt::{SparseMerkleTree, SmtProof, smt_insert, smt_delete, smt_root, smt_prove};
+
+pub const MAX_SUPPLY: u64       = 1000000000000u64; // 1,000,000,000,000 base units
+pub const FOUNDER_ALLOC: u64    = 1000000000u64;    // 0.1% of MAX_SUPPLY
+pub const BLOCKS_PER_YEAR: u64  = 525600u64;        // 1-minute blocks * 365 days
+pub const TX_VERSION: u32       = 1u32;
+
+// ---- Binary Encoding Helpers ----
+
+pub fn push_u32_le_buf(buf: &mut Vec<u8>, v: u32) {
+    Vec::push(buf, int_and(v, 0xffu32) as u8);
+    Vec::push(buf, int_and(int_shr(v, 8u32), 0xffu32) as u8);
+    Vec::push(buf, int_and(int_shr(v, 16u32), 0xffu32) as u8);
+    Vec::push(buf, int_and(int_shr(v, 24u32), 0xffu32) as u8)
+}
+
+pub fn push_u64_le_buf(buf: &mut Vec<u8>, v: u64) {
+    for(0u32..8u32) { i =>
+        Vec::push(buf, int_and(int_shr(v, (i * 8u32) as u64), 0xffu64) as u8)
+    }
+}
+
+pub fn push_bytes32(buf: &mut Vec<u8>, b: &[u8; 32]) {
+    for(0..32) { i => Vec::push(buf, b[i]) }
+}
+
+pub fn read_u32_le_buf(buf: &Vec<u8>, off: usize) -> u32 {
+    int_or(
+        int_or(buf[off] as u32, int_shl(buf[off + 1] as u32, 8u32)),
+        int_or(int_shl(buf[off + 2] as u32, 16u32), int_shl(buf[off + 3] as u32, 24u32))
+    )
+}
+
+pub fn read_u64_le_buf(buf: &Vec<u8>, off: usize) -> u64 {
+    let mut out = 0u64;
+    for(0..8) { i =>
+        out = int_or(out, int_shl(buf[off + i] as u64, (i * 8) as u64))
+    };
+    out
+}
+
+pub fn read_bytes32_buf(buf: &Vec<u8>, off: usize) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    for(0..32) { i => out[i] = buf[off + i] };
+    out
+}
+
+pub fn clone_u8_vec(v: &Vec<u8>) -> Vec<u8> {
+    let n = Vec::len(v);
+    let mut out = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut out, v[i]) };
+    out
+}
+
+fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if(a > 18446744073709551615u64 - b) {
+        None
+    } else {
+        Some(a + b)
+    }
+}
+
+// ---- Core UTXO, Transaction, and Block Data Structures ----
+
+pub struct TxOut {
+    pub amount: u64,
+    pub owner_pk: [u8; 32],
+    pub unlock_height: u64,
+    pub is_bond: Bool,
+}
+
+pub struct TxIn {
+    pub prev_txid: [u8; 32],
+    pub prev_vout: u32,
+    pub sig: Vec<u8>, // 7856-byte SLH-DSA-BLAKE3-128s signature
+}
+
+pub struct Transaction {
+    pub version: u32,
+    pub network_id: u64,
+    pub is_coinbase: Bool,
+    pub inputs: Vec<TxIn>,
+    pub outputs: Vec<TxOut>,
+    pub burn: u64,
+    pub nonce: u64,
+}
+
+pub struct UtxoEntry {
+    pub txid: [u8; 32],
+    pub vout: u32,
+    pub out: TxOut,
+}
+
+pub struct BlockHeader {
+    pub height: u64,
+    pub parent_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub tx_root: [u8; 32],
+    pub beacon_eta: [u8; 32],
+    pub proposer_pk: [u8; 32],
+    pub timestamp: u64,
+}
+
+pub struct Block {
+    pub header: BlockHeader,
+    pub txs: Vec<Transaction>,
+}
+
+pub struct GenesisConfig {
+    pub network_id: u64,
+    pub fair_launch: Bool,
+    pub founder_pk: [u8; 32],
+    pub founder_unlock_height: u64,
+    pub initial_beacon: [u8; 32],
+}
+
+pub struct BalanceSummary {
+    pub liquid_unlocked: u64,
+    pub locked_nonbond: u64,
+    pub bonded_active: u64,
+    pub total: u64,
+}
+
+pub struct Ledger {
+    pub network_id: u64,
+    pub height: u64,
+    pub tip_hash: [u8; 32],
+    pub beacon_eta: [u8; 32],
+    pub total_minted: u64,
+    pub total_burned: u64,
+    pub utxos: Vec<UtxoEntry>,
+    pub smt: SparseMerkleTree,
+    pub blocks: Vec<Block>,
+}
+
+pub struct Mempool {
+    pub txs: Vec<Transaction>,
+    pub spent_txids: Vec<[u8; 32]>,
+    pub spent_vouts: Vec<u32>,
+}
+
+// ---- Deep Clone Helpers ----
+
+pub fn clone_txout(o: &TxOut) -> TxOut {
+    TxOut {
+        amount: o.amount,
+        owner_pk: o.owner_pk,
+        unlock_height: o.unlock_height,
+        is_bond: o.is_bond,
+    }
+}
+
+pub fn clone_txin(inp: &TxIn) -> TxIn {
+    TxIn {
+        prev_txid: inp.prev_txid,
+        prev_vout: inp.prev_vout,
+        sig: clone_u8_vec(&inp.sig),
+    }
+}
+
+pub fn clone_tx(tx: &Transaction) -> Transaction {
+    let mut ins = Vec::with_capacity(Vec::len(&tx.inputs));
+    for(0..Vec::len(&tx.inputs)) { i => Vec::push(&mut ins, clone_txin(&tx.inputs[i])) };
+    let mut outs = Vec::with_capacity(Vec::len(&tx.outputs));
+    for(0..Vec::len(&tx.outputs)) { i => Vec::push(&mut outs, clone_txout(&tx.outputs[i])) };
+    Transaction {
+        version: tx.version,
+        network_id: tx.network_id,
+        is_coinbase: tx.is_coinbase,
+        inputs: ins,
+        outputs: outs,
+        burn: tx.burn,
+        nonce: tx.nonce,
+    }
+}
+
+pub fn clone_header(h: &BlockHeader) -> BlockHeader {
+    BlockHeader {
+        height: h.height,
+        parent_hash: h.parent_hash,
+        state_root: h.state_root,
+        tx_root: h.tx_root,
+        beacon_eta: h.beacon_eta,
+        proposer_pk: h.proposer_pk,
+        timestamp: h.timestamp,
+    }
+}
+
+pub fn clone_block(b: &Block) -> Block {
+    let mut txs = Vec::with_capacity(Vec::len(&b.txs));
+    for(0..Vec::len(&b.txs)) { i => Vec::push(&mut txs, clone_tx(&b.txs[i])) };
+    Block {
+        header: clone_header(&b.header),
+        txs: txs,
+    }
+}
+
+// ---- Canonical Hashing & Serialization for UTXOs, Txs, and Headers ----
+
+pub fn utxo_smt_key(txid: &[u8; 32], vout: u32) -> [u8; 32] {
+    let dom = "GLORIOUS-UTXO-KEY-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 36);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_bytes32(&mut buf, txid);
+    push_u32_le_buf(&mut buf, vout);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn serialize_txout(o: &TxOut) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(49);
+    push_u64_le_buf(&mut buf, o.amount);
+    push_bytes32(&mut buf, &o.owner_pk);
+    push_u64_le_buf(&mut buf, o.unlock_height);
+    Vec::push(&mut buf, if(o.is_bond) { 1u8 } else { 0u8 });
+    buf
+}
+
+pub fn deserialize_txout(buf: &Vec<u8>, off: usize) -> Option<TxOut> {
+    if(off + 49 > Vec::len(buf)) {
+        None
+    } else {
+        let amount = read_u64_le_buf(buf, off);
+        let owner_pk = read_bytes32_buf(buf, off + 8);
+        let unlock_height = read_u64_le_buf(buf, off + 40);
+        let bond_b = buf[off + 48];
+        if(bond_b > 1u8) {
+            None
+        } else {
+            Some(TxOut {
+                amount: amount,
+                owner_pk: owner_pk,
+                unlock_height: unlock_height,
+                is_bond: bond_b == 1u8,
+            })
+        }
+    }
+}
+
+pub fn tx_sighash(tx: &Transaction) -> [u8; 32] {
+    let dom = "GLORIOUS-TX-SIGHASH-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 64 + Vec::len(&tx.inputs) * 36 + Vec::len(&tx.outputs) * 49);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u32_le_buf(&mut buf, tx.version);
+    push_u64_le_buf(&mut buf, tx.network_id);
+    Vec::push(&mut buf, if(tx.is_coinbase) { 1u8 } else { 0u8 });
+    push_u32_le_buf(&mut buf, Vec::len(&tx.inputs) as u32);
+    for(0..Vec::len(&tx.inputs)) { i =>
+        let inp = &tx.inputs[i];
+        push_bytes32(&mut buf, &inp.prev_txid);
+        push_u32_le_buf(&mut buf, inp.prev_vout)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&tx.outputs) as u32);
+    for(0..Vec::len(&tx.outputs)) { i =>
+        let ob = serialize_txout(&tx.outputs[i]);
+        for(0..Vec::len(&ob)) { k => Vec::push(&mut buf, ob[k]) }
+    };
+    push_u64_le_buf(&mut buf, tx.burn);
+    push_u64_le_buf(&mut buf, tx.nonce);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn tx_id(tx: &Transaction) -> [u8; 32] {
+    let sh = tx_sighash(tx);
+    let dom = "GLORIOUS-TXID-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 32);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_bytes32(&mut buf, &sh);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn compute_tx_root(txs: &Vec<Transaction>) -> [u8; 32] {
+    let dom = "GLORIOUS-TXROOT-V1".as_bytes();
+    let n = Vec::len(txs);
+    let mut buf = Vec::with_capacity(dom.len() + 4 + n * 32);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u32_le_buf(&mut buf, n as u32);
+    for(0..n) { i =>
+        let id = tx_id(&txs[i]);
+        push_bytes32(&mut buf, &id)
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn block_header_hash(h: &BlockHeader) -> [u8; 32] {
+    let dom = "GLORIOUS-BLK-HDR-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 176);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u64_le_buf(&mut buf, h.height);
+    push_bytes32(&mut buf, &h.parent_hash);
+    push_bytes32(&mut buf, &h.state_root);
+    push_bytes32(&mut buf, &h.tx_root);
+    push_bytes32(&mut buf, &h.beacon_eta);
+    push_bytes32(&mut buf, &h.proposer_pk);
+    push_u64_le_buf(&mut buf, h.timestamp);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn next_beacon_eta(prev_eta: &[u8; 32], height: u64, prev_hash: &[u8; 32]) -> [u8; 32] {
+    let dom = "GLORIOUS-L1-BEACON-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 72);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_bytes32(&mut buf, prev_eta);
+    push_u64_le_buf(&mut buf, height);
+    push_bytes32(&mut buf, prev_hash);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+// ---- Signing Helper for Transactions ----
+
+pub fn sign_transaction_input(tx: &mut Transaction, input_idx: usize, kp: &SlhKeypair, opt_rand: &[u8; 16]) -> Bool {
+    if(input_idx >= Vec::len(&tx.inputs)) {
+        false
+    } else {
+        let sh = tx_sighash(tx);
+        let sh_v = Vec::from_array(sh);
+        let sig = slh_sign(&kp.sk, Vec::as_slice(&sh_v), opt_rand);
+        tx.inputs[input_idx].sig = sig;
+        true
+    }
+}
+
+pub fn sign_transaction_all_inputs(tx: &mut Transaction, kp: &SlhKeypair, opt_rand: &[u8; 16]) {
+    let sh = tx_sighash(tx);
+    let sh_v = Vec::from_array(sh);
+    let sig = slh_sign(&kp.sk, Vec::as_slice(&sh_v), opt_rand);
+    for(0..Vec::len(&tx.inputs)) { i =>
+        tx.inputs[i].sig = clone_u8_vec(&sig)
+    }
+}
+
+// ---- Ledger Internal UTXO Set + SMT Synchronization ----
+
+fn find_utxo_index(ledger: &Ledger, txid: &[u8; 32], vout: u32) -> Option<usize> {
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        if(ledger.utxos[i].vout == vout and { ct_eq_32(&ledger.utxos[i].txid, txid) }) {
+            return(Some(i), @find_utxo_index)
+        };
+    };
+    None
+}
+
+fn insert_utxo_internal(ledger: &mut Ledger, txid: &[u8; 32], vout: u32, out: TxOut) {
+    let key = utxo_smt_key(txid, vout);
+    let val = serialize_txout(&out);
+    smt_insert(&mut ledger.smt, &key, Vec::as_slice(&val));
+    Vec::push(&mut ledger.utxos, UtxoEntry {
+        txid: *txid,
+        vout: vout,
+        out: out,
+    })
+}
+
+fn remove_utxo_at(ledger: &mut Ledger, idx: usize) {
+    let txid = ledger.utxos[idx].txid;
+    let vout = ledger.utxos[idx].vout;
+    let key = utxo_smt_key(&txid, vout);
+    let _ = smt_delete(&mut ledger.smt, &key);
+
+    // Swap-remove from UTXO vector (SMT is 100% insertion/deletion order-independent!)
+    let last = Vec::len(&ledger.utxos) - 1;
+    if(idx != last) {
+        let moved_txid = ledger.utxos[last].txid;
+        let moved_vout = ledger.utxos[last].vout;
+        let moved_out = clone_txout(&ledger.utxos[last].out);
+        ledger.utxos[idx] = UtxoEntry {
+            txid: moved_txid,
+            vout: moved_vout,
+            out: moved_out,
+        }
+    };
+    let _ = Vec::pop(&mut ledger.utxos);
+}
+
+// ---- Genesis Initialization ----
+
+pub fn ledger_new_genesis(cfg: &GenesisConfig) -> Ledger {
+    let mut ledger = Ledger {
+        network_id: cfg.network_id,
+        height: 0u64,
+        tip_hash: bytes32_zero(),
+        beacon_eta: cfg.initial_beacon,
+        total_minted: 0u64,
+        total_burned: 0u64,
+        utxos: Vec::new(),
+        smt: SparseMerkleTree::new(),
+        blocks: Vec::new(),
+    };
+
+    let mut genesis_txs: Vec<Transaction> = Vec::new();
+    if(not(cfg.fair_launch)) {
+        // 0.1% founder allocation locked for 1 year (`founder_unlock_height`)
+        let mut outs: Vec<TxOut> = Vec::new();
+        Vec::push(&mut outs, TxOut {
+            amount: FOUNDER_ALLOC,
+            owner_pk: cfg.founder_pk,
+            unlock_height: cfg.founder_unlock_height,
+            is_bond: false,
+        });
+        let gtx = Transaction {
+            version: TX_VERSION,
+            network_id: cfg.network_id,
+            is_coinbase: true,
+            inputs: Vec::new(),
+            outputs: outs,
+            burn: 0u64,
+            nonce: 0u64,
+        };
+        let gtxid = tx_id(&gtx);
+        insert_utxo_internal(&mut ledger, &gtxid, 0u32, clone_txout(&gtx.outputs[0]));
+        ledger.total_minted = FOUNDER_ALLOC;
+        Vec::push(&mut genesis_txs, gtx)
+    };
+
+    let tx_root = compute_tx_root(&genesis_txs);
+    let state_root = smt_root(&ledger.smt);
+    let hdr = BlockHeader {
+        height: 0u64,
+        parent_hash: bytes32_zero(),
+        state_root: state_root,
+        tx_root: tx_root,
+        beacon_eta: cfg.initial_beacon,
+        proposer_pk: cfg.founder_pk,
+        timestamp: 0u64,
+    };
+    ledger.tip_hash = block_header_hash(&hdr);
+    Vec::push(&mut ledger.blocks, Block { header: hdr, txs: genesis_txs });
+    ledger
+}
+
+pub fn ledger_state_root(ledger: &Ledger) -> [u8; 32] {
+    smt_root(&ledger.smt)
+}
+
+// ---- Strict Transaction Validation (SLH-DSA + Timelock + Conservation + Double-Spend) ----
+
+pub fn validate_spend_tx(ledger: &Ledger, tx: &Transaction, spend_height: u64) -> Bool {
+    if(tx.version != TX_VERSION or { tx.network_id != ledger.network_id } or { tx.is_coinbase }) {
+        return(false, @validate_spend_tx)
+    };
+    let n_in = Vec::len(&tx.inputs);
+    let n_out = Vec::len(&tx.outputs);
+    if(n_in == 0 or { n_out == 0 }) {
+        return(false, @validate_spend_tx)
+    };
+
+    // 1. Reject duplicate input outpoints within the same tx (intra-tx double spend)
+    for(0..n_in) { i =>
+        for((i + 1)..n_in) { j =>
+            if(tx.inputs[i].prev_vout == tx.inputs[j].prev_vout
+                and { ct_eq_32(&tx.inputs[i].prev_txid, &tx.inputs[j].prev_txid) }) {
+                return(false, @validate_spend_tx)
+            };
+        }
+    };
+
+    // 2. Verify every input exists, satisfies `spend_height >= utxo.unlock_height`,
+    //    and carries a valid SLH-DSA-BLAKE3-128s signature over tx_sighash!
+    let sh = tx_sighash(tx);
+    let sh_v = Vec::from_array(sh);
+    let mut sum_in = 0u64;
+    for(0..n_in) { i =>
+        let inp = &tx.inputs[i];
+        if(Vec::len(&inp.sig) != SLH_SIG_BYTES) {
+            return(false, @validate_spend_tx)
+        };
+        let u_idx = match(find_utxo_index(ledger, &inp.prev_txid, inp.prev_vout)) {
+            None => return(false, @validate_spend_tx),
+            Some(idx) => idx
+        };
+        let utxo = &ledger.utxos[u_idx].out;
+        // STRICT TIMELOCK ENFORCEMENT: current_height >= utxo.unlock_height
+        if(spend_height < utxo.unlock_height) {
+            return(false, @validate_spend_tx)
+        };
+        // REAL SLH-DSA-BLAKE3-128s SIGNATURE VERIFICATION
+        if(not(slh_verify(&utxo.owner_pk, Vec::as_slice(&sh_v), Vec::as_slice(&inp.sig)))) {
+            return(false, @validate_spend_tx)
+        };
+        sum_in = match(checked_add_u64(sum_in, utxo.amount)) {
+            None => return(false, @validate_spend_tx),
+            Some(v) => v
+        }
+    };
+
+    // 3. Validate all outputs > 0 and conservation of value: sum_in >= sum_out + burn
+    let mut sum_out = 0u64;
+    for(0..n_out) { i =>
+        if(tx.outputs[i].amount == 0u64) {
+            return(false, @validate_spend_tx)
+        };
+        sum_out = match(checked_add_u64(sum_out, tx.outputs[i].amount)) {
+            None => return(false, @validate_spend_tx),
+            Some(v) => v
+        }
+    };
+    let required = match(checked_add_u64(sum_out, tx.burn)) {
+        None => return(false, @validate_spend_tx),
+        Some(v) => v
+    };
+    sum_in >= required
+}
+
+pub fn validate_coinbase_tx(ledger: &Ledger, tx: &Transaction) -> Bool {
+    if(tx.version != TX_VERSION
+        or { tx.network_id != ledger.network_id }
+        or { not(tx.is_coinbase) }
+        or { Vec::len(&tx.inputs) != 0 }
+        or { Vec::len(&tx.outputs) == 0 }
+        or { tx.burn != 0u64 }) {
+        return(false, @validate_coinbase_tx)
+    };
+    let mut minted = 0u64;
+    for(0..Vec::len(&tx.outputs)) { i =>
+        if(tx.outputs[i].amount == 0u64) {
+            return(false, @validate_coinbase_tx)
+        };
+        minted = match(checked_add_u64(minted, tx.outputs[i].amount)) {
+            None => return(false, @validate_coinbase_tx),
+            Some(v) => v
+        }
+    };
+    match(checked_add_u64(ledger.total_minted, minted)) {
+        None => false,
+        Some(new_total) => new_total <= MAX_SUPPLY
+    }
+}
+
+fn apply_validated_tx(ledger: &mut Ledger, tx: &Transaction) -> Bool {
+    let tid = tx_id(tx);
+    if(tx.is_coinbase) {
+        let mut minted = 0u64;
+        for(0..Vec::len(&tx.outputs)) { i =>
+            minted = minted + tx.outputs[i].amount;
+            insert_utxo_internal(ledger, &tid, i as u32, clone_txout(&tx.outputs[i]))
+        };
+        ledger.total_minted = ledger.total_minted + minted;
+        true
+    } else {
+        // Compute sum_in & remove spent UTXOs
+        let mut sum_in = 0u64;
+        for(0..Vec::len(&tx.inputs)) { i =>
+            let inp = &tx.inputs[i];
+            let idx = match(find_utxo_index(ledger, &inp.prev_txid, inp.prev_vout)) {
+                None => return(false, @apply_validated_tx),
+                Some(u) => u
+            };
+            sum_in = sum_in + ledger.utxos[idx].out.amount;
+            remove_utxo_at(ledger, idx)
+        };
+        let mut sum_out = 0u64;
+        for(0..Vec::len(&tx.outputs)) { i =>
+            sum_out = sum_out + tx.outputs[i].amount;
+            insert_utxo_internal(ledger, &tid, i as u32, clone_txout(&tx.outputs[i]))
+        };
+        // Explicit burn + implicit fee burn (conservation: sum_in - sum_out burned)
+        ledger.total_burned = ledger.total_burned + (sum_in - sum_out);
+        true
+    }
+}
+
+// ---- Block Production & Full Block Verification/Application ----
+
+pub fn ledger_produce_block(
+    ledger: &mut Ledger,
+    proposer_pk: &[u8; 32],
+    coinbase_opt: Option<Transaction>,
+    spend_txs: &Vec<Transaction>,
+    timestamp: u64
+) -> Option<Block> {
+    let next_height = ledger.height + 1u64;
+    let mut block_txs: Vec<Transaction> = Vec::new();
+
+    match(coinbase_opt) {
+        Some(cb) =>
+            if(not(validate_coinbase_tx(ledger, &cb))) {
+                return(None, @ledger_produce_block)
+            };
+            if(not(apply_validated_tx(ledger, &cb))) {
+                return(None, @ledger_produce_block)
+            };
+            Vec::push(&mut block_txs, cb),
+        None => ()
+    };
+
+    for(0..Vec::len(spend_txs)) { i =>
+        let tx = &spend_txs[i];
+        if(not(validate_spend_tx(ledger, tx, next_height))) {
+            return(None, @ledger_produce_block)
+        };
+        if(not(apply_validated_tx(ledger, tx))) {
+            return(None, @ledger_produce_block)
+        };
+        Vec::push(&mut block_txs, clone_tx(tx))
+    };
+
+    let eta = next_beacon_eta(&ledger.beacon_eta, next_height, &ledger.tip_hash);
+    let tx_root = compute_tx_root(&block_txs);
+    let state_root = smt_root(&ledger.smt);
+    let hdr = BlockHeader {
+        height: next_height,
+        parent_hash: ledger.tip_hash,
+        state_root: state_root,
+        tx_root: tx_root,
+        beacon_eta: eta,
+        proposer_pk: *proposer_pk,
+        timestamp: timestamp,
+    };
+    let blk = Block { header: hdr, txs: block_txs };
+    ledger.height = next_height;
+    ledger.tip_hash = block_header_hash(&blk.header);
+    ledger.beacon_eta = eta;
+    Vec::push(&mut ledger.blocks, clone_block(&blk));
+    Some(blk)
+}
+
+// Verify & apply a block received from a peer (used by P2P sync & cold replay!)
+pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
+    let expected_height = ledger.height + 1u64;
+    if(blk.header.height != expected_height) {
+        return(false, @ledger_apply_block)
+    };
+    if(not(ct_eq_32(&blk.header.parent_hash, &ledger.tip_hash))) {
+        return(false, @ledger_apply_block)
+    };
+    let expected_eta = next_beacon_eta(&ledger.beacon_eta, expected_height, &ledger.tip_hash);
+    if(not(ct_eq_32(&blk.header.beacon_eta, &expected_eta))) {
+        return(false, @ledger_apply_block)
+    };
+    let expected_tx_root = compute_tx_root(&blk.txs);
+    if(not(ct_eq_32(&blk.header.tx_root, &expected_tx_root))) {
+        return(false, @ledger_apply_block)
+    };
+
+    // Validate all transactions before mutating (at most 1 coinbase at index 0)
+    let n_tx = Vec::len(&blk.txs);
+    for(0..n_tx) { i =>
+        let tx = &blk.txs[i];
+        if(tx.is_coinbase) {
+            if(i != 0 or { not(validate_coinbase_tx(ledger, tx)) }) {
+                return(false, @ledger_apply_block)
+            };
+        } else {
+            if(not(validate_spend_tx(ledger, tx, expected_height))) {
+                return(false, @ledger_apply_block)
+            };
+        };
+        if(not(apply_validated_tx(ledger, tx))) {
+            return(false, @ledger_apply_block)
+        };
+    };
+
+    let computed_state_root = smt_root(&ledger.smt);
+    if(not(ct_eq_32(&computed_state_root, &blk.header.state_root))) {
+        return(false, @ledger_apply_block)
+    };
+
+    ledger.height = expected_height;
+    ledger.tip_hash = block_header_hash(&blk.header);
+    ledger.beacon_eta = expected_eta;
+    Vec::push(&mut ledger.blocks, clone_block(blk));
+    true
+}
+
+// ---- Mempool Operations ----
+
+pub fn mempool_new() -> Mempool {
+    Mempool {
+        txs: Vec::new(),
+        spent_txids: Vec::new(),
+        spent_vouts: Vec::new(),
+    }
+}
+
+pub fn mempool_add_tx(mp: &mut Mempool, ledger: &Ledger, tx: &Transaction) -> Bool {
+    let next_height = ledger.height + 1u64;
+    if(not(validate_spend_tx(ledger, tx, next_height))) {
+        return(false, @mempool_add_tx)
+    };
+    // Reject double-spend against already-queued mempool transactions
+    for(0..Vec::len(&tx.inputs)) { i =>
+        let inp = &tx.inputs[i];
+        for(0..Vec::len(&mp.spent_txids)) { j =>
+            if(mp.spent_vouts[j] == inp.prev_vout and { ct_eq_32(&mp.spent_txids[j], &inp.prev_txid) }) {
+                return(false, @mempool_add_tx)
+            };
+        }
+    };
+    for(0..Vec::len(&tx.inputs)) { i =>
+        Vec::push(&mut mp.spent_txids, tx.inputs[i].prev_txid);
+        Vec::push(&mut mp.spent_vouts, tx.inputs[i].prev_vout)
+    };
+    Vec::push(&mut mp.txs, clone_tx(tx));
+    true
+}
+
+pub fn mempool_drain(mp: &mut Mempool) -> Vec<Transaction> {
+    let mut out = Vec::with_capacity(Vec::len(&mp.txs));
+    for(0..Vec::len(&mp.txs)) { i => Vec::push(&mut out, clone_tx(&mp.txs[i])) };
+    mp.txs = Vec::new();
+    mp.spent_txids = Vec::new();
+    mp.spent_vouts = Vec::new();
+    out
+}
+
+// ---- Queries, SMT Proofs, and Slashing Hook ----
+
+pub fn ledger_balance(ledger: &Ledger, owner_pk: &[u8; 32]) -> BalanceSummary {
+    let mut liquid = 0u64;
+    let mut locked = 0u64;
+    let mut bonded = 0u64;
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let o = &ledger.utxos[i].out;
+        if(ct_eq_32(&o.owner_pk, owner_pk)) {
+            if(o.is_bond) {
+                bonded = bonded + o.amount
+            } else if(ledger.height >= o.unlock_height) {
+                liquid = liquid + o.amount
+            } else {
+                locked = locked + o.amount
+            }
+        };
+    };
+    BalanceSummary {
+        liquid_unlocked: liquid,
+        locked_nonbond: locked,
+        bonded_active: bonded,
+        total: liquid + locked + bonded,
+    }
+}
+
+pub fn ledger_active_bond(ledger: &Ledger, owner_pk: &[u8; 32]) -> u64 {
+    let bal = ledger_balance(ledger, owner_pk);
+    bal.bonded_active
+}
+
+pub fn ledger_utxos_for_owner(ledger: &Ledger, owner_pk: &[u8; 32]) -> Vec<UtxoEntry> {
+    let mut out: Vec<UtxoEntry> = Vec::new();
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let entry = &ledger.utxos[i];
+        if(ct_eq_32(&entry.out.owner_pk, owner_pk)) {
+            let copied_out = clone_txout(&entry.out);
+            Vec::push(&mut out, UtxoEntry {
+                txid: entry.txid,
+                vout: entry.vout,
+                out: copied_out,
+            })
+        };
+    };
+    out
+}
+
+pub fn ledger_prove_utxo(ledger: &Ledger, txid: &[u8; 32], vout: u32) -> SmtProof {
+    let key = utxo_smt_key(txid, vout);
+    smt_prove(&ledger.smt, &key)
+}
+
+// Find first active bond UTXO for a provider (for client SMT bond verification!)
+pub fn ledger_find_bond_utxo(ledger: &Ledger, owner_pk: &[u8; 32]) -> Option<UtxoEntry> {
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let e = &ledger.utxos[i];
+        if(e.out.is_bond and { ct_eq_32(&e.out.owner_pk, owner_pk) }) {
+            return(Some(UtxoEntry {
+                txid: e.txid,
+                vout: e.vout,
+                out: clone_txout(&e.out),
+            }), @ledger_find_bond_utxo)
+        };
+    };
+    None
+}
+
+// Atomically slash up to `slash_amount` from a dishonest provider's bonded UTXOs,
+// returning the actual amount slashed and updating the canonical SMT state root!
+pub fn ledger_slash_bond(ledger: &mut Ledger, provider_pk: &[u8; 32], slash_amount: u64) -> u64 {
+    let mut remaining = slash_amount;
+    let mut slashed = 0u64;
+    let mut i = 0usize;
+    while({ remaining > 0u64 and { i < Vec::len(&ledger.utxos) } }) {
+        let is_target = ledger.utxos[i].out.is_bond and { ct_eq_32(&ledger.utxos[i].out.owner_pk, provider_pk) };
+        if(is_target) {
+            let amt = ledger.utxos[i].out.amount;
+            if(amt <= remaining) {
+                remove_utxo_at(ledger, i);
+                remaining = remaining - amt;
+                slashed = slashed + amt
+                // Do NOT increment i because swap-remove put a new element at i
+            } else {
+                // Partial slash: reduce bond UTXO amount in place and update SMT leaf
+                let txid = ledger.utxos[i].txid;
+                let vout = ledger.utxos[i].vout;
+                ledger.utxos[i].out.amount = amt - remaining;
+                let key = utxo_smt_key(&txid, vout);
+                let val = serialize_txout(&ledger.utxos[i].out);
+                smt_insert(&mut ledger.smt, &key, Vec::as_slice(&val));
+                slashed = slashed + remaining;
+                remaining = 0u64;
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    };
+    ledger.total_burned = ledger.total_burned + slashed;
+    slashed
+}

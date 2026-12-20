@@ -1,0 +1,853 @@
+// ============================================================================
+// Pure-Glorious + RTX 3080 (sm_86 PTX) Real `Qwen2.5-7B-Instruct-FP8-dynamic`
+//   28-Layer Streaming Inference Engine (< 140 MB Peak VRAM!)
+//   - Exact Qwen2.5-7B architecture:
+//       hidden=3584, intermediate=18944, 28 layers, 28 Q heads / 4 KV heads
+//       head_dim=128, RMSNorm eps=1e-6, NeoX half-split RoPE theta=1e6, SwiGLU
+//   - Exact OCP FP8 E4M3FN dynamic per-token activation quantization +
+//     per-channel BF16 weight_scale + BF16 q/k/v bias
+//   - Streams 1 weight matrix at a time directly from mmap'd 8.7 GB Safetensors
+//     into a single reusable 120 MB GPU buffer
+//   - Captures exact Layer l* Spot-ZK FP8 activations & weights for
+//     `glorious-binius` v4 proving!
+// ============================================================================
+
+use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
+use std::gpu::{
+    gpu_tid_x, gpu_bid_x,
+    gpu_ld_global_u32, gpu_ld_global_f32, gpu_st_global_f32,
+    gpu_ld_shared_f32, gpu_st_shared_f32,
+    gpu_syncthreads, gpu_shfl_down_f32,
+    gpu_f32_add, gpu_f32_mul, gpu_f32_fma, gpu_f32_from_bits,
+};
+use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, ptr_address, ptr_const};
+use std::vec::{Vec};
+
+use crate::safetensors::{
+    QwenWeights, TensorMeta,
+    safetensors_find_idx, safetensors_read_bf16_as_f32, safetensors_read_bf16_row_as_f32,
+};
+
+#[link(name = "cuda")]
+extern "C" {
+    fn cuMemcpyHtoD_v2(dst: u64, src: usize, bytesize: usize) -> i32;
+}
+
+#[link(name = "m")]
+extern "C" {
+    fn sqrtf(x: f32) -> f32;
+    fn expf(x: f32) -> f32;
+    fn cosf(x: f32) -> f32;
+    fn sinf(x: f32) -> f32;
+    fn powf(x: f32, y: f32) -> f32;
+    fn ldexpf(x: f32, exp: i32) -> f32;
+}
+
+pub const QWEN_HIDDEN: usize      = 3584;
+pub const QWEN_INTER: usize       = 18944;
+pub const QWEN_LAYERS: usize      = 28;
+pub const QWEN_Q_HEADS: usize     = 28;
+pub const QWEN_KV_HEADS: usize    = 4;
+pub const QWEN_KV_DIM: usize      = 512;  // 4 * 128
+pub const QWEN_HEAD_DIM: usize    = 128;
+pub const QWEN_GQA_GROUPS: usize  = 7;    // 28 / 4
+pub const QWEN_VOCAB: usize       = 152064;
+pub const QWEN_MAX_SEQ: usize     = 128;
+
+fn check_cu_qwen<T>(label: &str, r: Result<T, i32>) -> T / {Console, Process} {
+    r else { rc => eprintln(("CUDA error in qwen_engine/" + label + ": " + (rc as i64)).as_str()); exit(40i32) }
+}
+
+// ============================================================================
+// 1. RTX 3080 (sm_86 PTX) Kernels: OCP FP8 Linear + BF16 LM-Head
+// ============================================================================
+
+// Warp-per-output FP8 E4M3FN GEMM/GEMV kernel:
+//   - Block = 256 threads (8 warps); each warp computes one (t, o) output
+//   - Shared memory [0..1023]: 256-entry exact OCP E4M3FN f32 LUT
+//   - Coalesced u32 loads (4 FP8 bytes per load) for W and X
+//   - cheat_mode == 0: 100% honest Qwen2.5-7B-Instruct-FP8-dynamic
+//   - cheat_mode == 1: Adversarial Provider C degraded INT4 quantization cheat
+#[gpu_kernel]
+pub fn qwen_fp8_linear_kernel(
+    w_u32_ptr: u64,
+    x_u32_ptr: u64,
+    lut_ptr: u64,
+    w_scale_ptr: u64,
+    x_scale_ptr: u64,
+    bias_ptr: u64,
+    y_ptr: u64,
+    seq_len: u32,
+    in_u32: u32,
+    out_dim: u32,
+    has_bias: u32,
+    cheat_mode: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+
+    // Load 256-entry OCP E4M3FN f32 LUT into shared memory once per block
+    let lv = unsafe { gpu_ld_global_f32(lut_ptr, tid as u64) };
+    unsafe { gpu_st_shared_f32(tid * 4u32, lv) };
+    unsafe { gpu_syncthreads() };
+
+    let lane = int_and(tid, 31u32);
+    let warp_in_blk = int_shr(tid, 5u32);
+    let global_warp = bid * 8u32 + warp_in_blk;
+    let total_out = seq_len * out_dim;
+
+    if(global_warp < total_out) {
+        let t = global_warp / out_dim;
+        let o = global_warp % out_dim;
+        let w_base = (o as u64) * (in_u32 as u64);
+        let x_base = (t as u64) * (in_u32 as u64);
+
+        let mut acc = 0.0f32;
+        let mut k = lane;
+        if(cheat_mode == 0u32) {
+            while({ k < in_u32 }) {
+                let w32 = unsafe { gpu_ld_global_u32(w_u32_ptr, w_base + (k as u64)) };
+                let x32 = unsafe { gpu_ld_global_u32(x_u32_ptr, x_base + (k as u64)) };
+
+                let w0 = unsafe { gpu_ld_shared_f32(int_and(w32, 255u32) * 4u32) };
+                let w1 = unsafe { gpu_ld_shared_f32(int_and(int_shr(w32, 8u32), 255u32) * 4u32) };
+                let w2 = unsafe { gpu_ld_shared_f32(int_and(int_shr(w32, 16u32), 255u32) * 4u32) };
+                let w3 = unsafe { gpu_ld_shared_f32(int_shr(w32, 24u32) * 4u32) };
+
+                let x0 = unsafe { gpu_ld_shared_f32(int_and(x32, 255u32) * 4u32) };
+                let x1 = unsafe { gpu_ld_shared_f32(int_and(int_shr(x32, 8u32), 255u32) * 4u32) };
+                let x2 = unsafe { gpu_ld_shared_f32(int_and(int_shr(x32, 16u32), 255u32) * 4u32) };
+                let x3 = unsafe { gpu_ld_shared_f32(int_shr(x32, 24u32) * 4u32) };
+
+                acc = gpu_f32_fma(w0, x0, acc);
+                acc = gpu_f32_fma(w1, x1, acc);
+                acc = gpu_f32_fma(w2, x2, acc);
+                acc = gpu_f32_fma(w3, x3, acc);
+                k = k + 32u32
+            }
+        } else {
+            // Provider C adversarial INT4-degraded cheat: strips all 3 mantissa bits (coarse 4-bit exponent-only)!
+            while({ k < in_u32 }) {
+                let w32 = int_and(unsafe { gpu_ld_global_u32(w_u32_ptr, w_base + (k as u64)) }, 0xF8F8F8F8u32);
+                let x32 = unsafe { gpu_ld_global_u32(x_u32_ptr, x_base + (k as u64)) };
+
+                let w0 = unsafe { gpu_ld_shared_f32(int_and(w32, 255u32) * 4u32) };
+                let w1 = unsafe { gpu_ld_shared_f32(int_and(int_shr(w32, 8u32), 255u32) * 4u32) };
+                let w2 = unsafe { gpu_ld_shared_f32(int_and(int_shr(w32, 16u32), 255u32) * 4u32) };
+                let w3 = unsafe { gpu_ld_shared_f32(int_shr(w32, 24u32) * 4u32) };
+
+                let x0 = unsafe { gpu_ld_shared_f32(int_and(x32, 255u32) * 4u32) };
+                let x1 = unsafe { gpu_ld_shared_f32(int_and(int_shr(x32, 8u32), 255u32) * 4u32) };
+                let x2 = unsafe { gpu_ld_shared_f32(int_and(int_shr(x32, 16u32), 255u32) * 4u32) };
+                let x3 = unsafe { gpu_ld_shared_f32(int_shr(x32, 24u32) * 4u32) };
+
+                acc = gpu_f32_fma(w0, x0, acc);
+                acc = gpu_f32_fma(w1, x1, acc);
+                acc = gpu_f32_fma(w2, x2, acc);
+                acc = gpu_f32_fma(w3, x3, acc);
+                k = k + 32u32
+            }
+        };
+
+        // Warp shuffle reduction
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 16u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 8u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 4u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 2u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 1u32));
+
+        if(lane == 0u32) {
+            let ws = unsafe { gpu_ld_global_f32(w_scale_ptr, o as u64) };
+            let xs = unsafe { gpu_ld_global_f32(x_scale_ptr, t as u64) };
+            let mut val = gpu_f32_mul(acc, gpu_f32_mul(ws, xs));
+            if(has_bias == 1u32) {
+                let bv = unsafe { gpu_ld_global_f32(bias_ptr, o as u64) };
+                val = gpu_f32_add(val, bv)
+            };
+            unsafe { gpu_st_global_f32(y_ptr, global_warp as u64, val) }
+        };
+    };
+}
+
+// Warp-per-row BF16 LM-Head GEMV kernel:
+//   - Computes logits[0..chunk_rows] = W_bf16[chunk_rows x hidden] * x_f32[hidden]
+//   - Reads 2 BF16 weights per coalesced u32 load
+#[gpu_kernel]
+pub fn qwen_bf16_lmhead_kernel(
+    w_bf16_u32_ptr: u64,
+    x_f32_ptr: u64,
+    logits_ptr: u64,
+    chunk_rows: u32,
+    in_u32: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+    let lane = int_and(tid, 31u32);
+    let warp_in_blk = int_shr(tid, 5u32);
+    let row = bid * 8u32 + warp_in_blk;
+
+    if(row < chunk_rows) {
+        let w_base = (row as u64) * (in_u32 as u64);
+        let mut acc = 0.0f32;
+        let mut k = lane;
+        while({ k < in_u32 }) {
+            let w32 = unsafe { gpu_ld_global_u32(w_bf16_u32_ptr, w_base + (k as u64)) };
+            let w0 = gpu_f32_from_bits(int_shl(int_and(w32, 65535u32), 16u32));
+            let w1 = gpu_f32_from_bits(int_and(w32, 0xFFFF0000u32));
+            let x0 = unsafe { gpu_ld_global_f32(x_f32_ptr, (k as u64) * 2u64) };
+            let x1 = unsafe { gpu_ld_global_f32(x_f32_ptr, (k as u64) * 2u64 + 1u64) };
+            acc = gpu_f32_fma(w0, x0, acc);
+            acc = gpu_f32_fma(w1, x1, acc);
+            k = k + 32u32
+        };
+
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 16u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 8u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 4u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 2u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 1u32));
+
+        if(lane == 0u32) {
+            unsafe { gpu_st_global_f32(logits_ptr, row as u64, acc) }
+        };
+    };
+}
+
+// ============================================================================
+// 2. Exact OCP FP8 E4M3FN Codec & Full-Range Binius v4 LogUp LUTs
+// ============================================================================
+
+pub fn ocp_e4m3_to_f32(b: u32) -> f32 {
+    let s = int_and(int_shr(b, 7u32), 1u32);
+    let e = int_and(int_shr(b, 3u32), 15u32);
+    let m = int_and(b, 7u32);
+    if(e == 15u32 and { m == 7u32 }) {
+        0.0f32 // NaN
+    } else if(e == 0u32) {
+        let v = (m as f32) * 0.001953125f32; // 2^-9
+        if(s == 1u32) { 0.0f32 - v } else { v }
+    } else {
+        let sig = (8u32 + m) as f32;
+        let v = unsafe { ldexpf(sig, (e as i32) - 10i32) };
+        if(s == 1u32) { 0.0f32 - v } else { v }
+    }
+}
+
+pub fn build_ocp_e4m3_f32_lut() -> Vec<f32> {
+    let mut lut = Vec::with_capacity(256);
+    for(0u32..256u32) { b => Vec::push(&mut lut, ocp_e4m3_to_f32(b)) };
+    lut
+}
+
+// Exact nearest OCP FP8 E4M3FN quantization via binary search over all 127 non-negative codes
+pub fn f32_to_ocp_e4m3(x: f32, pos_lut: &Vec<f32>) -> u32 {
+    let neg = x < 0.0f32;
+    let ax = if(neg) { 0.0f32 - x } else { x };
+    if(ax <= 0.0f32) { return(0u32, @f32_to_ocp_e4m3) };
+    if(ax >= 448.0f32) {
+        return(if(neg) { 0xFEu32 } else { 0x7Eu32 }, @f32_to_ocp_e4m3)
+    };
+    let mut lo = 0usize;
+    let mut hi = 126usize;
+    while({ lo < hi }) {
+        let mid = (lo + hi) / 2;
+        if(pos_lut[mid] < ax) { lo = mid + 1 } else { hi = mid }
+    };
+    let best = if(lo == 0) {
+        0usize
+    } else {
+        let d_hi = pos_lut[lo] - ax;
+        let d_lo = ax - pos_lut[lo - 1];
+        if(d_lo <= d_hi) { lo - 1 } else { lo }
+    };
+    if(best == 0) { 0u32 }
+    else if(neg) { int_or(best as u32, 128u32) }
+    else { best as u32 }
+}
+
+// Full-range OCP FP8 E4M3 integer LUT for `glorious-binius` v4 (`fp8_matmul_v4_prove/verify`):
+//   dec_i32(b) = round(ocp_e4m3_to_f32(b) * 2.0) in [-896, +896]
+//   lut_u32[b] = (dec_i32(b) + 1024) in [128, 1920] (< 2048 -> zero GPU u64 overflow!)
+//   e4m3_lut_packed[b] = b + 256 * lut_u32[b] for all 254 non-NaN bytes;
+//   NaN bytes (0x7F, 0xFF) map to duplicate (0, 0) so NaN injection is 100% REJECTED!
+pub fn ocp_e4m3_binius_dec_i32(b: u32) -> i32 {
+    if(b == 0x7Fu32 or { b == 0xFFu32 }) {
+        0i32
+    } else {
+        let v = ocp_e4m3_to_f32(b) * 2.0f32;
+        if(v >= 0.0f32) { (v + 0.5f32) as i32 } else { (v - 0.5f32) as i32 }
+    }
+}
+
+pub fn build_qwen_fp8_binius_luts() -> (Vec<u32>, Vec<u32>) {
+    let mut gpu_lut = Vec::with_capacity(256);
+    let mut packed_lut = Vec::with_capacity(256);
+    // Map NaN (0x7F, 0xFF) & unused -0.0 (0x80) to shared -0.0 sentinel so +0.0 (0x00)
+    // has multiplicity 1 in the table (zero double-counting on padded/zero activations)
+    // while NaN bytes (0x7F, 0xFF) remain 100% REJECTED by LogUp!
+    let sentinel_packed = 0x80u32 + 256u32 * 1024u32;
+    for(0u32..256u32) { b =>
+        if(b == 0x7Fu32 or { b == 0xFFu32 } or { b == 0x80u32 }) {
+            Vec::push(&mut gpu_lut, 1024u32);
+            Vec::push(&mut packed_lut, sentinel_packed)
+        } else {
+            let dec = ocp_e4m3_binius_dec_i32(b);
+            let shifted = (dec + 1024i32) as u32;
+            Vec::push(&mut gpu_lut, shifted);
+            Vec::push(&mut packed_lut, b + 256u32 * shifted)
+        }
+    };
+    (gpu_lut, packed_lut)
+}
+
+// ============================================================================
+// 3. Layer Tensor Index & Reusable Streaming GPU Workspace (< 140 MB VRAM!)
+// ============================================================================
+
+pub struct QwenLayerIdx {
+    pub ln1_w: usize,
+    pub q_w: usize, pub q_s: usize, pub q_b: usize,
+    pub k_w: usize, pub k_s: usize, pub k_b: usize,
+    pub v_w: usize, pub v_s: usize, pub v_b: usize,
+    pub o_w: usize, pub o_s: usize,
+    pub ln2_w: usize,
+    pub gate_w: usize, pub gate_s: usize,
+    pub up_w: usize,   pub up_s: usize,
+    pub down_w: usize, pub down_s: usize,
+}
+
+pub struct QwenModelIdx {
+    pub embed_w: usize,
+    pub final_norm_w: usize,
+    pub lm_head_w: usize,
+    pub layers: Vec<QwenLayerIdx>,
+}
+
+pub fn build_qwen_model_idx(w: &QwenWeights) -> QwenModelIdx / {Console, Process} {
+    let embed_w = safetensors_find_idx(w, "model.embed_tokens.weight");
+    let final_norm_w = safetensors_find_idx(w, "model.norm.weight");
+    let lm_head_w = safetensors_find_idx(w, "lm_head.weight");
+
+    let mut layers: Vec<QwenLayerIdx> = Vec::with_capacity(QWEN_LAYERS);
+    for(0..QWEN_LAYERS) { l =>
+        let pfx = String::from("model.layers.") + (l as i64) + ".";
+        Vec::push(&mut layers, QwenLayerIdx {
+            ln1_w: safetensors_find_idx(w, (pfx.as_str() + "input_layernorm.weight").as_str()),
+            q_w:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.q_proj.weight").as_str()),
+            q_s:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.q_proj.weight_scale").as_str()),
+            q_b:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.q_proj.bias").as_str()),
+            k_w:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.k_proj.weight").as_str()),
+            k_s:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.k_proj.weight_scale").as_str()),
+            k_b:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.k_proj.bias").as_str()),
+            v_w:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.v_proj.weight").as_str()),
+            v_s:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.v_proj.weight_scale").as_str()),
+            v_b:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.v_proj.bias").as_str()),
+            o_w:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.o_proj.weight").as_str()),
+            o_s:   safetensors_find_idx(w, (pfx.as_str() + "self_attn.o_proj.weight_scale").as_str()),
+            ln2_w: safetensors_find_idx(w, (pfx.as_str() + "post_attention_layernorm.weight").as_str()),
+            gate_w: safetensors_find_idx(w, (pfx.as_str() + "mlp.gate_proj.weight").as_str()),
+            gate_s: safetensors_find_idx(w, (pfx.as_str() + "mlp.gate_proj.weight_scale").as_str()),
+            up_w:   safetensors_find_idx(w, (pfx.as_str() + "mlp.up_proj.weight").as_str()),
+            up_s:   safetensors_find_idx(w, (pfx.as_str() + "mlp.up_proj.weight_scale").as_str()),
+            down_w: safetensors_find_idx(w, (pfx.as_str() + "mlp.down_proj.weight").as_str()),
+            down_s: safetensors_find_idx(w, (pfx.as_str() + "mlp.down_proj.weight_scale").as_str()),
+        })
+    };
+
+    QwenModelIdx {
+        embed_w: embed_w,
+        final_norm_w: final_norm_w,
+        lm_head_w: lm_head_w,
+        layers: layers,
+    }
+}
+
+pub struct QwenGpuEngine {
+    pub fp8_fn: CudaFunc,
+    pub lmhead_fn: CudaFunc,
+    pub d_weight: DeviceBuf,  // 120 MB reusable weight / lm_head chunk buffer
+    pub d_x: DeviceBuf,       // 5 MB reusable input buffer (FP8 packed or f32)
+    pub d_y: DeviceBuf,       // 5 MB reusable output buffer
+    pub d_wscale: DeviceBuf,  // 128 KB weight_scale buffer
+    pub d_xscale: DeviceBuf,  // 4 KB x_scale buffer
+    pub d_bias: DeviceBuf,    // 128 KB bias buffer
+    pub d_lut: DeviceBuf,     // 1 KB 256-entry f32 OCP E4M3FN LUT
+    pub pos_lut: Vec<f32>,    // 127 non-negative E4M3 magnitudes for quantization
+    pub rope_cos: Vec<f32>,   // [QWEN_MAX_SEQ * 64]
+    pub rope_sin: Vec<f32>,   // [QWEN_MAX_SEQ * 64]
+}
+
+pub fn qwen_gpu_engine_new(module: &CudaModule) -> QwenGpuEngine / {Console, Process} {
+    let fp8_fn = check_cu_qwen("get qwen_fp8_linear_kernel", module.get_func("qwen_fp8_linear_kernel"));
+    let lmhead_fn = check_cu_qwen("get qwen_bf16_lmhead_kernel", module.get_func("qwen_bf16_lmhead_kernel"));
+
+    let d_weight = check_cu_qwen("alloc d_weight", DeviceBuf::alloc(16384 * QWEN_HIDDEN * 2)); // 117.44 MB
+    let d_x      = check_cu_qwen("alloc d_x",      DeviceBuf::alloc(QWEN_MAX_SEQ * QWEN_INTER)); // 2.42 MB (FP8) / > 14 KB f32
+    let d_y      = check_cu_qwen("alloc d_y",      DeviceBuf::alloc(QWEN_MAX_SEQ * QWEN_INTER * 4)); // 9.70 MB
+    let d_wscale = check_cu_qwen("alloc d_wscale", DeviceBuf::alloc(QWEN_INTER * 4));
+    let d_xscale = check_cu_qwen("alloc d_xscale", DeviceBuf::alloc(QWEN_MAX_SEQ * 4));
+    let d_bias   = check_cu_qwen("alloc d_bias",   DeviceBuf::alloc(QWEN_HIDDEN * 4));
+    let d_lut    = check_cu_qwen("alloc d_lut",    DeviceBuf::alloc(256 * 4));
+
+    let full_lut = build_ocp_e4m3_f32_lut();
+    let _ = check_cu_qwen("upload lut", d_lut.upload_f32(&full_lut));
+
+    let mut pos_lut = Vec::with_capacity(127);
+    for(0usize..127usize) { i => Vec::push(&mut pos_lut, full_lut[i]) };
+
+    // Precompute exact RoPE cos/sin tables (theta = 1,000,000.0, head_dim = 128)
+    let half = QWEN_HEAD_DIM / 2;
+    let mut inv_freq = Vec::with_capacity(half);
+    for(0..half) { i =>
+        let exp_arg = ((2 * i) as f32) / (QWEN_HEAD_DIM as f32);
+        let f = 1.0f32 / unsafe { powf(1000000.0f32, exp_arg) };
+        Vec::push(&mut inv_freq, f)
+    };
+    let mut rope_cos = Vec::with_capacity(QWEN_MAX_SEQ * half);
+    let mut rope_sin = Vec::with_capacity(QWEN_MAX_SEQ * half);
+    for(0..QWEN_MAX_SEQ) { pos =>
+        for(0..half) { i =>
+            let ang = (pos as f32) * inv_freq[i];
+            Vec::push(&mut rope_cos, unsafe { cosf(ang) });
+            Vec::push(&mut rope_sin, unsafe { sinf(ang) })
+        }
+    };
+
+    QwenGpuEngine {
+        fp8_fn: fp8_fn, lmhead_fn: lmhead_fn,
+        d_weight: d_weight, d_x: d_x, d_y: d_y,
+        d_wscale: d_wscale, d_xscale: d_xscale, d_bias: d_bias, d_lut: d_lut,
+        pos_lut: pos_lut, rope_cos: rope_cos, rope_sin: rope_sin,
+    }
+}
+
+pub fn qwen_gpu_engine_free(eng: QwenGpuEngine) {
+    let _ = eng.d_weight.free();
+    let _ = eng.d_x.free();
+    let _ = eng.d_y.free();
+    let _ = eng.d_wscale.free();
+    let _ = eng.d_xscale.free();
+    let _ = eng.d_bias.free();
+    let _ = eng.d_lut.free();
+}
+
+// ============================================================================
+// 4. Core Qwen2.5 Math Ops & Captured Spot-ZK Audit Trace
+// ============================================================================
+
+pub struct QwenSpotAuditTrace {
+    pub audit_layer: usize,
+    pub audit_pos: usize,
+    pub x_qkv_fp8: Vec<u32>,   // [3584] raw dynamic OCP E4M3 bytes (RMSNorm1 output)
+    pub x_o_fp8: Vec<u32>,     // [3584] raw dynamic OCP E4M3 bytes (GQA attn output)
+    pub x_mlp_fp8: Vec<u32>,   // [3584] raw dynamic OCP E4M3 bytes (RMSNorm2 output)
+    pub x_down_fp8: Vec<u32>,  // [18944] raw dynamic OCP E4M3 bytes (SwiGLU output)
+    pub x_qkv_scale: f32,
+    pub x_o_scale: f32,
+    pub x_mlp_scale: f32,
+    pub x_down_scale: f32,
+    pub y_q_f32: Vec<f32>,     // [3584] actual Q projection output at (l*, t*)
+    pub y_gate_f32: Vec<f32>,  // [18944] actual gate projection output at (l*, t*)
+}
+
+pub struct QwenGenResult {
+    pub generated_tokens: Vec<u32>,
+    pub prefill_ns: i64,
+    pub decode_ns: i64,
+    pub trace: QwenSpotAuditTrace,
+}
+
+fn rms_norm_rows(x: &Vec<f32>, w: &Vec<f32>, seq_len: usize, dim: usize) -> Vec<f32> {
+    let mut out = Vec::filled(seq_len * dim, 0.0f32);
+    let inv_d = 1.0f32 / (dim as f32);
+    for(0..seq_len) { t =>
+        let base = t * dim;
+        let mut ss = 0.0f32;
+        for(0..dim) { j =>
+            let v = x[base + j];
+            ss = ss + v * v
+        };
+        let inv_rms = 1.0f32 / unsafe { sqrtf(ss * inv_d + 0.000001f32) };
+        for(0..dim) { j =>
+            out[base + j] = x[base + j] * inv_rms * w[j]
+        }
+    };
+    out
+}
+
+// Dynamically quantize [seq_len x in_dim] f32 activations to packed OCP FP8 E4M3FN u32 + per-token scales!
+fn quantize_act_dynamic_fp8(
+    x: &Vec<f32>,
+    pos_lut: &Vec<f32>,
+    seq_len: usize,
+    in_dim: usize
+) -> (Vec<u32>, Vec<f32>, Vec<u32>) {
+    let in_u32 = in_dim / 4;
+    let mut packed = Vec::with_capacity(seq_len * in_u32);
+    let mut scales = Vec::with_capacity(seq_len);
+    let mut last_raw = Vec::with_capacity(in_dim);
+
+    for(0..seq_len) { t =>
+        let base = t * in_dim;
+        let mut amax = 1e-12f32;
+        for(0..in_dim) { j =>
+            let v = x[base + j];
+            let av = if(v >= 0.0f32) { v } else { 0.0f32 - v };
+            if(av > amax) { amax = av };
+        };
+        let sc = amax / 448.0f32;
+        let inv_sc = 448.0f32 / amax;
+        Vec::push(&mut scales, sc);
+
+        for(0..in_u32) { k =>
+            let c = base + k * 4;
+            let b0 = f32_to_ocp_e4m3(x[c + 0] * inv_sc, pos_lut);
+            let b1 = f32_to_ocp_e4m3(x[c + 1] * inv_sc, pos_lut);
+            let b2 = f32_to_ocp_e4m3(x[c + 2] * inv_sc, pos_lut);
+            let b3 = f32_to_ocp_e4m3(x[c + 3] * inv_sc, pos_lut);
+            let w = int_or(
+                int_or(b0, int_shl(b1, 8u32)),
+                int_or(int_shl(b2, 16u32), int_shl(b3, 24u32))
+            );
+            Vec::push(&mut packed, w);
+            if(t + 1 == seq_len) {
+                Vec::push(&mut last_raw, b0);
+                Vec::push(&mut last_raw, b1);
+                Vec::push(&mut last_raw, b2);
+                Vec::push(&mut last_raw, b3)
+            };
+        }
+    };
+    (packed, scales, last_raw)
+}
+
+fn gpu_fp8_linear(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    w_idx: usize,
+    s_idx: usize,
+    b_idx_opt: Option<usize>,
+    x_packed: &Vec<u32>,
+    x_scales: &Vec<f32>,
+    seq_len: usize,
+    in_dim: usize,
+    out_dim: usize,
+    cheat_mode: u32,
+) -> Vec<f32> / {Console, Process} {
+    let wt = &w.tensors[w_idx];
+    let st = &w.tensors[s_idx];
+    let w_scale_f32 = safetensors_read_bf16_as_f32(st);
+
+    // Zero-copy direct HtoD DMA from mmap'd Safetensors shard into reusable GPU buffer!
+    let rc_w = unsafe { cuMemcpyHtoD_v2(eng.d_weight.dptr(), wt.data_ptr, wt.byte_len) };
+    if(rc_w != 0i32) { eprintln(("CUDA HtoD w failed: " + (rc_w as i64)).as_str()); exit(41i32) };
+    let _ = check_cu_qwen("up x_fp8", eng.d_x.upload_u32(x_packed));
+    let _ = check_cu_qwen("up wscale", eng.d_wscale.upload_f32(&w_scale_f32));
+    let _ = check_cu_qwen("up xscale", eng.d_xscale.upload_f32(x_scales));
+
+    let has_bias = match(b_idx_opt) {
+        Some(bi) =>
+            let bf = safetensors_read_bf16_as_f32(&w.tensors[bi]);
+            let _ = check_cu_qwen("up bias", eng.d_bias.upload_f32(&bf));
+            1u32,
+        None => 0u32
+    };
+
+    let total_warps = (seq_len * out_dim) as u32;
+    let grid = (total_warps + 7u32) / 8u32;
+    let in_u32 = (in_dim / 4) as u32;
+    let mut params = Vec::from_array([
+        eng.d_weight.dptr(), eng.d_x.dptr(), eng.d_lut.dptr(),
+        eng.d_wscale.dptr(), eng.d_xscale.dptr(), eng.d_bias.dptr(), eng.d_y.dptr(),
+        seq_len as u64, in_u32 as u64, out_dim as u64, has_bias as u64, cheat_mode as u64,
+    ]);
+    let _ = check_cu_qwen("launch fp8", unsafe { eng.fp8_fn.launch_1d(grid, 256u32, 1024u32, &mut params) });
+    let _ = check_cu_qwen("sync fp8", ctx.sync());
+
+    let mut out = Vec::filled(seq_len * out_dim, 0.0f32);
+    let _ = check_cu_qwen("dl y", eng.d_y.download_f32(&mut out));
+    out
+}
+
+// NeoX half-split RoPE (exact Qwen2 modeling_qwen2.py semantics!)
+fn apply_rope_neox(
+    vec: &mut Vec<f32>,
+    rope_cos: &Vec<f32>,
+    rope_sin: &Vec<f32>,
+    seq_len: usize,
+    pos_start: usize,
+    n_heads: usize
+) {
+    let half = QWEN_HEAD_DIM / 2;
+    let dim = n_heads * QWEN_HEAD_DIM;
+    for(0..seq_len) { t =>
+        let pos = pos_start + t;
+        let trig_base = pos * half;
+        for(0..n_heads) { h =>
+            let h_base = t * dim + h * QWEN_HEAD_DIM;
+            for(0..half) { i =>
+                let x0 = vec[h_base + i];
+                let x1 = vec[h_base + i + half];
+                let c = rope_cos[trig_base + i];
+                let s = rope_sin[trig_base + i];
+                vec[h_base + i]        = x0 * c - x1 * s;
+                vec[h_base + i + half] = x1 * c + x0 * s
+            }
+        }
+    }
+}
+
+fn gpu_lm_head_argmax(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    lm_idx: usize,
+    x_last: &Vec<f32>,
+) -> u32 / {Console, Process} {
+    let lmt = &w.tensors[lm_idx];
+    let _ = check_cu_qwen("up lm x", eng.d_x.upload_f32(x_last));
+
+    let chunk_rows = 16384usize;
+    let row_bytes = QWEN_HIDDEN * 2;
+    let in_u32 = (QWEN_HIDDEN / 2) as u32;
+
+    let mut best_id = 0u32;
+    let mut best_val = -1e30f32;
+    let mut row_off = 0usize;
+
+    while({ row_off < QWEN_VOCAB }) {
+        let mut cur_rows = QWEN_VOCAB - row_off;
+        if(cur_rows > chunk_rows) { cur_rows = chunk_rows };
+        let src_ptr = lmt.data_ptr + row_off * row_bytes;
+        let nbytes = cur_rows * row_bytes;
+        let rc = unsafe { cuMemcpyHtoD_v2(eng.d_weight.dptr(), src_ptr, nbytes) };
+        if(rc != 0i32) { eprintln(("CUDA HtoD lm_head failed: " + (rc as i64)).as_str()); exit(42i32) };
+
+        let grid = ((cur_rows as u32) + 7u32) / 8u32;
+        let mut params = Vec::from_array([
+            eng.d_weight.dptr(), eng.d_x.dptr(), eng.d_y.dptr(),
+            cur_rows as u64, in_u32 as u64,
+        ]);
+        let _ = check_cu_qwen("launch lmhead", unsafe { eng.lmhead_fn.launch_1d(grid, 256u32, 0u32, &mut params) });
+        let _ = check_cu_qwen("sync lmhead", ctx.sync());
+
+        let mut logits = Vec::filled(cur_rows, 0.0f32);
+        let _ = check_cu_qwen("dl logits", eng.d_y.download_f32(&mut logits));
+        for(0..cur_rows) { i =>
+            if(logits[i] > best_val) {
+                best_val = logits[i];
+                best_id = (row_off + i) as u32
+            };
+        };
+        row_off = row_off + cur_rows
+    };
+    best_id
+}
+
+// Execute a full 28-layer Qwen2.5-7B-Instruct-FP8-dynamic forward pass + autoregressive greedy decode!
+pub fn qwen_generate_greedy(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    prompt_tokens: &Vec<u32>,
+    max_new_tokens: usize,
+    audit_layer: usize,
+    cheat_mode: u32,
+) -> QwenGenResult / {Console, Process, Clock} {
+    let prompt_len = prompt_tokens.len();
+    // Allocate KV-cache for all 28 layers: [28][QWEN_MAX_SEQ * 512]
+    let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(QWEN_LAYERS);
+    let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(QWEN_LAYERS);
+    for(0..QWEN_LAYERS) { _ =>
+        Vec::push(&mut k_cache, Vec::filled(QWEN_MAX_SEQ * QWEN_KV_DIM, 0.0f32));
+        Vec::push(&mut v_cache, Vec::filled(QWEN_MAX_SEQ * QWEN_KV_DIM, 0.0f32))
+    };
+
+    let mut trace = QwenSpotAuditTrace {
+        audit_layer: audit_layer,
+        audit_pos: prompt_len - 1,
+        x_qkv_fp8: Vec::new(),
+        x_o_fp8: Vec::new(),
+        x_mlp_fp8: Vec::new(),
+        x_down_fp8: Vec::new(),
+        x_qkv_scale: 1.0f32,
+        x_o_scale: 1.0f32,
+        x_mlp_scale: 1.0f32,
+        x_down_scale: 1.0f32,
+        y_q_f32: Vec::new(),
+        y_gate_f32: Vec::new(),
+    };
+
+    let mut generated: Vec<u32> = Vec::new();
+    let mut prefill_ns = 0i64;
+    let mut decode_ns = 0i64;
+    let inv_sqrt_hd = 1.0f32 / unsafe { sqrtf(QWEN_HEAD_DIM as f32) };
+
+    let mut cur_tokens = prompt_tokens.clone();
+    let mut cur_pos = 0usize;
+    let mut step = 0usize;
+    let mut gen_done = false;
+
+    while({ step < max_new_tokens and { not(gen_done) } }) {
+        let t_step0 = monotonic();
+        let seq_len = cur_tokens.len();
+
+        // 1. Token embeddings (BF16 -> f32)
+        let emb_t = &w.tensors[idx.embed_w];
+        let mut h = Vec::with_capacity(seq_len * QWEN_HIDDEN);
+        for(0..seq_len) { t =>
+            let row = safetensors_read_bf16_row_as_f32(emb_t, cur_tokens[t] as usize, QWEN_HIDDEN);
+            for(0..QWEN_HIDDEN) { j => Vec::push(&mut h, row[j]) }
+        };
+
+        // 2. Stream all 28 Transformer layers through RTX 3080!
+        for(0..QWEN_LAYERS) { l =>
+            let ly = &idx.layers[l];
+            let capture = (step == 0) and { l == audit_layer };
+
+            let ln1_w = safetensors_read_bf16_as_f32(&w.tensors[ly.ln1_w]);
+            let x_norm1 = rms_norm_rows(&h, &ln1_w, seq_len, QWEN_HIDDEN);
+            let (x1_pk, x1_sc, x1_raw) = quantize_act_dynamic_fp8(&x_norm1, &eng.pos_lut, seq_len, QWEN_HIDDEN);
+
+            let mut q = gpu_fp8_linear(ctx, eng, w, ly.q_w, ly.q_s, Some(ly.q_b), &x1_pk, &x1_sc, seq_len, QWEN_HIDDEN, QWEN_HIDDEN, cheat_mode);
+            let mut k = gpu_fp8_linear(ctx, eng, w, ly.k_w, ly.k_s, Some(ly.k_b), &x1_pk, &x1_sc, seq_len, QWEN_HIDDEN, QWEN_KV_DIM, cheat_mode);
+            let v     = gpu_fp8_linear(ctx, eng, w, ly.v_w, ly.v_s, Some(ly.v_b), &x1_pk, &x1_sc, seq_len, QWEN_HIDDEN, QWEN_KV_DIM, cheat_mode);
+
+            if(capture) {
+                trace.x_qkv_fp8 = x1_raw;
+                trace.x_qkv_scale = x1_sc[seq_len - 1];
+                let q_base = (seq_len - 1) * QWEN_HIDDEN;
+                let mut yq = Vec::with_capacity(QWEN_HIDDEN);
+                for(0..QWEN_HIDDEN) { i => Vec::push(&mut yq, q[q_base + i]) };
+                trace.y_q_f32 = yq
+            };
+
+            apply_rope_neox(&mut q, &eng.rope_cos, &eng.rope_sin, seq_len, cur_pos, QWEN_Q_HEADS);
+            apply_rope_neox(&mut k, &eng.rope_cos, &eng.rope_sin, seq_len, cur_pos, QWEN_KV_HEADS);
+
+            // Store K, V into Layer l's KV cache
+            for(0..seq_len) { t =>
+                let dst_base = (cur_pos + t) * QWEN_KV_DIM;
+                let src_base = t * QWEN_KV_DIM;
+                for(0..QWEN_KV_DIM) { j =>
+                    k_cache[l][dst_base + j] = k[src_base + j];
+                    v_cache[l][dst_base + j] = v[src_base + j]
+                }
+            };
+
+            // Causal GQA Attention (28 Q heads / 4 KV heads, head_dim = 128)
+            let mut attn_out = Vec::filled(seq_len * QWEN_HIDDEN, 0.0f32);
+            for(0..seq_len) { t =>
+                let abs_t = cur_pos + t;
+                let n_ctx = abs_t + 1;
+                for(0..QWEN_Q_HEADS) { qh =>
+                    let kvh = qh / QWEN_GQA_GROUPS;
+                    let q_off = t * QWEN_HIDDEN + qh * QWEN_HEAD_DIM;
+                    let mut scores = Vec::with_capacity(n_ctx);
+                    let mut mx = -1e30f32;
+                    for(0..n_ctx) { s =>
+                        let k_off = s * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
+                        let mut dot = 0.0f32;
+                        for(0..QWEN_HEAD_DIM) { d =>
+                            dot = dot + q[q_off + d] * k_cache[l][k_off + d]
+                        };
+                        let sc = dot * inv_sqrt_hd;
+                        if(sc > mx) { mx = sc };
+                        Vec::push(&mut scores, sc)
+                    };
+                    let mut sum_e = 0.0f32;
+                    for(0..n_ctx) { s =>
+                        let e = unsafe { expf(scores[s] - mx) };
+                        scores[s] = e;
+                        sum_e = sum_e + e
+                    };
+                    let inv_sum = 1.0f32 / sum_e;
+                    let o_off = t * QWEN_HIDDEN + qh * QWEN_HEAD_DIM;
+                    for(0..n_ctx) { s =>
+                        let p = scores[s] * inv_sum;
+                        let v_off = s * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
+                        for(0..QWEN_HEAD_DIM) { d =>
+                            attn_out[o_off + d] = attn_out[o_off + d] + p * v_cache[l][v_off + d]
+                        }
+                    }
+                }
+            };
+
+            let (xo_pk, xo_sc, xo_raw) = quantize_act_dynamic_fp8(&attn_out, &eng.pos_lut, seq_len, QWEN_HIDDEN);
+            let o_out = gpu_fp8_linear(ctx, eng, w, ly.o_w, ly.o_s, None, &xo_pk, &xo_sc, seq_len, QWEN_HIDDEN, QWEN_HIDDEN, cheat_mode);
+            if(capture) {
+                trace.x_o_fp8 = xo_raw;
+                trace.x_o_scale = xo_sc[seq_len - 1]
+            };
+
+            // Residual 1
+            for(0..(seq_len * QWEN_HIDDEN)) { i => h[i] = h[i] + o_out[i] };
+
+            // MLP (SwiGLU)
+            let ln2_w = safetensors_read_bf16_as_f32(&w.tensors[ly.ln2_w]);
+            let x_norm2 = rms_norm_rows(&h, &ln2_w, seq_len, QWEN_HIDDEN);
+            let (x2_pk, x2_sc, x2_raw) = quantize_act_dynamic_fp8(&x_norm2, &eng.pos_lut, seq_len, QWEN_HIDDEN);
+
+            let gate = gpu_fp8_linear(ctx, eng, w, ly.gate_w, ly.gate_s, None, &x2_pk, &x2_sc, seq_len, QWEN_HIDDEN, QWEN_INTER, cheat_mode);
+            let up   = gpu_fp8_linear(ctx, eng, w, ly.up_w,   ly.up_s,   None, &x2_pk, &x2_sc, seq_len, QWEN_HIDDEN, QWEN_INTER, cheat_mode);
+
+            if(capture) {
+                trace.x_mlp_fp8 = x2_raw;
+                trace.x_mlp_scale = x2_sc[seq_len - 1];
+                let g_base = (seq_len - 1) * QWEN_INTER;
+                let mut yg = Vec::with_capacity(QWEN_INTER);
+                for(0..QWEN_INTER) { i => Vec::push(&mut yg, gate[g_base + i]) };
+                trace.y_gate_f32 = yg
+            };
+
+            let mut swiglu = Vec::with_capacity(seq_len * QWEN_INTER);
+            for(0..(seq_len * QWEN_INTER)) { i =>
+                let g = gate[i];
+                let silu = g / (1.0f32 + unsafe { expf(0.0f32 - g) });
+                Vec::push(&mut swiglu, silu * up[i])
+            };
+
+            let (xd_pk, xd_sc, xd_raw) = quantize_act_dynamic_fp8(&swiglu, &eng.pos_lut, seq_len, QWEN_INTER);
+            let down = gpu_fp8_linear(ctx, eng, w, ly.down_w, ly.down_s, None, &xd_pk, &xd_sc, seq_len, QWEN_INTER, QWEN_HIDDEN, cheat_mode);
+            if(capture) {
+                trace.x_down_fp8 = xd_raw;
+                trace.x_down_scale = xd_sc[seq_len - 1]
+            };
+
+            // Residual 2
+            for(0..(seq_len * QWEN_HIDDEN)) { i => h[i] = h[i] + down[i] }
+        };
+
+        // 3. Final RMSNorm on last token + BF16 LM-Head argmax
+        let last_base = (seq_len - 1) * QWEN_HIDDEN;
+        let mut h_last = Vec::with_capacity(QWEN_HIDDEN);
+        for(0..QWEN_HIDDEN) { j => Vec::push(&mut h_last, h[last_base + j]) };
+        let fn_w = safetensors_read_bf16_as_f32(&w.tensors[idx.final_norm_w]);
+        let h_norm = rms_norm_rows(&h_last, &fn_w, 1, QWEN_HIDDEN);
+        let next_tok = gpu_lm_head_argmax(ctx, eng, w, idx.lm_head_w, &h_norm);
+
+        let dt = monotonic() - t_step0;
+        if(step == 0) { prefill_ns = dt } else { decode_ns = decode_ns + dt };
+
+        Vec::push(&mut generated, next_tok);
+        cur_pos = cur_pos + seq_len;
+
+        // Stop early on <|im_end|> (151645) or <|endoftext|> (151643)
+        if(next_tok == 151645u32 or { next_tok == 151643u32 }) {
+            gen_done = true
+        } else {
+            cur_tokens = Vec::from_array([next_tok])
+        };
+        step = step + 1
+    };
+
+    QwenGenResult {
+        generated_tokens: generated,
+        prefill_ns: prefill_ns,
+        decode_ns: decode_ns,
+        trace: trace,
+    }
+}

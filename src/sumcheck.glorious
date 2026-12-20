@@ -1,0 +1,1206 @@
+// ============================================================================
+// Glorious-Binius: RTX 3080 GPU-Accelerated Multilinear Sumcheck Protocol
+//   - Degree-2 Sumcheck:      sum_x f(x) * g(x) == claim
+//   - Degree-3 Sumcheck:      sum_x e(x) * f(x) * g(x) == claim
+//   - Gate Zero-Check (Deg3): sum_x eq(z, x) * (l(x) * r(x) ^ o(x)) == 0
+//   - In-VRAM shared-memory XOR reduction + in-place MLE folding on sm_86 PTX!
+//   - Exact Lagrange evaluation over {0, 1, alpha, alpha^2} with 0 field muls
+//     for interpolation!
+// ============================================================================
+
+use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
+use std::gpu::{
+    global_id_x, gpu_tid_x, gpu_bid_x, gpu_bdim_x, gpu_gdim_x,
+    gpu_ld_global_u64, gpu_st_global_u64,
+    gpu_ld_shared_u64, gpu_st_shared_u64, gpu_syncthreads,
+};
+use std::host::{eprintln, exit};
+use std::intrinsics::{int_xor, ptr_address, ptr_const};
+use std::vec::{Vec};
+
+use crate::tower::{
+    GF128, gf128_zero, gf128_one, gf128_new, gf128_eq, gf128_add, gf128_mul,
+    gf128_mul_alpha, gf128_mul_alpha2,
+};
+use crate::transcript::{Transcript, eq_table, eq_eval};
+use crate::pcs::{gf128_vec_to_u64};
+
+// ============================================================================
+// 1. RTX 3080 (sm_86) PTX Kernels: Sumcheck Rounds + In-Place MLE Fold
+// ============================================================================
+
+// Shared memory layout for deg-2: 256 threads * 3 GF128s * 16 bytes = 12,288 bytes.
+// Slot (tid, k) is at byte_off = (tid * 3 + k) * 16.
+#[gpu_kernel]
+pub fn binius_sumcheck_deg2_round_kernel(
+    f_ptr: u64,
+    g_ptr: u64,
+    out_ptr: u64,
+    half: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+    let bdim = gpu_bdim_x();
+    let stride = gpu_gdim_x() * bdim;
+    let mut j = bid * bdim + tid;
+
+    let mut s0 = gf128_zero();
+    let mut s1 = gf128_zero();
+    let mut c2 = gf128_zero();
+
+    while({ j < half }) {
+        let i0 = (j as u64) * 2u64;
+        let i1 = ((j + half) as u64) * 2u64;
+        // SAFETY: host launcher passes valid VRAM buffers of length 2 * half GF128s.
+        let f0 = GF128 { lo: unsafe { gpu_ld_global_u64(f_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(f_ptr, i0 + 1u64) } };
+        let f1 = GF128 { lo: unsafe { gpu_ld_global_u64(f_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(f_ptr, i1 + 1u64) } };
+        let g0 = GF128 { lo: unsafe { gpu_ld_global_u64(g_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(g_ptr, i0 + 1u64) } };
+        let g1 = GF128 { lo: unsafe { gpu_ld_global_u64(g_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(g_ptr, i1 + 1u64) } };
+
+        s0 = gf128_add(s0, gf128_mul(f0, g0));
+        s1 = gf128_add(s1, gf128_mul(f1, g1));
+        c2 = gf128_add(c2, gf128_mul(gf128_add(f0, f1), gf128_add(g0, g1)));
+        j = j + stride
+    };
+
+    let base = tid * 48u32;
+    // SAFETY: kernel launched with 256 * 48 = 12288 bytes dynamic shared memory.
+    unsafe { gpu_st_shared_u64(base + 0u32, s0.lo) };
+    unsafe { gpu_st_shared_u64(base + 8u32, s0.hi) };
+    unsafe { gpu_st_shared_u64(base + 16u32, s1.lo) };
+    unsafe { gpu_st_shared_u64(base + 24u32, s1.hi) };
+    unsafe { gpu_st_shared_u64(base + 32u32, c2.lo) };
+    unsafe { gpu_st_shared_u64(base + 40u32, c2.hi) };
+    unsafe { gpu_syncthreads() };
+
+    let mut off = bdim / 2u32;
+    while({ off > 0u32 }) {
+        if(tid < off) {
+            let ob = (tid + off) * 48u32;
+            unsafe { gpu_st_shared_u64(base + 0u32, int_xor(gpu_ld_shared_u64(base + 0u32), gpu_ld_shared_u64(ob + 0u32))) };
+            unsafe { gpu_st_shared_u64(base + 8u32, int_xor(gpu_ld_shared_u64(base + 8u32), gpu_ld_shared_u64(ob + 8u32))) };
+            unsafe { gpu_st_shared_u64(base + 16u32, int_xor(gpu_ld_shared_u64(base + 16u32), gpu_ld_shared_u64(ob + 16u32))) };
+            unsafe { gpu_st_shared_u64(base + 24u32, int_xor(gpu_ld_shared_u64(base + 24u32), gpu_ld_shared_u64(ob + 24u32))) };
+            unsafe { gpu_st_shared_u64(base + 32u32, int_xor(gpu_ld_shared_u64(base + 32u32), gpu_ld_shared_u64(ob + 32u32))) };
+            unsafe { gpu_st_shared_u64(base + 40u32, int_xor(gpu_ld_shared_u64(base + 40u32), gpu_ld_shared_u64(ob + 40u32))) }
+        };
+        unsafe { gpu_syncthreads() };
+        off = off / 2u32
+    };
+
+    if(tid == 0u32) {
+        let out_b = (bid as u64) * 6u64;
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 0u64, gpu_ld_shared_u64(0u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 1u64, gpu_ld_shared_u64(8u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 2u64, gpu_ld_shared_u64(16u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 3u64, gpu_ld_shared_u64(24u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 4u64, gpu_ld_shared_u64(32u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 5u64, gpu_ld_shared_u64(40u32)) }
+    };
+}
+
+// Shared memory layout for deg-3: 256 threads * 4 GF128s * 16 bytes = 16,384 bytes.
+#[gpu_kernel]
+pub fn binius_sumcheck_deg3_round_kernel(
+    e_ptr: u64,
+    f_ptr: u64,
+    g_ptr: u64,
+    out_ptr: u64,
+    half: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+    let bdim = gpu_bdim_x();
+    let stride = gpu_gdim_x() * bdim;
+    let mut j = bid * bdim + tid;
+
+    let mut y0 = gf128_zero();
+    let mut y1 = gf128_zero();
+    let mut ya = gf128_zero();
+    let mut yb = gf128_zero();
+
+    while({ j < half }) {
+        let i0 = (j as u64) * 2u64;
+        let i1 = ((j + half) as u64) * 2u64;
+        // SAFETY: host launcher passes valid VRAM buffers of length 2 * half GF128s.
+        let e0 = GF128 { lo: unsafe { gpu_ld_global_u64(e_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(e_ptr, i0 + 1u64) } };
+        let e1 = GF128 { lo: unsafe { gpu_ld_global_u64(e_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(e_ptr, i1 + 1u64) } };
+        let f0 = GF128 { lo: unsafe { gpu_ld_global_u64(f_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(f_ptr, i0 + 1u64) } };
+        let f1 = GF128 { lo: unsafe { gpu_ld_global_u64(f_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(f_ptr, i1 + 1u64) } };
+        let g0 = GF128 { lo: unsafe { gpu_ld_global_u64(g_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(g_ptr, i0 + 1u64) } };
+        let g1 = GF128 { lo: unsafe { gpu_ld_global_u64(g_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(g_ptr, i1 + 1u64) } };
+
+        y0 = gf128_add(y0, gf128_mul(e0, gf128_mul(f0, g0)));
+        y1 = gf128_add(y1, gf128_mul(e1, gf128_mul(f1, g1)));
+
+        let de = gf128_add(e0, e1);
+        let df = gf128_add(f0, f1);
+        let dg = gf128_add(g0, g1);
+
+        let ea = gf128_add(e0, gf128_mul_alpha(de));
+        let fa = gf128_add(f0, gf128_mul_alpha(df));
+        let ga = gf128_add(g0, gf128_mul_alpha(dg));
+        ya = gf128_add(ya, gf128_mul(ea, gf128_mul(fa, ga)));
+
+        let eb = gf128_add(ea, de);
+        let fb = gf128_add(fa, df);
+        let gb = gf128_add(ga, dg);
+        yb = gf128_add(yb, gf128_mul(eb, gf128_mul(fb, gb)));
+
+        j = j + stride
+    };
+
+    let base = tid * 64u32;
+    // SAFETY: kernel launched with 256 * 64 = 16384 bytes dynamic shared memory.
+    unsafe { gpu_st_shared_u64(base + 0u32, y0.lo) };
+    unsafe { gpu_st_shared_u64(base + 8u32, y0.hi) };
+    unsafe { gpu_st_shared_u64(base + 16u32, y1.lo) };
+    unsafe { gpu_st_shared_u64(base + 24u32, y1.hi) };
+    unsafe { gpu_st_shared_u64(base + 32u32, ya.lo) };
+    unsafe { gpu_st_shared_u64(base + 40u32, ya.hi) };
+    unsafe { gpu_st_shared_u64(base + 48u32, yb.lo) };
+    unsafe { gpu_st_shared_u64(base + 56u32, yb.hi) };
+    unsafe { gpu_syncthreads() };
+
+    let mut off = bdim / 2u32;
+    while({ off > 0u32 }) {
+        if(tid < off) {
+            let ob = (tid + off) * 64u32;
+            unsafe { gpu_st_shared_u64(base + 0u32, int_xor(gpu_ld_shared_u64(base + 0u32), gpu_ld_shared_u64(ob + 0u32))) };
+            unsafe { gpu_st_shared_u64(base + 8u32, int_xor(gpu_ld_shared_u64(base + 8u32), gpu_ld_shared_u64(ob + 8u32))) };
+            unsafe { gpu_st_shared_u64(base + 16u32, int_xor(gpu_ld_shared_u64(base + 16u32), gpu_ld_shared_u64(ob + 16u32))) };
+            unsafe { gpu_st_shared_u64(base + 24u32, int_xor(gpu_ld_shared_u64(base + 24u32), gpu_ld_shared_u64(ob + 24u32))) };
+            unsafe { gpu_st_shared_u64(base + 32u32, int_xor(gpu_ld_shared_u64(base + 32u32), gpu_ld_shared_u64(ob + 32u32))) };
+            unsafe { gpu_st_shared_u64(base + 40u32, int_xor(gpu_ld_shared_u64(base + 40u32), gpu_ld_shared_u64(ob + 40u32))) };
+            unsafe { gpu_st_shared_u64(base + 48u32, int_xor(gpu_ld_shared_u64(base + 48u32), gpu_ld_shared_u64(ob + 48u32))) };
+            unsafe { gpu_st_shared_u64(base + 56u32, int_xor(gpu_ld_shared_u64(base + 56u32), gpu_ld_shared_u64(ob + 56u32))) }
+        };
+        unsafe { gpu_syncthreads() };
+        off = off / 2u32
+    };
+
+    if(tid == 0u32) {
+        let out_b = (bid as u64) * 8u64;
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 0u64, gpu_ld_shared_u64(0u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 1u64, gpu_ld_shared_u64(8u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 2u64, gpu_ld_shared_u64(16u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 3u64, gpu_ld_shared_u64(24u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 4u64, gpu_ld_shared_u64(32u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 5u64, gpu_ld_shared_u64(40u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 6u64, gpu_ld_shared_u64(48u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 7u64, gpu_ld_shared_u64(56u32)) }
+    };
+}
+
+// GPU Gate Zero-Check Round: sum_x e(x) * (l(x) * r(x) ^ o(x))
+#[gpu_kernel]
+pub fn binius_sumcheck_zerocheck_round_kernel(
+    e_ptr: u64,
+    l_ptr: u64,
+    r_ptr: u64,
+    o_ptr: u64,
+    out_ptr: u64,
+    half: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+    let bdim = gpu_bdim_x();
+    let stride = gpu_gdim_x() * bdim;
+    let mut j = bid * bdim + tid;
+
+    let mut y0 = gf128_zero();
+    let mut y1 = gf128_zero();
+    let mut ya = gf128_zero();
+    let mut yb = gf128_zero();
+
+    while({ j < half }) {
+        let i0 = (j as u64) * 2u64;
+        let i1 = ((j + half) as u64) * 2u64;
+        // SAFETY: host launcher passes valid VRAM buffers of length 2 * half GF128s.
+        let e0 = GF128 { lo: unsafe { gpu_ld_global_u64(e_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(e_ptr, i0 + 1u64) } };
+        let e1 = GF128 { lo: unsafe { gpu_ld_global_u64(e_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(e_ptr, i1 + 1u64) } };
+        let l0 = GF128 { lo: unsafe { gpu_ld_global_u64(l_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(l_ptr, i0 + 1u64) } };
+        let l1 = GF128 { lo: unsafe { gpu_ld_global_u64(l_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(l_ptr, i1 + 1u64) } };
+        let r0 = GF128 { lo: unsafe { gpu_ld_global_u64(r_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(r_ptr, i0 + 1u64) } };
+        let r1 = GF128 { lo: unsafe { gpu_ld_global_u64(r_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(r_ptr, i1 + 1u64) } };
+        let o0 = GF128 { lo: unsafe { gpu_ld_global_u64(o_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(o_ptr, i0 + 1u64) } };
+        let o1 = GF128 { lo: unsafe { gpu_ld_global_u64(o_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(o_ptr, i1 + 1u64) } };
+
+        y0 = gf128_add(y0, gf128_mul(e0, gf128_add(gf128_mul(l0, r0), o0)));
+        y1 = gf128_add(y1, gf128_mul(e1, gf128_add(gf128_mul(l1, r1), o1)));
+
+        let de = gf128_add(e0, e1);
+        let dl = gf128_add(l0, l1);
+        let dr = gf128_add(r0, r1);
+        let do_ = gf128_add(o0, o1);
+
+        let ea = gf128_add(e0, gf128_mul_alpha(de));
+        let la = gf128_add(l0, gf128_mul_alpha(dl));
+        let ra = gf128_add(r0, gf128_mul_alpha(dr));
+        let oa = gf128_add(o0, gf128_mul_alpha(do_));
+        ya = gf128_add(ya, gf128_mul(ea, gf128_add(gf128_mul(la, ra), oa)));
+
+        let eb = gf128_add(ea, de);
+        let lb = gf128_add(la, dl);
+        let rb = gf128_add(ra, dr);
+        let ob = gf128_add(oa, do_);
+        yb = gf128_add(yb, gf128_mul(eb, gf128_add(gf128_mul(lb, rb), ob)));
+
+        j = j + stride
+    };
+
+    let base = tid * 64u32;
+    // SAFETY: kernel launched with 256 * 64 = 16384 bytes dynamic shared memory.
+    unsafe { gpu_st_shared_u64(base + 0u32, y0.lo) };
+    unsafe { gpu_st_shared_u64(base + 8u32, y0.hi) };
+    unsafe { gpu_st_shared_u64(base + 16u32, y1.lo) };
+    unsafe { gpu_st_shared_u64(base + 24u32, y1.hi) };
+    unsafe { gpu_st_shared_u64(base + 32u32, ya.lo) };
+    unsafe { gpu_st_shared_u64(base + 40u32, ya.hi) };
+    unsafe { gpu_st_shared_u64(base + 48u32, yb.lo) };
+    unsafe { gpu_st_shared_u64(base + 56u32, yb.hi) };
+    unsafe { gpu_syncthreads() };
+
+    let mut off = bdim / 2u32;
+    while({ off > 0u32 }) {
+        if(tid < off) {
+            let ob = (tid + off) * 64u32;
+            unsafe { gpu_st_shared_u64(base + 0u32, int_xor(gpu_ld_shared_u64(base + 0u32), gpu_ld_shared_u64(ob + 0u32))) };
+            unsafe { gpu_st_shared_u64(base + 8u32, int_xor(gpu_ld_shared_u64(base + 8u32), gpu_ld_shared_u64(ob + 8u32))) };
+            unsafe { gpu_st_shared_u64(base + 16u32, int_xor(gpu_ld_shared_u64(base + 16u32), gpu_ld_shared_u64(ob + 16u32))) };
+            unsafe { gpu_st_shared_u64(base + 24u32, int_xor(gpu_ld_shared_u64(base + 24u32), gpu_ld_shared_u64(ob + 24u32))) };
+            unsafe { gpu_st_shared_u64(base + 32u32, int_xor(gpu_ld_shared_u64(base + 32u32), gpu_ld_shared_u64(ob + 32u32))) };
+            unsafe { gpu_st_shared_u64(base + 40u32, int_xor(gpu_ld_shared_u64(base + 40u32), gpu_ld_shared_u64(ob + 40u32))) };
+            unsafe { gpu_st_shared_u64(base + 48u32, int_xor(gpu_ld_shared_u64(base + 48u32), gpu_ld_shared_u64(ob + 48u32))) };
+            unsafe { gpu_st_shared_u64(base + 56u32, int_xor(gpu_ld_shared_u64(base + 56u32), gpu_ld_shared_u64(ob + 56u32))) }
+        };
+        unsafe { gpu_syncthreads() };
+        off = off / 2u32
+    };
+
+    if(tid == 0u32) {
+        let out_b = (bid as u64) * 8u64;
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 0u64, gpu_ld_shared_u64(0u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 1u64, gpu_ld_shared_u64(8u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 2u64, gpu_ld_shared_u64(16u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 3u64, gpu_ld_shared_u64(24u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 4u64, gpu_ld_shared_u64(32u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 5u64, gpu_ld_shared_u64(40u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 6u64, gpu_ld_shared_u64(48u32)) };
+        unsafe { gpu_st_global_u64(out_ptr, out_b + 7u64, gpu_ld_shared_u64(56u32)) }
+    };
+}
+
+// In-place VRAM MLE Fold: buf[j] = buf[j] ^ r * (buf[j] ^ buf[j + half]) for j in [0..half).
+#[gpu_kernel]
+pub fn binius_fold_mle_kernel(
+    buf_ptr: u64,
+    r_lo: u64,
+    r_hi: u64,
+    half: u32,
+) {
+    let j = global_id_x();
+    if(j < half) {
+        let i0 = (j as u64) * 2u64;
+        let i1 = ((j + half) as u64) * 2u64;
+        // SAFETY: host launcher passes valid VRAM buffer of length 2 * half GF128s.
+        let v0 = GF128 { lo: unsafe { gpu_ld_global_u64(buf_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(buf_ptr, i0 + 1u64) } };
+        let v1 = GF128 { lo: unsafe { gpu_ld_global_u64(buf_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(buf_ptr, i1 + 1u64) } };
+        let r = GF128 { lo: r_lo, hi: r_hi };
+        let folded = gf128_add(v0, gf128_mul(r, gf128_add(v0, v1)));
+        unsafe { gpu_st_global_u64(buf_ptr, i0, folded.lo) };
+        unsafe { gpu_st_global_u64(buf_ptr, i0 + 1u64, folded.hi) }
+    };
+}
+
+// GPU Outer-Product Eq Table Builder: e[hi * len_lo + lo] = eq_hi[hi] * eq_lo[lo]
+#[gpu_kernel]
+pub fn binius_eq_outer_kernel(
+    eq_lo_ptr: u64,
+    eq_hi_ptr: u64,
+    out_ptr: u64,
+    len_lo: u32,
+    total: u32,
+) {
+    let idx = global_id_x();
+    if(idx < total) {
+        let hi = idx / len_lo;
+        let lo = idx % len_lo;
+        let hi2 = (hi as u64) * 2u64;
+        let lo2 = (lo as u64) * 2u64;
+        // SAFETY: host launcher passes valid eq_lo, eq_hi, and out buffers.
+        let a = GF128 { lo: unsafe { gpu_ld_global_u64(eq_hi_ptr, hi2) }, hi: unsafe { gpu_ld_global_u64(eq_hi_ptr, hi2 + 1u64) } };
+        let b = GF128 { lo: unsafe { gpu_ld_global_u64(eq_lo_ptr, lo2) }, hi: unsafe { gpu_ld_global_u64(eq_lo_ptr, lo2 + 1u64) } };
+        let c = gf128_mul(a, b);
+        let o2 = (idx as u64) * 2u64;
+        unsafe { gpu_st_global_u64(out_ptr, o2, c.lo) };
+        unsafe { gpu_st_global_u64(out_ptr, o2 + 1u64, c.hi) }
+    };
+}
+
+// GPU Pairwise Product Tree Layer Kernel: parent[i] = child[i] * child[i + half]
+#[gpu_kernel]
+pub fn binius_prod_layer_kernel(
+    child_ptr: u64,
+    parent_ptr: u64,
+    half: u32,
+) {
+    let i = global_id_x();
+    if(i < half) {
+        let i0 = (i as u64) * 2u64;
+        let i1 = ((i + half) as u64) * 2u64;
+        // SAFETY: child_ptr has 2*half GF128s, parent_ptr has half GF128s.
+        let a = GF128 { lo: unsafe { gpu_ld_global_u64(child_ptr, i0) }, hi: unsafe { gpu_ld_global_u64(child_ptr, i0 + 1u64) } };
+        let b = GF128 { lo: unsafe { gpu_ld_global_u64(child_ptr, i1) }, hi: unsafe { gpu_ld_global_u64(child_ptr, i1 + 1u64) } };
+        let p = gf128_mul(a, b);
+        unsafe { gpu_st_global_u64(parent_ptr, i0, p.lo) };
+        unsafe { gpu_st_global_u64(parent_ptr, i0 + 1u64, p.hi) }
+    };
+}
+
+// GPU HyperPlonk Permutation Leaf Builder:
+//   leaves_id[k]  = gamma ^ W[k] ^ beta * GF128(k, 0)
+//   leaves_sig[k] = gamma ^ W[k] ^ beta * sigma[k]
+#[gpu_kernel]
+pub fn binius_perm_leaves_kernel(
+    l_ptr: u64,
+    r_ptr: u64,
+    o_ptr: u64,
+    sig_ptr: u64,
+    out_id_ptr: u64,
+    out_sig_ptr: u64,
+    gamma_lo: u64,
+    gamma_hi: u64,
+    beta_lo: u64,
+    beta_hi: u64,
+    n_gates: u32,
+    total_slots: u32,
+) {
+    let k = global_id_x();
+    if(k < total_slots) {
+        let wv = if(k < n_gates) {
+            let idx = (k as u64) * 2u64;
+            GF128 { lo: unsafe { gpu_ld_global_u64(l_ptr, idx) }, hi: unsafe { gpu_ld_global_u64(l_ptr, idx + 1u64) } }
+        } else if(k < n_gates * 2u32) {
+            let idx = ((k - n_gates) as u64) * 2u64;
+            GF128 { lo: unsafe { gpu_ld_global_u64(r_ptr, idx) }, hi: unsafe { gpu_ld_global_u64(r_ptr, idx + 1u64) } }
+        } else if(k < n_gates * 3u32) {
+            let idx = ((k - n_gates * 2u32) as u64) * 2u64;
+            GF128 { lo: unsafe { gpu_ld_global_u64(o_ptr, idx) }, hi: unsafe { gpu_ld_global_u64(o_ptr, idx + 1u64) } }
+        } else {
+            gf128_zero()
+        };
+        let k2 = (k as u64) * 2u64;
+        let sig_k = GF128 { lo: unsafe { gpu_ld_global_u64(sig_ptr, k2) }, hi: unsafe { gpu_ld_global_u64(sig_ptr, k2 + 1u64) } };
+        let gamma = GF128 { lo: gamma_lo, hi: gamma_hi };
+        let beta = GF128 { lo: beta_lo, hi: beta_hi };
+        let base = gf128_add(gamma, wv);
+        let lid = gf128_add(base, gf128_mul(beta, GF128 { lo: k as u64, hi: 0u64 }));
+        let lsig = gf128_add(base, gf128_mul(beta, sig_k));
+        unsafe { gpu_st_global_u64(out_id_ptr, k2, lid.lo) };
+        unsafe { gpu_st_global_u64(out_id_ptr, k2 + 1u64, lid.hi) };
+        unsafe { gpu_st_global_u64(out_sig_ptr, k2, lsig.lo) };
+        unsafe { gpu_st_global_u64(out_sig_ptr, k2 + 1u64, lsig.hi) }
+    };
+}
+
+// ============================================================================
+// 2. Exact Univariate Polynomial Evaluation (Deg-2 & Deg-3 over GF(2^128))
+// ============================================================================
+
+pub fn eval_deg2_poly(y0: GF128, y1: GF128, c2: GF128, r: GF128) -> GF128 {
+    // p(X) = y0 ^ (y0 ^ y1 ^ c2) * X ^ c2 * X^2
+    let c1 = gf128_add(gf128_add(y0, y1), c2);
+    gf128_add(y0, gf128_mul(r, gf128_add(c1, gf128_mul(r, c2))))
+}
+
+pub fn eval_deg3_poly(y0: GF128, y1: GF128, ya: GF128, yb: GF128, r: GF128) -> GF128 {
+    // Exact Lagrange on {0, 1, alpha, alpha^2} (alpha^2 = alpha ^ 1, alpha^3 = 1):
+    //   c0 = y0
+    //   c3 = y0 ^ y1 ^ ya ^ yb
+    //   c2 = y1 ^ alpha * ya ^ alpha^2 * yb
+    //   c1 = y1 ^ alpha^2 * ya ^ alpha * yb
+    let c0 = y0;
+    let c3 = gf128_add(gf128_add(y0, y1), gf128_add(ya, yb));
+    let c2 = gf128_add(y1, gf128_add(gf128_mul_alpha(ya), gf128_mul_alpha2(yb)));
+    let c1 = gf128_add(y1, gf128_add(gf128_mul_alpha2(ya), gf128_mul_alpha(yb)));
+    // Horner: c0 ^ r * (c1 ^ r * (c2 ^ r * c3))
+    gf128_add(c0, gf128_mul(r, gf128_add(c1, gf128_mul(r, gf128_add(c2, gf128_mul(r, c3))))))
+}
+
+// ============================================================================
+// 3. GPU Sumcheck Provers & Standalone CPU Verifiers
+// ============================================================================
+
+pub struct SumcheckGpuFuncs {
+    pub deg2_fn: CudaFunc,
+    pub deg3_fn: CudaFunc,
+    pub zc_fn: CudaFunc,
+    pub fold_fn: CudaFunc,
+    pub eq_outer_fn: CudaFunc,
+    pub prod_layer_fn: CudaFunc,
+    pub perm_leaves_fn: CudaFunc,
+}
+
+fn check_sc<T>(tag: &str, r: Result<T, i32>) -> T / {std::host::Console, std::host::Process} {
+    r else { rc => eprintln(("CUDA ERROR in " + tag + ": " + rc as i64).as_str()); exit(1i32) }
+}
+
+pub fn load_sumcheck_gpu_funcs(module: &CudaModule) -> SumcheckGpuFuncs / {std::host::Console, std::host::Process} {
+    SumcheckGpuFuncs {
+        deg2_fn: check_sc("get deg2", module.get_func("binius_sumcheck_deg2_round_kernel")),
+        deg3_fn: check_sc("get deg3", module.get_func("binius_sumcheck_deg3_round_kernel")),
+        zc_fn: check_sc("get zerocheck", module.get_func("binius_sumcheck_zerocheck_round_kernel")),
+        fold_fn: check_sc("get fold", module.get_func("binius_fold_mle_kernel")),
+        eq_outer_fn: check_sc("get eq_outer", module.get_func("binius_eq_outer_kernel")),
+        prod_layer_fn: check_sc("get prod_layer", module.get_func("binius_prod_layer_kernel")),
+        perm_leaves_fn: check_sc("get perm_leaves", module.get_func("binius_perm_leaves_kernel")),
+    }
+}
+
+pub struct SumcheckDeg2Round {
+    pub y0: GF128,
+    pub y1: GF128,
+    pub c2: GF128,
+}
+impl Use<[0, *]> for SumcheckDeg2Round {}
+
+pub struct SumcheckDeg2Proof {
+    pub rounds: Vec<SumcheckDeg2Round>,
+    pub final_f: GF128,
+    pub final_g: GF128,
+}
+
+pub struct SumcheckDeg3Round {
+    pub y0: GF128,
+    pub y1: GF128,
+    pub ya: GF128,
+    pub yb: GF128,
+}
+impl Use<[0, *]> for SumcheckDeg3Round {}
+
+pub struct SumcheckDeg3Proof {
+    pub rounds: Vec<SumcheckDeg3Round>,
+    pub final_e: GF128,
+    pub final_f: GF128,
+    pub final_g: GF128,
+}
+
+pub struct ZeroCheckProof {
+    pub rounds: Vec<SumcheckDeg3Round>,
+    pub final_l: GF128,
+    pub final_r: GF128,
+    pub final_o: GF128,
+}
+
+pub fn sumcheck_deg2_proof_bytes(p: &SumcheckDeg2Proof) -> usize {
+    p.rounds.len() * 48 + 32
+}
+
+pub fn sumcheck_deg3_proof_bytes(p: &SumcheckDeg3Proof) -> usize {
+    p.rounds.len() * 64 + 48
+}
+
+pub fn zerocheck_proof_bytes(p: &ZeroCheckProof) -> usize {
+    p.rounds.len() * 64 + 48
+}
+
+fn fold_cpu_inplace(a: &mut Vec<GF128>, half: usize, r: GF128) {
+    for(0..half) { j =>
+        let v0 = a[j];
+        let v1 = a[j + half];
+        a[j] = gf128_add(v0, gf128_mul(r, gf128_add(v0, v1)))
+    }
+}
+
+fn reverse_gf128_vec(v: &Vec<GF128>) -> Vec<GF128> {
+    let n = v.len();
+    let mut out = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut out, v[n - 1 - i]) };
+    out
+}
+
+fn gpu_fold_buf(funcs: &SumcheckGpuFuncs, d_buf: &DeviceBuf, r: GF128, half: usize) / {std::host::Console, std::host::Process} {
+    let block = 256u32;
+    let grid = ((half as u32) + block - 1u32) / block;
+    let mut params = Vec::from_array([d_buf.dptr(), r.lo, r.hi, half as u64]);
+    let _ = check_sc("fold_mle", unsafe { funcs.fold_fn.launch_1d(grid, block, 0u32, &mut params) });
+}
+
+// ---- Degree-2 Sumcheck Prover (RTX 3080 GPU for len >= 2048, CPU for small) ----
+// Returns (SumcheckDeg2Proof, r_point in LSB-first MLE order matching `mle_eval`).
+pub fn sumcheck_deg2_prove(
+    ctx: &CudaCtx,
+    funcs: &SumcheckGpuFuncs,
+    f_evals: &Vec<GF128>,
+    g_evals: &Vec<GF128>,
+    n_vars: usize,
+    claimed_sum: GF128,
+    transcript: &mut Transcript,
+) -> (SumcheckDeg2Proof, Vec<GF128>) / {std::host::Console, std::host::Process} {
+    transcript.absorb_gf128("sc2_claim", claimed_sum);
+    let n = f_evals.len();
+    let mut rounds: Vec<SumcheckDeg2Round> = Vec::with_capacity(n_vars);
+    let mut challenges: Vec<GF128> = Vec::with_capacity(n_vars);
+
+    if(n < 2048) {
+        let mut f_cpu = f_evals.clone();
+        let mut g_cpu = g_evals.clone();
+        let mut cur_len = n;
+        for(0..n_vars) { _ =>
+            let half = cur_len / 2;
+            let mut y0 = gf128_zero();
+            let mut y1 = gf128_zero();
+            let mut c2 = gf128_zero();
+            for(0..half) { j =>
+                let f0 = f_cpu[j]; let f1 = f_cpu[j + half];
+                let g0 = g_cpu[j]; let g1 = g_cpu[j + half];
+                y0 = gf128_add(y0, gf128_mul(f0, g0));
+                y1 = gf128_add(y1, gf128_mul(f1, g1));
+                c2 = gf128_add(c2, gf128_mul(gf128_add(f0, f1), gf128_add(g0, g1)))
+            };
+            Vec::push(&mut rounds, SumcheckDeg2Round { y0: y0, y1: y1, c2: c2 });
+            transcript.absorb_gf128("sc2_y0", y0);
+            transcript.absorb_gf128("sc2_y1", y1);
+            transcript.absorb_gf128("sc2_c2", c2);
+            let r_i = transcript.squeeze_gf128("sc2_r");
+            Vec::push(&mut challenges, r_i);
+            fold_cpu_inplace(&mut f_cpu, half, r_i);
+            fold_cpu_inplace(&mut g_cpu, half, r_i);
+            cur_len = half
+        };
+        (SumcheckDeg2Proof { rounds: rounds, final_f: f_cpu[0], final_g: g_cpu[0] }, reverse_gf128_vec(&challenges))
+    } else {
+        let d_f = check_sc("alloc d_f", DeviceBuf::alloc(n * 16));
+        let d_g = check_sc("alloc d_g", DeviceBuf::alloc(n * 16));
+        let _ = check_sc("upload d_f", d_f.upload_u64(&gf128_vec_to_u64(f_evals)));
+        let _ = check_sc("upload d_g", d_g.upload_u64(&gf128_vec_to_u64(g_evals)));
+        let max_blocks = 256usize;
+        let d_out = check_sc("alloc d_out", DeviceBuf::alloc(max_blocks * 3 * 16));
+        let mut host_part = Vec::filled(max_blocks * 6, 0u64);
+
+        let mut cur_len = n;
+        let mut on_gpu = true;
+        let mut f_cpu: Vec<GF128> = Vec::new();
+        let mut g_cpu: Vec<GF128> = Vec::new();
+
+        for(0..n_vars) { _ =>
+            let half = cur_len / 2;
+            if(on_gpu and { half < 1024 }) {
+                let mut fu = Vec::filled(cur_len * 2, 0u64);
+                let mut gu = Vec::filled(cur_len * 2, 0u64);
+                let _ = check_sc("dl f tail", unsafe { d_f.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&fu))), cur_len * 16) });
+                let _ = check_sc("dl g tail", unsafe { d_g.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&gu))), cur_len * 16) });
+                f_cpu = Vec::with_capacity(cur_len);
+                g_cpu = Vec::with_capacity(cur_len);
+                for(0..cur_len) { i =>
+                    Vec::push(&mut f_cpu, gf128_new(fu[i * 2], fu[i * 2 + 1]));
+                    Vec::push(&mut g_cpu, gf128_new(gu[i * 2], gu[i * 2 + 1]))
+                };
+                on_gpu = false
+            };
+
+            let mut y0 = gf128_zero();
+            let mut y1 = gf128_zero();
+            let mut c2 = gf128_zero();
+
+            if(on_gpu) {
+                let block = 256u32;
+                let raw_g = ((half as u32) + block - 1u32) / block;
+                let grid = if(raw_g > (max_blocks as u32)) { max_blocks as u32 } else { raw_g };
+                let mut params = Vec::from_array([d_f.dptr(), d_g.dptr(), d_out.dptr(), half as u64]);
+                let _ = check_sc("launch sc2", unsafe { funcs.deg2_fn.launch_1d(grid, block, 12288u32, &mut params) });
+                let _ = check_sc("sync sc2", ctx.sync());
+                let _ = check_sc("dl sc2 part", unsafe {
+                    d_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&host_part))), (grid as usize) * 48)
+                });
+                for(0..(grid as usize)) { b =>
+                    let off = b * 6;
+                    y0 = gf128_add(y0, gf128_new(host_part[off + 0], host_part[off + 1]));
+                    y1 = gf128_add(y1, gf128_new(host_part[off + 2], host_part[off + 3]));
+                    c2 = gf128_add(c2, gf128_new(host_part[off + 4], host_part[off + 5]))
+                }
+            } else {
+                for(0..half) { j =>
+                    let f0 = f_cpu[j]; let f1 = f_cpu[j + half];
+                    let g0 = g_cpu[j]; let g1 = g_cpu[j + half];
+                    y0 = gf128_add(y0, gf128_mul(f0, g0));
+                    y1 = gf128_add(y1, gf128_mul(f1, g1));
+                    c2 = gf128_add(c2, gf128_mul(gf128_add(f0, f1), gf128_add(g0, g1)))
+                }
+            };
+
+            Vec::push(&mut rounds, SumcheckDeg2Round { y0: y0, y1: y1, c2: c2 });
+            transcript.absorb_gf128("sc2_y0", y0);
+            transcript.absorb_gf128("sc2_y1", y1);
+            transcript.absorb_gf128("sc2_c2", c2);
+            let r_i = transcript.squeeze_gf128("sc2_r");
+            Vec::push(&mut challenges, r_i);
+
+            if(on_gpu) {
+                gpu_fold_buf(funcs, &d_f, r_i, half);
+                gpu_fold_buf(funcs, &d_g, r_i, half)
+            } else {
+                fold_cpu_inplace(&mut f_cpu, half, r_i);
+                fold_cpu_inplace(&mut g_cpu, half, r_i)
+            };
+            cur_len = half
+        };
+
+        let _ = d_f.free();
+        let _ = d_g.free();
+        let _ = d_out.free();
+        (SumcheckDeg2Proof { rounds: rounds, final_f: f_cpu[0], final_g: g_cpu[0] }, reverse_gf128_vec(&challenges))
+    }
+}
+
+// Standalone CPU Verifier for Degree-2 Sumcheck.
+// Returns (ok, r_point_lsb_first) — caller verifies `final_f == f(r_point)` and `final_g == g(r_point)` via PCS!
+pub fn sumcheck_deg2_verify(
+    n_vars: usize,
+    claimed_sum: GF128,
+    proof: &SumcheckDeg2Proof,
+    transcript: &mut Transcript,
+) -> (Bool, Vec<GF128>) {
+    transcript.absorb_gf128("sc2_claim", claimed_sum);
+    if(proof.rounds.len() != n_vars) { (false, Vec::new()) } else {
+        let mut claim = claimed_sum;
+        let mut ok = true;
+        let mut challenges = Vec::with_capacity(n_vars);
+        for(0..n_vars) { i =>
+            let rd = proof.rounds[i];
+            if(not(gf128_eq(gf128_add(rd.y0, rd.y1), claim))) { ok = false };
+            transcript.absorb_gf128("sc2_y0", rd.y0);
+            transcript.absorb_gf128("sc2_y1", rd.y1);
+            transcript.absorb_gf128("sc2_c2", rd.c2);
+            let r_i = transcript.squeeze_gf128("sc2_r");
+            Vec::push(&mut challenges, r_i);
+            claim = eval_deg2_poly(rd.y0, rd.y1, rd.c2, r_i)
+        };
+        if(not(gf128_eq(gf128_mul(proof.final_f, proof.final_g), claim))) { ok = false };
+        (ok, reverse_gf128_vec(&challenges))
+    }
+}
+
+// ---- Degree-3 Product Sumcheck Prover: sum_x e(x) * f(x) * g(x) == claimed_sum ----
+pub fn sumcheck_deg3_prove(
+    ctx: &CudaCtx,
+    funcs: &SumcheckGpuFuncs,
+    e_evals: &Vec<GF128>,
+    f_evals: &Vec<GF128>,
+    g_evals: &Vec<GF128>,
+    n_vars: usize,
+    claimed_sum: GF128,
+    transcript: &mut Transcript,
+) -> (SumcheckDeg3Proof, Vec<GF128>) / {std::host::Console, std::host::Process} {
+    transcript.absorb_gf128("sc3_claim", claimed_sum);
+    let n = f_evals.len();
+    let mut rounds: Vec<SumcheckDeg3Round> = Vec::with_capacity(n_vars);
+    let mut challenges: Vec<GF128> = Vec::with_capacity(n_vars);
+
+    if(n < 2048) {
+        let mut e_cpu = e_evals.clone();
+        let mut f_cpu = f_evals.clone();
+        let mut g_cpu = g_evals.clone();
+        let mut cur_len = n;
+        for(0..n_vars) { _ =>
+            let half = cur_len / 2;
+            let mut y0 = gf128_zero(); let mut y1 = gf128_zero();
+            let mut ya = gf128_zero(); let mut yb = gf128_zero();
+            for(0..half) { j =>
+                let e0 = e_cpu[j]; let e1 = e_cpu[j + half];
+                let f0 = f_cpu[j]; let f1 = f_cpu[j + half];
+                let g0 = g_cpu[j]; let g1 = g_cpu[j + half];
+                y0 = gf128_add(y0, gf128_mul(e0, gf128_mul(f0, g0)));
+                y1 = gf128_add(y1, gf128_mul(e1, gf128_mul(f1, g1)));
+                let de = gf128_add(e0, e1); let df = gf128_add(f0, f1); let dg = gf128_add(g0, g1);
+                let ea = gf128_add(e0, gf128_mul_alpha(de));
+                let fa = gf128_add(f0, gf128_mul_alpha(df));
+                let ga = gf128_add(g0, gf128_mul_alpha(dg));
+                ya = gf128_add(ya, gf128_mul(ea, gf128_mul(fa, ga)));
+                yb = gf128_add(yb, gf128_mul(gf128_add(ea, de), gf128_mul(gf128_add(fa, df), gf128_add(ga, dg))))
+            };
+            Vec::push(&mut rounds, SumcheckDeg3Round { y0: y0, y1: y1, ya: ya, yb: yb });
+            transcript.absorb_gf128("sc3_y0", y0);
+            transcript.absorb_gf128("sc3_y1", y1);
+            transcript.absorb_gf128("sc3_ya", ya);
+            transcript.absorb_gf128("sc3_yb", yb);
+            let r_i = transcript.squeeze_gf128("sc3_r");
+            Vec::push(&mut challenges, r_i);
+            fold_cpu_inplace(&mut e_cpu, half, r_i);
+            fold_cpu_inplace(&mut f_cpu, half, r_i);
+            fold_cpu_inplace(&mut g_cpu, half, r_i);
+            cur_len = half
+        };
+        (SumcheckDeg3Proof { rounds: rounds, final_e: e_cpu[0], final_f: f_cpu[0], final_g: g_cpu[0] }, reverse_gf128_vec(&challenges))
+    } else {
+        let d_e = check_sc("alloc d_e", DeviceBuf::alloc(n * 16));
+        let d_f = check_sc("alloc d_f", DeviceBuf::alloc(n * 16));
+        let d_g = check_sc("alloc d_g", DeviceBuf::alloc(n * 16));
+        let _ = check_sc("upload d_e", d_e.upload_u64(&gf128_vec_to_u64(e_evals)));
+        let _ = check_sc("upload d_f", d_f.upload_u64(&gf128_vec_to_u64(f_evals)));
+        let _ = check_sc("upload d_g", d_g.upload_u64(&gf128_vec_to_u64(g_evals)));
+        let max_blocks = 256usize;
+        let d_out = check_sc("alloc d_out3", DeviceBuf::alloc(max_blocks * 4 * 16));
+        let mut host_part = Vec::filled(max_blocks * 8, 0u64);
+
+        let mut cur_len = n;
+        let mut on_gpu = true;
+        let mut e_cpu: Vec<GF128> = Vec::new();
+        let mut f_cpu: Vec<GF128> = Vec::new();
+        let mut g_cpu: Vec<GF128> = Vec::new();
+
+        for(0..n_vars) { _ =>
+            let half = cur_len / 2;
+            if(on_gpu and { half < 1024 }) {
+                let mut eu = Vec::filled(cur_len * 2, 0u64);
+                let mut fu = Vec::filled(cur_len * 2, 0u64);
+                let mut gu = Vec::filled(cur_len * 2, 0u64);
+                let _ = check_sc("dl e", unsafe { d_e.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&eu))), cur_len * 16) });
+                let _ = check_sc("dl f", unsafe { d_f.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&fu))), cur_len * 16) });
+                let _ = check_sc("dl g", unsafe { d_g.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&gu))), cur_len * 16) });
+                e_cpu = Vec::with_capacity(cur_len); f_cpu = Vec::with_capacity(cur_len); g_cpu = Vec::with_capacity(cur_len);
+                for(0..cur_len) { i =>
+                    Vec::push(&mut e_cpu, gf128_new(eu[i * 2], eu[i * 2 + 1]));
+                    Vec::push(&mut f_cpu, gf128_new(fu[i * 2], fu[i * 2 + 1]));
+                    Vec::push(&mut g_cpu, gf128_new(gu[i * 2], gu[i * 2 + 1]))
+                };
+                on_gpu = false
+            };
+
+            let mut y0 = gf128_zero(); let mut y1 = gf128_zero();
+            let mut ya = gf128_zero(); let mut yb = gf128_zero();
+
+            if(on_gpu) {
+                let block = 256u32;
+                let raw_g = ((half as u32) + block - 1u32) / block;
+                let grid = if(raw_g > (max_blocks as u32)) { max_blocks as u32 } else { raw_g };
+                let mut params = Vec::from_array([d_e.dptr(), d_f.dptr(), d_g.dptr(), d_out.dptr(), half as u64]);
+                let _ = check_sc("launch sc3", unsafe { funcs.deg3_fn.launch_1d(grid, block, 16384u32, &mut params) });
+                let _ = check_sc("sync sc3", ctx.sync());
+                let _ = check_sc("dl sc3 part", unsafe {
+                    d_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&host_part))), (grid as usize) * 64)
+                });
+                for(0..(grid as usize)) { b =>
+                    let off = b * 8;
+                    y0 = gf128_add(y0, gf128_new(host_part[off + 0], host_part[off + 1]));
+                    y1 = gf128_add(y1, gf128_new(host_part[off + 2], host_part[off + 3]));
+                    ya = gf128_add(ya, gf128_new(host_part[off + 4], host_part[off + 5]));
+                    yb = gf128_add(yb, gf128_new(host_part[off + 6], host_part[off + 7]))
+                }
+            } else {
+                for(0..half) { j =>
+                    let e0 = e_cpu[j]; let e1 = e_cpu[j + half];
+                    let f0 = f_cpu[j]; let f1 = f_cpu[j + half];
+                    let g0 = g_cpu[j]; let g1 = g_cpu[j + half];
+                    y0 = gf128_add(y0, gf128_mul(e0, gf128_mul(f0, g0)));
+                    y1 = gf128_add(y1, gf128_mul(e1, gf128_mul(f1, g1)));
+                    let de = gf128_add(e0, e1); let df = gf128_add(f0, f1); let dg = gf128_add(g0, g1);
+                    let ea = gf128_add(e0, gf128_mul_alpha(de));
+                    let fa = gf128_add(f0, gf128_mul_alpha(df));
+                    let ga = gf128_add(g0, gf128_mul_alpha(dg));
+                    ya = gf128_add(ya, gf128_mul(ea, gf128_mul(fa, ga)));
+                    yb = gf128_add(yb, gf128_mul(gf128_add(ea, de), gf128_mul(gf128_add(fa, df), gf128_add(ga, dg))))
+                }
+            };
+
+            Vec::push(&mut rounds, SumcheckDeg3Round { y0: y0, y1: y1, ya: ya, yb: yb });
+            transcript.absorb_gf128("sc3_y0", y0);
+            transcript.absorb_gf128("sc3_y1", y1);
+            transcript.absorb_gf128("sc3_ya", ya);
+            transcript.absorb_gf128("sc3_yb", yb);
+            let r_i = transcript.squeeze_gf128("sc3_r");
+            Vec::push(&mut challenges, r_i);
+
+            if(on_gpu) {
+                gpu_fold_buf(funcs, &d_e, r_i, half);
+                gpu_fold_buf(funcs, &d_f, r_i, half);
+                gpu_fold_buf(funcs, &d_g, r_i, half)
+            } else {
+                fold_cpu_inplace(&mut e_cpu, half, r_i);
+                fold_cpu_inplace(&mut f_cpu, half, r_i);
+                fold_cpu_inplace(&mut g_cpu, half, r_i)
+            };
+            cur_len = half
+        };
+
+        let _ = d_e.free(); let _ = d_f.free(); let _ = d_g.free(); let _ = d_out.free();
+        (SumcheckDeg3Proof { rounds: rounds, final_e: e_cpu[0], final_f: f_cpu[0], final_g: g_cpu[0] }, reverse_gf128_vec(&challenges))
+    }
+}
+
+// ---- GPU-Eq Degree-3 Product Sumcheck: sum_x eq(r_eq, x) * f(x) * g(x) == claimed_sum ----
+// Builds eq(r_eq, x) directly in RTX 3080 VRAM (0.5 ms vs 450 ms on CPU!) for n >= 2048!
+pub fn sumcheck_deg3_eq_prove(
+    ctx: &CudaCtx,
+    funcs: &SumcheckGpuFuncs,
+    r_eq: &Vec<GF128>,
+    f_evals: &Vec<GF128>,
+    g_evals: &Vec<GF128>,
+    n_vars: usize,
+    claimed_sum: GF128,
+    transcript: &mut Transcript,
+) -> (SumcheckDeg3Proof, Vec<GF128>) / {std::host::Console, std::host::Process} {
+    let n = f_evals.len();
+    if(n < 2048) {
+        let e_evals = eq_table(r_eq);
+        sumcheck_deg3_prove(ctx, funcs, &e_evals, f_evals, g_evals, n_vars, claimed_sum, transcript)
+    } else {
+        transcript.absorb_gf128("sc3_claim", claimed_sum);
+        let mut rounds: Vec<SumcheckDeg3Round> = Vec::with_capacity(n_vars);
+        let mut challenges: Vec<GF128> = Vec::with_capacity(n_vars);
+
+        let d_e = check_sc("alloc d_eq3", DeviceBuf::alloc(n * 16));
+        let d_f = check_sc("alloc d_f3", DeviceBuf::alloc(n * 16));
+        let d_g = check_sc("alloc d_g3", DeviceBuf::alloc(n * 16));
+
+        let n_lo = n_vars / 2;
+        let n_hi = n_vars - n_lo;
+        let mut z_lo = Vec::with_capacity(n_lo);
+        for(0..n_lo) { i => Vec::push(&mut z_lo, r_eq[i]) };
+        let mut z_hi = Vec::with_capacity(n_hi);
+        for(0..n_hi) { i => Vec::push(&mut z_hi, r_eq[n_lo + i]) };
+        let eq_lo = eq_table(&z_lo);
+        let eq_hi = eq_table(&z_hi);
+        let d_elo = check_sc("alloc d_elo3", DeviceBuf::alloc(eq_lo.len() * 16));
+        let d_ehi = check_sc("alloc d_ehi3", DeviceBuf::alloc(eq_hi.len() * 16));
+        let _ = check_sc("up d_elo3", d_elo.upload_u64(&gf128_vec_to_u64(&eq_lo)));
+        let _ = check_sc("up d_ehi3", d_ehi.upload_u64(&gf128_vec_to_u64(&eq_hi)));
+        let eq_grid = ((n as u32) + 255u32) / 256u32;
+        let mut eq_params = Vec::from_array([d_elo.dptr(), d_ehi.dptr(), d_e.dptr(), eq_lo.len() as u64, n as u64]);
+        let _ = check_sc("launch eq_outer3", unsafe { funcs.eq_outer_fn.launch_1d(eq_grid, 256u32, 0u32, &mut eq_params) });
+        let _ = d_elo.free();
+        let _ = d_ehi.free();
+
+        let _ = check_sc("up d_f3", d_f.upload_u64(&gf128_vec_to_u64(f_evals)));
+        let _ = check_sc("up d_g3", d_g.upload_u64(&gf128_vec_to_u64(g_evals)));
+        let max_blocks = 256usize;
+        let d_out = check_sc("alloc d_out3e", DeviceBuf::alloc(max_blocks * 4 * 16));
+        let mut host_part = Vec::filled(max_blocks * 8, 0u64);
+
+        let mut cur_len = n;
+        let mut on_gpu = true;
+        let mut e_cpu: Vec<GF128> = Vec::new();
+        let mut f_cpu: Vec<GF128> = Vec::new();
+        let mut g_cpu: Vec<GF128> = Vec::new();
+
+        for(0..n_vars) { _ =>
+            let half = cur_len / 2;
+            if(on_gpu and { half < 1024 }) {
+                let mut eu = Vec::filled(cur_len * 2, 0u64);
+                let mut fu = Vec::filled(cur_len * 2, 0u64);
+                let mut gu = Vec::filled(cur_len * 2, 0u64);
+                let _ = check_sc("dl e3", unsafe { d_e.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&eu))), cur_len * 16) });
+                let _ = check_sc("dl f3", unsafe { d_f.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&fu))), cur_len * 16) });
+                let _ = check_sc("dl g3", unsafe { d_g.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&gu))), cur_len * 16) });
+                e_cpu = Vec::with_capacity(cur_len); f_cpu = Vec::with_capacity(cur_len); g_cpu = Vec::with_capacity(cur_len);
+                for(0..cur_len) { i =>
+                    Vec::push(&mut e_cpu, gf128_new(eu[i * 2], eu[i * 2 + 1]));
+                    Vec::push(&mut f_cpu, gf128_new(fu[i * 2], fu[i * 2 + 1]));
+                    Vec::push(&mut g_cpu, gf128_new(gu[i * 2], gu[i * 2 + 1]))
+                };
+                on_gpu = false
+            };
+
+            let mut y0 = gf128_zero(); let mut y1 = gf128_zero();
+            let mut ya = gf128_zero(); let mut yb = gf128_zero();
+
+            if(on_gpu) {
+                let block = 256u32;
+                let raw_g = ((half as u32) + block - 1u32) / block;
+                let grid = if(raw_g > (max_blocks as u32)) { max_blocks as u32 } else { raw_g };
+                let mut params = Vec::from_array([d_e.dptr(), d_f.dptr(), d_g.dptr(), d_out.dptr(), half as u64]);
+                let _ = check_sc("launch sc3e", unsafe { funcs.deg3_fn.launch_1d(grid, block, 16384u32, &mut params) });
+                let _ = check_sc("sync sc3e", ctx.sync());
+                let _ = check_sc("dl sc3e", unsafe {
+                    d_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&host_part))), (grid as usize) * 64)
+                });
+                for(0..(grid as usize)) { b =>
+                    let off = b * 8;
+                    y0 = gf128_add(y0, gf128_new(host_part[off + 0], host_part[off + 1]));
+                    y1 = gf128_add(y1, gf128_new(host_part[off + 2], host_part[off + 3]));
+                    ya = gf128_add(ya, gf128_new(host_part[off + 4], host_part[off + 5]));
+                    yb = gf128_add(yb, gf128_new(host_part[off + 6], host_part[off + 7]))
+                }
+            } else {
+                for(0..half) { j =>
+                    let e0 = e_cpu[j]; let e1 = e_cpu[j + half];
+                    let f0 = f_cpu[j]; let f1 = f_cpu[j + half];
+                    let g0 = g_cpu[j]; let g1 = g_cpu[j + half];
+                    y0 = gf128_add(y0, gf128_mul(e0, gf128_mul(f0, g0)));
+                    y1 = gf128_add(y1, gf128_mul(e1, gf128_mul(f1, g1)));
+                    let de = gf128_add(e0, e1); let df = gf128_add(f0, f1); let dg = gf128_add(g0, g1);
+                    let ea = gf128_add(e0, gf128_mul_alpha(de));
+                    let fa = gf128_add(f0, gf128_mul_alpha(df));
+                    let ga = gf128_add(g0, gf128_mul_alpha(dg));
+                    ya = gf128_add(ya, gf128_mul(ea, gf128_mul(fa, ga)));
+                    yb = gf128_add(yb, gf128_mul(gf128_add(ea, de), gf128_mul(gf128_add(fa, df), gf128_add(ga, dg))))
+                }
+            };
+
+            Vec::push(&mut rounds, SumcheckDeg3Round { y0: y0, y1: y1, ya: ya, yb: yb });
+            transcript.absorb_gf128("sc3_y0", y0);
+            transcript.absorb_gf128("sc3_y1", y1);
+            transcript.absorb_gf128("sc3_ya", ya);
+            transcript.absorb_gf128("sc3_yb", yb);
+            let r_i = transcript.squeeze_gf128("sc3_r");
+            Vec::push(&mut challenges, r_i);
+
+            if(on_gpu) {
+                gpu_fold_buf(funcs, &d_e, r_i, half);
+                gpu_fold_buf(funcs, &d_f, r_i, half);
+                gpu_fold_buf(funcs, &d_g, r_i, half)
+            } else {
+                fold_cpu_inplace(&mut e_cpu, half, r_i);
+                fold_cpu_inplace(&mut f_cpu, half, r_i);
+                fold_cpu_inplace(&mut g_cpu, half, r_i)
+            };
+            cur_len = half
+        };
+
+        let _ = d_e.free(); let _ = d_f.free(); let _ = d_g.free(); let _ = d_out.free();
+        (SumcheckDeg3Proof { rounds: rounds, final_e: e_cpu[0], final_f: f_cpu[0], final_g: g_cpu[0] }, reverse_gf128_vec(&challenges))
+    }
+}
+
+pub fn sumcheck_deg3_verify(
+    n_vars: usize,
+    claimed_sum: GF128,
+    proof: &SumcheckDeg3Proof,
+    transcript: &mut Transcript,
+) -> (Bool, Vec<GF128>) {
+    transcript.absorb_gf128("sc3_claim", claimed_sum);
+    if(proof.rounds.len() != n_vars) { (false, Vec::new()) } else {
+        let mut claim = claimed_sum;
+        let mut ok = true;
+        let mut challenges = Vec::with_capacity(n_vars);
+        for(0..n_vars) { i =>
+            let rd = proof.rounds[i];
+            if(not(gf128_eq(gf128_add(rd.y0, rd.y1), claim))) { ok = false };
+            transcript.absorb_gf128("sc3_y0", rd.y0);
+            transcript.absorb_gf128("sc3_y1", rd.y1);
+            transcript.absorb_gf128("sc3_ya", rd.ya);
+            transcript.absorb_gf128("sc3_yb", rd.yb);
+            let r_i = transcript.squeeze_gf128("sc3_r");
+            Vec::push(&mut challenges, r_i);
+            claim = eval_deg3_poly(rd.y0, rd.y1, rd.ya, rd.yb, r_i)
+        };
+        let prod = gf128_mul(proof.final_e, gf128_mul(proof.final_f, proof.final_g));
+        if(not(gf128_eq(prod, claim))) { ok = false };
+        (ok, reverse_gf128_vec(&challenges))
+    }
+}
+
+// ---- Universal Binius Gate Zero-Check Prover: proves L(x) * R(x) ^ O(x) == 0 for ALL x ∈ {0,1}^n ----
+pub fn zerocheck_prove(
+    ctx: &CudaCtx,
+    funcs: &SumcheckGpuFuncs,
+    l_evals: &Vec<GF128>,
+    r_evals: &Vec<GF128>,
+    o_evals: &Vec<GF128>,
+    n_vars: usize,
+    transcript: &mut Transcript,
+) -> (ZeroCheckProof, Vec<GF128>) / {std::host::Console, std::host::Process} {
+    let z = transcript.squeeze_gf128_vec("zc_z", n_vars);
+    let n = l_evals.len();
+    let mut rounds: Vec<SumcheckDeg3Round> = Vec::with_capacity(n_vars);
+    let mut challenges: Vec<GF128> = Vec::with_capacity(n_vars);
+
+    if(n < 2048) {
+        let mut e_cpu = eq_table(&z);
+        let mut l_cpu = l_evals.clone();
+        let mut r_cpu = r_evals.clone();
+        let mut o_cpu = o_evals.clone();
+        let mut cur_len = n;
+        for(0..n_vars) { _ =>
+            let half = cur_len / 2;
+            let mut y0 = gf128_zero(); let mut y1 = gf128_zero();
+            let mut ya = gf128_zero(); let mut yb = gf128_zero();
+            for(0..half) { j =>
+                let e0 = e_cpu[j]; let e1 = e_cpu[j + half];
+                let l0 = l_cpu[j]; let l1 = l_cpu[j + half];
+                let r0 = r_cpu[j]; let r1 = r_cpu[j + half];
+                let o0 = o_cpu[j]; let o1 = o_cpu[j + half];
+                y0 = gf128_add(y0, gf128_mul(e0, gf128_add(gf128_mul(l0, r0), o0)));
+                y1 = gf128_add(y1, gf128_mul(e1, gf128_add(gf128_mul(l1, r1), o1)));
+                let de = gf128_add(e0, e1); let dl = gf128_add(l0, l1);
+                let dr = gf128_add(r0, r1); let do_ = gf128_add(o0, o1);
+                let ea = gf128_add(e0, gf128_mul_alpha(de));
+                let la = gf128_add(l0, gf128_mul_alpha(dl));
+                let ra = gf128_add(r0, gf128_mul_alpha(dr));
+                let oa = gf128_add(o0, gf128_mul_alpha(do_));
+                ya = gf128_add(ya, gf128_mul(ea, gf128_add(gf128_mul(la, ra), oa)));
+                yb = gf128_add(yb, gf128_mul(gf128_add(ea, de), gf128_add(gf128_mul(gf128_add(la, dl), gf128_add(ra, dr)), gf128_add(oa, do_))))
+            };
+            Vec::push(&mut rounds, SumcheckDeg3Round { y0: y0, y1: y1, ya: ya, yb: yb });
+            transcript.absorb_gf128("zc_y0", y0);
+            transcript.absorb_gf128("zc_y1", y1);
+            transcript.absorb_gf128("zc_ya", ya);
+            transcript.absorb_gf128("zc_yb", yb);
+            let r_i = transcript.squeeze_gf128("zc_r");
+            Vec::push(&mut challenges, r_i);
+            fold_cpu_inplace(&mut e_cpu, half, r_i);
+            fold_cpu_inplace(&mut l_cpu, half, r_i);
+            fold_cpu_inplace(&mut r_cpu, half, r_i);
+            fold_cpu_inplace(&mut o_cpu, half, r_i);
+            cur_len = half
+        };
+        (ZeroCheckProof { rounds: rounds, final_l: l_cpu[0], final_r: r_cpu[0], final_o: o_cpu[0] }, reverse_gf128_vec(&challenges))
+    } else {
+        let d_e = check_sc("alloc zc d_e", DeviceBuf::alloc(n * 16));
+        let d_l = check_sc("alloc zc d_l", DeviceBuf::alloc(n * 16));
+        let d_r = check_sc("alloc zc d_r", DeviceBuf::alloc(n * 16));
+        let d_o = check_sc("alloc zc d_o", DeviceBuf::alloc(n * 16));
+
+        // Build full eq(z, x) directly in RTX 3080 VRAM via outer product (eq_lo × eq_hi) in < 0.5 ms!
+        let n_lo = n_vars / 2;
+        let n_hi = n_vars - n_lo;
+        let mut z_lo = Vec::with_capacity(n_lo);
+        for(0..n_lo) { i => Vec::push(&mut z_lo, z[i]) };
+        let mut z_hi = Vec::with_capacity(n_hi);
+        for(0..n_hi) { i => Vec::push(&mut z_hi, z[n_lo + i]) };
+        let eq_lo = eq_table(&z_lo);
+        let eq_hi = eq_table(&z_hi);
+        let d_elo = check_sc("alloc d_elo", DeviceBuf::alloc(eq_lo.len() * 16));
+        let d_ehi = check_sc("alloc d_ehi", DeviceBuf::alloc(eq_hi.len() * 16));
+        let _ = check_sc("up d_elo", d_elo.upload_u64(&gf128_vec_to_u64(&eq_lo)));
+        let _ = check_sc("up d_ehi", d_ehi.upload_u64(&gf128_vec_to_u64(&eq_hi)));
+        let eq_grid = ((n as u32) + 255u32) / 256u32;
+        let mut eq_params = Vec::from_array([d_elo.dptr(), d_ehi.dptr(), d_e.dptr(), eq_lo.len() as u64, n as u64]);
+        let _ = check_sc("launch eq_outer", unsafe { funcs.eq_outer_fn.launch_1d(eq_grid, 256u32, 0u32, &mut eq_params) });
+        let _ = d_elo.free();
+        let _ = d_ehi.free();
+
+        let _ = check_sc("upload zc d_l", d_l.upload_u64(&gf128_vec_to_u64(l_evals)));
+        let _ = check_sc("upload zc d_r", d_r.upload_u64(&gf128_vec_to_u64(r_evals)));
+        let _ = check_sc("upload zc d_o", d_o.upload_u64(&gf128_vec_to_u64(o_evals)));
+        let max_blocks = 256usize;
+        let d_out = check_sc("alloc zc d_out", DeviceBuf::alloc(max_blocks * 4 * 16));
+        let mut host_part = Vec::filled(max_blocks * 8, 0u64);
+
+        let mut cur_len = n;
+        let mut on_gpu = true;
+        let mut e_cpu: Vec<GF128> = Vec::new();
+        let mut l_cpu: Vec<GF128> = Vec::new();
+        let mut r_cpu: Vec<GF128> = Vec::new();
+        let mut o_cpu: Vec<GF128> = Vec::new();
+
+        for(0..n_vars) { _ =>
+            let half = cur_len / 2;
+            if(on_gpu and { half < 1024 }) {
+                let mut eu = Vec::filled(cur_len * 2, 0u64);
+                let mut lu = Vec::filled(cur_len * 2, 0u64);
+                let mut ru = Vec::filled(cur_len * 2, 0u64);
+                let mut ou = Vec::filled(cur_len * 2, 0u64);
+                let _ = check_sc("dl zc e", unsafe { d_e.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&eu))), cur_len * 16) });
+                let _ = check_sc("dl zc l", unsafe { d_l.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&lu))), cur_len * 16) });
+                let _ = check_sc("dl zc r", unsafe { d_r.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&ru))), cur_len * 16) });
+                let _ = check_sc("dl zc o", unsafe { d_o.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&ou))), cur_len * 16) });
+                e_cpu = Vec::with_capacity(cur_len); l_cpu = Vec::with_capacity(cur_len);
+                r_cpu = Vec::with_capacity(cur_len); o_cpu = Vec::with_capacity(cur_len);
+                for(0..cur_len) { i =>
+                    Vec::push(&mut e_cpu, gf128_new(eu[i * 2], eu[i * 2 + 1]));
+                    Vec::push(&mut l_cpu, gf128_new(lu[i * 2], lu[i * 2 + 1]));
+                    Vec::push(&mut r_cpu, gf128_new(ru[i * 2], ru[i * 2 + 1]));
+                    Vec::push(&mut o_cpu, gf128_new(ou[i * 2], ou[i * 2 + 1]))
+                };
+                on_gpu = false
+            };
+
+            let mut y0 = gf128_zero(); let mut y1 = gf128_zero();
+            let mut ya = gf128_zero(); let mut yb = gf128_zero();
+
+            if(on_gpu) {
+                let block = 256u32;
+                let raw_g = ((half as u32) + block - 1u32) / block;
+                let grid = if(raw_g > (max_blocks as u32)) { max_blocks as u32 } else { raw_g };
+                let mut params = Vec::from_array([d_e.dptr(), d_l.dptr(), d_r.dptr(), d_o.dptr(), d_out.dptr(), half as u64]);
+                let _ = check_sc("launch zc", unsafe { funcs.zc_fn.launch_1d(grid, block, 16384u32, &mut params) });
+                let _ = check_sc("sync zc", ctx.sync());
+                let _ = check_sc("dl zc part", unsafe {
+                    d_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&host_part))), (grid as usize) * 64)
+                });
+                for(0..(grid as usize)) { b =>
+                    let off = b * 8;
+                    y0 = gf128_add(y0, gf128_new(host_part[off + 0], host_part[off + 1]));
+                    y1 = gf128_add(y1, gf128_new(host_part[off + 2], host_part[off + 3]));
+                    ya = gf128_add(ya, gf128_new(host_part[off + 4], host_part[off + 5]));
+                    yb = gf128_add(yb, gf128_new(host_part[off + 6], host_part[off + 7]))
+                }
+            } else {
+                for(0..half) { j =>
+                    let e0 = e_cpu[j]; let e1 = e_cpu[j + half];
+                    let l0 = l_cpu[j]; let l1 = l_cpu[j + half];
+                    let r0 = r_cpu[j]; let r1 = r_cpu[j + half];
+                    let o0 = o_cpu[j]; let o1 = o_cpu[j + half];
+                    y0 = gf128_add(y0, gf128_mul(e0, gf128_add(gf128_mul(l0, r0), o0)));
+                    y1 = gf128_add(y1, gf128_mul(e1, gf128_add(gf128_mul(l1, r1), o1)));
+                    let de = gf128_add(e0, e1); let dl = gf128_add(l0, l1);
+                    let dr = gf128_add(r0, r1); let do_ = gf128_add(o0, o1);
+                    let ea = gf128_add(e0, gf128_mul_alpha(de));
+                    let la = gf128_add(l0, gf128_mul_alpha(dl));
+                    let ra = gf128_add(r0, gf128_mul_alpha(dr));
+                    let oa = gf128_add(o0, gf128_mul_alpha(do_));
+                    ya = gf128_add(ya, gf128_mul(ea, gf128_add(gf128_mul(la, ra), oa)));
+                    yb = gf128_add(yb, gf128_mul(gf128_add(ea, de), gf128_add(gf128_mul(gf128_add(la, dl), gf128_add(ra, dr)), gf128_add(oa, do_))))
+                }
+            };
+
+            Vec::push(&mut rounds, SumcheckDeg3Round { y0: y0, y1: y1, ya: ya, yb: yb });
+            transcript.absorb_gf128("zc_y0", y0);
+            transcript.absorb_gf128("zc_y1", y1);
+            transcript.absorb_gf128("zc_ya", ya);
+            transcript.absorb_gf128("zc_yb", yb);
+            let r_i = transcript.squeeze_gf128("zc_r");
+            Vec::push(&mut challenges, r_i);
+
+            if(on_gpu) {
+                gpu_fold_buf(funcs, &d_e, r_i, half);
+                gpu_fold_buf(funcs, &d_l, r_i, half);
+                gpu_fold_buf(funcs, &d_r, r_i, half);
+                gpu_fold_buf(funcs, &d_o, r_i, half)
+            } else {
+                fold_cpu_inplace(&mut e_cpu, half, r_i);
+                fold_cpu_inplace(&mut l_cpu, half, r_i);
+                fold_cpu_inplace(&mut r_cpu, half, r_i);
+                fold_cpu_inplace(&mut o_cpu, half, r_i)
+            };
+            cur_len = half
+        };
+
+        let _ = d_e.free(); let _ = d_l.free(); let _ = d_r.free(); let _ = d_o.free(); let _ = d_out.free();
+        (ZeroCheckProof { rounds: rounds, final_l: l_cpu[0], final_r: r_cpu[0], final_o: o_cpu[0] }, reverse_gf128_vec(&challenges))
+    }
+}
+
+// Standalone CPU Verifier for Gate Zero-Check!
+// Checks sum_x eq(z, x) * (L(x)*R(x) ^ O(x)) == 0 and returns (ok, r_point_lsb_first).
+// Caller MUST verify `proof.final_l == L(r_point)`, `proof.final_r == R(r_point)`, `proof.final_o == O(r_point)` via PCS!
+pub fn zerocheck_verify(
+    n_vars: usize,
+    proof: &ZeroCheckProof,
+    transcript: &mut Transcript,
+) -> (Bool, Vec<GF128>) {
+    let z = transcript.squeeze_gf128_vec("zc_z", n_vars);
+    if(proof.rounds.len() != n_vars) { (false, Vec::new()) } else {
+        let mut claim = gf128_zero();
+        let mut ok = true;
+        let mut challenges = Vec::with_capacity(n_vars);
+        for(0..n_vars) { i =>
+            let rd = proof.rounds[i];
+            if(not(gf128_eq(gf128_add(rd.y0, rd.y1), claim))) { ok = false };
+            transcript.absorb_gf128("zc_y0", rd.y0);
+            transcript.absorb_gf128("zc_y1", rd.y1);
+            transcript.absorb_gf128("zc_ya", rd.ya);
+            transcript.absorb_gf128("zc_yb", rd.yb);
+            let r_i = transcript.squeeze_gf128("zc_r");
+            Vec::push(&mut challenges, r_i);
+            claim = eval_deg3_poly(rd.y0, rd.y1, rd.ya, rd.yb, r_i)
+        };
+        let r_point = reverse_gf128_vec(&challenges);
+        let eq_zr = eq_eval(&z, &r_point);
+        let gate_val = gf128_add(gf128_mul(proof.final_l, proof.final_r), proof.final_o);
+        if(not(gf128_eq(gf128_mul(eq_zr, gate_val), claim))) { ok = false };
+        (ok, r_point)
+    }
+}

@@ -1,0 +1,744 @@
+// ============================================================================
+// Iroh ALPN Wire Framing & Distributed Topic-Tracker Layer (Pure Glorious)
+//   - Compatible with /home/malek/Projects/grandiose/packages/iroh/ ALPN Router
+//   - Canonical ALPNs: "/spotzk/por/1", "/spotzk/gossip/1", "/spotzk/infer/1"
+//   - Distributed topic IDs: topic_mainnet(), topic_infer(model_id), topic_por(model_id)
+//   - Length-prefixed + BLAKE3-MAC binary wire framing for:
+//       ChunkRequest, ChunkResponse, PorChallenge, PorProof, GossipInv, GossipHeader
+//   - Loopback byte-stream transport & tamper rejection test suite
+// ============================================================================
+
+use std::intrinsics::{int_or, int_xor};
+use std::vec::{Vec};
+use crate::b3::{
+    Digest, digest_zero, digest_copy, digest_eq,
+    push_u32_le, push_u64_le, push_digest, push_str_bytes,
+    read_u32_le, read_u64_le, read_digest,
+    b3_hash_vec, b3_hash_prefix_slice,
+};
+use crate::merkle::{CHUNK_SIZE, ChunkProof};
+use crate::challenge::{ParentOpening, LayerSpotProof, SingleChallengeProof, PorProof};
+
+pub const WIRE_VERSION: u8       = 1u8;
+pub const MSG_CHUNK_REQ: u8      = 1u8;
+pub const MSG_CHUNK_RESP: u8     = 2u8;
+pub const MSG_POR_CHALLENGE: u8  = 3u8;
+pub const MSG_POR_PROOF: u8      = 4u8;
+pub const MSG_GOSSIP_INV: u8     = 5u8;
+pub const MSG_GOSSIP_HEADER: u8  = 6u8;
+
+pub const ALPN_TAG_POR: usize    = 1;
+pub const ALPN_TAG_GOSSIP: usize = 2;
+pub const ALPN_TAG_INFER: usize  = 3;
+
+// ---- Canonical ALPN Protocol Identifiers ----
+
+pub fn alpn_por() -> &str { "/spotzk/por/1" }
+pub fn alpn_gossip() -> &str { "/spotzk/gossip/1" }
+pub fn alpn_infer() -> &str { "/spotzk/infer/1" }
+
+// Iroh-compatible ALPN Router (mirrors grandiose/packages/iroh/endpoint/endpoint.glorious)
+pub struct AlpnRoute {
+    pub alpn: String,
+    pub tag: usize,
+}
+
+pub struct AlpnRouter {
+    pub routes: Vec<AlpnRoute>,
+}
+
+pub fn new_alpn_router() -> AlpnRouter {
+    AlpnRouter { routes: Vec::new() }
+}
+
+pub fn alpn_router_register(r: &mut AlpnRouter, alpn: &str, tag: usize) {
+    Vec::push(&mut r.routes, AlpnRoute { alpn: String::from(alpn), tag: tag })
+}
+
+pub fn alpn_router_resolve(r: &AlpnRouter, alpn: &str) -> Option<usize> {
+    for(0..Vec::len(&r.routes)) { i =>
+        if(r.routes[i].alpn.as_str() == alpn) {
+            return(Some(r.routes[i].tag), @alpn_router_resolve)
+        };
+    };
+    None
+}
+
+pub fn default_spotzk_router() -> AlpnRouter {
+    let mut r = new_alpn_router();
+    alpn_router_register(&mut r, alpn_por(), ALPN_TAG_POR);
+    alpn_router_register(&mut r, alpn_gossip(), ALPN_TAG_GOSSIP);
+    alpn_router_register(&mut r, alpn_infer(), ALPN_TAG_INFER);
+    r
+}
+
+// ---- Distributed Topic-Tracker IDs (32-byte BLAKE3 Topics) ----
+
+pub fn topic_mainnet() -> Digest {
+    let mut buf = Vec::with_capacity(32);
+    push_str_bytes(&mut buf, "SPOTZK-TOPIC-MAINNET-V1");
+    b3_hash_vec(&buf)
+}
+
+pub fn topic_infer(model_id: &Digest) -> Digest {
+    let mut buf = Vec::with_capacity(64);
+    push_str_bytes(&mut buf, "SPOTZK-TOPIC-INFER-V1");
+    push_digest(&mut buf, model_id);
+    b3_hash_vec(&buf)
+}
+
+pub fn topic_por(model_id: &Digest) -> Digest {
+    let mut buf = Vec::with_capacity(64);
+    push_str_bytes(&mut buf, "SPOTZK-TOPIC-POR-V1");
+    push_digest(&mut buf, model_id);
+    b3_hash_vec(&buf)
+}
+
+// ---- Wire Message Structures ----
+
+pub struct ChunkRequest {
+    pub model_id: Digest,
+    pub chunk_idx: u64,
+}
+
+pub struct ChunkResponse {
+    pub model_id: Digest,
+    pub total_chunks: u64,
+    pub chunk_idx: u64,
+    pub chunk_bytes: Vec<u8>,
+    pub proof: ChunkProof,
+}
+
+pub struct PorChallengeMsg {
+    pub epoch: u64,
+    pub eta: Digest,
+    pub replica_id: Digest,
+    pub model_id: Digest,
+    pub shard_idx: u64,
+    pub num_challenges: u32,
+}
+
+pub struct GossipInv {
+    pub topic_id: Digest,
+    pub sender_node_id: Digest,
+    pub item_kind: u8,
+    pub item_hashes: Vec<Digest>,
+}
+
+pub struct GossipHeader {
+    pub topic_id: Digest,
+    pub height: u64,
+    pub parent_hash: Digest,
+    pub state_root: Digest,
+    pub beacon_eta: Digest,
+    pub proposer_pk: Digest,
+}
+
+// ---- Length-Prefixed + BLAKE3-MAC Wire Envelope ----
+// Format: "SZKW" (4B) | ver (1B) | msg_type (1B) | payload_len (4B LE) | payload | mac8 (8B)
+
+fn frame_mac8(header_and_payload: &Vec<u8>, len: usize) -> [u8; 8] {
+    // Zero-copy BLAKE3("SPOTZK-WIRE-MAC-V1" || header_and_payload[0..len])
+    let tag: [u8; 24] = [
+        83u8, 80u8, 79u8, 84u8, 90u8, 75u8, 45u8, 87u8, 73u8,
+        82u8, 69u8, 45u8, 77u8, 65u8, 67u8, 45u8, 86u8, 49u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ];
+    let d = b3_hash_prefix_slice(&tag, 18, header_and_payload, 0, len);
+    [
+        d.bytes[0], d.bytes[1], d.bytes[2], d.bytes[3],
+        d.bytes[4], d.bytes[5], d.bytes[6], d.bytes[7],
+    ]
+}
+
+pub fn wrap_frame(msg_type: u8, payload: &Vec<u8>) -> Vec<u8> {
+    let plen = Vec::len(payload);
+    let mut out = Vec::with_capacity(10 + plen + 8);
+    // Magic "SZKW"
+    Vec::push(&mut out, 83u8);
+    Vec::push(&mut out, 90u8);
+    Vec::push(&mut out, 75u8);
+    Vec::push(&mut out, 87u8);
+    Vec::push(&mut out, WIRE_VERSION);
+    Vec::push(&mut out, msg_type);
+    push_u32_le(&mut out, plen as u32);
+    for(0..plen) { i => Vec::push(&mut out, payload[i]) };
+    let mac = frame_mac8(&out, 10 + plen);
+    for(0..8) { i => Vec::push(&mut out, mac[i]) };
+    out
+}
+
+pub fn unwrap_frame(frame: &Vec<u8>, expected_msg_type: u8) -> Option<Vec<u8>> {
+    let flen = Vec::len(frame);
+    if(flen < 18) {
+        return(None, @unwrap_frame)
+    };
+    if(frame[0] != 83u8 or { frame[1] != 90u8 } or { frame[2] != 75u8 } or { frame[3] != 87u8 }) {
+        return(None, @unwrap_frame)
+    };
+    if(frame[4] != WIRE_VERSION or { frame[5] != expected_msg_type }) {
+        return(None, @unwrap_frame)
+    };
+    let plen = read_u32_le(frame, 6) as usize;
+    if(10 + plen + 8 != flen) {
+        return(None, @unwrap_frame)
+    };
+    let mac = frame_mac8(frame, 10 + plen);
+    let mut mac_diff = 0u32;
+    for(0..8) { i =>
+        mac_diff = int_or(mac_diff, int_xor(frame[10 + plen + i] as u32, mac[i] as u32))
+    };
+    if(mac_diff != 0u32) {
+        return(None, @unwrap_frame)
+    };
+    let mut payload = Vec::with_capacity(plen);
+    for(0..plen) { i => Vec::push(&mut payload, frame[10 + i]) };
+    Some(payload)
+}
+
+// ---- Sub-Codec Helpers ----
+
+fn encode_chunk_proof(buf: &mut Vec<u8>, proof: &ChunkProof) {
+    push_u64_le(buf, proof.chunk_idx);
+    let n = Vec::len(&proof.siblings);
+    push_u32_le(buf, n as u32);
+    for(0..n) { i => push_digest(buf, &proof.siblings[i]) }
+}
+
+fn decode_chunk_proof(buf: &Vec<u8>, off: usize) -> Option<(ChunkProof, usize)> {
+    let total = Vec::len(buf);
+    if(off + 12 > total) { return(None, @decode_chunk_proof) };
+    let chunk_idx = read_u64_le(buf, off);
+    let n = read_u32_le(buf, off + 8) as usize;
+    let mut cur = off + 12;
+    if(n > 64 or { cur + n * 32 > total }) { return(None, @decode_chunk_proof) };
+    let mut siblings = Vec::with_capacity(n);
+    for(0..n) { _ =>
+        Vec::push(&mut siblings, read_digest(buf, cur));
+        cur = cur + 32
+    };
+    Some((ChunkProof { chunk_idx: chunk_idx, siblings: siblings }, cur))
+}
+
+fn encode_bytes_vec(buf: &mut Vec<u8>, bs: &Vec<u8>) {
+    let n = Vec::len(bs);
+    push_u32_le(buf, n as u32);
+    for(0..n) { i => Vec::push(buf, bs[i]) }
+}
+
+fn decode_bytes_vec(buf: &Vec<u8>, off: usize, max_len: usize) -> Option<(Vec<u8>, usize)> {
+    let total = Vec::len(buf);
+    if(off + 4 > total) { return(None, @decode_bytes_vec) };
+    let n = read_u32_le(buf, off) as usize;
+    let cur = off + 4;
+    if(n > max_len or { cur + n > total }) { return(None, @decode_bytes_vec) };
+    let mut out = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut out, buf[cur + i]) };
+    Some((out, cur + n))
+}
+
+fn encode_parent_opening(buf: &mut Vec<u8>, op: &ParentOpening) {
+    push_u32_le(buf, op.parent_idx);
+    push_digest(buf, &op.label);
+    encode_chunk_proof(buf, &op.proof)
+}
+
+fn decode_parent_opening(buf: &Vec<u8>, off: usize) -> Option<(ParentOpening, usize)> {
+    let total = Vec::len(buf);
+    if(off + 36 > total) { return(None, @decode_parent_opening) };
+    let parent_idx = read_u32_le(buf, off);
+    let label = read_digest(buf, off + 4);
+    match(decode_chunk_proof(buf, off + 36)) {
+        None => None,
+        Some((proof, next)) => Some((ParentOpening { parent_idx: parent_idx, label: label, proof: proof }, next))
+    }
+}
+
+// ---- Message Codecs ----
+
+pub fn encode_chunk_request(req: &ChunkRequest) -> Vec<u8> {
+    let mut p = Vec::with_capacity(40);
+    push_digest(&mut p, &req.model_id);
+    push_u64_le(&mut p, req.chunk_idx);
+    wrap_frame(MSG_CHUNK_REQ, &p)
+}
+
+pub fn decode_chunk_request(frame: &Vec<u8>) -> Option<ChunkRequest> {
+    match(unwrap_frame(frame, MSG_CHUNK_REQ)) {
+        None => None,
+        Some(p) =>
+            if(Vec::len(&p) != 40) { None }
+            else {
+                Some(ChunkRequest {
+                    model_id: read_digest(&p, 0),
+                    chunk_idx: read_u64_le(&p, 32),
+                })
+            }
+    }
+}
+
+pub fn encode_chunk_response(resp: &ChunkResponse) -> Vec<u8> {
+    let mut p = Vec::with_capacity(64 + Vec::len(&resp.chunk_bytes) + Vec::len(&resp.proof.siblings) * 32);
+    push_digest(&mut p, &resp.model_id);
+    push_u64_le(&mut p, resp.total_chunks);
+    push_u64_le(&mut p, resp.chunk_idx);
+    encode_bytes_vec(&mut p, &resp.chunk_bytes);
+    encode_chunk_proof(&mut p, &resp.proof);
+    wrap_frame(MSG_CHUNK_RESP, &p)
+}
+
+pub fn decode_chunk_response(frame: &Vec<u8>) -> Option<ChunkResponse> {
+    match(unwrap_frame(frame, MSG_CHUNK_RESP)) {
+        None => None,
+        Some(p) =>
+            if(Vec::len(&p) < 48) { return(None, @decode_chunk_response) };
+            let model_id = read_digest(&p, 0);
+            let total_chunks = read_u64_le(&p, 32);
+            let chunk_idx = read_u64_le(&p, 40);
+            match(decode_bytes_vec(&p, 48, CHUNK_SIZE)) {
+                None => None,
+                Some((chunk_bytes, cur)) =>
+                    match(decode_chunk_proof(&p, cur)) {
+                        None => None,
+                        Some((proof, end)) =>
+                            if(end != Vec::len(&p)) { None }
+                            else {
+                                Some(ChunkResponse {
+                                    model_id: model_id,
+                                    total_chunks: total_chunks,
+                                    chunk_idx: chunk_idx,
+                                    chunk_bytes: chunk_bytes,
+                                    proof: proof,
+                                })
+                            }
+                    }
+            }
+    }
+}
+
+pub fn encode_por_challenge(msg: &PorChallengeMsg) -> Vec<u8> {
+    let mut p = Vec::with_capacity(116);
+    push_u64_le(&mut p, msg.epoch);
+    push_digest(&mut p, &msg.eta);
+    push_digest(&mut p, &msg.replica_id);
+    push_digest(&mut p, &msg.model_id);
+    push_u64_le(&mut p, msg.shard_idx);
+    push_u32_le(&mut p, msg.num_challenges);
+    wrap_frame(MSG_POR_CHALLENGE, &p)
+}
+
+pub fn decode_por_challenge(frame: &Vec<u8>) -> Option<PorChallengeMsg> {
+    match(unwrap_frame(frame, MSG_POR_CHALLENGE)) {
+        None => None,
+        Some(p) =>
+            if(Vec::len(&p) != 116) { None }
+            else {
+                Some(PorChallengeMsg {
+                    epoch: read_u64_le(&p, 0),
+                    eta: read_digest(&p, 8),
+                    replica_id: read_digest(&p, 40),
+                    model_id: read_digest(&p, 72),
+                    shard_idx: read_u64_le(&p, 104),
+                    num_challenges: read_u32_le(&p, 112),
+                })
+            }
+    }
+}
+
+pub fn encode_por_proof(proof: &PorProof) -> Vec<u8> {
+    let mut p = Vec::with_capacity(4096);
+    push_digest(&mut p, &proof.eta);
+    push_digest(&mut p, &proof.replica_id);
+    push_digest(&mut p, &proof.model_id);
+    push_u64_le(&mut p, proof.shard_idx);
+    push_u64_le(&mut p, proof.total_model_bytes);
+    push_digest(&mut p, &proof.replica_root);
+
+    let kr_len = Vec::len(&proof.key_roots);
+    push_u32_le(&mut p, kr_len as u32);
+    for(0..kr_len) { i => push_digest(&mut p, &proof.key_roots[i]) };
+
+    let ch_len = Vec::len(&proof.challenges);
+    push_u32_le(&mut p, ch_len as u32);
+    for(0..ch_len) { ci =>
+        let ch = &proof.challenges[ci];
+        push_u32_le(&mut p, ch.challenge_j);
+        push_u32_le(&mut p, ch.page_idx);
+        push_u32_le(&mut p, ch.node_in_page);
+        encode_bytes_vec(&mut p, &ch.sealed_page);
+        encode_chunk_proof(&mut p, &ch.sealed_proof);
+        encode_bytes_vec(&mut p, &ch.raw_page);
+        encode_chunk_proof(&mut p, &ch.model_proof);
+
+        let lp_len = Vec::len(&ch.layer_proofs);
+        push_u32_le(&mut p, lp_len as u32);
+        for(0..lp_len) { li =>
+            let lp = &ch.layer_proofs[li];
+            push_u32_le(&mut p, lp.layer);
+            push_digest(&mut p, &lp.label);
+            encode_chunk_proof(&mut p, &lp.label_proof);
+
+            let nd = Vec::len(&lp.drg_openings);
+            push_u32_le(&mut p, nd as u32);
+            for(0..nd) { k => encode_parent_opening(&mut p, &lp.drg_openings[k]) };
+
+            let ne = Vec::len(&lp.exp_openings);
+            push_u32_le(&mut p, ne as u32);
+            for(0..ne) { m => encode_parent_opening(&mut p, &lp.exp_openings[m]) }
+        }
+    };
+    wrap_frame(MSG_POR_PROOF, &p)
+}
+
+pub fn decode_por_proof(frame: &Vec<u8>) -> Option<PorProof> {
+    let p = match(unwrap_frame(frame, MSG_POR_PROOF)) {
+        None => return(None, @decode_por_proof),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 152) { return(None, @decode_por_proof) };
+    let eta = read_digest(&p, 0);
+    let replica_id = read_digest(&p, 32);
+    let model_id = read_digest(&p, 64);
+    let shard_idx = read_u64_le(&p, 96);
+    let total_model_bytes = read_u64_le(&p, 104);
+    let replica_root = read_digest(&p, 112);
+
+    let kr_len = read_u32_le(&p, 144) as usize;
+    let mut cur = 148usize;
+    if(kr_len > 32 or { cur + kr_len * 32 + 4 > total }) { return(None, @decode_por_proof) };
+    let mut key_roots = Vec::with_capacity(kr_len);
+    for(0..kr_len) { _ =>
+        Vec::push(&mut key_roots, read_digest(&p, cur));
+        cur = cur + 32
+    };
+
+    let ch_len = read_u32_le(&p, cur) as usize;
+    cur = cur + 4;
+    if(ch_len > 256) { return(None, @decode_por_proof) };
+    let mut challenges = Vec::with_capacity(ch_len);
+    for(0..ch_len) { _ =>
+        if(cur + 12 > total) { return(None, @decode_por_proof) };
+        let challenge_j = read_u32_le(&p, cur);
+        let page_idx = read_u32_le(&p, cur + 4);
+        let node_in_page = read_u32_le(&p, cur + 8);
+        cur = cur + 12;
+
+        let (sealed_page, c1) = match(decode_bytes_vec(&p, cur, CHUNK_SIZE)) {
+            None => return(None, @decode_por_proof),
+            Some(x) => x
+        };
+        let (sealed_proof, c2) = match(decode_chunk_proof(&p, c1)) {
+            None => return(None, @decode_por_proof),
+            Some(x) => x
+        };
+        let (raw_page, c3) = match(decode_bytes_vec(&p, c2, CHUNK_SIZE)) {
+            None => return(None, @decode_por_proof),
+            Some(x) => x
+        };
+        let (model_proof, c4) = match(decode_chunk_proof(&p, c3)) {
+            None => return(None, @decode_por_proof),
+            Some(x) => x
+        };
+        cur = c4;
+        if(cur + 4 > total) { return(None, @decode_por_proof) };
+        let lp_len = read_u32_le(&p, cur) as usize;
+        cur = cur + 4;
+        if(lp_len > 32) { return(None, @decode_por_proof) };
+        let mut layer_proofs = Vec::with_capacity(lp_len);
+        for(0..lp_len) { _ =>
+            if(cur + 36 > total) { return(None, @decode_por_proof) };
+            let layer = read_u32_le(&p, cur);
+            let label = read_digest(&p, cur + 4);
+            let (label_proof, c5) = match(decode_chunk_proof(&p, cur + 36)) {
+                None => return(None, @decode_por_proof),
+                Some(x) => x
+            };
+            cur = c5;
+            if(cur + 4 > total) { return(None, @decode_por_proof) };
+            let nd = read_u32_le(&p, cur) as usize;
+            cur = cur + 4;
+            if(nd > 64) { return(None, @decode_por_proof) };
+            let mut drg_openings = Vec::with_capacity(nd);
+            for(0..nd) { _ =>
+                let (op, next) = match(decode_parent_opening(&p, cur)) {
+                    None => return(None, @decode_por_proof),
+                    Some(x) => x
+                };
+                Vec::push(&mut drg_openings, op);
+                cur = next
+            };
+            if(cur + 4 > total) { return(None, @decode_por_proof) };
+            let ne = read_u32_le(&p, cur) as usize;
+            cur = cur + 4;
+            if(ne > 64) { return(None, @decode_por_proof) };
+            let mut exp_openings = Vec::with_capacity(ne);
+            for(0..ne) { _ =>
+                let (op, next) = match(decode_parent_opening(&p, cur)) {
+                    None => return(None, @decode_por_proof),
+                    Some(x) => x
+                };
+                Vec::push(&mut exp_openings, op);
+                cur = next
+            };
+            Vec::push(&mut layer_proofs, LayerSpotProof {
+                layer: layer,
+                label: label,
+                label_proof: label_proof,
+                drg_openings: drg_openings,
+                exp_openings: exp_openings,
+            })
+        };
+        Vec::push(&mut challenges, SingleChallengeProof {
+            challenge_j: challenge_j,
+            page_idx: page_idx,
+            node_in_page: node_in_page,
+            sealed_page: sealed_page,
+            sealed_proof: sealed_proof,
+            raw_page: raw_page,
+            model_proof: model_proof,
+            layer_proofs: layer_proofs,
+        })
+    };
+
+    if(cur != total) {
+        return(None, @decode_por_proof)
+    };
+    Some(PorProof {
+        eta: eta,
+        replica_id: replica_id,
+        model_id: model_id,
+        shard_idx: shard_idx,
+        total_model_bytes: total_model_bytes,
+        replica_root: replica_root,
+        key_roots: key_roots,
+        challenges: challenges,
+    })
+}
+
+pub fn encode_gossip_inv(inv: &GossipInv) -> Vec<u8> {
+    let n = Vec::len(&inv.item_hashes);
+    let mut p = Vec::with_capacity(69 + n * 32);
+    push_digest(&mut p, &inv.topic_id);
+    push_digest(&mut p, &inv.sender_node_id);
+    Vec::push(&mut p, inv.item_kind);
+    push_u32_le(&mut p, n as u32);
+    for(0..n) { i => push_digest(&mut p, &inv.item_hashes[i]) };
+    wrap_frame(MSG_GOSSIP_INV, &p)
+}
+
+pub fn decode_gossip_inv(frame: &Vec<u8>) -> Option<GossipInv> {
+    let p = match(unwrap_frame(frame, MSG_GOSSIP_INV)) {
+        None => return(None, @decode_gossip_inv),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 69) { return(None, @decode_gossip_inv) };
+    let topic_id = read_digest(&p, 0);
+    let sender_node_id = read_digest(&p, 32);
+    let item_kind = p[64];
+    let n = read_u32_le(&p, 65) as usize;
+    if(n > 4096 or { 69 + n * 32 != total }) { return(None, @decode_gossip_inv) };
+    let mut hashes = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut hashes, read_digest(&p, 69 + i * 32)) };
+    Some(GossipInv {
+        topic_id: topic_id,
+        sender_node_id: sender_node_id,
+        item_kind: item_kind,
+        item_hashes: hashes,
+    })
+}
+
+pub fn encode_gossip_header(hdr: &GossipHeader) -> Vec<u8> {
+    let mut p = Vec::with_capacity(168);
+    push_digest(&mut p, &hdr.topic_id);
+    push_u64_le(&mut p, hdr.height);
+    push_digest(&mut p, &hdr.parent_hash);
+    push_digest(&mut p, &hdr.state_root);
+    push_digest(&mut p, &hdr.beacon_eta);
+    push_digest(&mut p, &hdr.proposer_pk);
+    wrap_frame(MSG_GOSSIP_HEADER, &p)
+}
+
+pub fn decode_gossip_header(frame: &Vec<u8>) -> Option<GossipHeader> {
+    let p = match(unwrap_frame(frame, MSG_GOSSIP_HEADER)) {
+        None => return(None, @decode_gossip_header),
+        Some(v) => v
+    };
+    if(Vec::len(&p) != 168) { return(None, @decode_gossip_header) };
+    Some(GossipHeader {
+        topic_id: read_digest(&p, 0),
+        height: read_u64_le(&p, 32),
+        parent_hash: read_digest(&p, 40),
+        state_root: read_digest(&p, 72),
+        beacon_eta: read_digest(&p, 104),
+        proposer_pk: read_digest(&p, 136),
+    })
+}
+
+// ---- Loopback ALPN Stream Buffer (Simulates Iroh Bidirectional Stream) ----
+
+pub struct LoopbackStream {
+    pub alpn: String,
+    pub buf: Vec<u8>,
+    pub read_pos: usize,
+}
+
+pub fn loopback_open(alpn: &str) -> LoopbackStream {
+    LoopbackStream {
+        alpn: String::from(alpn),
+        buf: Vec::new(),
+        read_pos: 0usize,
+    }
+}
+
+pub fn loopback_write_frame(stream: &mut LoopbackStream, frame: &Vec<u8>) {
+    let flen = Vec::len(frame);
+    push_u32_le(&mut stream.buf, flen as u32);
+    for(0..flen) { i => Vec::push(&mut stream.buf, frame[i]) }
+}
+
+pub fn loopback_read_frame(stream: &mut LoopbackStream) -> Option<Vec<u8>> {
+    let total = Vec::len(&stream.buf);
+    if(stream.read_pos + 4 > total) { return(None, @loopback_read_frame) };
+    let flen = read_u32_le(&stream.buf, stream.read_pos) as usize;
+    let start = stream.read_pos + 4;
+    if(start + flen > total) { return(None, @loopback_read_frame) };
+    let mut out = Vec::with_capacity(flen);
+    for(0..flen) { i => Vec::push(&mut out, stream.buf[start + i]) };
+    stream.read_pos = start + flen;
+    Some(out)
+}
+
+// ---- Self-Test: ALPN Router + Topics + Loopback Codec Round-Trip + Tamper Rejection ----
+
+pub fn self_test_wire() -> Bool {
+    // 1. ALPN router dispatch
+    let router = default_spotzk_router();
+    let r_por = match(alpn_router_resolve(&router, alpn_por())) { Some(t) => t == ALPN_TAG_POR, None => false };
+    let r_gos = match(alpn_router_resolve(&router, alpn_gossip())) { Some(t) => t == ALPN_TAG_GOSSIP, None => false };
+    let r_inf = match(alpn_router_resolve(&router, alpn_infer())) { Some(t) => t == ALPN_TAG_INFER, None => false };
+    let r_bad = match(alpn_router_resolve(&router, "/spotzk/unknown/99")) { Some(_) => false, None => true };
+    if(not(r_por and { r_gos } and { r_inf } and { r_bad })) {
+        return(false, @self_test_wire)
+    };
+
+    // 2. Topic IDs are domain-separated & distinct
+    let mut mid = digest_zero();
+    mid.bytes[0] = 77u8;
+    let t_main = topic_mainnet();
+    let t_inf = topic_infer(&mid);
+    let t_por = topic_por(&mid);
+    if(digest_eq(&t_main, &t_inf) or { digest_eq(&t_main, &t_por) } or { digest_eq(&t_inf, &t_por) }) {
+        return(false, @self_test_wire)
+    };
+
+    // 3. Loopback stream round-trip + tamper rejection for ChunkRequest, PorChallenge, GossipInv, GossipHeader
+    let mut stream = loopback_open(alpn_por());
+
+    let creq = ChunkRequest { model_id: digest_copy(&mid), chunk_idx: 42u64 };
+    let f_creq = encode_chunk_request(&creq);
+    loopback_write_frame(&mut stream, &f_creq);
+
+    let pchal = PorChallengeMsg {
+        epoch: 7u64,
+        eta: digest_copy(&t_main),
+        replica_id: digest_copy(&t_por),
+        model_id: digest_copy(&mid),
+        shard_idx: 3u64,
+        num_challenges: 4u32,
+    };
+    let f_pchal = encode_por_challenge(&pchal);
+    loopback_write_frame(&mut stream, &f_pchal);
+
+    let mut inv_items = Vec::new();
+    Vec::push(&mut inv_items, digest_copy(&t_por));
+    Vec::push(&mut inv_items, digest_copy(&t_inf));
+    let ginv = GossipInv {
+        topic_id: digest_copy(&t_por),
+        sender_node_id: digest_copy(&mid),
+        item_kind: 2u8,
+        item_hashes: inv_items,
+    };
+    let f_ginv = encode_gossip_inv(&ginv);
+    loopback_write_frame(&mut stream, &f_ginv);
+
+    let ghdr = GossipHeader {
+        topic_id: digest_copy(&t_main),
+        height: 1u64,
+        parent_hash: digest_zero(),
+        state_root: digest_copy(&t_inf),
+        beacon_eta: digest_copy(&t_por),
+        proposer_pk: digest_copy(&mid),
+    };
+    let f_ghdr = encode_gossip_header(&ghdr);
+    loopback_write_frame(&mut stream, &f_ghdr);
+
+    // Read back and verify all 4 frames
+    let rx1 = match(loopback_read_frame(&mut stream)) { Some(f) => f, None => return(false, @self_test_wire) };
+    let ok1 = match(decode_chunk_request(&rx1)) {
+        Some(r) => r.chunk_idx == 42u64 and { digest_eq(&r.model_id, &mid) },
+        None => false
+    };
+    if(not(ok1)) { return(false, @self_test_wire) };
+
+    // Tamper 1 bit in rx1 -> MUST reject!
+    let mut bad1 = Vec::with_capacity(Vec::len(&rx1));
+    for(0..Vec::len(&rx1)) { i => Vec::push(&mut bad1, rx1[i]) };
+    bad1[12] = int_xor(bad1[12] as u32, 1u32) as u8;
+    let rej1 = match(decode_chunk_request(&bad1)) { Some(_) => false, None => true };
+    if(not(rej1)) { return(false, @self_test_wire) };
+
+    // Wrong message type -> MUST reject!
+    let rej_type = match(decode_por_challenge(&rx1)) { Some(_) => false, None => true };
+    if(not(rej_type)) { return(false, @self_test_wire) };
+
+    let rx2 = match(loopback_read_frame(&mut stream)) { Some(f) => f, None => return(false, @self_test_wire) };
+    let ok2 = match(decode_por_challenge(&rx2)) {
+        Some(c) => c.epoch == 7u64 and { c.shard_idx == 3u64 } and { c.num_challenges == 4u32 },
+        None => false
+    };
+    if(not(ok2)) { return(false, @self_test_wire) };
+
+    let rx3 = match(loopback_read_frame(&mut stream)) { Some(f) => f, None => return(false, @self_test_wire) };
+    let ok3 = match(decode_gossip_inv(&rx3)) {
+        Some(g) => Vec::len(&g.item_hashes) == 2 and { g.item_kind == 2u8 },
+        None => false
+    };
+    if(not(ok3)) { return(false, @self_test_wire) };
+
+    let rx4 = match(loopback_read_frame(&mut stream)) { Some(f) => f, None => return(false, @self_test_wire) };
+    let ok4 = match(decode_gossip_header(&rx4)) {
+        Some(h) => h.height == 1u64 and { digest_eq(&h.beacon_eta, &t_por) },
+        None => false
+    };
+    if(not(ok4)) { return(false, @self_test_wire) };
+
+    // Truncated frame -> MUST reject!
+    let mut trunc = Vec::with_capacity(Vec::len(&rx4) - 1);
+    for(0..(Vec::len(&rx4) - 1)) { i => Vec::push(&mut trunc, rx4[i]) };
+    let rej_trunc = match(decode_gossip_header(&trunc)) { Some(_) => false, None => true };
+    if(not(rej_trunc)) { return(false, @self_test_wire) };
+
+    // Adversarial valid-MAC truncated & forged-count PorProof frames -> MUST return None without panic!
+    let mut trunc_por_payload = Vec::filled(140, 0x22u8);
+    let f_trunc_por = wrap_frame(MSG_POR_PROOF, &trunc_por_payload);
+    let rej_por_trunc = match(decode_por_proof(&f_trunc_por)) { Some(_) => false, None => true };
+    if(not(rej_por_trunc)) { return(false, @self_test_wire) };
+
+    // Valid-MAC PorProof with forged kr_len = 999 -> MUST return None
+    let mut forged_por_p = Vec::filled(156, 0u8);
+    forged_por_p[144] = 231u8;
+    forged_por_p[145] = 3u8; // 999 > 32
+    let f_forged_por = wrap_frame(MSG_POR_PROOF, &forged_por_p);
+    let rej_por_forged = match(decode_por_proof(&f_forged_por)) { Some(_) => false, None => true };
+    if(not(rej_por_forged)) { return(false, @self_test_wire) };
+
+    // Valid-MAC ChunkResponse claiming 5000-byte chunk (> CHUNK_SIZE=4096) -> MUST return None
+    let mut bad_cresp_p = Vec::filled(48, 0u8);
+    push_u32_le(&mut bad_cresp_p, 5000u32);
+    for(0..5000) { _ => Vec::push(&mut bad_cresp_p, 0xabu8) };
+    let f_bad_cresp = wrap_frame(MSG_CHUNK_RESP, &bad_cresp_p);
+    let rej_cresp_big = match(decode_chunk_response(&f_bad_cresp)) { Some(_) => false, None => true };
+    rej_cresp_big
+}

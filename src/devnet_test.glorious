@@ -1,0 +1,514 @@
+// ============================================================================
+// Pure-Glorious Full End-to-End 3-Node Local Devnet Integration Test
+//   Node A: $0-capital Genesis PoR storage node sealing real `tinystories_8m.bin`
+//   Node B: Bonded inference provider running `glorious-sidecar`
+//   Node C: Client running `glorious-cli` wallet & PQ private-inference client
+//
+//   Verifies full lifecycle + 100% rejection of all 4 adversarial attack classes:
+//     1) Early `unlock_height` spend
+//     2) Double-spend & forged SLH-DSA tx signature
+//     3) Unbonded / forged `NodeIdBinding` Sybil provider
+//     4) 1-bit wire tamper on encrypted prompt & streamed token frames
+// ============================================================================
+
+use std::fs::{create_dir_all, read};
+use std::host::{println, monotonic, exit, FileRead, FileWrite, FileChange, FileMetadata, Clock, Process};
+use std::intrinsics::{int_and, int_xor, int_shr};
+use std::vec::{Vec};
+
+use hash::{b3_hash, bytes32_zero, ct_eq_32, ct_eq_slice, hex_32};
+use slh_dsa::{NETWORK_MAINNET, NETWORK_DEVNET, NodeIdBinding, sign_node_binding};
+use merkle::{compute_model_root};
+use seal::{SEAL_LAYERS, extract_sector, seal_sector, replica_key_roots};
+use challenge::{prove_por};
+use ledger::{
+    TX_VERSION, TxIn, TxOut, Transaction, GenesisConfig,
+    ledger_new_genesis, ledger_state_root, ledger_balance, ledger_active_bond,
+    ledger_utxos_for_owner, ledger_produce_block, validate_spend_tx,
+    sign_transaction_all_inputs, mempool_new, mempool_add_tx, mempool_drain,
+    clone_tx, clone_u8_vec,
+};
+use por_consensus::{
+    MIN_PROVIDER_BOND, POR_BLOCK_REWARD, POR_BOND_VEST_BLOCKS,
+    model_registry_new, registry_register_model, registry_register_replica,
+    submit_por_proof_and_produce_block, arr_from_digest, digest_from_arr,
+};
+use storage::{storage_save_node, storage_load_node};
+use audit_rules::{
+    default_audit_policy, audit_state_new,
+    PrefixWindowEntry, Round2HeadsCommit,
+    audit_register_prefix_window, audit_register_round2_heads,
+};
+use p2p::{
+    p2p_table_new, p2p_admit_peer, p2p_subscribe_topic,
+    p2p_topic_por, p2p_topic_infer, p2p_sync_blocks_framed,
+};
+use wallet::{
+    Wallet, wallet_generate, wallet_save, wallet_load,
+    wallet_balance_summary, wallet_list_utxos,
+    wallet_sign_node_binding, wallet_build_signed_tx, wallet_build_self_bond_tx,
+};
+use sidecar::{
+    local_deterministic_backend, llama_cpp_http_backend, format_openai_chat_request,
+    sidecar_handle_pq_request, encode_infer_request, decode_infer_request,
+    encode_token_frame, decode_token_frame, encode_inference_receipt, decode_inference_receipt,
+};
+use client::{
+    verify_provider_eligibility, client_discover_providers,
+    client_open_pq_tunnel, client_decrypt_and_verify_response,
+    client_execute_private_inference, count_plaintext_window_leaks,
+};
+
+fn seed_32(tag: &str, ctr: u64) -> [u8; 32] {
+    let tb = tag.as_bytes();
+    let mut buf = Vec::with_capacity(tb.len() + 8);
+    for(0..tb.len()) { i => Vec::push(&mut buf, tb[i]) };
+    for(0u32..8u32) { i =>
+        Vec::push(&mut buf, int_and(int_shr(ctr, (i * 8u32) as u64), 0xffu64) as u8)
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+fn seed_24(tag: &str, ctr: u64) -> [u8; 24] {
+    let d = seed_32(tag, ctr);
+    let mut out: [u8; 24] = [0u8; 24];
+    for(0..24) { i => out[i] = d[i] };
+    out
+}
+
+fn seed_16(tag: &str, ctr: u64) -> [u8; 16] {
+    let d = seed_32(tag, ctr);
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16) { i => out[i] = d[i] };
+    out
+}
+
+fn check(cond: Bool, label: &str) / {Console, Process} {
+    if(not(cond)) {
+        println(("[DEVNET FAIL] " + label).as_str());
+        exit(1i32)
+    };
+}
+
+fn fmt_ms(ns: i64) -> String {
+    let whole = ns / 1000000i64;
+    let frac = (ns % 1000000i64) / 1000i64;
+    let pad = if(frac < 10i64) { "00" } else if(frac < 100i64) { "0" } else { "" };
+    String::from("") + whole + "." + pad + frac
+}
+
+pub fn run_full_devnet_test() / {Console, FileRead, FileWrite, FileChange, FileMetadata, Clock, Process} {
+    let t_all0 = monotonic();
+    println("============================================================================");
+    println("  Pure-Glorious 3-Node Local Devnet E2E Test (`glorious-cli` + `sidecar`)");
+    println("============================================================================");
+
+    let work_dir = "/tmp/glorious-cli-test";
+    match(create_dir_all(work_dir)) {
+        Ok(_) => (),
+        Err(_) => println("[DEVNET FAIL] mkdir /tmp/glorious-cli-test"); exit(1i32)
+    };
+
+    // ========================================================================
+    // STEP 1: Generate PQ Wallets (SLH-DSA-BLAKE3-128s + ML-KEM-768) & Persist
+    // ========================================================================
+    let t1 = monotonic();
+    let mut wallet_a = wallet_generate("node-a-storage",  NETWORK_DEVNET, &seed_32("devnet-node-a", 1u64));
+    let mut wallet_b = wallet_generate("node-b-provider", NETWORK_DEVNET, &seed_32("devnet-node-b", 2u64));
+    let mut wallet_c = wallet_generate("node-c-client",   NETWORK_DEVNET, &seed_32("devnet-node-c", 3u64));
+    let mut wallet_sybil = wallet_generate("sybil-unbonded", NETWORK_DEVNET, &seed_32("devnet-sybil", 99u64));
+
+    // Save Client C's binary wallet keyfile to disk & reload with full BLAKE3 + FIPS 203 check!
+    let c_wpath = "/tmp/glorious-cli-test/client_c.wallet";
+    check(wallet_save(c_wpath, &wallet_c), "Save Client C binary PQ wallet to disk");
+    let wallet_c_reloaded = match(wallet_load(c_wpath)) {
+        Some(w) => w,
+        None => println("[DEVNET FAIL] Reload Client C wallet failed"); exit(1i32)
+    };
+    check(ct_eq_32(&wallet_c.slh.pk, &wallet_c_reloaded.slh.pk), "Reloaded wallet SLH-DSA pk matches");
+    check(ct_eq_slice(Vec::as_slice(&wallet_c.kem.ek), Vec::as_slice(&wallet_c_reloaded.kem.ek)), "Reloaded wallet ML-KEM-768 ek matches");
+    check(ct_eq_32(&wallet_c.iroh_node_id, &wallet_c_reloaded.iroh_node_id), "Reloaded wallet Iroh NodeId matches");
+    wallet_c = wallet_c_reloaded;
+    println(("[STEP 1] PQ Wallets (SLH-DSA + ML-KEM-768) generated & keyfile reloaded (" + fmt_ms(monotonic() - t1).as_str() + " ms)").as_str());
+
+    // ========================================================================
+    // STEP 2: Boot 3 Local Nodes ($0-Premine Fair Launch) + Block-1 PoR Minting
+    //         on Real `tinystories_8m.bin` + Node A Self-Bonding
+    // ========================================================================
+    let t2 = monotonic();
+    let genesis_cfg = GenesisConfig {
+        network_id: NETWORK_DEVNET,
+        fair_launch: true,
+        founder_pk: bytes32_zero(),
+        founder_unlock_height: 0u64,
+        initial_beacon: seed_32("devnet-genesis-beacon", 0u64),
+    };
+    let mut node_a = ledger_new_genesis(&genesis_cfg);
+    let mut node_b = ledger_new_genesis(&genesis_cfg);
+    let mut node_c = ledger_new_genesis(&genesis_cfg);
+
+    let model_path = "/home/malek/Projects/spotzk-povi-sim/weights/tinystories_8m.bin";
+    let model_data = match(read(model_path)) {
+        Ok(bs) => bs,
+        Err(_) => println("[DEVNET FAIL] Failed to read tinystories_8m.bin"); exit(1i32)
+    };
+    let model_tree = compute_model_root(&model_data);
+    let model_id = arr_from_digest(&model_tree.model_id);
+
+    let mut reg_a = model_registry_new();
+    check(
+        registry_register_model(&mut reg_a, "tinystories-8m", &model_id, model_tree.total_bytes, model_tree.total_chunks as u64),
+        "Register canonical tinystories-8m model_id"
+    );
+
+    // Node A ($0 capital!) seals Shard 0 of real tinystories_8m.bin
+    let shard0 = extract_sector(&model_data, 0u64);
+    let d_pk_a = digest_from_arr(&wallet_a.slh.pk);
+    let rep_a = seal_sector(&d_pk_a, &model_tree.model_id, 0u64, &shard0);
+    let kr_digests = replica_key_roots(&rep_a);
+    let mut kr_arr: Vec<[u8; 32]> = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { l => Vec::push(&mut kr_arr, arr_from_digest(&kr_digests[l])) };
+    let rroot_a = arr_from_digest(&rep_a.replica_tree.model_id);
+    check(match(registry_register_replica(&mut reg_a, &wallet_a.slh.pk, &model_id, 0u64, &rroot_a, &kr_arr)) {
+        Some(_) => true, None => false
+    }, "Node A registers sealed Shard 0 replica");
+
+    // Mint Blocks 1..11 via real PoR proofs:
+    //   Blocks 1..5 -> 250M auto-bonded for Node A
+    //   Blocks 6..11 -> 300M liquid for Node A (enough to fund Node B 260M + Node C 30M!)
+    let empty_txs: Vec<Transaction> = Vec::new();
+    for(1u64..12u64) { h =>
+        let d_eta = digest_from_arr(&node_a.beacon_eta);
+        let proof = prove_por(&rep_a, &model_tree, &model_data, &d_eta, 4u32);
+        let ok = match(submit_por_proof_and_produce_block(
+            &mut node_a, &mut reg_a, &wallet_a.slh.pk, &model_id, 0u64, 4u32,
+            &proof, &empty_txs, 1700001000u64 + h * 60u64
+        )) { Some(b) => b.header.height == h, None => false };
+        check(ok, "Node A PoR Block 1..11 minted")
+    };
+    let bal_a11 = wallet_balance_summary(&wallet_a, &node_a);
+    check(bal_a11.bonded_active == MIN_PROVIDER_BOND, "Node A self-bonded 250M via Block 1..5 PoR");
+    check(bal_a11.liquid_unlocked == 300000000u64, "Node A earned 300M liquid via Block 6..11 PoR");
+    println(("[STEP 2] Node A $0-capital PoR Blocks 1..11 on tinystories_8m.bin: bonded=250M, liquid=300M (" + fmt_ms(monotonic() - t2).as_str() + " ms)").as_str());
+
+    // ========================================================================
+    // STEP 3: Coin Transfers (A -> B 260M, A -> C 30M) + Node B Self-Bonding
+    // ========================================================================
+    let t3 = monotonic();
+    // Block 12: Node A transfers 260M to Node B (unlock@12) via real SLH-DSA tx
+    let tx_a_to_b = match(wallet_build_signed_tx(
+        &mut wallet_a, &node_a, &wallet_b.slh.pk, 260000000u64, 12u64, false, 0u64
+    )) {
+        Some(tx) => tx,
+        None => println("[DEVNET FAIL] Build tx A -> B failed"); exit(1i32)
+    };
+    let mut b12_txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut b12_txs, clone_tx(&tx_a_to_b));
+    check(match(ledger_produce_block(&mut node_a, &wallet_a.slh.pk, None, &b12_txs, 1700001720u64)) {
+        Some(b) => b.header.height == 12u64, None => false
+    }, "Block 12 confirms Node A -> Node B 260M transfer");
+
+    // Block 13: Node A transfers 30M to Node C + Node B self-bonds 250M (locked for 100 blocks -> unlock@113!)
+    let tx_a_to_c = match(wallet_build_signed_tx(
+        &mut wallet_a, &node_a, &wallet_c.slh.pk, 30000000u64, 13u64, false, 0u64
+    )) {
+        Some(tx) => tx,
+        None => println("[DEVNET FAIL] Build tx A -> C failed"); exit(1i32)
+    };
+    let tx_b_bond = match(wallet_build_self_bond_tx(
+        &mut wallet_b, &node_a, MIN_PROVIDER_BOND, POR_BOND_VEST_BLOCKS
+    )) {
+        Some(tx) => tx,
+        None => println("[DEVNET FAIL] Build Node B self-bond tx failed"); exit(1i32)
+    };
+    let mut b13_txs: Vec<Transaction> = Vec::new();
+    Vec::push(&mut b13_txs, clone_tx(&tx_a_to_c));
+    Vec::push(&mut b13_txs, clone_tx(&tx_b_bond));
+    check(match(ledger_produce_block(&mut node_a, &wallet_a.slh.pk, None, &b13_txs, 1700001780u64)) {
+        Some(b) => b.header.height == 13u64, None => false
+    }, "Block 13 confirms Node A -> Node C 30M + Node B 250M self-bond");
+
+    let bal_b = wallet_balance_summary(&wallet_b, &node_a);
+    let bal_c = wallet_balance_summary(&wallet_c, &node_a);
+    check(bal_b.bonded_active == MIN_PROVIDER_BOND and { bal_b.liquid_unlocked == 10000000u64 }, "Node B has 250M bond + 10M liquid");
+    check(bal_c.liquid_unlocked == 30000000u64, "Node C has 30M liquid");
+    let c_utxo_views = wallet_list_utxos(&wallet_c, &node_a);
+    check(Vec::len(&c_utxo_views) == 1 and { c_utxo_views[0].is_spendable_now }, "Wallet UTXO view shows Node C UTXO unlocked");
+    println(("[STEP 3] Coin transfers + Node B 250M self-bond confirmed at height 13 (" + fmt_ms(monotonic() - t3).as_str() + " ms)").as_str());
+
+    // ========================================================================
+    // STEP 4: 3-Node Iroh-Framed Sync + Cold Disk Restart & Bit-Exact SMT Root
+    // ========================================================================
+    let t4 = monotonic();
+    let cur_epoch = 13u64;
+    let bind_a = wallet_sign_node_binding(&mut wallet_a, 1000u64);
+    let bind_b = wallet_sign_node_binding(&mut wallet_b, 1000u64);
+    let bind_c = wallet_sign_node_binding(&mut wallet_c, 1000u64);
+    let bind_sybil = wallet_sign_node_binding(&mut wallet_sybil, 1000u64);
+
+    let mut peers_b = p2p_table_new(NETWORK_DEVNET);
+    let mut peers_c = p2p_table_new(NETWORK_DEVNET);
+    check(p2p_admit_peer(&mut peers_b, &bind_a, cur_epoch, None), "Node B admits Node A");
+    check(p2p_admit_peer(&mut peers_c, &bind_b, cur_epoch, Some(clone_u8_vec(&wallet_b.kem.ek))), "Node C admits Node B + ML-KEM-768 ek");
+    check(p2p_admit_peer(&mut peers_c, &bind_a, cur_epoch, None), "Node C admits Node A");
+    check(p2p_admit_peer(&mut peers_c, &bind_sybil, cur_epoch, Some(clone_u8_vec(&wallet_sybil.kem.ek))), "Sybil peer enters DHT table (unbonded!)");
+
+    let t_por_m = p2p_topic_por(&model_id);
+    let t_inf_m = p2p_topic_infer(&model_id);
+    check(p2p_subscribe_topic(&mut peers_c, &wallet_a.iroh_node_id, &t_por_m, cur_epoch), "Node A on topic_por");
+    check(p2p_subscribe_topic(&mut peers_c, &wallet_b.iroh_node_id, &t_inf_m, cur_epoch), "Node B on topic_infer");
+    check(p2p_subscribe_topic(&mut peers_c, &wallet_sybil.iroh_node_id, &t_inf_m, cur_epoch), "Unbonded Sybil also advertises on topic_infer");
+
+    // Sync all 13 blocks over framed Iroh ALPN streams: Node A -> Node B -> Node C
+    check(match(p2p_sync_blocks_framed(&node_a, &wallet_a.iroh_node_id, &mut node_b, &wallet_b.iroh_node_id, &peers_b, cur_epoch)) {
+        Some(n) => n == 13, None => false
+    }, "Framed Iroh sync A -> B (13 blocks)");
+    check(match(p2p_sync_blocks_framed(&node_b, &wallet_b.iroh_node_id, &mut node_c, &wallet_c.iroh_node_id, &peers_c, cur_epoch)) {
+        Some(n) => n == 13, None => false
+    }, "Framed Iroh sync B -> C (13 blocks)");
+
+    let root_a = ledger_state_root(&node_a);
+    let root_b = ledger_state_root(&node_b);
+    let root_c = ledger_state_root(&node_c);
+    check(ct_eq_32(&root_a, &root_b) and { ct_eq_32(&root_b, &root_c) }, "All 3 nodes agree on canonical 256-bit SMT state_root");
+
+    // Cold disk restart of Node C!
+    let node_c_dir = "/tmp/glorious-cli-test/node-c";
+    check(storage_save_node(node_c_dir, &node_c, &reg_a), "Persist Node C blocks + state + models to disk");
+    let (node_c_cold, _reg_c_cold) = match(storage_load_node(node_c_dir)) {
+        Some(pair) => pair,
+        None => println("[DEVNET FAIL] Cold disk reload of Node C failed"); exit(1i32)
+    };
+    let root_c_cold = ledger_state_root(&node_c_cold);
+    check(ct_eq_32(&root_c, &root_c_cold), "Cold-restarted Node C SMT state_root == live root BIT-FOR-BIT!");
+    node_c = node_c_cold;
+    println(("[STEP 4] 3-Node Iroh sync (13 blocks) + Cold disk restart SMT bit-exact (" + fmt_ms(monotonic() - t4).as_str() + " ms)").as_str());
+    println(("         state_root=" + hex_32(&root_c).as_str()).as_str());
+
+    // ========================================================================
+    // STEP 5: Provider Discovery (NodeIdBinding + SMT Bond Proof) & Full PQ
+    //         Private Prompt Inference (`0` Plaintext Bytes on Wire!)
+    // ========================================================================
+    let t5 = monotonic();
+    // Client C discovers providers on `topic_infer(model_id)` — BOTH Node B and Unbonded Sybil
+    // subscribed, so client MUST filter out Unbonded Sybil using Node C's canonical SMT!
+    let providers = client_discover_providers(&node_c, &peers_c, &model_id, cur_epoch, MIN_PROVIDER_BOND);
+    check(Vec::len(&providers) == 1, "Client SMT filter admits ONLY 1 bonded provider (excludes unbonded Sybil!)");
+    check(ct_eq_32(&providers[0].pq_pk, &wallet_b.slh.pk), "Discovered eligible provider is bonded Node B");
+
+    // Verify pluggable llama.cpp HTTP bridge JSON formatter works cleanly too
+    let llama_cfg = llama_cpp_http_backend("http://127.0.0.1:8080/v1/chat/completions", "tinystories-8m", 64u32);
+    let http_json = format_openai_chat_request(&llama_cfg, "hello \"pq\" world");
+    check(http_json.len() > 40, "Engine-agnostic OpenAI/llama.cpp bridge JSON formatter ready");
+
+    // Run full ML-KEM-768 + XChaCha20-Poly1305 PQ Prompt Tunnel inference on Node B's Sidecar!
+    let backend_b = local_deterministic_backend("tinystories-8m", 12u32);
+    let secret_prompt = "TOP-SECRET-CLIENT-PROMPT: liquidate-vault-alpha-998127-confirm-private-route".as_bytes();
+    let sess_id = seed_32("pq-infer-session", 1u64);
+    let kem_rand = seed_32("pq-kem-encaps", 1u64);
+    let c2p_n = seed_24("pq-c2p-nonce", 1u64);
+    let p2c_n = seed_24("pq-p2c-nonce", 1u64);
+
+    let inf_res = match(client_execute_private_inference(
+        &wallet_c,
+        &mut wallet_b,
+        &providers[0],
+        &backend_b,
+        &model_id,
+        &sess_id,
+        node_c.height,
+        secret_prompt,
+        &kem_rand,
+        &c2p_n,
+        &p2c_n
+    )) {
+        Some(r) => r,
+        None => println("[DEVNET FAIL] PQ private inference failed"); exit(1i32)
+    };
+
+    check(inf_res.token_count == 12u32, "Sidecar streamed 12 encrypted tokens");
+    check(Vec::len(&inf_res.decrypted_output) > 30, "Client decrypted full streamed token output");
+
+    // ZERO PLAINTEXT LEAKAGE ASSERTION ON CAPTURED WIRE TRANSCRIPT!
+    // Check EVERY 6-byte sliding window of the secret prompt AND of the decrypted output!
+    let prompt_leaks = count_plaintext_window_leaks(&inf_res.wire_transcript, secret_prompt, 6);
+    let output_leaks = count_plaintext_window_leaks(&inf_res.wire_transcript, Vec::as_slice(&inf_res.decrypted_output), 6);
+    check(prompt_leaks == 0, "ZERO plaintext prompt bytes (0/6-byte windows) appear on captured wire!");
+    check(output_leaks == 0, "ZERO plaintext output token bytes appear on captured wire!");
+
+    // Register the receipt's streaming Com(C_KV) & Com(R_H) into `glorious-node` SpotZK `audit_rules`!
+    let policy = default_audit_policy();
+    let mut astate = audit_state_new();
+    check(audit_register_prefix_window(&node_c, &mut astate, &policy, PrefixWindowEntry {
+        session_id: sess_id,
+        model_id: model_id,
+        provider_pk: wallet_b.slh.pk,
+        window_root: inf_res.receipt.prompt_hash,
+        num_tokens: inf_res.token_count as u64,
+        commit_height: node_c.height,
+    }), "Register inference PrefixWindow in audit_rules");
+    check(audit_register_round2_heads(&mut astate, &policy, Round2HeadsCommit {
+        session_id: sess_id,
+        provider_pk: wallet_b.slh.pk,
+        com_kv: inf_res.receipt.com_kv,
+        com_r_heads: inf_res.receipt.com_r_heads,
+        commit_height: node_c.height,
+    }), "Register sidecar Com(C_KV) & Com(R_H) in audit_rules");
+
+    let out_str = match(String::from_utf8(clone_u8_vec(&inf_res.decrypted_output))) {
+        Ok(s) => s,
+        Err(_) => String::from("<utf8>")
+    };
+    println(("[STEP 5] PQ Private Inference PASS (" + fmt_ms(monotonic() - t5).as_str() + " ms)").as_str());
+    println(("         wire=" + Vec::len(&inf_res.wire_transcript) + " B | tokens=" + inf_res.token_count
+        + " | prompt_wire_leaks=" + prompt_leaks + " | output_wire_leaks=" + output_leaks).as_str());
+    println(("         decrypted_out=\"" + out_str.as_str() + "\"").as_str());
+    println(("         com_kv=" + hex_32(&inf_res.receipt.com_kv).as_str()).as_str());
+    println(("         com_r_heads=" + hex_32(&inf_res.receipt.com_r_heads).as_str()).as_str());
+
+    // ========================================================================
+    // STEP 6: 4 Adversarial Attack Suites — 100% REJECTION REQUIRED!
+    // ========================================================================
+    let t6 = monotonic();
+
+    // --- ADVERSARIAL 1: Early `unlock_height` spend (Node B bond unlocks at 113, current height is 13!) ---
+    let b_utxos = ledger_utxos_for_owner(&node_c, &wallet_b.slh.pk);
+    let mut b_bond_idx = 0usize;
+    for(0..Vec::len(&b_utxos)) { i => if(b_utxos[i].out.is_bond) { b_bond_idx = i }; };
+    let b_bond = &b_utxos[b_bond_idx];
+    let mut adv1_ins: Vec<TxIn> = Vec::new();
+    Vec::push(&mut adv1_ins, TxIn { prev_txid: b_bond.txid, prev_vout: b_bond.vout, sig: Vec::new() });
+    let mut adv1_outs: Vec<TxOut> = Vec::new();
+    Vec::push(&mut adv1_outs, TxOut { amount: b_bond.out.amount, owner_pk: wallet_c.slh.pk, unlock_height: 14u64, is_bond: false });
+    let mut adv1_tx = Transaction {
+        version: TX_VERSION,
+        network_id: NETWORK_DEVNET,
+        is_coinbase: false,
+        inputs: adv1_ins,
+        outputs: adv1_outs,
+        burn: 0u64,
+        nonce: 700u64,
+    };
+    sign_transaction_all_inputs(&mut adv1_tx, &wallet_b.slh, &seed_16("adv1-opt", 1u64));
+    let adv1_rej_early = not(validate_spend_tx(&node_c, &adv1_tx, 14u64));
+    let adv1_rej_edge  = not(validate_spend_tx(&node_c, &adv1_tx, b_bond.out.unlock_height - 1u64));
+    let adv1_acc_exact = validate_spend_tx(&node_c, &adv1_tx, b_bond.out.unlock_height);
+    check(adv1_rej_early and { adv1_rej_edge } and { adv1_acc_exact }, "ADV-1: Early unlock_height spend 100% rejected, exact height accepted");
+    println("[ADV-1]  Early `unlock_height` spend (h=14 & h=112 < 113):        100% REJECTED");
+
+    // --- ADVERSARIAL 2: Double-spend & Forged SLH-DSA tx signature ---
+    // 2a. Replay already-spent tx_a_to_b on synced Node C -> MUST reject!
+    let adv2_rej_replay = not(validate_spend_tx(&node_c, &tx_a_to_b, 14u64));
+    // 2b. Conflicting double-spend in mempool -> MUST reject!
+    let c_tx1 = match(wallet_build_signed_tx(&mut wallet_c, &node_c, &wallet_a.slh.pk, 10000000u64, 14u64, false, 0u64)) {
+        Some(t) => t, None => exit(1i32)
+    };
+    let c_tx2 = match(wallet_build_signed_tx(&mut wallet_c, &node_c, &wallet_b.slh.pk, 10000000u64, 14u64, false, 0u64)) {
+        Some(t) => t, None => exit(1i32)
+    };
+    let mut mp_c = mempool_new();
+    check(mempool_add_tx(&mut mp_c, &node_c, &c_tx1), "Mempool admits first spend of Client C UTXO");
+    let adv2_rej_mempool = not(mempool_add_tx(&mut mp_c, &node_c, &c_tx2));
+    // 2c. 1-bit forged SLH-DSA signature -> MUST reject!
+    let mut forged_sig_tx = clone_tx(&c_tx1);
+    forged_sig_tx.inputs[0].sig[1234] = int_xor(forged_sig_tx.inputs[0].sig[1234], 0x08u8);
+    let adv2_rej_forged = not(validate_spend_tx(&node_c, &forged_sig_tx, 14u64));
+    check(adv2_rej_replay and { adv2_rej_mempool } and { adv2_rej_forged }, "ADV-2: Double-spend & forged SLH-DSA sig rejected");
+    println("[ADV-2]  Double-spend (ledger + mempool) & forged SLH-DSA sig:    100% REJECTED");
+
+    // --- ADVERSARIAL 3: Unbonded / Forged / Expired / Cross-Network `NodeIdBinding` Sybil Provider ---
+    // 3a. Validly signed `NodeIdBinding`, valid ML-KEM-768 ek, but ZERO bond in SMT -> REJECT!
+    let adv3_rej_unbonded = match(verify_provider_eligibility(
+        &node_c, &bind_sybil, &wallet_sybil.kem.ek, NETWORK_DEVNET, cur_epoch, MIN_PROVIDER_BOND
+    )) { None => true, Some(_) => false };
+    // 3b. Forged 1-bit flipped SLH-DSA signature on bonded Node B's NodeIdBinding -> REJECT!
+    let mut bad_sig_b = clone_u8_vec(&bind_b.slh_dsa_sig);
+    bad_sig_b[500] = int_xor(bad_sig_b[500], 0x01u8);
+    let forged_bind_b = NodeIdBinding {
+        pq_pk: bind_b.pq_pk,
+        iroh_node_id: bind_b.iroh_node_id,
+        network_id: bind_b.network_id,
+        expiry_epoch: bind_b.expiry_epoch,
+        slh_dsa_sig: bad_sig_b,
+    };
+    let adv3_rej_forged = match(verify_provider_eligibility(
+        &node_c, &forged_bind_b, &wallet_b.kem.ek, NETWORK_DEVNET, cur_epoch, MIN_PROVIDER_BOND
+    )) { None => true, Some(_) => false };
+    // 3c. Expired NodeIdBinding on bonded Node B -> REJECT!
+    let adv3_rej_expired = match(verify_provider_eligibility(
+        &node_c, &bind_b, &wallet_b.kem.ek, NETWORK_DEVNET, 1001u64, MIN_PROVIDER_BOND
+    )) { None => true, Some(_) => false };
+    // 3d. Cross-network NodeIdBinding (signed for mainnet, replayed on devnet) -> REJECT!
+    let bind_b_mainnet = sign_node_binding(&wallet_b.slh, &wallet_b.iroh_node_id, NETWORK_MAINNET, 1000u64, &seed_16("adv3-net", 1u64));
+    let adv3_rej_xnet = match(verify_provider_eligibility(
+        &node_c, &bind_b_mainnet, &wallet_b.kem.ek, NETWORK_DEVNET, cur_epoch, MIN_PROVIDER_BOND
+    )) { None => true, Some(_) => false };
+    check(adv3_rej_unbonded and { adv3_rej_forged } and { adv3_rej_expired } and { adv3_rej_xnet }, "ADV-3: All Sybil/unbonded/forged/expired/xnet providers rejected");
+    println("[ADV-3]  Unbonded / forged / expired / x-net Sybil provider:      100% REJECTED");
+
+    // --- ADVERSARIAL 4: 1-Bit Wire Tamper on Encrypted Prompt & Token Stream & KEM CT & Receipt ---
+    let adv4_sess = match(client_open_pq_tunnel(
+        &wallet_c, &providers[0], &model_id, &seed_32("adv4-sess", 1u64),
+        secret_prompt, &seed_32("adv4-kem", 1u64), &seed_24("adv4-c2p", 1u64), &seed_24("adv4-p2c", 1u64)
+    )) { Some(s) => s, None => exit(1i32) };
+
+    // 4a. 1-bit flip in encrypted prompt ciphertext -> Sidecar Poly1305 MUST reject!
+    let mut bad_req_pt = sidecar::PqInferRequest {
+        session_id: adv4_sess.request.session_id,
+        model_id: adv4_sess.request.model_id,
+        client_pk: adv4_sess.request.client_pk,
+        kem_ct: clone_u8_vec(&adv4_sess.request.kem_ct),
+        c2p_nonce: adv4_sess.request.c2p_nonce,
+        p2c_nonce_base: adv4_sess.request.p2c_nonce_base,
+        prompt_ct: clone_u8_vec(&adv4_sess.request.prompt_ct),
+        prompt_tag: adv4_sess.request.prompt_tag,
+    };
+    bad_req_pt.prompt_ct[10] = int_xor(bad_req_pt.prompt_ct[10], 0x01u8);
+    let adv4a_rej = match(sidecar_handle_pq_request(&mut wallet_b, &backend_b, &model_id, node_c.height, &bad_req_pt)) {
+        None => true, Some(_) => false
+    };
+
+    // 4b. 1-bit flip in ML-KEM-768 ciphertext -> FO implicit rejection -> wrong session key -> Sidecar rejects!
+    let mut bad_req_kem = sidecar::PqInferRequest {
+        session_id: adv4_sess.request.session_id,
+        model_id: adv4_sess.request.model_id,
+        client_pk: adv4_sess.request.client_pk,
+        kem_ct: clone_u8_vec(&adv4_sess.request.kem_ct),
+        c2p_nonce: adv4_sess.request.c2p_nonce,
+        p2c_nonce_base: adv4_sess.request.p2c_nonce_base,
+        prompt_ct: clone_u8_vec(&adv4_sess.request.prompt_ct),
+        prompt_tag: adv4_sess.request.prompt_tag,
+    };
+    bad_req_kem.kem_ct[333] = int_xor(bad_req_kem.kem_ct[333], 0x04u8);
+    let adv4b_rej = match(sidecar_handle_pq_request(&mut wallet_b, &backend_b, &model_id, node_c.height, &bad_req_kem)) {
+        None => true, Some(_) => false
+    };
+
+    // 4c. 1-bit flip on raw wire frame -> BLAKE3 wire MAC rejects!
+    let mut bad_wire_req = encode_infer_request(&adv4_sess.request);
+    bad_wire_req[200] = int_xor(bad_wire_req[200], 0x20u8);
+    let adv4c_rej = match(decode_infer_request(&bad_wire_req)) { None => true, Some(_) => false };
+
+    // 4d. 1-bit flip in encrypted streamed token frame ciphertext -> Client Poly1305 MUST reject!
+    let mut good_sresp = match(sidecar_handle_pq_request(&mut wallet_b, &backend_b, &model_id, node_c.height, &adv4_sess.request)) {
+        Some(r) => r, None => exit(1i32)
+    };
+    good_sresp.token_frames[3].ciphertext[0] = int_xor(good_sresp.token_frames[3].ciphertext[0], 0x01u8);
+    let adv4d_rej = match(client_decrypt_and_verify_response(&adv4_sess, &good_sresp.token_frames, &good_sresp.receipt)) {
+        None => true, Some(_) => false
+    };
+    // Restore token frame, then flip 1 bit in SLH-DSA InferenceReceipt signature -> Client MUST reject!
+    good_sresp.token_frames[3].ciphertext[0] = int_xor(good_sresp.token_frames[3].ciphertext[0], 0x01u8);
+    good_sresp.receipt.slh_sig[4000] = int_xor(good_sresp.receipt.slh_sig[4000], 0x02u8);
+    let adv4e_rej = match(client_decrypt_and_verify_response(&adv4_sess, &good_sresp.token_frames, &good_sresp.receipt)) {
+        None => true, Some(_) => false
+    };
+
+    check(adv4a_rej and { adv4b_rej } and { adv4c_rej } and { adv4d_rej } and { adv4e_rej }, "ADV-4: All 1-bit wire/AEAD/KEM/receipt tampers rejected");
+    println(("[ADV-4]  1-bit wire tamper (prompt, kem_ct, frame, token, rec):   100% REJECTED (" + fmt_ms(monotonic() - t6).as_str() + " ms)").as_str());
+
+    let total_ns = monotonic() - t_all0;
+    println("============================================================================");
+    println(("ALL 3-NODE DEVNET E2E & 4/4 ADVERSARIAL REJECTION SUITES PASSED IN " + fmt_ms(total_ns).as_str() + " ms!").as_str());
+    println("============================================================================")
+}

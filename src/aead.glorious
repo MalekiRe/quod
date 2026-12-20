@@ -1,0 +1,479 @@
+// ============================================================================
+// Pure-Glorious RFC 8439 ChaCha20-Poly1305, XChaCha20-Poly1305 & PQ Prompt Tunnel
+//   - RFC 8439 ChaCha20 stream cipher & HChaCha20 subkey derivation
+//   - RFC 8439 Poly1305 MAC (constant-time 26-bit limb arithmetic mod 2^130-5)
+//   - PQ Prompt Tunnel: ML-KEM-768 + BLAKE3 KDF + XChaCha20-Poly1305
+// ============================================================================
+
+use std::bits::{rotl_u32};
+use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_add, int_wrapping_mul};
+use std::vec::{Vec};
+use hash::{b3_keyed, ct_eq_16, ct_eq_slice};
+use ml_kem::{MLKEM_EK_BYTES, MLKEM_DK_BYTES, MLKEM_CT_BYTES, validate_dk, ml_kem_encaps_internal, ml_kem_decaps_internal};
+
+#[inline(always)]
+fn load_u32_le<'a>(b: &'a [u8], off: usize) -> u32 {
+    int_or(
+        int_or(b[off] as u32, int_shl(b[off + 1] as u32, 8u32)),
+        int_or(int_shl(b[off + 2] as u32, 16u32), int_shl(b[off + 3] as u32, 24u32))
+    )
+}
+
+#[inline(always)]
+fn load_u64_le_arr(b: &[u8; 17], off: usize) -> u64 {
+    let lo = int_or(
+        int_or(b[off] as u64, int_shl(b[off + 1] as u64, 8u64)),
+        int_or(int_shl(b[off + 2] as u64, 16u64), int_shl(b[off + 3] as u64, 24u64))
+    );
+    let hi = int_or(
+        int_or(int_shl(b[off + 4] as u64, 32u64), int_shl(b[off + 5] as u64, 40u64)),
+        int_or(int_shl(b[off + 6] as u64, 48u64), int_shl(b[off + 7] as u64, 56u64))
+    );
+    int_or(lo, hi)
+}
+
+#[inline(always)]
+fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = int_wrapping_add(s[a], s[b]);
+    s[d] = rotl_u32(int_xor(s[d], s[a]), 16u32);
+    s[c] = int_wrapping_add(s[c], s[d]);
+    s[b] = rotl_u32(int_xor(s[b], s[c]), 12u32);
+    s[a] = int_wrapping_add(s[a], s[b]);
+    s[d] = rotl_u32(int_xor(s[d], s[a]), 8u32);
+    s[c] = int_wrapping_add(s[c], s[d]);
+    s[b] = rotl_u32(int_xor(s[b], s[c]), 7u32)
+}
+
+fn chacha20_rounds(s: &mut [u32; 16]) {
+    for(0..10) { _ =>
+        // Column rounds
+        quarter_round(s, 0, 4, 8, 12);
+        quarter_round(s, 1, 5, 9, 13);
+        quarter_round(s, 2, 6, 10, 14);
+        quarter_round(s, 3, 7, 11, 15);
+        // Diagonal rounds
+        quarter_round(s, 0, 5, 10, 15);
+        quarter_round(s, 1, 6, 11, 12);
+        quarter_round(s, 2, 7, 8, 13);
+        quarter_round(s, 3, 4, 9, 14)
+    }
+}
+
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let kv = Vec::from_array(*key);
+    let nv = Vec::from_array(*nonce);
+    let ks = Vec::as_slice(&kv);
+    let ns = Vec::as_slice(&nv);
+
+    let init: [u32; 16] = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        load_u32_le(ks, 0),  load_u32_le(ks, 4),  load_u32_le(ks, 8),  load_u32_le(ks, 12),
+        load_u32_le(ks, 16), load_u32_le(ks, 20), load_u32_le(ks, 24), load_u32_le(ks, 28),
+        counter,
+        load_u32_le(ns, 0),  load_u32_le(ns, 4),  load_u32_le(ns, 8)
+    ];
+    let mut work = init;
+    chacha20_rounds(&mut work);
+
+    let mut out: [u8; 64] = [0u8; 64];
+    for(0..16) { i =>
+        let w = int_wrapping_add(work[i], init[i]);
+        let p = i * 4;
+        out[p]     = int_and(w, 0xffu32) as u8;
+        out[p + 1] = int_and(int_shr(w, 8u32), 0xffu32) as u8;
+        out[p + 2] = int_and(int_shr(w, 16u32), 0xffu32) as u8;
+        out[p + 3] = int_and(int_shr(w, 24u32), 0xffu32) as u8
+    };
+    out
+}
+
+pub fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
+    let kv = Vec::from_array(*key);
+    let nv = Vec::from_array(*nonce16);
+    let ks = Vec::as_slice(&kv);
+    let ns = Vec::as_slice(&nv);
+
+    let mut st: [u32; 16] = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        load_u32_le(ks, 0),  load_u32_le(ks, 4),  load_u32_le(ks, 8),  load_u32_le(ks, 12),
+        load_u32_le(ks, 16), load_u32_le(ks, 20), load_u32_le(ks, 24), load_u32_le(ks, 28),
+        load_u32_le(ns, 0),  load_u32_le(ns, 4),  load_u32_le(ns, 8),  load_u32_le(ns, 12)
+    ];
+    chacha20_rounds(&mut st);
+
+    let out_words: [u32; 8] = [
+        st[0], st[1], st[2], st[3], st[12], st[13], st[14], st[15]
+    ];
+    let mut out: [u8; 32] = [0u8; 32];
+    for(0..8) { i =>
+        let w = out_words[i];
+        let p = i * 4;
+        out[p]     = int_and(w, 0xffu32) as u8;
+        out[p + 1] = int_and(int_shr(w, 8u32), 0xffu32) as u8;
+        out[p + 2] = int_and(int_shr(w, 16u32), 0xffu32) as u8;
+        out[p + 3] = int_and(int_shr(w, 24u32), 0xffu32) as u8
+    };
+    out
+}
+
+// RFC 8439 checked ChaCha20 XOR: rejects any (counter, input.len()) that would overflow
+// the 32-bit block counter (preventing wraparound to block 0 / keystream reuse).
+pub fn chacha20_xor_checked<'a>(key: &[u8; 32], counter: u32, nonce: &[u8; 12], input: &'a [u8]) -> Option<Vec<u8>> {
+    let n = input.len();
+    let num_blocks = if(n == 0) { 0u64 } else { ((n - 1) / 64 + 1) as u64 };
+    let end_ctr = (counter as u64) + num_blocks;
+    if(end_ctr > 4294967296u64) {
+        None
+    } else {
+        let mut out = Vec::with_capacity(n);
+        let mut ctr = counter;
+        let mut pos = 0usize;
+        while({ pos < n }) {
+            let blk = chacha20_block(key, ctr, nonce);
+            let mut j = 0usize;
+            while({ j < 64 and { pos < n } }) {
+                Vec::push(&mut out, int_xor(input[pos], blk[j]));
+                pos = pos + 1;
+                j = j + 1
+            };
+            if(pos < n) {
+                ctr = int_wrapping_add(ctr, 1u32)
+            };
+        };
+        Some(out)
+    }
+}
+
+pub fn chacha20_xor<'a>(key: &[u8; 32], counter: u32, nonce: &[u8; 12], input: &'a [u8]) -> Vec<u8> {
+    match(chacha20_xor_checked(key, counter, nonce, input)) {
+        Some(v) => v,
+        None => abort("chacha20_xor: 32-bit block counter overflow")
+    }
+}
+
+// ---- RFC 8439 Poly1305 (Constant-Time 26-bit Limbs mod 2^130 - 5) ----
+
+pub fn poly1305_mac<'a>(otk: &[u8; 32], msg: &'a [u8]) -> [u8; 16] {
+    // Clamp r = otk[0..16]
+    let mut rc: [u8; 17] = [0u8; 17];
+    for(0..16) { i => rc[i] = otk[i] };
+    rc[3]  = int_and(rc[3],  15u8);
+    rc[7]  = int_and(rc[7],  15u8);
+    rc[11] = int_and(rc[11], 15u8);
+    rc[15] = int_and(rc[15], 15u8);
+    rc[4]  = int_and(rc[4],  252u8);
+    rc[8]  = int_and(rc[8],  252u8);
+    rc[12] = int_and(rc[12], 252u8);
+
+    let r_lo = load_u64_le_arr(&rc, 0);
+    let r_hi = load_u64_le_arr(&rc, 8);
+    let m26 = 0x3ffffffu64;
+
+    let r0 = int_and(r_lo, m26);
+    let r1 = int_and(int_shr(r_lo, 26u64), m26);
+    let r2 = int_and(int_or(int_shr(r_lo, 52u64), int_shl(int_and(r_hi, 0x3fffu64), 12u64)), m26);
+    let r3 = int_and(int_shr(r_hi, 14u64), m26);
+    let r4 = int_and(int_shr(r_hi, 40u64), m26);
+
+    let s1 = r1 * 5u64;
+    let s2 = r2 * 5u64;
+    let s3 = r3 * 5u64;
+    let s4 = r4 * 5u64;
+
+    let mut h0 = 0u64;
+    let mut h1 = 0u64;
+    let mut h2 = 0u64;
+    let mut h3 = 0u64;
+    let mut h4 = 0u64;
+
+    let n = msg.len();
+    let mut pos = 0usize;
+    while({ pos < n }) {
+        let rem = n - pos;
+        let blen = if(rem >= 16) { 16usize } else { rem };
+        let mut blk: [u8; 17] = [0u8; 17];
+        for(0..blen) { i => blk[i] = msg[pos + i] };
+        blk[blen] = 1u8;
+
+        let b_lo = load_u64_le_arr(&blk, 0);
+        let b_hi = load_u64_le_arr(&blk, 8);
+        let b_top = blk[16] as u64;
+
+        h0 = h0 + int_and(b_lo, m26);
+        h1 = h1 + int_and(int_shr(b_lo, 26u64), m26);
+        h2 = h2 + int_and(int_or(int_shr(b_lo, 52u64), int_shl(int_and(b_hi, 0x3fffu64), 12u64)), m26);
+        h3 = h3 + int_and(int_shr(b_hi, 14u64), m26);
+        h4 = h4 + int_or(int_shr(b_hi, 40u64), int_shl(b_top, 24u64));
+
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+        let mut c = int_shr(d0, 26u64); h0 = int_and(d0, m26);
+        d1 = d1 + c; c = int_shr(d1, 26u64); h1 = int_and(d1, m26);
+        d2 = d2 + c; c = int_shr(d2, 26u64); h2 = int_and(d2, m26);
+        d3 = d3 + c; c = int_shr(d3, 26u64); h3 = int_and(d3, m26);
+        d4 = d4 + c; c = int_shr(d4, 26u64); h4 = int_and(d4, m26);
+        h0 = h0 + c * 5u64;
+        c = int_shr(h0, 26u64); h0 = int_and(h0, m26);
+        h1 = h1 + c;
+
+        pos = pos + blen
+    };
+
+    // Full carry propagation
+    let mut c = int_shr(h1, 26u64); h1 = int_and(h1, m26);
+    h2 = h2 + c; c = int_shr(h2, 26u64); h2 = int_and(h2, m26);
+    h3 = h3 + c; c = int_shr(h3, 26u64); h3 = int_and(h3, m26);
+    h4 = h4 + c; c = int_shr(h4, 26u64); h4 = int_and(h4, m26);
+    h0 = h0 + c * 5u64; c = int_shr(h0, 26u64); h0 = int_and(h0, m26);
+    h1 = h1 + c;
+
+    // Conditional subtract p = 2^130 - 5 (constant-time)
+    let mut g0 = h0 + 5u64; c = int_shr(g0, 26u64); g0 = int_and(g0, m26);
+    let mut g1 = h1 + c;    c = int_shr(g1, 26u64); g1 = int_and(g1, m26);
+    let mut g2 = h2 + c;    c = int_shr(g2, 26u64); g2 = int_and(g2, m26);
+    let mut g3 = h3 + c;    c = int_shr(g3, 26u64); g3 = int_and(g3, m26);
+    let g4_full = h4 + c;
+    let take_g = int_shr(g4_full, 26u64);
+    let g4 = int_and(g4_full, m26);
+
+    let mask_g = int_wrapping_mul(take_g, 0xffffffffffffffffu64);
+    let mask_h = int_xor(mask_g, 0xffffffffffffffffu64);
+
+    h0 = int_or(int_and(h0, mask_h), int_and(g0, mask_g));
+    h1 = int_or(int_and(h1, mask_h), int_and(g1, mask_g));
+    h2 = int_or(int_and(h2, mask_h), int_and(g2, mask_g));
+    h3 = int_or(int_and(h3, mask_h), int_and(g3, mask_g));
+    h4 = int_or(int_and(h4, mask_h), int_and(g4, mask_g));
+
+    // Pack h into four 32-bit words and add s = otk[16..32] mod 2^128
+    let m32 = 0xffffffffu64;
+    let f0 = int_and(int_or(h0, int_shl(int_and(h1, 0x3fu64), 26u64)), m32);
+    let f1 = int_and(int_or(int_shr(h1, 6u64), int_shl(int_and(h2, 0xfffu64), 20u64)), m32);
+    let f2 = int_and(int_or(int_shr(h2, 12u64), int_shl(int_and(h3, 0x3ffffu64), 14u64)), m32);
+    let f3 = int_and(int_or(int_shr(h3, 18u64), int_shl(int_and(h4, 0xffffffu64), 8u64)), m32);
+
+    let ov = Vec::from_array(*otk);
+    let os = Vec::as_slice(&ov);
+    let s_w0 = load_u32_le(os, 16) as u64;
+    let s_w1 = load_u32_le(os, 20) as u64;
+    let s_w2 = load_u32_le(os, 24) as u64;
+    let s_w3 = load_u32_le(os, 28) as u64;
+
+    let t0 = f0 + s_w0;
+    let t1 = f1 + s_w1 + int_shr(t0, 32u64);
+    let t2 = f2 + s_w2 + int_shr(t1, 32u64);
+    let t3 = f3 + s_w3 + int_shr(t2, 32u64);
+
+    let ws: [u32; 4] = [
+        int_and(t0, m32) as u32,
+        int_and(t1, m32) as u32,
+        int_and(t2, m32) as u32,
+        int_and(t3, m32) as u32
+    ];
+    let mut tag: [u8; 16] = [0u8; 16];
+    for(0..4) { i =>
+        let w = ws[i];
+        let p = i * 4;
+        tag[p]     = int_and(w, 0xffu32) as u8;
+        tag[p + 1] = int_and(int_shr(w, 8u32), 0xffu32) as u8;
+        tag[p + 2] = int_and(int_shr(w, 16u32), 0xffu32) as u8;
+        tag[p + 3] = int_and(int_shr(w, 24u32), 0xffu32) as u8
+    };
+    tag
+}
+
+// ---- RFC 8439 ChaCha20-Poly1305 AEAD ----
+
+fn push_u64_le_aead(buf: &mut Vec<u8>, v: u64) {
+    for(0u32..8u32) { i =>
+        Vec::push(buf, int_and(int_shr(v, (i * 8u32) as u64), 0xffu64) as u8)
+    }
+}
+
+fn pad16(buf: &mut Vec<u8>, len: usize) {
+    let rem = len % 16;
+    if(rem != 0) {
+        for(0..(16 - rem)) { _ => Vec::push(buf, 0u8) }
+    };
+}
+
+fn compute_aead_tag<'a, 'b>(key: &[u8; 32], nonce: &[u8; 12], aad: &'a [u8], ct: &'b [u8]) -> [u8; 16] {
+    let blk0 = chacha20_block(key, 0u32, nonce);
+    let mut otk: [u8; 32] = [0u8; 32];
+    for(0..32) { i => otk[i] = blk0[i] };
+
+    let mut mac_data = Vec::with_capacity(aad.len() + ct.len() + 48);
+    for(0..aad.len()) { i => Vec::push(&mut mac_data, aad[i]) };
+    pad16(&mut mac_data, aad.len());
+    for(0..ct.len()) { i => Vec::push(&mut mac_data, ct[i]) };
+    pad16(&mut mac_data, ct.len());
+    push_u64_le_aead(&mut mac_data, aad.len() as u64);
+    push_u64_le_aead(&mut mac_data, ct.len() as u64);
+
+    poly1305_mac(&otk, Vec::as_slice(&mac_data))
+}
+
+pub struct AeadBox {
+    pub ciphertext: Vec<u8>,
+    pub tag: [u8; 16],
+}
+
+pub fn chacha20_poly1305_seal<'a, 'b>(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &'a [u8],
+    plaintext: &'b [u8]
+) -> AeadBox {
+    let ct = chacha20_xor(key, 1u32, nonce, plaintext);
+    let tag = compute_aead_tag(key, nonce, aad, Vec::as_slice(&ct));
+    AeadBox { ciphertext: ct, tag: tag }
+}
+
+pub fn chacha20_poly1305_open<'a, 'b>(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &'a [u8],
+    ciphertext: &'b [u8],
+    tag: &[u8; 16]
+) -> Option<Vec<u8>> {
+    let expected = compute_aead_tag(key, nonce, aad, ciphertext);
+    if(ct_eq_16(&expected, tag)) {
+        Some(chacha20_xor(key, 1u32, nonce, ciphertext))
+    } else {
+        None
+    }
+}
+
+// ---- XChaCha20-Poly1305 (24-byte nonce) ----
+
+fn xchacha_derive(key: &[u8; 32], nonce24: &[u8; 24]) -> ([u8; 32], [u8; 12]) {
+    let mut n16: [u8; 16] = [0u8; 16];
+    for(0..16) { i => n16[i] = nonce24[i] };
+    let subkey = hchacha20(key, &n16);
+    let mut subnonce: [u8; 12] = [0u8; 12];
+    for(0..8) { i => subnonce[4 + i] = nonce24[16 + i] };
+    (subkey, subnonce)
+}
+
+pub fn xchacha20_poly1305_seal<'a, 'b>(
+    key: &[u8; 32],
+    nonce24: &[u8; 24],
+    aad: &'a [u8],
+    plaintext: &'b [u8]
+) -> AeadBox {
+    let (subkey, subnonce) = xchacha_derive(key, nonce24);
+    chacha20_poly1305_seal(&subkey, &subnonce, aad, plaintext)
+}
+
+pub fn xchacha20_poly1305_open<'a, 'b>(
+    key: &[u8; 32],
+    nonce24: &[u8; 24],
+    aad: &'a [u8],
+    ciphertext: &'b [u8],
+    tag: &[u8; 16]
+) -> Option<Vec<u8>> {
+    let (subkey, subnonce) = xchacha_derive(key, nonce24);
+    chacha20_poly1305_open(&subkey, &subnonce, aad, ciphertext, tag)
+}
+
+// ---- PQ Prompt Tunnel: ML-KEM-768 + BLAKE3 KDF + XChaCha20-Poly1305 ----
+
+pub struct PqSealedPrompt {
+    pub kem_ct: Vec<u8>,     // 1088 bytes ML-KEM-768 ciphertext
+    pub nonce: [u8; 24],     // 24-byte XChaCha20 nonce
+    pub ciphertext: Vec<u8>, // encrypted prompt / token stream frame
+    pub tag: [u8; 16],       // 16-byte Poly1305 authentication tag
+}
+
+fn derive_prompt_session_key<'a, 'b>(ss: &[u8; 32], kem_ct: &'a [u8], provider_ek: &'b [u8]) -> [u8; 32] {
+    let dom = "GLORIOUS-PQ-PROMPT-TUNNEL-v1".as_bytes();
+    let mut kdf_in = Vec::with_capacity(dom.len() + kem_ct.len() + provider_ek.len());
+    for(0..dom.len()) { i => Vec::push(&mut kdf_in, dom[i]) };
+    for(0..kem_ct.len()) { i => Vec::push(&mut kdf_in, kem_ct[i]) };
+    for(0..provider_ek.len()) { i => Vec::push(&mut kdf_in, provider_ek[i]) };
+    b3_keyed(ss, Vec::as_slice(&kdf_in))
+}
+
+fn build_tunnel_aad<'a, 'b>(aad: &'a [u8], kem_ct: &'b [u8]) -> Vec<u8> {
+    let mut full = Vec::with_capacity(aad.len() + kem_ct.len() + 8);
+    push_u64_le_aead(&mut full, aad.len() as u64);
+    for(0..aad.len()) { i => Vec::push(&mut full, aad[i]) };
+    for(0..kem_ct.len()) { i => Vec::push(&mut full, kem_ct[i]) };
+    full
+}
+
+pub fn pq_seal_prompt<'a, 'b, 'c>(
+    provider_ek: &'a [u8],
+    aad: &'b [u8],
+    prompt: &'c [u8],
+    encaps_rand: &[u8; 32],
+    nonce24: &[u8; 24]
+) -> Option<PqSealedPrompt> {
+    match(ml_kem_encaps_internal(provider_ek, encaps_rand)) {
+        None => None,
+        Some(enc) => {
+            let sess_key = derive_prompt_session_key(&enc.ss, Vec::as_slice(&enc.ct), provider_ek);
+            let full_aad = build_tunnel_aad(aad, Vec::as_slice(&enc.ct));
+            let boxed = xchacha20_poly1305_seal(&sess_key, nonce24, Vec::as_slice(&full_aad), prompt);
+            Some(PqSealedPrompt {
+                kem_ct: enc.ct,
+                nonce: *nonce24,
+                ciphertext: boxed.ciphertext,
+                tag: boxed.tag,
+            })
+        }
+    }
+}
+
+pub fn pq_derive_stream_keys<'a, 'b>(ss: &[u8; 32], kem_ct: &'a [u8], provider_ek: &'b [u8]) -> ([u8; 32], [u8; 32]) {
+    let c2p_dom = "GLORIOUS-PQ-TUNNEL-C2P-v1".as_bytes();
+    let mut k_in1 = Vec::with_capacity(c2p_dom.len() + kem_ct.len() + provider_ek.len());
+    for(0..c2p_dom.len()) { i => Vec::push(&mut k_in1, c2p_dom[i]) };
+    for(0..kem_ct.len()) { i => Vec::push(&mut k_in1, kem_ct[i]) };
+    for(0..provider_ek.len()) { i => Vec::push(&mut k_in1, provider_ek[i]) };
+    let c2p = b3_keyed(ss, Vec::as_slice(&k_in1));
+
+    let p2c_dom = "GLORIOUS-PQ-TUNNEL-P2C-v1".as_bytes();
+    let mut k_in2 = Vec::with_capacity(p2c_dom.len() + kem_ct.len() + provider_ek.len());
+    for(0..p2c_dom.len()) { i => Vec::push(&mut k_in2, p2c_dom[i]) };
+    for(0..kem_ct.len()) { i => Vec::push(&mut k_in2, kem_ct[i]) };
+    for(0..provider_ek.len()) { i => Vec::push(&mut k_in2, provider_ek[i]) };
+    let p2c = b3_keyed(ss, Vec::as_slice(&k_in2));
+    (c2p, p2c)
+}
+
+pub fn pq_open_prompt<'a, 'b, 'c>(
+    provider_dk: &'a [u8],
+    provider_ek: &'b [u8],
+    aad: &'c [u8],
+    sealed: &PqSealedPrompt
+) -> Option<Vec<u8>> {
+    if(Vec::len(&sealed.kem_ct) != MLKEM_CT_BYTES
+        or { provider_ek.len() != MLKEM_EK_BYTES }
+        or { not(validate_dk(provider_dk)) }) {
+        None
+    } else {
+        // Verify caller-supplied provider_ek matches the ek embedded in provider_dk
+        let mut dk_ek = Vec::with_capacity(MLKEM_EK_BYTES);
+        for(0..MLKEM_EK_BYTES) { i => Vec::push(&mut dk_ek, provider_dk[1152 + i]) };
+        if(not(ct_eq_slice(Vec::as_slice(&dk_ek), provider_ek))) {
+            None
+        } else {
+            // Constant-time ML-KEM-768 decapsulation (implicit rejection on tampered kem_ct)
+            let ss = ml_kem_decaps_internal(provider_dk, Vec::as_slice(&sealed.kem_ct));
+            let sess_key = derive_prompt_session_key(&ss, Vec::as_slice(&sealed.kem_ct), provider_ek);
+            let full_aad = build_tunnel_aad(aad, Vec::as_slice(&sealed.kem_ct));
+            xchacha20_poly1305_open(
+                &sess_key,
+                &sealed.nonce,
+                Vec::as_slice(&full_aad),
+                Vec::as_slice(&sealed.ciphertext),
+                &sealed.tag
+            )
+        }
+    }
+}

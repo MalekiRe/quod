@@ -1,0 +1,445 @@
+// ============================================================================
+// Proof-of-Replication (PoR) Depth-Robust Layered Sealing & Unsealing
+//   - Deterministic replica_id = BLAKE3("SPOTZK-POR-REPLICA-V1" || pk || model_id || shard_idx)
+//   - Multi-layer (L = 4) Stacked DRG + Feistel-Bijection Expander Graph
+//     over 32-byte nodes (4 KiB pages, 64 KiB canonical sectors)
+//   - Invertible XOR encoding: sealed = raw ^ K[L-1]
+//     => unseal_sector(replica_id, sealed) recovers canonical raw model bit-for-bit!
+//   - Commits R_replica = BLAKE3_Merkle(sealed_pages) + per-layer key_roots[0..L-1]
+// ============================================================================
+
+use std::intrinsics::{int_wrapping_add, int_wrapping_mul, int_and, int_or, int_xor, int_shl, int_shr};
+use std::vec::{Vec};
+use crate::b3::{
+    Digest, digest_zero, digest_copy, digest_eq, digest_u64_le,
+    b3_hash_small64, b3_hash_buf512,
+};
+use crate::merkle::{
+    CHUNK_SIZE, MerkleTree, compute_model_root, compute_digest_tree,
+};
+
+pub const NODE_SIZE: usize      = 32;
+pub const PAGE_SIZE: usize      = CHUNK_SIZE; // 4096 B
+pub const NODES_PER_PAGE: usize = PAGE_SIZE / NODE_SIZE; // 128 nodes/page
+pub const SECTOR_PAGES: usize   = 16; // 64 KiB sector = 16 pages = 2048 nodes
+pub const SECTOR_BYTES: usize   = SECTOR_PAGES * PAGE_SIZE; // 65536 B
+pub const SEAL_LAYERS: usize    = 4;
+pub const DRG_PARENTS: usize    = 4; // i-1 plus 3 log-bucketed Chung DRG parents
+pub const EXP_PARENTS: usize    = 3; // 3 Feistel-bijection previous-layer expander parents
+
+pub struct SealedReplica {
+    pub provider_pk: Digest,
+    pub model_id: Digest,
+    pub shard_idx: u64,
+    pub replica_id: Digest,
+    pub raw_len: usize,
+    pub num_pages: usize,
+    pub num_nodes: usize,
+    pub sealed_bytes: Vec<u8>,
+    pub replica_tree: MerkleTree,
+    pub layer_labels: Vec<Vec<Digest>>,
+    pub layer_trees: Vec<MerkleTree>,
+}
+
+pub fn compute_replica_id(provider_pk: &Digest, model_id: &Digest, shard_idx: u64) -> Digest {
+    let mut buf = [0u8; 512];
+    let tag = "SPOTZK-POR-REPLICA-V1".as_bytes(); // 21 bytes
+    let mut pos = 0usize;
+    for(0..tag.len()) { i =>
+        buf[pos] = tag[i];
+        pos = pos + 1
+    };
+    for(0..32) { i =>
+        buf[pos] = provider_pk.bytes[i];
+        pos = pos + 1
+    };
+    for(0..32) { i =>
+        buf[pos] = model_id.bytes[i];
+        pos = pos + 1
+    };
+    for(0u32..8u32) { i =>
+        buf[pos] = int_and(int_shr(shard_idx, (i * 8u32) as u64), 255u64) as u8;
+        pos = pos + 1
+    };
+    b3_hash_buf512(&buf, pos)
+}
+
+fn bit_length_usize(v: usize) -> usize {
+    let mut x = v;
+    let mut bits = 0usize;
+    while({ x > 0 }) {
+        bits = bits + 1;
+        x = x / 2
+    };
+    bits
+}
+
+// Fast keyed mixing helper for 3-round cycle-walking Feistel expander bijection
+fn feistel_round_fn(k0: u64, k1: u64, round: u64, r_val: u64) -> u64 {
+    let mut x = int_xor(r_val, int_wrapping_add(k0, int_wrapping_mul(round, 11400714819323198485u64)));
+    x = int_wrapping_mul(int_xor(x, int_shr(x, 30u64)), 13787848793156543929u64);
+    x = int_wrapping_mul(int_xor(x, int_shr(x, 27u64)), 10723151780598845931u64);
+    int_xor(int_xor(x, int_shr(x, 31u64)), k1)
+}
+
+// True cycle-walking Feistel bijection over [0, num_nodes) for a regular expander graph
+pub fn expander_parent(replica_id: &Digest, layer: u32, node_idx: usize, edge_m: usize, num_nodes: usize) -> usize {
+    if(num_nodes <= 1) {
+        return(0usize, @expander_parent)
+    };
+    // Find smallest even bit-width 2*half with 2^(2*half) >= num_nodes
+    let mut half = 1usize;
+    let mut domain = 4usize;
+    while({ domain < num_nodes }) {
+        half = half + 1;
+        domain = domain * 4
+    };
+    let mask = ((1usize) * (1usize)) ; // computed below
+    let mut half_pow = 1usize;
+    for(0..half) { _ => half_pow = half_pow * 2 };
+    let half_mask = (half_pow - 1) as u64;
+    let half_shift = half as u64;
+
+    let base_k0 = int_xor(
+        digest_u64_le(replica_id, 0),
+        int_wrapping_mul((layer as u64) * 17u64 + (edge_m as u64) + 1u64, 11400714819323198485u64)
+    );
+    let base_k1 = int_xor(
+        digest_u64_le(replica_id, 8),
+        int_wrapping_mul((edge_m as u64) * 31u64 + (layer as u64) + 7u64, 14029467366897019727u64)
+    );
+    let _unused = mask;
+
+    let mut cur = node_idx as u64;
+    let mut done = false;
+    while({ not(done) }) {
+        let mut l = int_and(int_shr(cur, half_shift), half_mask);
+        let mut r = int_and(cur, half_mask);
+        for(0u64..4u64) { rnd =>
+            let f = int_and(feistel_round_fn(base_k0, base_k1, rnd, r), half_mask);
+            let next_l = r;
+            let next_r = int_xor(l, f);
+            l = next_l;
+            r = next_r
+        };
+        cur = int_or(int_shl(l, half_shift), r);
+        if((cur as usize) < num_nodes) {
+            done = true
+        };
+    };
+    cur as usize
+}
+
+// Deterministic Chung-style Depth-Robust Graph parents strictly < node_idx
+pub fn drg_parents_for(replica_id: &Digest, layer: u32, node_idx: usize) -> Vec<usize> {
+    let mut parents = Vec::with_capacity(DRG_PARENTS);
+    if(node_idx == 0) {
+        return(parents, @drg_parents_for)
+    };
+    // p_0 is ALWAYS immediate predecessor i-1 (enforces strict sequential dependency!)
+    Vec::push(&mut parents, node_idx - 1);
+
+    // Derive deterministic log-bucket parents from single-block BLAKE3
+    let mut seed_buf = [0u8; 64];
+    seed_buf[0] = 68u8; // 'D'
+    seed_buf[1] = 82u8; // 'R'
+    seed_buf[2] = 71u8; // 'G'
+    seed_buf[3] = 80u8; // 'P'
+    for(0..32) { i => seed_buf[4 + i] = replica_id.bytes[i] };
+    seed_buf[36] = int_and(layer, 255u32) as u8;
+    seed_buf[37] = int_and(int_shr(layer, 8u32), 255u32) as u8;
+    seed_buf[38] = int_and(int_shr(layer, 16u32), 255u32) as u8;
+    seed_buf[39] = int_and(int_shr(layer, 24u32), 255u32) as u8;
+    let ni = node_idx as u32;
+    seed_buf[40] = int_and(ni, 255u32) as u8;
+    seed_buf[41] = int_and(int_shr(ni, 8u32), 255u32) as u8;
+    seed_buf[42] = int_and(int_shr(ni, 16u32), 255u32) as u8;
+    seed_buf[43] = int_and(int_shr(ni, 24u32), 255u32) as u8;
+    let seed = b3_hash_small64(&seed_buf, 44);
+
+    let blen = bit_length_usize(node_idx);
+    for(1..DRG_PARENTS) { k =>
+        let raw = digest_u64_le(&seed, (k - 1) * 8);
+        let bucket = (raw as usize) % blen;
+        let mut lo = 1usize;
+        for(0..bucket) { _ => lo = lo * 2 };
+        let sub = (int_shr(raw, 16u64) as usize) % lo;
+        let dist_raw = lo + sub;
+        let dist = if(dist_raw > node_idx) {
+            (dist_raw % node_idx) + 1
+        } else {
+            dist_raw
+        };
+        Vec::push(&mut parents, node_idx - dist)
+    };
+    parents
+}
+
+pub fn exp_parents_for(replica_id: &Digest, layer: u32, node_idx: usize, num_nodes: usize) -> Vec<usize> {
+    let mut parents = Vec::with_capacity(EXP_PARENTS);
+    if(layer == 0u32) {
+        return(parents, @exp_parents_for)
+    };
+    for(0..EXP_PARENTS) { m =>
+        Vec::push(&mut parents, expander_parent(replica_id, layer, node_idx, m, num_nodes))
+    };
+    parents
+}
+
+// Compute a single DRG+Expander node label from its parent labels
+// Used identically by both the sealer and the standalone PoR verifier!
+pub fn compute_node_label(
+    replica_id: &Digest,
+    layer: u32,
+    node_idx: usize,
+    drg_labels: &Vec<Digest>,
+    exp_labels: &Vec<Digest>
+) -> Digest {
+    let mut buf = [0u8; 512];
+    let tag = "SPOTZK-POR-LABEL".as_bytes(); // 16 bytes
+    let mut pos = 0usize;
+    for(0..tag.len()) { i =>
+        buf[pos] = tag[i];
+        pos = pos + 1
+    };
+    for(0..32) { i =>
+        buf[pos] = replica_id.bytes[i];
+        pos = pos + 1
+    };
+    buf[pos]     = int_and(layer, 255u32) as u8;
+    buf[pos + 1] = int_and(int_shr(layer, 8u32), 255u32) as u8;
+    buf[pos + 2] = int_and(int_shr(layer, 16u32), 255u32) as u8;
+    buf[pos + 3] = int_and(int_shr(layer, 24u32), 255u32) as u8;
+    pos = pos + 4;
+    let ni = node_idx as u32;
+    buf[pos]     = int_and(ni, 255u32) as u8;
+    buf[pos + 1] = int_and(int_shr(ni, 8u32), 255u32) as u8;
+    buf[pos + 2] = int_and(int_shr(ni, 16u32), 255u32) as u8;
+    buf[pos + 3] = int_and(int_shr(ni, 24u32), 255u32) as u8;
+    pos = pos + 4;
+
+    let nd = Vec::len(drg_labels);
+    for(0..nd) { j =>
+        for(0..32) { b =>
+            buf[pos] = drg_labels[j].bytes[b];
+            pos = pos + 1
+        }
+    };
+    let ne = Vec::len(exp_labels);
+    for(0..ne) { j =>
+        for(0..32) { b =>
+            buf[pos] = exp_labels[j].bytes[b];
+            pos = pos + 1
+        }
+    };
+    b3_hash_buf512(&buf, pos)
+}
+
+// Compute all L=4 sequential DRG+Expander key layers for a sector of `num_nodes` 32-byte nodes
+pub fn compute_key_layers(replica_id: &Digest, num_nodes: usize) -> Vec<Vec<Digest>> {
+    let mut layers: Vec<Vec<Digest>> = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { l =>
+        let mut cur_layer = Vec::with_capacity(num_nodes);
+        for(0..num_nodes) { i =>
+            let drg_idx = drg_parents_for(replica_id, l as u32, i);
+            let mut drg_lbls = Vec::with_capacity(Vec::len(&drg_idx));
+            for(0..Vec::len(&drg_idx)) { k =>
+                Vec::push(&mut drg_lbls, digest_copy(&cur_layer[drg_idx[k]]))
+            };
+
+            let exp_idx = exp_parents_for(replica_id, l as u32, i, num_nodes);
+            let mut exp_lbls = Vec::with_capacity(Vec::len(&exp_idx));
+            if(l > 0) {
+                for(0..Vec::len(&exp_idx)) { m =>
+                    Vec::push(&mut exp_lbls, digest_copy(&layers[l - 1][exp_idx[m]]))
+                }
+            };
+
+            let lbl = compute_node_label(replica_id, l as u32, i, &drg_lbls, &exp_lbls);
+            Vec::push(&mut cur_layer, lbl)
+        };
+        Vec::push(&mut layers, cur_layer)
+    };
+    layers
+}
+
+// Compute ONLY the final key layer K[L-1] with O(2 * num_nodes) memory for fast unsealing
+fn compute_final_key_layer(replica_id: &Digest, num_nodes: usize) -> Vec<Digest> {
+    let mut prev_layer: Vec<Digest> = Vec::new();
+    for(0..SEAL_LAYERS) { l =>
+        let mut cur_layer = Vec::with_capacity(num_nodes);
+        for(0..num_nodes) { i =>
+            let drg_idx = drg_parents_for(replica_id, l as u32, i);
+            let mut drg_lbls = Vec::with_capacity(Vec::len(&drg_idx));
+            for(0..Vec::len(&drg_idx)) { k =>
+                Vec::push(&mut drg_lbls, digest_copy(&cur_layer[drg_idx[k]]))
+            };
+
+            let exp_idx = exp_parents_for(replica_id, l as u32, i, num_nodes);
+            let mut exp_lbls = Vec::with_capacity(Vec::len(&exp_idx));
+            if(l > 0) {
+                for(0..Vec::len(&exp_idx)) { m =>
+                    Vec::push(&mut exp_lbls, digest_copy(&prev_layer[exp_idx[m]]))
+                }
+            };
+
+            let lbl = compute_node_label(replica_id, l as u32, i, &drg_lbls, &exp_lbls);
+            Vec::push(&mut cur_layer, lbl)
+        };
+        prev_layer = cur_layer
+    };
+    prev_layer
+}
+
+// XOR-encode or XOR-decode `input_bytes` with final keystream layer `key_layer`
+pub fn xor_with_key_layer(input_bytes: &Vec<u8>, key_layer: &Vec<Digest>) -> Vec<u8> {
+    let n = Vec::len(input_bytes);
+    let mut out = Vec::with_capacity(n);
+    for(0..n) { b =>
+        let node = b / NODE_SIZE;
+        let off = b % NODE_SIZE;
+        let x = int_xor(input_bytes[b] as u32, key_layer[node].bytes[off] as u32) as u8;
+        Vec::push(&mut out, x)
+    };
+    out
+}
+
+// Full PoR Sealing of a raw model sector (e.g., 64 KiB shard of a canonical model)
+pub fn seal_sector(
+    provider_pk: &Digest,
+    model_id: &Digest,
+    shard_idx: u64,
+    raw_sector: &Vec<u8>
+) -> SealedReplica {
+    let raw_len = Vec::len(raw_sector);
+    let num_nodes = if(raw_len == 0) { 1usize } else { (raw_len + NODE_SIZE - 1) / NODE_SIZE };
+    let num_pages = if(raw_len == 0) { 1usize } else { (raw_len + PAGE_SIZE - 1) / PAGE_SIZE };
+    let replica_id = compute_replica_id(provider_pk, model_id, shard_idx);
+
+    let layer_labels = compute_key_layers(&replica_id, num_nodes);
+    let sealed_bytes = xor_with_key_layer(raw_sector, &layer_labels[SEAL_LAYERS - 1]);
+    let replica_tree = compute_model_root(&sealed_bytes);
+
+    let mut layer_trees = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { l =>
+        Vec::push(&mut layer_trees, compute_digest_tree(&layer_labels[l]))
+    };
+
+    SealedReplica {
+        provider_pk: digest_copy(provider_pk),
+        model_id: digest_copy(model_id),
+        shard_idx: shard_idx,
+        replica_id: replica_id,
+        raw_len: raw_len,
+        num_pages: num_pages,
+        num_nodes: num_nodes,
+        sealed_bytes: sealed_bytes,
+        replica_tree: replica_tree,
+        layer_labels: layer_labels,
+        layer_trees: layer_trees,
+    }
+}
+
+// Full PoR Unsealing: given ONLY `replica_id` and `sealed_bytes`, recovers canonical raw bytes bit-for-bit!
+pub fn unseal_sector(replica_id: &Digest, sealed_bytes: &Vec<u8>) -> Vec<u8> {
+    let n = Vec::len(sealed_bytes);
+    let num_nodes = if(n == 0) { 1usize } else { (n + NODE_SIZE - 1) / NODE_SIZE };
+    let final_key = compute_final_key_layer(replica_id, num_nodes);
+    xor_with_key_layer(sealed_bytes, &final_key)
+}
+
+// Fast single-page unseal using the replica's final key layer (for serving verified raw chunks live!)
+pub fn unseal_page_from_replica(replica: &SealedReplica, page_idx: usize) -> Vec<u8> {
+    let off = page_idx * PAGE_SIZE;
+    let rem = if(replica.raw_len > off) { replica.raw_len - off } else { 0usize };
+    let len = if(rem > PAGE_SIZE) { PAGE_SIZE } else { rem };
+    let final_key = &replica.layer_labels[SEAL_LAYERS - 1];
+    let mut out = Vec::with_capacity(len);
+    for(0..len) { k =>
+        let b = off + k;
+        let node = b / NODE_SIZE;
+        let noff = b % NODE_SIZE;
+        let x = int_xor(replica.sealed_bytes[b] as u32, final_key[node].bytes[noff] as u32) as u8;
+        Vec::push(&mut out, x)
+    };
+    out
+}
+
+pub fn replica_key_roots(replica: &SealedReplica) -> Vec<Digest> {
+    let mut roots = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { l =>
+        let rt = &replica.layer_trees[l];
+        let mid = digest_copy(&rt.model_id);
+        Vec::push(&mut roots, mid)
+    };
+    roots
+}
+
+pub fn extract_sector(model_data: &Vec<u8>, shard_idx: u64) -> Vec<u8> {
+    let total = Vec::len(model_data);
+    let start = (shard_idx as usize) * SECTOR_BYTES;
+    let rem = if(total > start) { total - start } else { 0usize };
+    let len = if(rem > SECTOR_BYTES) { SECTOR_BYTES } else { rem };
+    let mut out = Vec::with_capacity(len);
+    for(0..len) { i => Vec::push(&mut out, model_data[start + i]) };
+    out
+}
+
+pub fn self_test_seal() -> Bool {
+    // 1. Verify Feistel expander is a genuine bijection on N = 128 and N = 137 (non-power-of-2!)
+    let rid = compute_replica_id(&digest_zero(), &digest_zero(), 0u64);
+    let test_ns = [128usize, 137usize];
+    for(0..2) { ti =>
+        let n = test_ns[ti];
+        let mut seen = Vec::filled(n, 0u32);
+        for(0..n) { i =>
+            let p = expander_parent(&rid, 1u32, i, 0, n);
+            if(p >= n) { return(false, @self_test_seal) };
+            seen[p] = seen[p] + 1u32
+        };
+        for(0..n) { i =>
+            if(seen[i] != 1u32) { return(false, @self_test_seal) };
+        }
+    };
+
+    // 1b. Exhaustively verify DRG parent bounds: every parent strictly < node_idx for all 0..2048
+    let p0 = drg_parents_for(&rid, 0u32, 0);
+    if(Vec::len(&p0) != 0) { return(false, @self_test_seal) };
+    for(1..2048) { node_i =>
+        let ps = drg_parents_for(&rid, 2u32, node_i);
+        if(Vec::len(&ps) != DRG_PARENTS) { return(false, @self_test_seal) };
+        if(ps[0] != node_i - 1) { return(false, @self_test_seal) };
+        for(0..DRG_PARENTS) { k =>
+            if(ps[k] >= node_i) { return(false, @self_test_seal) };
+        }
+    };
+
+    // 2. Verify 4 KiB sector seal -> unseal bit-for-bit exactness + uniqueness per provider_pk
+    let mut raw = Vec::with_capacity(PAGE_SIZE);
+    for(0..PAGE_SIZE) { i => Vec::push(&mut raw, ((i * 97 + 13) % 256) as u8) };
+    let mtree = compute_model_root(&raw);
+    let mut pk1 = digest_zero();
+    pk1.bytes[0] = 1u8;
+    let mut pk2 = digest_zero();
+    pk2.bytes[0] = 2u8;
+
+    let rep1 = seal_sector(&pk1, &mtree.model_id, 0u64, &raw);
+    let rep2 = seal_sector(&pk2, &mtree.model_id, 0u64, &raw);
+
+    // Distinct providers MUST produce distinct replica_ids and distinct R_replica!
+    if(digest_eq(&rep1.replica_id, &rep2.replica_id)) { return(false, @self_test_seal) };
+    if(digest_eq(&rep1.replica_tree.model_id, &rep2.replica_tree.model_id)) { return(false, @self_test_seal) };
+
+    // Sealed bytes MUST differ from raw bytes
+    let mut diff_bytes = 0usize;
+    for(0..PAGE_SIZE) { i => if(rep1.sealed_bytes[i] != raw[i]) { diff_bytes = diff_bytes + 1 }; };
+    if(diff_bytes < 3900) { return(false, @self_test_seal) };
+
+    // Unsealing MUST recover canonical raw bytes 100% bit-for-bit!
+    let recovered = unseal_sector(&rep1.replica_id, &rep1.sealed_bytes);
+    if(Vec::len(&recovered) != PAGE_SIZE) { return(false, @self_test_seal) };
+    for(0..PAGE_SIZE) { i =>
+        if(recovered[i] != raw[i]) { return(false, @self_test_seal) };
+    };
+    true
+}

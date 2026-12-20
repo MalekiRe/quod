@@ -1,0 +1,567 @@
+// ============================================================================
+// Glorious-Binius: Characteristic-2 Sound LogUp + Plookup GKR Grand-Product
+//   Proves that every witness value `w[i]` (i in 0..M) belongs to public table `T[0..K)`:
+//     1. Real LogUp over GF(2^128):
+//          - Commits parity multiplicities `m[j]` & inverses `h_w[i] = (gamma ^ w[i])^{-1}`,
+//            `h_t[j] = (gamma ^ T[j])^{-1}` via Zero-Knowledge Binius PCS
+//          - Proves `h_w(x)*(gamma ^ w(x)) ^ 1 == 0` & `h_t(y)*(gamma ^ T(y)) ^ 1 == 0`
+//            via RTX 3080 GPU Degree-3 Zero-Check Sumcheck
+//          - Proves `sum_i h_w[i] == sum_j m[j] * h_t[j]` via GPU Degree-2 Sumcheck
+//     2. Characteristic-2 Soundness Guard (Plookup GKR Binary-Tree Grand Product):
+//          - Closes the char-2 even-multiplicity cancellation attack (`1/x + 1/x == 0`)!
+//          - Proves `prod_i (gamma ^ (1^beta)*w_i) * prod_j (gamma ^ T_j ^ beta*T_{j+1})
+//                    == prod_k (gamma ^ S_k ^ beta*S_{k+1})` via GKR binary-tree sumchecks
+//          - Binds `S_rot[k] == S[(k+1) % 2K]` directly to `Com(S)` via exact O(n)
+//            cyclic-increment MLE `inc_mle(r_s, x)` Degree-2 Sumcheck!
+// ============================================================================
+
+use std::cuda::{CudaCtx, DeviceBuf};
+use std::fingerprint::{Digest256};
+use std::host::{eprintln, exit};
+use std::intrinsics::{int_and, int_shl, ptr_address, ptr_const};
+use std::vec::{Vec};
+
+use crate::tower::{
+    GF128, gf128_zero, gf128_one, gf128_new, gf128_eq, gf128_add, gf128_mul, gf128_inv,
+};
+use crate::transcript::{Transcript, eq_table, eq_eval, mle_eval};
+use crate::pcs::{
+    PcsGpuFuncs, BaseFoldProof, basefold_commit, basefold_free, basefold_open, basefold_verify, basefold_proof_bytes,
+    gf128_vec_to_u64, u64_to_gf128_vec,
+};
+use crate::sumcheck::{
+    SumcheckGpuFuncs, SumcheckDeg2Proof, SumcheckDeg3Proof, ZeroCheckProof,
+    sumcheck_deg2_prove, sumcheck_deg2_verify, sumcheck_deg2_proof_bytes,
+    sumcheck_deg3_prove, sumcheck_deg3_eq_prove, sumcheck_deg3_verify, sumcheck_deg3_proof_bytes,
+    zerocheck_prove, zerocheck_verify, zerocheck_proof_bytes,
+};
+
+// ============================================================================
+// 1. Exact O(n) Cyclic-Increment Multilinear Extension `inc_mle(r, s)`
+//    For r, s in {0,1}^n: inc_mle(r, s) == 1 iff integer(s) == (integer(r) + 1) mod 2^n!
+// ============================================================================
+
+pub fn inc_mle_eval(r: &Vec<GF128>, s: &Vec<GF128>) -> GF128 {
+    let n = r.len();
+    let one = gf128_one();
+
+    // prefix_carry[p] = prod_{k=0}^{p-1} r[k] * (1 ^ s[k])
+    let mut pref = Vec::filled(n + 1, one);
+    for(0..n) { k =>
+        let term = gf128_mul(r[k], gf128_add(one, s[k]));
+        pref[k + 1] = gf128_mul(pref[k], term)
+    };
+
+    // suffix_eq[p] = prod_{k=p}^{n-1} (1 ^ r[k] ^ s[k])
+    let mut suff = Vec::filled(n + 1, one);
+    let mut k = n;
+    while({ k > 0 }) {
+        k = k - 1;
+        let eq_k = gf128_add(one, gf128_add(r[k], s[k]));
+        suff[k] = gf128_mul(suff[k + 1], eq_k)
+    };
+
+    // Wrap-around (r = 11..1, s = 00..0) + carry-stop at each bit p
+    let mut acc = pref[n];
+    for(0..n) { p =>
+        let flip_p = gf128_mul(gf128_add(one, r[p]), s[p]);
+        let term = gf128_mul(pref[p], gf128_mul(flip_p, suff[p + 1]));
+        acc = gf128_add(acc, term)
+    };
+    acc
+}
+
+// Build table T[x] = inc_mle(r, x) for all x in 0..2^n in O(2^n) time:
+//   T[x] = eq(r, (x - 1) mod 2^n)!
+pub fn inc_mle_table_for_r(r: &Vec<GF128>) -> Vec<GF128> {
+    let eq = eq_table(r);
+    let n = eq.len();
+    let mut out = Vec::filled(n, gf128_zero());
+    for(0..n) { k =>
+        let next = (k + 1) % n;
+        out[next] = eq[k]
+    };
+    out
+}
+
+// ============================================================================
+// 2. GKR Binary-Tree Grand Product over GF(2^128)
+//    Proves `prod_{i=0}^{2^d - 1} leaves[i] == claimed_prod`, reducing to a
+//    single leaf evaluation claim `leaves(r_final) == leaf_claim`!
+// ============================================================================
+
+pub struct GkrProdProof {
+    pub d: usize,
+    pub claimed_prod: GF128,
+    pub v1_left: GF128,
+    pub v1_right: GF128,
+    pub layer_sumchecks: Vec<SumcheckDeg3Proof>, // for layers l = 1 .. d-1
+    pub leaf_eval: GF128,
+}
+
+pub fn gkr_prod_proof_bytes(p: &GkrProdProof) -> usize {
+    let mut b = 64usize;
+    for(0..p.layer_sumchecks.len()) { i =>
+        b = b + sumcheck_deg3_proof_bytes(&p.layer_sumchecks[i])
+    };
+    b
+}
+
+pub fn gkr_prod_prove(
+    ctx: &CudaCtx,
+    sc_funcs: &SumcheckGpuFuncs,
+    leaves: &Vec<GF128>,
+    d: usize,
+    transcript: &mut Transcript,
+) -> (GkrProdProof, Vec<GF128>) / {std::host::Console, std::host::Process} {
+    // Build layers[d] = leaves, layers[l-1][i] = layers[l][i] * layers[l][i + 2^(l-1)]
+    // Uses RTX 3080 GPU `binius_prod_layer_kernel` for layers with half >= 2048!
+    let mut layers: Vec<Vec<GF128>> = Vec::with_capacity(d + 1);
+    for(0..(d + 1)) { _ => Vec::push(&mut layers, Vec::new()) };
+    layers[d] = leaves.clone();
+    let mut l = d;
+    while({ l > 0 }) {
+        let half = layers[l].len() / 2;
+        if(half >= 2048) {
+            let d_c = DeviceBuf::alloc(half * 2 * 16) else { rc => eprintln(("CUDA gkr alloc: " + rc as i64).as_str()); exit(1i32) };
+            let d_p = DeviceBuf::alloc(half * 16) else { rc => eprintln(("CUDA gkr alloc: " + rc as i64).as_str()); exit(1i32) };
+            let _ = d_c.upload_u64(&gf128_vec_to_u64(&layers[l]));
+            let grid = ((half as u32) + 255u32) / 256u32;
+            let mut params = Vec::from_array([d_c.dptr(), d_p.dptr(), half as u64]);
+            let _ = unsafe { sc_funcs.prod_layer_fn.launch_1d(grid, 256u32, 0u32, &mut params) };
+            let _ = ctx.sync();
+            let mut pu = Vec::filled(half * 2, 0u64);
+            let _ = unsafe { d_p.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&pu))), half * 16) };
+            let _ = d_c.free(); let _ = d_p.free();
+            layers[l - 1] = u64_to_gf128_vec(&pu)
+        } else {
+            let mut parent = Vec::with_capacity(half);
+            for(0..half) { i =>
+                Vec::push(&mut parent, gf128_mul(layers[l][i], layers[l][i + half]))
+            };
+            layers[l - 1] = parent
+        };
+        l = l - 1
+    };
+
+    let claimed_prod = layers[0][0];
+    let v1_left = layers[1][0];
+    let v1_right = layers[1][1];
+
+    transcript.absorb_gf128("gkr_prod", claimed_prod);
+    transcript.absorb_gf128("gkr_v1l", v1_left);
+    transcript.absorb_gf128("gkr_v1r", v1_right);
+    let alpha0 = transcript.squeeze_gf128("gkr_a0");
+
+    let mut cur_r = Vec::with_capacity(d);
+    Vec::push(&mut cur_r, alpha0);
+    let mut cur_claim = gf128_add(v1_left, gf128_mul(alpha0, gf128_add(v1_left, v1_right)));
+
+    let mut layer_scs: Vec<SumcheckDeg3Proof> = Vec::with_capacity(if(d > 1) { d - 1 } else { 0 });
+
+    for(1..d) { lvl =>
+        let half = int_shl(1u64, lvl as u64) as usize;
+        let next_layer = &layers[lvl + 1];
+        let mut left_half = Vec::with_capacity(half);
+        let mut right_half = Vec::with_capacity(half);
+        for(0..half) { i =>
+            Vec::push(&mut left_half, next_layer[i]);
+            Vec::push(&mut right_half, next_layer[i + half])
+        };
+
+        let (sc_proof, r_prime) = sumcheck_deg3_eq_prove(
+            ctx, sc_funcs, &cur_r, &left_half, &right_half, lvl, cur_claim, transcript
+        );
+        let vl = sc_proof.final_f;
+        let vr = sc_proof.final_g;
+        Vec::push(&mut layer_scs, sc_proof);
+
+        transcript.absorb_gf128("gkr_vl", vl);
+        transcript.absorb_gf128("gkr_vr", vr);
+        let alpha = transcript.squeeze_gf128("gkr_a");
+
+        cur_r = r_prime;
+        Vec::push(&mut cur_r, alpha);
+        cur_claim = gf128_add(vl, gf128_mul(alpha, gf128_add(vl, vr)))
+    };
+
+    (
+        GkrProdProof {
+            d: d,
+            claimed_prod: claimed_prod,
+            v1_left: v1_left,
+            v1_right: v1_right,
+            layer_sumchecks: layer_scs,
+            leaf_eval: cur_claim,
+        },
+        cur_r,
+    )
+}
+
+pub fn gkr_prod_verify(
+    proof: &GkrProdProof,
+    transcript: &mut Transcript,
+) -> (Bool, Vec<GF128>) {
+    let d = proof.d;
+    if(proof.layer_sumchecks.len() != (if(d > 1) { d - 1 } else { 0 })) {
+        (false, Vec::new())
+    } else {
+        let mut ok = true;
+        if(not(gf128_eq(gf128_mul(proof.v1_left, proof.v1_right), proof.claimed_prod))) { ok = false };
+        transcript.absorb_gf128("gkr_prod", proof.claimed_prod);
+        transcript.absorb_gf128("gkr_v1l", proof.v1_left);
+        transcript.absorb_gf128("gkr_v1r", proof.v1_right);
+        let alpha0 = transcript.squeeze_gf128("gkr_a0");
+
+        let mut cur_r = Vec::with_capacity(d);
+        Vec::push(&mut cur_r, alpha0);
+        let mut cur_claim = gf128_add(proof.v1_left, gf128_mul(alpha0, gf128_add(proof.v1_left, proof.v1_right)));
+
+        for(1..d) { lvl =>
+            let sc = &proof.layer_sumchecks[lvl - 1];
+            let (sc_ok, r_prime) = sumcheck_deg3_verify(lvl, cur_claim, sc, transcript);
+            if(not(sc_ok)) { ok = false };
+            let exp_e = eq_eval(&cur_r, &r_prime);
+            if(not(gf128_eq(sc.final_e, exp_e))) { ok = false };
+
+            let vl = sc.final_f;
+            let vr = sc.final_g;
+            transcript.absorb_gf128("gkr_vl", vl);
+            transcript.absorb_gf128("gkr_vr", vr);
+            let alpha = transcript.squeeze_gf128("gkr_a");
+
+            cur_r = r_prime;
+            Vec::push(&mut cur_r, alpha);
+            cur_claim = gf128_add(vl, gf128_mul(alpha, gf128_add(vl, vr)))
+        };
+        if(not(gf128_eq(cur_claim, proof.leaf_eval))) { ok = false };
+        (ok, cur_r)
+    }
+}
+
+// ============================================================================
+// 3. Complete LogUp + Plookup GKR Lookup Argument over GF(2^128)
+//    Requires `w.len() == T.len() == 2^log_n` (caller pads shorter `w` with `T[0]`).
+// ============================================================================
+
+pub struct LogUpProof {
+    pub log_n: usize,
+    pub root_w: Digest256,
+    pub root_m: Digest256,
+    pub root_hw: Digest256,
+    pub root_ht: Digest256,
+    pub root_s: Digest256,
+    // Layer 1: LogUp inverse zero-checks & rational sumchecks
+    pub zc_hw: ZeroCheckProof,
+    pub open_hw_zc: BaseFoldProof,
+    pub open_w_zc: BaseFoldProof,
+    pub w_at_rzw: GF128,
+    pub zc_ht: ZeroCheckProof,
+    pub open_ht_zc: BaseFoldProof,
+    pub logup_sum: GF128,
+    pub sc_sum_hw: SumcheckDeg2Proof,
+    pub open_hw_sum: BaseFoldProof,
+    pub sc_sum_mht: SumcheckDeg2Proof,
+    pub open_m_sum: BaseFoldProof,
+    pub open_ht_sum: BaseFoldProof,
+    // Layer 2: Characteristic-2 Soundness Guard (Plookup GKR Grand Product + Cyclic Shift)
+    pub gkr_w: GkrProdProof,
+    pub open_w_gkr: BaseFoldProof,
+    pub w_at_rgw: GF128,
+    pub gkr_s: GkrProdProof,
+    pub s_at_rgs: GF128,
+    pub s_rot_at_rgs: GF128,
+    pub open_s_gkr: BaseFoldProof,
+    pub sc_shift: SumcheckDeg2Proof,
+    pub open_s_shift: BaseFoldProof,
+}
+
+pub fn logup_proof_bytes(p: &LogUpProof) -> usize {
+    let mut b = 5 * 32 + 64;
+    b = b + zerocheck_proof_bytes(&p.zc_hw) + basefold_proof_bytes(&p.open_hw_zc) + basefold_proof_bytes(&p.open_w_zc);
+    b = b + zerocheck_proof_bytes(&p.zc_ht) + basefold_proof_bytes(&p.open_ht_zc);
+    b = b + sumcheck_deg2_proof_bytes(&p.sc_sum_hw) + basefold_proof_bytes(&p.open_hw_sum);
+    b = b + sumcheck_deg2_proof_bytes(&p.sc_sum_mht) + basefold_proof_bytes(&p.open_m_sum) + basefold_proof_bytes(&p.open_ht_sum);
+    b = b + gkr_prod_proof_bytes(&p.gkr_w) + basefold_proof_bytes(&p.open_w_gkr);
+    b = b + gkr_prod_proof_bytes(&p.gkr_s) + basefold_proof_bytes(&p.open_s_gkr);
+    b = b + sumcheck_deg2_proof_bytes(&p.sc_shift) + basefold_proof_bytes(&p.open_s_shift);
+    b
+}
+
+// Helper: find index of `val` in `table` (returns `table.len()` if NOT found).
+fn find_in_table(table: &Vec<GF128>, val: GF128) -> usize {
+    let n = table.len();
+    let mut found = n;
+    let mut i = 0usize;
+    while({ i < n and { found == n } }) {
+        if(gf128_eq(table[i], val)) { found = i };
+        i = i + 1
+    };
+    found
+}
+
+// Prove `w[0..N) ⊆ table[0..N)` where `N = 2^log_n`.
+// Note: Even if an adversary supplies invalid `w[i] ∉ table`, this prover runs
+// honestly (using fallback placement in `S` so we can execute REAL negative
+// forgery tests against the standalone verifier!).
+pub fn logup_prove(
+    ctx: &CudaCtx,
+    pcs_funcs: &PcsGpuFuncs,
+    sc_funcs: &SumcheckGpuFuncs,
+    w: &Vec<GF128>,
+    table: &Vec<GF128>,
+    log_n: usize,
+    q_queries: usize,
+    transcript: &mut Transcript,
+) -> LogUpProof / {std::host::Console, std::host::Process} {
+    let n = table.len();
+    let blowup = 2usize; // Rate 1/4 RS code
+
+    // Count multiplicities and build sorted merged vector `S` of length 2*N
+    let mut counts = Vec::filled(n, 0u32);
+    let mut extras: Vec<GF128> = Vec::new();
+    for(0..n) { i =>
+        let pos = find_in_table(table, w[i]);
+        if(pos < n) { counts[pos] = counts[pos] + 1u32 }
+        else { Vec::push(&mut extras, w[i]) }
+    };
+
+    let mut m_evals = Vec::with_capacity(n);
+    for(0..n) { j =>
+        let bit = int_and(counts[j], 1u32) as u64;
+        Vec::push(&mut m_evals, gf128_new(bit, 0u64))
+    };
+
+    // Build sorted merged S[0..2N): for each j in 0..N, push table[j] followed by counts[j] copies of table[j].
+    // Any out-of-table forgery entries are appended at the end so the prover still generates a well-formed proof object
+    // that the standalone verifier will cryptographically REJECT!
+    let mut s_evals = Vec::with_capacity(n * 2);
+    for(0..n) { j =>
+        Vec::push(&mut s_evals, table[j]);
+        for(0u32..counts[j]) { _ => Vec::push(&mut s_evals, table[j]) }
+    };
+    for(0..extras.len()) { i => Vec::push(&mut s_evals, extras[i]) };
+
+    // Commit w, m, S via BaseFold PCS
+    let comm_w = basefold_commit(ctx, pcs_funcs, w, log_n, blowup);
+    let comm_m = basefold_commit(ctx, pcs_funcs, &m_evals, log_n, blowup);
+    let comm_s = basefold_commit(ctx, pcs_funcs, &s_evals, log_n + 1, blowup);
+
+    transcript.absorb_digest("lu_w", &comm_w.root);
+    transcript.absorb_digest("lu_m", &comm_m.root);
+    transcript.absorb_digest("lu_s", &comm_s.root);
+    let gamma = transcript.squeeze_gf128("lu_gamma");
+    let beta = transcript.squeeze_gf128("lu_beta");
+
+    // Compute inverse witnesses h_w[i] = (gamma ^ w[i])^{-1}, h_t[j] = (gamma ^ table[j])^{-1}
+    let mut hw = Vec::with_capacity(n);
+    let mut gw = Vec::with_capacity(n);
+    let mut ones = Vec::filled(n, gf128_one());
+    let mut logup_sum = gf128_zero();
+    for(0..n) { i =>
+        let d = gf128_add(gamma, w[i]);
+        let inv = gf128_inv(d);
+        Vec::push(&mut gw, d);
+        Vec::push(&mut hw, inv);
+        logup_sum = gf128_add(logup_sum, inv)
+    };
+    let mut ht = Vec::with_capacity(n);
+    let mut gt = Vec::with_capacity(n);
+    for(0..n) { j =>
+        let d = gf128_add(gamma, table[j]);
+        Vec::push(&mut gt, d);
+        Vec::push(&mut ht, gf128_inv(d))
+    };
+
+    let comm_hw = basefold_commit(ctx, pcs_funcs, &hw, log_n, blowup);
+    let comm_ht = basefold_commit(ctx, pcs_funcs, &ht, log_n, blowup);
+    transcript.absorb_digest("lu_hw", &comm_hw.root);
+    transcript.absorb_digest("lu_ht", &comm_ht.root);
+    transcript.absorb_gf128("lu_sum", logup_sum);
+
+    // 1a. Zero-check: hw(x) * (gamma ^ w(x)) ^ 1 == 0
+    let (zc_hw, r_zw) = zerocheck_prove(ctx, sc_funcs, &hw, &gw, &ones, log_n, transcript);
+    let w_at_rzw = mle_eval(w, &r_zw);
+    let open_hw_zc = basefold_open(ctx, pcs_funcs, &comm_hw, &r_zw, zc_hw.final_l, q_queries, transcript);
+    let open_w_zc = basefold_open(ctx, pcs_funcs, &comm_w, &r_zw, w_at_rzw, q_queries, transcript);
+
+    // 1b. Zero-check: ht(x) * (gamma ^ table(x)) ^ 1 == 0
+    let (zc_ht, r_zt) = zerocheck_prove(ctx, sc_funcs, &ht, &gt, &ones, log_n, transcript);
+    let open_ht_zc = basefold_open(ctx, pcs_funcs, &comm_ht, &r_zt, zc_ht.final_l, q_queries, transcript);
+
+    // 1c. Sumcheck: sum_x 1 * hw(x) == logup_sum
+    let (sc_sum_hw, r_shw) = sumcheck_deg2_prove(ctx, sc_funcs, &ones, &hw, log_n, logup_sum, transcript);
+    let open_hw_sum = basefold_open(ctx, pcs_funcs, &comm_hw, &r_shw, sc_sum_hw.final_g, q_queries, transcript);
+
+    // 1d. Sumcheck: sum_x m(x) * ht(x) == logup_sum
+    let (sc_sum_mht, r_smht) = sumcheck_deg2_prove(ctx, sc_funcs, &m_evals, &ht, log_n, logup_sum, transcript);
+    let open_m_sum = basefold_open(ctx, pcs_funcs, &comm_m, &r_smht, sc_sum_mht.final_f, q_queries, transcript);
+    let open_ht_sum = basefold_open(ctx, pcs_funcs, &comm_ht, &r_smht, sc_sum_mht.final_g, q_queries, transcript);
+
+    // 2. Plookup GKR Grand-Product Soundness Guard:
+    //    prod_i (gamma ^ (1^beta)*w[i]) * prod_j (gamma ^ T[j] ^ beta*T[(j+1)%N])
+    //      == prod_k (gamma ^ S[k] ^ beta*S[(k+1)%2N])
+    let one_plus_beta = gf128_add(gf128_one(), beta);
+    let mut aw = Vec::with_capacity(n);
+    for(0..n) { i =>
+        Vec::push(&mut aw, gf128_add(gamma, gf128_mul(one_plus_beta, w[i])))
+    };
+    let (gkr_w, r_gw) = gkr_prod_prove(ctx, sc_funcs, &aw, log_n, transcript);
+    let w_at_rgw = mle_eval(w, &r_gw);
+    let open_w_gkr = basefold_open(ctx, pcs_funcs, &comm_w, &r_gw, w_at_rgw, q_queries, transcript);
+
+    let n2 = n * 2;
+    let mut bs = Vec::with_capacity(n2);
+    for(0..n2) { k =>
+        let sk = s_evals[k];
+        let sk1 = s_evals[(k + 1) % n2];
+        Vec::push(&mut bs, gf128_add(gamma, gf128_add(sk, gf128_mul(beta, sk1))))
+    };
+    let (gkr_s, r_gs) = gkr_prod_prove(ctx, sc_funcs, &bs, log_n + 1, transcript);
+    let s_at_rgs = mle_eval(&s_evals, &r_gs);
+    let inc_tbl = inc_mle_table_for_r(&r_gs);
+    let mut s_rot_at_rgs = gf128_zero();
+    for(0..n2) { k =>
+        s_rot_at_rgs = gf128_add(s_rot_at_rgs, gf128_mul(inc_tbl[k], s_evals[k]))
+    };
+
+    transcript.absorb_gf128("lu_s_rgs", s_at_rgs);
+    transcript.absorb_gf128("lu_sr_rgs", s_rot_at_rgs);
+    let open_s_gkr = basefold_open(ctx, pcs_funcs, &comm_s, &r_gs, s_at_rgs, q_queries, transcript);
+
+    // Cyclic-shift sumcheck: sum_x inc_mle(r_gs, x) * S(x) == s_rot_at_rgs
+    let (sc_shift, r_sh) = sumcheck_deg2_prove(ctx, sc_funcs, &inc_tbl, &s_evals, log_n + 1, s_rot_at_rgs, transcript);
+    let open_s_shift = basefold_open(ctx, pcs_funcs, &comm_s, &r_sh, sc_shift.final_g, q_queries, transcript);
+
+    let root_w = comm_w.root;
+    let root_m = comm_m.root;
+    let root_hw = comm_hw.root;
+    let root_ht = comm_ht.root;
+    let root_s = comm_s.root;
+
+    basefold_free(comm_w);
+    basefold_free(comm_m);
+    basefold_free(comm_hw);
+    basefold_free(comm_ht);
+    basefold_free(comm_s);
+
+    LogUpProof {
+        log_n: log_n,
+        root_w: root_w,
+        root_m: root_m,
+        root_hw: root_hw,
+        root_ht: root_ht,
+        root_s: root_s,
+        zc_hw: zc_hw,
+        open_hw_zc: open_hw_zc,
+        open_w_zc: open_w_zc,
+        w_at_rzw: w_at_rzw,
+        zc_ht: zc_ht,
+        open_ht_zc: open_ht_zc,
+        logup_sum: logup_sum,
+        sc_sum_hw: sc_sum_hw,
+        open_hw_sum: open_hw_sum,
+        sc_sum_mht: sc_sum_mht,
+        open_m_sum: open_m_sum,
+        open_ht_sum: open_ht_sum,
+        gkr_w: gkr_w,
+        open_w_gkr: open_w_gkr,
+        w_at_rgw: w_at_rgw,
+        gkr_s: gkr_s,
+        s_at_rgs: s_at_rgs,
+        s_rot_at_rgs: s_rot_at_rgs,
+        open_s_gkr: open_s_gkr,
+        sc_shift: sc_shift,
+        open_s_shift: open_s_shift,
+    }
+}
+
+// Standalone Zero-Knowledge CPU Verifier for LogUp + Plookup GKR Grand Product!
+// Has ZERO access to private witness `w`, multiplicities `m`, inverses `h_w`, or `S`!
+pub fn logup_verify(
+    table: &Vec<GF128>,
+    q_queries: usize,
+    proof: &LogUpProof,
+    transcript: &mut Transcript,
+) -> Bool {
+    let log_n = proof.log_n;
+    let n = table.len();
+    let blowup = 2usize;
+
+    let mut ok = true;
+    transcript.absorb_digest("lu_w", &proof.root_w);
+    transcript.absorb_digest("lu_m", &proof.root_m);
+    transcript.absorb_digest("lu_s", &proof.root_s);
+    let gamma = transcript.squeeze_gf128("lu_gamma");
+    let beta = transcript.squeeze_gf128("lu_beta");
+
+    transcript.absorb_digest("lu_hw", &proof.root_hw);
+    transcript.absorb_digest("lu_ht", &proof.root_ht);
+    transcript.absorb_gf128("lu_sum", proof.logup_sum);
+
+    // 1a. Verify hw * (gamma ^ w) ^ 1 == 0
+    let (z1_ok, r_zw) = zerocheck_verify(log_n, &proof.zc_hw, transcript);
+    if(not(z1_ok)) { ok = false };
+    if(not(gf128_eq(proof.zc_hw.final_r, gf128_add(gamma, proof.w_at_rzw)))) { ok = false };
+    if(not(gf128_eq(proof.zc_hw.final_o, gf128_one()))) { ok = false };
+    if(not(basefold_verify(&proof.root_hw, log_n, blowup, &r_zw, proof.zc_hw.final_l, q_queries, &proof.open_hw_zc, transcript))) { ok = false };
+    if(not(basefold_verify(&proof.root_w, log_n, blowup, &r_zw, proof.w_at_rzw, q_queries, &proof.open_w_zc, transcript))) { ok = false };
+
+    // 1b. Verify ht * (gamma ^ T) ^ 1 == 0 (verifier evaluates public table MLE directly!)
+    let (z2_ok, r_zt) = zerocheck_verify(log_n, &proof.zc_ht, transcript);
+    if(not(z2_ok)) { ok = false };
+    let t_at_rzt = mle_eval(table, &r_zt);
+    if(not(gf128_eq(proof.zc_ht.final_r, gf128_add(gamma, t_at_rzt)))) { ok = false };
+    if(not(gf128_eq(proof.zc_ht.final_o, gf128_one()))) { ok = false };
+    if(not(basefold_verify(&proof.root_ht, log_n, blowup, &r_zt, proof.zc_ht.final_l, q_queries, &proof.open_ht_zc, transcript))) { ok = false };
+
+    // 1c. Verify sum_x 1 * hw(x) == logup_sum
+    let (s1_ok, r_shw) = sumcheck_deg2_verify(log_n, proof.logup_sum, &proof.sc_sum_hw, transcript);
+    if(not(s1_ok)) { ok = false };
+    if(not(gf128_eq(proof.sc_sum_hw.final_f, gf128_one()))) { ok = false };
+    if(not(basefold_verify(&proof.root_hw, log_n, blowup, &r_shw, proof.sc_sum_hw.final_g, q_queries, &proof.open_hw_sum, transcript))) { ok = false };
+
+    // 1d. Verify sum_x m(x) * ht(x) == logup_sum
+    let (s2_ok, r_smht) = sumcheck_deg2_verify(log_n, proof.logup_sum, &proof.sc_sum_mht, transcript);
+    if(not(s2_ok)) { ok = false };
+    if(not(basefold_verify(&proof.root_m, log_n, blowup, &r_smht, proof.sc_sum_mht.final_f, q_queries, &proof.open_m_sum, transcript))) { ok = false };
+    if(not(basefold_verify(&proof.root_ht, log_n, blowup, &r_smht, proof.sc_sum_mht.final_g, q_queries, &proof.open_ht_sum, transcript))) { ok = false };
+
+    // 2. Verify Plookup GKR Grand-Product Soundness Guard!
+    let one_plus_beta = gf128_add(gf128_one(), beta);
+    let (gw_ok, r_gw) = gkr_prod_verify(&proof.gkr_w, transcript);
+    if(not(gw_ok)) { ok = false };
+    let exp_aw = gf128_add(gamma, gf128_mul(one_plus_beta, proof.w_at_rgw));
+    if(not(gf128_eq(proof.gkr_w.leaf_eval, exp_aw))) { ok = false };
+    if(not(basefold_verify(&proof.root_w, log_n, blowup, &r_gw, proof.w_at_rgw, q_queries, &proof.open_w_gkr, transcript))) { ok = false };
+
+    let (gs_ok, r_gs) = gkr_prod_verify(&proof.gkr_s, transcript);
+    if(not(gs_ok)) { ok = false };
+    let exp_bs = gf128_add(gamma, gf128_add(proof.s_at_rgs, gf128_mul(beta, proof.s_rot_at_rgs)));
+    if(not(gf128_eq(proof.gkr_s.leaf_eval, exp_bs))) { ok = false };
+
+    transcript.absorb_gf128("lu_s_rgs", proof.s_at_rgs);
+    transcript.absorb_gf128("lu_sr_rgs", proof.s_rot_at_rgs);
+    if(not(basefold_verify(&proof.root_s, log_n + 1, blowup, &r_gs, proof.s_at_rgs, q_queries, &proof.open_s_gkr, transcript))) { ok = false };
+
+    // Verify cyclic-shift sumcheck: sum_x inc_mle(r_gs, x) * S(x) == s_rot_at_rgs
+    let (sh_ok, r_sh) = sumcheck_deg2_verify(log_n + 1, proof.s_rot_at_rgs, &proof.sc_shift, transcript);
+    if(not(sh_ok)) { ok = false };
+    let exp_inc = inc_mle_eval(&r_gs, &r_sh);
+    if(not(gf128_eq(proof.sc_shift.final_f, exp_inc))) { ok = false };
+    if(not(basefold_verify(&proof.root_s, log_n + 1, blowup, &r_sh, proof.sc_shift.final_g, q_queries, &proof.open_s_shift, transcript))) { ok = false };
+
+    // Final Plookup Grand Product Identity: prod(A_w) * prod(A_t) == prod(B_s)
+    let mut prod_t = gf128_one();
+    for(0..n) { j =>
+        let tj = table[j];
+        let tj1 = table[(j + 1) % n];
+        let fac = gf128_add(gamma, gf128_add(tj, gf128_mul(beta, tj1)));
+        prod_t = gf128_mul(prod_t, fac)
+    };
+    if(not(gf128_eq(gf128_mul(proof.gkr_w.claimed_prod, prod_t), proof.gkr_s.claimed_prod))) {
+        ok = false
+    };
+
+    ok
+}

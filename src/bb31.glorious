@@ -1,0 +1,645 @@
+// ============================================================================
+// Glorious-Binius v3 Turbo: BabyBear (p = 2013265921 = 15*2^27 + 1)
+//   + 124-Bit Quartic Extension BB4 = BabyBear[w] / (w^4 - 11)
+//   + Post-Quantum BLAKE3 Fiat-Shamir Transcript31 & BB4 MLE / Lagrange Helpers
+//   + RTX 3080 (sm_86 PTX) Native 32-Bit IMAD Field Kernels
+//
+//   Why BabyBear + BB4 for v3 Turbo?
+//     - Native 2^27 power-of-2 multiplicative NTT subgroup (W27 = 440564289)
+//     - Exact 1-gate u32 IMAD arithmetic on RTX 3080 (ZERO bit-slicing!)
+//     - Exact Z arithmetic for INT8 x INT8 MatMuls up to K = 60,000
+//       (|dot| <= 16384 * K < (p-1)/2 = 1,006,632,960 -> ZERO wraparound!)
+//     - |BB4| = p^4 ~ 2^123.6 -> 124-bit Sumcheck & LogUp soundness!
+//     - 16 bytes per BB4 (4x u32) -> 4-element coset = 64 bytes = 1 BLAKE3 block!
+// ============================================================================
+
+use std::fingerprint::{blake3, Digest256};
+use std::gpu::{global_id_x, gpu_ld_global_u32, gpu_st_global_u32};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, int_wrapping_mul};
+use std::vec::{Vec};
+
+use crate::transcript::{push_u32_le, push_u64_le, push_digest, push_str, digest_u64_le};
+
+// ---- BabyBear Prime & Constants ----
+pub const BB_P: u32 = 2013265921u32;        // 15 * 2^27 + 1 = 0x78000001
+pub const BB_P_U64: u64 = 2013265921u64;
+pub const BB_2P_U64: u64 = 4026531842u64;   // 2 * P
+pub const BB_BARRETT_MU: u64 = 2290649223u64; // floor(2^62 / P)
+pub const BB_W27: u32 = 440564289u32;       // Primitive 2^27-th root of unity (31^15 mod P)
+pub const BB_COSET_G: u32 = 31u32;          // Multiplicative generator (coset shift)
+pub const BB_INV2: u32 = 1006632961u32;     // 2^{-1} mod P
+pub const BB_INV6: u32 = 1677721601u32;     // 6^{-1} mod P
+pub const BB_NEG_INV6: u32 = 335544320u32;  // -6^{-1} mod P
+pub const BB_NEG_INV2: u32 = 1006632960u32; // -2^{-1} mod P
+pub const BB_W4_CONST: u64 = 11u64;         // w^4 = 11 (non-square in BabyBear)
+
+// ---- Base Field BabyBear (u32 in [0, P-1]) ----
+
+#[inline(always)]
+pub fn bb_add(a: u32, b: u32) -> u32 {
+    let s = a + b;
+    if(s >= BB_P) { s - BB_P } else { s }
+}
+
+#[inline(always)]
+pub fn bb_sub(a: u32, b: u32) -> u32 {
+    if(a >= b) { a - b } else { (a + BB_P) - b }
+}
+
+#[inline(always)]
+pub fn bb_neg(a: u32) -> u32 {
+    if(a == 0u32) { 0u32 } else { BB_P - a }
+}
+
+// Exact Barrett reduction for any x < 4 * P^2 (~ 1.62e19 < 2^64).
+// Provably produces r in [0, 4*P) before 2 conditional subtracts -> exact x mod P!
+#[inline(always)]
+pub fn bb_reduce_u64(x: u64) -> u32 {
+    let q = int_shr(int_wrapping_mul(int_shr(x, 31u64), BB_BARRETT_MU), 31u64);
+    let mut r = x - int_wrapping_mul(q, BB_P_U64);
+    if(r >= BB_2P_U64) { r = r - BB_2P_U64 };
+    if(r >= BB_P_U64) { r = r - BB_P_U64 };
+    r as u32
+}
+
+// Exact Barrett reduction for arbitrary u64 (used when accumulating sums up to 2^64-1).
+#[inline(always)]
+pub fn bb_reduce_any_u64(x: u64) -> u32 {
+    (x % BB_P_U64) as u32
+}
+
+#[inline(always)]
+pub fn bb_mul(a: u32, b: u32) -> u32 {
+    bb_reduce_u64((a as u64) * (b as u64))
+}
+
+#[inline(always)]
+pub fn bb_from_i32(v: i32) -> u32 {
+    if(v >= 0i32) {
+        let vu = v as u32;
+        if(vu >= BB_P) { vu % BB_P } else { vu }
+    } else {
+        let mag = (0i64 - (v as i64)) as u64;
+        let rem = (mag % BB_P_U64) as u32;
+        if(rem == 0u32) { 0u32 } else { BB_P - rem }
+    }
+}
+
+#[inline(always)]
+pub fn bb_pow(mut base: u32, mut exp: u64) -> u32 {
+    let mut acc = 1u32;
+    while({ exp > 0u64 }) {
+        if(int_and(exp, 1u64) == 1u64) {
+            acc = bb_mul(acc, base)
+        };
+        base = bb_mul(base, base);
+        exp = int_shr(exp, 1u64)
+    };
+    acc
+}
+
+// Constant-time Fermat inversion: a^{P - 2} mod P (returns 0 for a == 0)
+#[inline(always)]
+pub fn bb_inv(a: u32) -> u32 {
+    // P - 2 = 2013265919 = 0x77FFFFFF
+    bb_pow(a, 2013265919u64)
+}
+
+// Primitive 2^k-th root of unity in BabyBear (0 <= k <= 27)
+pub fn bb_root_of_unity(log_n: usize) -> u32 {
+    let shift = 27 - log_n;
+    bb_pow(BB_W27, int_shl(1u64, shift as u64))
+}
+
+// ---- Quartic Extension Field BB4 = BabyBear[w] / (w^4 - 11) ----
+
+pub struct BB4 {
+    pub c0: u32,
+    pub c1: u32,
+    pub c2: u32,
+    pub c3: u32,
+}
+impl Use<[0, *]> for BB4 {}
+impl Clone for BB4 { fn clone(x: &BB4) -> BB4 { *x } }
+
+#[inline(always)]
+pub fn bb4_zero() -> BB4 { BB4 { c0: 0u32, c1: 0u32, c2: 0u32, c3: 0u32 } }
+
+#[inline(always)]
+pub fn bb4_one() -> BB4 { BB4 { c0: 1u32, c1: 0u32, c2: 0u32, c3: 0u32 } }
+
+#[inline(always)]
+pub fn bb4_from_bb(v: u32) -> BB4 { BB4 { c0: v, c1: 0u32, c2: 0u32, c3: 0u32 } }
+
+#[inline(always)]
+pub fn bb4_from_i32(v: i32) -> BB4 { BB4 { c0: bb_from_i32(v), c1: 0u32, c2: 0u32, c3: 0u32 } }
+
+#[inline(always)]
+pub fn bb4_new(c0: u32, c1: u32, c2: u32, c3: u32) -> BB4 {
+    BB4 { c0: c0, c1: c1, c2: c2, c3: c3 }
+}
+
+#[inline(always)]
+pub fn bb4_eq(a: BB4, b: BB4) -> Bool {
+    a.c0 == b.c0 and { a.c1 == b.c1 } and { a.c2 == b.c2 } and { a.c3 == b.c3 }
+}
+
+#[inline(always)]
+pub fn bb4_is_zero(a: BB4) -> Bool {
+    a.c0 == 0u32 and { a.c1 == 0u32 } and { a.c2 == 0u32 } and { a.c3 == 0u32 }
+}
+
+#[inline(always)]
+pub fn bb4_add(a: BB4, b: BB4) -> BB4 {
+    BB4 {
+        c0: bb_add(a.c0, b.c0),
+        c1: bb_add(a.c1, b.c1),
+        c2: bb_add(a.c2, b.c2),
+        c3: bb_add(a.c3, b.c3),
+    }
+}
+
+#[inline(always)]
+pub fn bb4_sub(a: BB4, b: BB4) -> BB4 {
+    BB4 {
+        c0: bb_sub(a.c0, b.c0),
+        c1: bb_sub(a.c1, b.c1),
+        c2: bb_sub(a.c2, b.c2),
+        c3: bb_sub(a.c3, b.c3),
+    }
+}
+
+#[inline(always)]
+pub fn bb4_neg(a: BB4) -> BB4 {
+    BB4 {
+        c0: bb_neg(a.c0),
+        c1: bb_neg(a.c1),
+        c2: bb_neg(a.c2),
+        c3: bb_neg(a.c3),
+    }
+}
+
+#[inline(always)]
+pub fn bb4_scale(a: BB4, s: u32) -> BB4 {
+    BB4 {
+        c0: bb_mul(a.c0, s),
+        c1: bb_mul(a.c1, s),
+        c2: bb_mul(a.c2, s),
+        c3: bb_mul(a.c3, s),
+    }
+}
+
+// Fast BB4 multiplication using deferred u64 accumulation (only 7 Barrett reductions!)
+#[inline(always)]
+pub fn bb4_mul(a: BB4, b: BB4) -> BB4 {
+    let a0 = a.c0 as u64; let a1 = a.c1 as u64; let a2 = a.c2 as u64; let a3 = a.c3 as u64;
+    let b0 = b.c0 as u64; let b1 = b.c1 as u64; let b2 = b.c2 as u64; let b3 = b.c3 as u64;
+
+    let t0 = bb_reduce_u64(a1 * b3 + a2 * b2 + a3 * b1) as u64;
+    let d0 = bb_reduce_u64(a0 * b0 + BB_W4_CONST * t0);
+
+    let t1 = bb_reduce_u64(a2 * b3 + a3 * b2) as u64;
+    let d1 = bb_reduce_u64(a0 * b1 + a1 * b0 + BB_W4_CONST * t1);
+
+    let t2 = bb_reduce_u64(a3 * b3) as u64;
+    let d2 = bb_reduce_u64(a0 * b2 + a1 * b1 + a2 * b0 + BB_W4_CONST * t2);
+
+    let d3 = bb_reduce_u64(a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0);
+
+    BB4 { c0: d0, c1: d1, c2: d2, c3: d3 }
+}
+
+#[inline(always)]
+pub fn bb4_sq(a: BB4) -> BB4 {
+    bb4_mul(a, a)
+}
+
+// Exact BB4 inversion via quadratic tower F_{p^2}[w]/(w^2 - v), v^2 = 11:
+// Only ONE base-field bb_inv!
+#[inline(always)]
+pub fn bb4_inv(a: BB4) -> BB4 {
+    let a0 = a.c0 as u64; let a1 = a.c1 as u64; let a2 = a.c2 as u64; let a3 = a.c3 as u64;
+    let a0_sq = bb_reduce_u64(a0 * a0);
+    let a1_sq = bb_reduce_u64(a1 * a1);
+    let a2_sq = bb_reduce_u64(a2 * a2);
+    let a3_sq = bb_reduce_u64(a3 * a3);
+    let a0_a2 = bb_reduce_u64(a0 * a2);
+    let a1_a3 = bb_reduce_u64(a1 * a3);
+
+    // n0 = a0^2 + 11*a2^2 - 22*a1*a3
+    let n0_pos = bb_add(a0_sq, bb_reduce_u64(11u64 * (a2_sq as u64)));
+    let n0_neg = bb_reduce_u64(22u64 * (a1_a3 as u64));
+    let n0 = bb_sub(n0_pos, n0_neg);
+
+    // n1 = 2*a0*a2 - a1^2 - 11*a3^2
+    let n1_pos = bb_add(a0_a2, a0_a2);
+    let n1_neg = bb_add(a1_sq, bb_reduce_u64(11u64 * (a3_sq as u64)));
+    let n1 = bb_sub(n1_pos, n1_neg);
+
+    // den = n0^2 - 11*n1^2
+    let n0_sq = bb_mul(n0, n0);
+    let n1_sq = bb_mul(n1, n1);
+    let den = bb_sub(n0_sq, bb_reduce_u64(11u64 * (n1_sq as u64)));
+    let inv_den = bb_inv(den);
+
+    let ni0 = bb_mul(n0, inv_den) as u64;
+    let ni1 = bb_mul(bb_neg(n1), inv_den) as u64;
+
+    // (A - w*B) * (ni0 + ni1*v)
+    let c0 = bb_reduce_u64(a0 * ni0 + 11u64 * (bb_reduce_u64(a2 * ni1) as u64));
+    let c2 = bb_reduce_u64(a0 * ni1 + a2 * ni0);
+    let c1 = bb_neg(bb_reduce_u64(a1 * ni0 + 11u64 * (bb_reduce_u64(a3 * ni1) as u64)));
+    let c3 = bb_neg(bb_reduce_u64(a1 * ni1 + a3 * ni0));
+    BB4 { c0: c0, c1: c1, c2: c2, c3: c3 }
+}
+
+// ============================================================================
+// RTX 3080 (sm_86 PTX) Verification & Throughput Benchmark Kernels
+// ============================================================================
+
+#[gpu_kernel]
+pub fn bb4_mul_kernel(a_ptr: u64, b_ptr: u64, out_ptr: u64, n: u32) {
+    let i = global_id_x();
+    if(i < n) {
+        let base = (i as u64) * 4u64;
+        let a = BB4 {
+            c0: unsafe { gpu_ld_global_u32(a_ptr, base + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(a_ptr, base + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(a_ptr, base + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(a_ptr, base + 3u64) },
+        };
+        let b = BB4 {
+            c0: unsafe { gpu_ld_global_u32(b_ptr, base + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(b_ptr, base + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(b_ptr, base + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(b_ptr, base + 3u64) },
+        };
+        let c = bb4_mul(a, b);
+        unsafe { gpu_st_global_u32(out_ptr, base + 0u64, c.c0) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 1u64, c.c1) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 2u64, c.c2) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 3u64, c.c3) }
+    };
+}
+
+#[gpu_kernel]
+pub fn bb4_inv_kernel(a_ptr: u64, out_ptr: u64, n: u32) {
+    let i = global_id_x();
+    if(i < n) {
+        let base = (i as u64) * 4u64;
+        let a = BB4 {
+            c0: unsafe { gpu_ld_global_u32(a_ptr, base + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(a_ptr, base + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(a_ptr, base + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(a_ptr, base + 3u64) },
+        };
+        let c = bb4_inv(a);
+        unsafe { gpu_st_global_u32(out_ptr, base + 0u64, c.c0) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 1u64, c.c1) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 2u64, c.c2) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 3u64, c.c3) }
+    };
+}
+
+#[gpu_kernel]
+pub fn bb4_mul_bench_kernel(a_ptr: u64, b_ptr: u64, out_ptr: u64, n: u32, iters: u32) {
+    let i = global_id_x();
+    if(i < n) {
+        let base = (i as u64) * 4u64;
+        let mut acc = BB4 {
+            c0: unsafe { gpu_ld_global_u32(a_ptr, base + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(a_ptr, base + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(a_ptr, base + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(a_ptr, base + 3u64) },
+        };
+        let b = BB4 {
+            c0: unsafe { gpu_ld_global_u32(b_ptr, base + 0u64) },
+            c1: unsafe { gpu_ld_global_u32(b_ptr, base + 1u64) },
+            c2: unsafe { gpu_ld_global_u32(b_ptr, base + 2u64) },
+            c3: unsafe { gpu_ld_global_u32(b_ptr, base + 3u64) },
+        };
+        for(0u32..iters) { _ =>
+            acc = bb4_add(bb4_mul(acc, b), b)
+        };
+        unsafe { gpu_st_global_u32(out_ptr, base + 0u64, acc.c0) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 1u64, acc.c1) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 2u64, acc.c2) };
+        unsafe { gpu_st_global_u32(out_ptr, base + 3u64, acc.c3) }
+    };
+}
+
+#[gpu_kernel]
+pub fn bb_mul_bench_kernel(a_ptr: u64, b_ptr: u64, out_ptr: u64, n: u32, iters: u32) {
+    let i = global_id_x();
+    if(i < n) {
+        let mut acc = unsafe { gpu_ld_global_u32(a_ptr, i as u64) };
+        let b = unsafe { gpu_ld_global_u32(b_ptr, i as u64) };
+        for(0u32..iters) { _ =>
+            acc = bb_add(bb_mul(acc, b), b)
+        };
+        unsafe { gpu_st_global_u32(out_ptr, i as u64, acc) }
+    };
+}
+
+// ============================================================================
+// BLAKE3 Serialization, Transcript31 & Deterministic ZK CSPRNG
+// ============================================================================
+
+pub fn push_bb4_le(buf: &mut Vec<u8>, x: BB4) {
+    push_u32_le(buf, x.c0);
+    push_u32_le(buf, x.c1);
+    push_u32_le(buf, x.c2);
+    push_u32_le(buf, x.c3)
+}
+
+// Exact BLAKE3 hash of 4 consecutive BB4 elements (64 bytes = 1 BLAKE3 block!)
+// Matches binius_basefold_leaf4_blake3_kernel byte-for-byte!
+pub fn hash_bb4_coset4(y0: BB4, y1: BB4, y2: BB4, y3: BB4) -> Digest256 {
+    let mut buf = Vec::with_capacity(64);
+    push_bb4_le(&mut buf, y0);
+    push_bb4_le(&mut buf, y1);
+    push_bb4_le(&mut buf, y2);
+    push_bb4_le(&mut buf, y3);
+    blake3(Vec::as_slice(&buf))
+}
+
+fn digest_u32_le(d: &Digest256, offset: usize) -> u32 {
+    let bs = Digest256::as_bytes(d);
+    let mut out = 0u32;
+    for(0..4) { i =>
+        out = int_or(out, int_shl(bs[offset + i] as u32, (i * 8) as u32))
+    };
+    out
+}
+
+fn u64_to_bb(w: u64) -> u32 {
+    (w % BB_P_U64) as u32
+}
+
+pub struct Transcript31 {
+    state: Digest256,
+    counter: u64,
+}
+
+impl Transcript31 {
+    pub fn new(domain_sep: &str) -> Transcript31 {
+        let mut buf = Vec::new();
+        push_str(&mut buf, "GLORIOUS-BINIUS-V3-BB4-FS:");
+        push_str(&mut buf, domain_sep);
+        Transcript31 {
+            state: blake3(Vec::as_slice(&buf)),
+            counter: 0u64,
+        }
+    }
+
+    pub fn absorb_digest(self: &mut Self, label: &str, d: &Digest256) {
+        let mut buf = Vec::with_capacity(80 + label.len());
+        push_str(&mut buf, "ABD:");
+        push_digest(&mut buf, &self.state);
+        push_u32_le(&mut buf, label.len() as u32);
+        push_str(&mut buf, label);
+        push_digest(&mut buf, d);
+        self.state = blake3(Vec::as_slice(&buf));
+        self.counter = 0u64
+    }
+
+    pub fn absorb_bb(self: &mut Self, label: &str, v: u32) {
+        let mut buf = Vec::with_capacity(56 + label.len());
+        push_str(&mut buf, "ABB:");
+        push_digest(&mut buf, &self.state);
+        push_u32_le(&mut buf, label.len() as u32);
+        push_str(&mut buf, label);
+        push_u32_le(&mut buf, v);
+        self.state = blake3(Vec::as_slice(&buf));
+        self.counter = 0u64
+    }
+
+    pub fn absorb_bb4(self: &mut Self, label: &str, x: BB4) {
+        let mut buf = Vec::with_capacity(64 + label.len());
+        push_str(&mut buf, "AB4:");
+        push_digest(&mut buf, &self.state);
+        push_u32_le(&mut buf, label.len() as u32);
+        push_str(&mut buf, label);
+        push_bb4_le(&mut buf, x);
+        self.state = blake3(Vec::as_slice(&buf));
+        self.counter = 0u64
+    }
+
+    pub fn absorb_bb4_vec(self: &mut Self, label: &str, v: &Vec<BB4>) {
+        let mut buf = Vec::with_capacity(56 + label.len() + v.len() * 16);
+        push_str(&mut buf, "ABV:");
+        push_digest(&mut buf, &self.state);
+        push_u32_le(&mut buf, label.len() as u32);
+        push_str(&mut buf, label);
+        push_u32_le(&mut buf, v.len() as u32);
+        for(0..v.len()) { i => push_bb4_le(&mut buf, v[i]) };
+        self.state = blake3(Vec::as_slice(&buf));
+        self.counter = 0u64
+    }
+
+    pub fn squeeze_digest(self: &mut Self, label: &str) -> Digest256 {
+        let mut buf = Vec::with_capacity(56 + label.len());
+        push_str(&mut buf, "SQZ:");
+        push_digest(&mut buf, &self.state);
+        push_u64_le(&mut buf, self.counter);
+        push_u32_le(&mut buf, label.len() as u32);
+        push_str(&mut buf, label);
+        self.counter = self.counter + 1u64;
+        let out = blake3(Vec::as_slice(&buf));
+        let mut rat = Vec::with_capacity(68);
+        push_str(&mut rat, "RAT:");
+        push_digest(&mut rat, &self.state);
+        push_digest(&mut rat, &out);
+        self.state = blake3(Vec::as_slice(&rat));
+        out
+    }
+
+    pub fn squeeze_bb4(self: &mut Self, label: &str) -> BB4 {
+        let d = self.squeeze_digest(label);
+        BB4 {
+            c0: u64_to_bb(digest_u64_le(&d, 0)),
+            c1: u64_to_bb(digest_u64_le(&d, 8)),
+            c2: u64_to_bb(digest_u64_le(&d, 16)),
+            c3: u64_to_bb(digest_u64_le(&d, 24)),
+        }
+    }
+
+    pub fn squeeze_bb4_vec(self: &mut Self, label: &str, n: usize) -> Vec<BB4> {
+        let mut out = Vec::with_capacity(n);
+        for(0..n) { _ => Vec::push(&mut out, self.squeeze_bb4(label)) };
+        out
+    }
+
+    pub fn squeeze_usize(self: &mut Self, label: &str, bound: usize) -> usize {
+        let d = self.squeeze_digest(label);
+        let w = digest_u64_le(&d, 0);
+        (w as usize) % bound
+    }
+}
+
+pub struct Blake3Rng31 {
+    seed: Digest256,
+    ctr: u64,
+}
+
+impl Blake3Rng31 {
+    pub fn from_seed(tag: &str, nonce: u64) -> Blake3Rng31 {
+        let mut buf = Vec::new();
+        push_str(&mut buf, "BINIUS-V3-ZK-RNG:");
+        push_str(&mut buf, tag);
+        push_u64_le(&mut buf, nonce);
+        Blake3Rng31 { seed: blake3(Vec::as_slice(&buf)), ctr: 0u64 }
+    }
+
+    pub fn next_bb4(self: &mut Self) -> BB4 {
+        let mut buf = Vec::with_capacity(44);
+        push_str(&mut buf, "RNG:");
+        push_digest(&mut buf, &self.seed);
+        push_u64_le(&mut buf, self.ctr);
+        self.ctr = self.ctr + 1u64;
+        let d = blake3(Vec::as_slice(&buf));
+        BB4 {
+            c0: u64_to_bb(digest_u64_le(&d, 0)),
+            c1: u64_to_bb(digest_u64_le(&d, 8)),
+            c2: u64_to_bb(digest_u64_le(&d, 16)),
+            c3: u64_to_bb(digest_u64_le(&d, 24)),
+        }
+    }
+
+    pub fn next_u32_seed(self: &mut Self) -> u32 {
+        let mut buf = Vec::with_capacity(44);
+        push_str(&mut buf, "R32:");
+        push_digest(&mut buf, &self.seed);
+        push_u64_le(&mut buf, self.ctr);
+        self.ctr = self.ctr + 1u64;
+        let d = blake3(Vec::as_slice(&buf));
+        digest_u32_le(&d, 0)
+    }
+}
+
+// ============================================================================
+// Multilinear Extension (MLE), Eq-Table & Exact Prime-Field Lagrange Helpers
+//   Index convention: bit k of idx corresponds to variable r[k] (LSB = r[0]).
+// ============================================================================
+
+pub fn bb4_eq_table(r: &Vec<BB4>) -> Vec<BB4> {
+    let n = r.len();
+    let size = int_shl(1u64, n as u64) as usize;
+    let mut tbl = Vec::filled(size, bb4_zero());
+    tbl[0] = bb4_one();
+    let one = bb4_one();
+    let mut cur_len = 1usize;
+    for(0..n) { k =>
+        let rk = r[k];
+        let one_minus_rk = bb4_sub(one, rk);
+        let mut i = cur_len;
+        while({ i > 0 }) {
+            i = i - 1;
+            let v = tbl[i];
+            tbl[i + cur_len] = bb4_mul(v, rk);
+            tbl[i] = bb4_mul(v, one_minus_rk)
+        };
+        cur_len = cur_len * 2
+    };
+    tbl
+}
+
+// Prime-field eq(r, s) = prod_k (r_k * s_k + (1 - r_k) * (1 - s_k))
+pub fn bb4_eq_eval(r: &Vec<BB4>, s: &Vec<BB4>) -> BB4 {
+    let mut acc = bb4_one();
+    let one = bb4_one();
+    for(0..r.len()) { k =>
+        let t1 = bb4_mul(r[k], s[k]);
+        let t2 = bb4_mul(bb4_sub(one, r[k]), bb4_sub(one, s[k]));
+        acc = bb4_mul(acc, bb4_add(t1, t2))
+    };
+    acc
+}
+
+pub fn bb4_mle_eval(evals: &Vec<BB4>, r: &Vec<BB4>) -> BB4 {
+    let n = r.len();
+    if(n == 0) { evals[0] }
+    else {
+        let eq = bb4_eq_table(r);
+        let mut acc = bb4_zero();
+        for(0..evals.len()) { i =>
+            acc = bb4_add(acc, bb4_mul(evals[i], eq[i]))
+        };
+        acc
+    }
+}
+
+pub fn bb4_mle_eval_bb(evals: &Vec<u32>, r: &Vec<BB4>) -> BB4 {
+    let n = r.len();
+    if(n == 0) { bb4_from_bb(evals[0]) }
+    else if(n <= 10) {
+        let eq = bb4_eq_table(r);
+        let mut acc = bb4_zero();
+        for(0..evals.len()) { i =>
+            let v = evals[i];
+            if(v != 0u32) {
+                acc = bb4_add(acc, bb4_scale(eq[i], v))
+            };
+        };
+        acc
+    } else {
+        let n_lo = n / 2;
+        let n_hi = n - n_lo;
+        let mut r_lo = Vec::with_capacity(n_lo);
+        for(0..n_lo) { i => Vec::push(&mut r_lo, r[i]) };
+        let mut r_hi = Vec::with_capacity(n_hi);
+        for(0..n_hi) { i => Vec::push(&mut r_hi, r[n_lo + i]) };
+        let eq_lo = bb4_eq_table(&r_lo);
+        let eq_hi = bb4_eq_table(&r_hi);
+        let len_lo = eq_lo.len();
+        let len_hi = eq_hi.len();
+        let mut total = bb4_zero();
+        for(0..len_hi) { hi =>
+            let base = hi * len_lo;
+            let mut inner = bb4_zero();
+            for(0..len_lo) { lo =>
+                let v = evals[base + lo];
+                if(v != 0u32) {
+                    inner = bb4_add(inner, bb4_scale(eq_lo[lo], v))
+                };
+            };
+            total = bb4_add(total, bb4_mul(eq_hi[hi], inner))
+        };
+        total
+    }
+}
+
+// Exact degree-2 Lagrange interpolation on {0, 1, 2} evaluated at x:
+//   L0(x) = (x-1)(x-2)/2, L1(x) = -x(x-2), L2(x) = x(x-1)/2
+pub fn bb4_lagrange_deg2(y0: BB4, y1: BB4, y2: BB4, x: BB4) -> BB4 {
+    let one = bb4_one();
+    let two = bb4_from_bb(2u32);
+    let xm1 = bb4_sub(x, one);
+    let xm2 = bb4_sub(x, two);
+    let l0 = bb4_scale(bb4_mul(xm1, xm2), BB_INV2);
+    let l1 = bb4_neg(bb4_mul(x, xm2));
+    let l2 = bb4_scale(bb4_mul(x, xm1), BB_INV2);
+    bb4_add(bb4_add(bb4_mul(y0, l0), bb4_mul(y1, l1)), bb4_mul(y2, l2))
+}
+
+// Exact degree-3 Lagrange interpolation on {0, 1, 2, 3} evaluated at x:
+//   L0(x) = -(x-1)(x-2)(x-3)/6
+//   L1(x) =  x(x-2)(x-3)/2
+//   L2(x) = -x(x-1)(x-3)/2
+//   L3(x) =  x(x-1)(x-2)/6
+pub fn bb4_lagrange_deg3(y0: BB4, y1: BB4, y2: BB4, y3: BB4, x: BB4) -> BB4 {
+    let one = bb4_one();
+    let two = bb4_from_bb(2u32);
+    let three = bb4_from_bb(3u32);
+    let xm1 = bb4_sub(x, one);
+    let xm2 = bb4_sub(x, two);
+    let xm3 = bb4_sub(x, three);
+    let l0 = bb4_scale(bb4_mul(bb4_mul(xm1, xm2), xm3), BB_NEG_INV6);
+    let l1 = bb4_scale(bb4_mul(bb4_mul(x, xm2), xm3), BB_INV2);
+    let l2 = bb4_scale(bb4_mul(bb4_mul(x, xm1), xm3), BB_NEG_INV2);
+    let l3 = bb4_scale(bb4_mul(bb4_mul(x, xm1), xm2), BB_INV6);
+    bb4_add(
+        bb4_add(bb4_mul(y0, l0), bb4_mul(y1, l1)),
+        bb4_add(bb4_mul(y2, l2), bb4_mul(y3, l3)),
+    )
+}

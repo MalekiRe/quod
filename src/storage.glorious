@@ -1,0 +1,467 @@
+// ============================================================================
+// Pure-Glorious Persistent Disk Block Log & State Snapshot Store
+//   - Binary serialization of:
+//       1) blocks.bin : full block headers + transactions + SLH-DSA signatures
+//       2) state.bin  : UTXO set, supply accounting, height, tip, beacon, state_root
+//       3) models.bin : canonical ModelRegistry + registered PoR replicas
+//   - Every file carries a magic tag, version byte, and trailing 32-byte BLAKE3
+//     integrity digest checked in constant time on reload.
+//   - Cold-restart reload reconstructs the 256-bit BLAKE3 SMT from scratch and
+//     enforces bit-exact `reloaded_state_root == persisted_state_root`!
+// ============================================================================
+
+use std::fs::{create_dir_all, read, write_file_atomic};
+use std::host::{FileRead, FileWrite, FileChange, FileMetadata};
+use std::vec::{Vec};
+use hash::{b3_hash, ct_eq_32};
+use smt::{SparseMerkleTree, smt_insert, smt_root};
+use ledger::{
+    push_u32_le_buf, push_u64_le_buf, push_bytes32,
+    read_u32_le_buf, read_u64_le_buf, read_bytes32_buf,
+    TxIn, TxOut, Transaction, UtxoEntry, BlockHeader, Block, Ledger,
+    utxo_smt_key, serialize_txout, deserialize_txout, block_header_hash, ledger_state_root,
+};
+use por_consensus::{RegisteredModel, RegisteredReplica, ModelRegistry};
+
+const STORAGE_VERSION: u8 = 1u8;
+
+// ---- Integrity Envelope: MAGIC(4) | VER(1) | PAYLOAD | BLAKE3(32) ----
+
+fn wrap_disk_blob(magic0: u8, magic1: u8, magic2: u8, magic3: u8, payload: &Vec<u8>) -> Vec<u8> {
+    let plen = Vec::len(payload);
+    let mut out = Vec::with_capacity(5 + plen + 32);
+    Vec::push(&mut out, magic0);
+    Vec::push(&mut out, magic1);
+    Vec::push(&mut out, magic2);
+    Vec::push(&mut out, magic3);
+    Vec::push(&mut out, STORAGE_VERSION);
+    for(0..plen) { i => Vec::push(&mut out, payload[i]) };
+    let chk = b3_hash(Vec::as_slice(&out));
+    push_bytes32(&mut out, &chk);
+    out
+}
+
+fn unwrap_disk_blob(blob: &Vec<u8>, m0: u8, m1: u8, m2: u8, m3: u8) -> Option<Vec<u8>> {
+    let total = Vec::len(blob);
+    if(total < 37) {
+        return(None, @unwrap_disk_blob)
+    };
+    if(blob[0] != m0 or { blob[1] != m1 } or { blob[2] != m2 } or { blob[3] != m3 } or { blob[4] != STORAGE_VERSION }) {
+        return(None, @unwrap_disk_blob)
+    };
+    let body_len = total - 32;
+    let mut body = Vec::with_capacity(body_len);
+    for(0..body_len) { i => Vec::push(&mut body, blob[i]) };
+    let expected = b3_hash(Vec::as_slice(&body));
+    let stored = read_bytes32_buf(blob, body_len);
+    if(not(ct_eq_32(&expected, &stored))) {
+        return(None, @unwrap_disk_blob)
+    };
+    let mut payload = Vec::with_capacity(body_len - 5);
+    for(5..body_len) { i => Vec::push(&mut payload, blob[i]) };
+    Some(payload)
+}
+
+// ---- Reusable Binary Codecs for Header, Transaction, and Block (shared with P2P!) ----
+
+pub fn encode_header(buf: &mut Vec<u8>, h: &BlockHeader) {
+    push_u64_le_buf(buf, h.height);
+    push_bytes32(buf, &h.parent_hash);
+    push_bytes32(buf, &h.state_root);
+    push_bytes32(buf, &h.tx_root);
+    push_bytes32(buf, &h.beacon_eta);
+    push_bytes32(buf, &h.proposer_pk);
+    push_u64_le_buf(buf, h.timestamp)
+}
+
+pub fn decode_header(buf: &Vec<u8>, off: usize) -> Option<(BlockHeader, usize)> {
+    if(off + 176 > Vec::len(buf)) {
+        None
+    } else {
+        let h = BlockHeader {
+            height: read_u64_le_buf(buf, off),
+            parent_hash: read_bytes32_buf(buf, off + 8),
+            state_root: read_bytes32_buf(buf, off + 40),
+            tx_root: read_bytes32_buf(buf, off + 72),
+            beacon_eta: read_bytes32_buf(buf, off + 104),
+            proposer_pk: read_bytes32_buf(buf, off + 136),
+            timestamp: read_u64_le_buf(buf, off + 168),
+        };
+        Some((h, off + 176))
+    }
+}
+
+pub fn encode_transaction(buf: &mut Vec<u8>, tx: &Transaction) {
+    push_u32_le_buf(buf, tx.version);
+    push_u64_le_buf(buf, tx.network_id);
+    Vec::push(buf, if(tx.is_coinbase) { 1u8 } else { 0u8 });
+    push_u32_le_buf(buf, Vec::len(&tx.inputs) as u32);
+    for(0..Vec::len(&tx.inputs)) { i =>
+        let inp = &tx.inputs[i];
+        push_bytes32(buf, &inp.prev_txid);
+        push_u32_le_buf(buf, inp.prev_vout);
+        let slen = Vec::len(&inp.sig);
+        push_u32_le_buf(buf, slen as u32);
+        for(0..slen) { k => Vec::push(buf, inp.sig[k]) }
+    };
+    push_u32_le_buf(buf, Vec::len(&tx.outputs) as u32);
+    for(0..Vec::len(&tx.outputs)) { i =>
+        let ob = serialize_txout(&tx.outputs[i]);
+        for(0..Vec::len(&ob)) { k => Vec::push(buf, ob[k]) }
+    };
+    push_u64_le_buf(buf, tx.burn);
+    push_u64_le_buf(buf, tx.nonce)
+}
+
+pub fn decode_transaction(buf: &Vec<u8>, off: usize) -> Option<(Transaction, usize)> {
+    let total = Vec::len(buf);
+    if(off + 17 > total) { return(None, @decode_transaction) };
+    let version = read_u32_le_buf(buf, off);
+    let network_id = read_u64_le_buf(buf, off + 4);
+    let cb_byte = buf[off + 12];
+    if(cb_byte > 1u8) { return(None, @decode_transaction) };
+    let n_in = read_u32_le_buf(buf, off + 13) as usize;
+    if(n_in > 4096) { return(None, @decode_transaction) };
+    let mut cur = off + 17;
+
+    let mut inputs: Vec<TxIn> = Vec::with_capacity(n_in);
+    for(0..n_in) { _ =>
+        if(cur + 40 > total) { return(None, @decode_transaction) };
+        let prev_txid = read_bytes32_buf(buf, cur);
+        let prev_vout = read_u32_le_buf(buf, cur + 32);
+        let slen = read_u32_le_buf(buf, cur + 36) as usize;
+        cur = cur + 40;
+        if(slen > 16384 or { cur + slen > total }) { return(None, @decode_transaction) };
+        let mut sig = Vec::with_capacity(slen);
+        for(0..slen) { k => Vec::push(&mut sig, buf[cur + k]) };
+        cur = cur + slen;
+        Vec::push(&mut inputs, TxIn { prev_txid: prev_txid, prev_vout: prev_vout, sig: sig })
+    };
+
+    if(cur + 4 > total) { return(None, @decode_transaction) };
+    let n_out = read_u32_le_buf(buf, cur) as usize;
+    cur = cur + 4;
+    if(n_out > 4096 or { cur + n_out * 49 + 16 > total }) { return(None, @decode_transaction) };
+    let mut outputs: Vec<TxOut> = Vec::with_capacity(n_out);
+    for(0..n_out) { _ =>
+        let o = match(deserialize_txout(buf, cur)) {
+            None => return(None, @decode_transaction),
+            Some(x) => x
+        };
+        cur = cur + 49;
+        Vec::push(&mut outputs, o)
+    };
+
+    let burn = read_u64_le_buf(buf, cur);
+    let nonce = read_u64_le_buf(buf, cur + 8);
+    cur = cur + 16;
+
+    Some((Transaction {
+        version: version,
+        network_id: network_id,
+        is_coinbase: cb_byte == 1u8,
+        inputs: inputs,
+        outputs: outputs,
+        burn: burn,
+        nonce: nonce,
+    }, cur))
+}
+
+pub fn encode_block(buf: &mut Vec<u8>, blk: &Block) {
+    encode_header(buf, &blk.header);
+    let n_tx = Vec::len(&blk.txs);
+    push_u32_le_buf(buf, n_tx as u32);
+    for(0..n_tx) { i => encode_transaction(buf, &blk.txs[i]) }
+}
+
+pub fn decode_block(buf: &Vec<u8>, off: usize) -> Option<(Block, usize)> {
+    let (hdr, c1) = match(decode_header(buf, off)) {
+        None => return(None, @decode_block),
+        Some(x) => x
+    };
+    let total = Vec::len(buf);
+    if(c1 + 4 > total) { return(None, @decode_block) };
+    let n_tx = read_u32_le_buf(buf, c1) as usize;
+    if(n_tx > 4096) { return(None, @decode_block) };
+    let mut cur = c1 + 4;
+    let mut txs: Vec<Transaction> = Vec::with_capacity(n_tx);
+    for(0..n_tx) { _ =>
+        let (tx, next) = match(decode_transaction(buf, cur)) {
+            None => return(None, @decode_block),
+            Some(x) => x
+        };
+        Vec::push(&mut txs, tx);
+        cur = next
+    };
+    Some((Block { header: hdr, txs: txs }, cur))
+}
+
+// ---- Disk Snapshot Serialization: Blocks, State (UTXO + SMT Root), Models ----
+
+pub fn serialize_blocks_log(blocks: &Vec<Block>) -> Vec<u8> {
+    let mut p = Vec::with_capacity(4096);
+    let n = Vec::len(blocks);
+    push_u32_le_buf(&mut p, n as u32);
+    for(0..n) { i => encode_block(&mut p, &blocks[i]) };
+    // Magic "GBLK"
+    wrap_disk_blob(71u8, 66u8, 76u8, 75u8, &p)
+}
+
+pub fn deserialize_blocks_log(blob: &Vec<u8>) -> Option<Vec<Block>> {
+    let p = match(unwrap_disk_blob(blob, 71u8, 66u8, 76u8, 75u8)) {
+        None => return(None, @deserialize_blocks_log),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 4) { return(None, @deserialize_blocks_log) };
+    let n = read_u32_le_buf(&p, 0) as usize;
+    let mut cur = 4usize;
+    let mut blocks: Vec<Block> = Vec::with_capacity(n);
+    for(0..n) { _ =>
+        let (blk, next) = match(decode_block(&p, cur)) {
+            None => return(None, @deserialize_blocks_log),
+            Some(x) => x
+        };
+        Vec::push(&mut blocks, blk);
+        cur = next
+    };
+    if(cur != total) { None } else { Some(blocks) }
+}
+
+pub fn serialize_ledger_state(ledger: &Ledger) -> Vec<u8> {
+    let n_utxo = Vec::len(&ledger.utxos);
+    let mut p = Vec::with_capacity(140 + n_utxo * 85);
+    push_u64_le_buf(&mut p, ledger.network_id);
+    push_u64_le_buf(&mut p, ledger.height);
+    push_bytes32(&mut p, &ledger.tip_hash);
+    push_bytes32(&mut p, &ledger.beacon_eta);
+    push_u64_le_buf(&mut p, ledger.total_minted);
+    push_u64_le_buf(&mut p, ledger.total_burned);
+    let sr = ledger_state_root(ledger);
+    push_bytes32(&mut p, &sr);
+    push_u32_le_buf(&mut p, n_utxo as u32);
+    for(0..n_utxo) { i =>
+        let u = &ledger.utxos[i];
+        push_bytes32(&mut p, &u.txid);
+        push_u32_le_buf(&mut p, u.vout);
+        let ob = serialize_txout(&u.out);
+        for(0..49) { k => Vec::push(&mut p, ob[k]) }
+    };
+    // Magic "GSTA"
+    wrap_disk_blob(71u8, 83u8, 84u8, 65u8, &p)
+}
+
+pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Ledger> {
+    let p = match(unwrap_disk_blob(blob, 71u8, 83u8, 84u8, 65u8)) {
+        None => return(None, @deserialize_ledger_state),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 132) { return(None, @deserialize_ledger_state) };
+    let network_id = read_u64_le_buf(&p, 0);
+    let height = read_u64_le_buf(&p, 8);
+    let tip_hash = read_bytes32_buf(&p, 16);
+    let beacon_eta = read_bytes32_buf(&p, 48);
+    let total_minted = read_u64_le_buf(&p, 80);
+    let total_burned = read_u64_le_buf(&p, 88);
+    let saved_state_root = read_bytes32_buf(&p, 96);
+    let n_utxo = read_u32_le_buf(&p, 128) as usize;
+    let mut cur = 132usize;
+    if(cur + n_utxo * 85 != total) {
+        return(None, @deserialize_ledger_state)
+    };
+
+    // Reconstruct the full 256-bit BLAKE3 SMT from scratch from persisted UTXOs!
+    let mut smt = SparseMerkleTree::new();
+    let mut utxos: Vec<UtxoEntry> = Vec::with_capacity(n_utxo);
+    for(0..n_utxo) { _ =>
+        let txid = read_bytes32_buf(&p, cur);
+        let vout = read_u32_le_buf(&p, cur + 32);
+        let out = match(deserialize_txout(&p, cur + 36)) {
+            None => return(None, @deserialize_ledger_state),
+            Some(o) => o
+        };
+        let key = utxo_smt_key(&txid, vout);
+        let val = serialize_txout(&out);
+        smt_insert(&mut smt, &key, Vec::as_slice(&val));
+        Vec::push(&mut utxos, UtxoEntry { txid: txid, vout: vout, out: out });
+        cur = cur + 85
+    };
+
+    // BIT-EXACT COLD-RELOAD CHECK: rebuilt SMT root MUST equal saved state_root!
+    let rebuilt_root = smt_root(&smt);
+    if(not(ct_eq_32(&rebuilt_root, &saved_state_root))) {
+        return(None, @deserialize_ledger_state)
+    };
+    // Verify block log tip matches persisted tip_hash & height
+    let nb = Vec::len(&blocks);
+    if(nb == 0 or { blocks[nb - 1].header.height != height }) {
+        return(None, @deserialize_ledger_state)
+    };
+    let last_hdr_hash = block_header_hash(&blocks[nb - 1].header);
+    if(not(ct_eq_32(&last_hdr_hash, &tip_hash))) {
+        return(None, @deserialize_ledger_state)
+    };
+
+    Some(Ledger {
+        network_id: network_id,
+        height: height,
+        tip_hash: tip_hash,
+        beacon_eta: beacon_eta,
+        total_minted: total_minted,
+        total_burned: total_burned,
+        utxos: utxos,
+        smt: smt,
+        blocks: blocks,
+    })
+}
+
+pub fn serialize_model_registry(reg: &ModelRegistry) -> Vec<u8> {
+    let mut p = Vec::with_capacity(1024);
+    let nm = Vec::len(&reg.models);
+    push_u32_le_buf(&mut p, nm as u32);
+    for(0..nm) { i =>
+        let m = &reg.models[i];
+        let nb = m.name.as_bytes();
+        push_u32_le_buf(&mut p, nb.len() as u32);
+        for(0..nb.len()) { k => Vec::push(&mut p, nb[k]) };
+        push_bytes32(&mut p, &m.model_id);
+        push_u64_le_buf(&mut p, m.total_bytes);
+        push_u64_le_buf(&mut p, m.total_chunks)
+    };
+
+    let nr = Vec::len(&reg.replicas);
+    push_u32_le_buf(&mut p, nr as u32);
+    for(0..nr) { i =>
+        let r = &reg.replicas[i];
+        push_bytes32(&mut p, &r.provider_pk);
+        push_bytes32(&mut p, &r.model_id);
+        push_u64_le_buf(&mut p, r.shard_idx);
+        push_bytes32(&mut p, &r.replica_id);
+        push_bytes32(&mut p, &r.replica_root);
+        let nkr = Vec::len(&r.key_roots);
+        push_u32_le_buf(&mut p, nkr as u32);
+        for(0..nkr) { l => push_bytes32(&mut p, &r.key_roots[l]) };
+        push_u64_le_buf(&mut p, r.epochs_verified)
+    };
+    // Magic "GMOD"
+    wrap_disk_blob(71u8, 77u8, 79u8, 68u8, &p)
+}
+
+pub fn deserialize_model_registry(blob: &Vec<u8>) -> Option<ModelRegistry> {
+    let p = match(unwrap_disk_blob(blob, 71u8, 77u8, 79u8, 68u8)) {
+        None => return(None, @deserialize_model_registry),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 4) { return(None, @deserialize_model_registry) };
+    let nm = read_u32_le_buf(&p, 0) as usize;
+    let mut cur = 4usize;
+    let mut models: Vec<RegisteredModel> = Vec::with_capacity(nm);
+    for(0..nm) { _ =>
+        if(cur + 4 > total) { return(None, @deserialize_model_registry) };
+        let slen = read_u32_le_buf(&p, cur) as usize;
+        cur = cur + 4;
+        if(slen > 4096 or { cur + slen + 48 > total }) { return(None, @deserialize_model_registry) };
+        let mut sbytes = Vec::with_capacity(slen);
+        for(0..slen) { k => Vec::push(&mut sbytes, p[cur + k]) };
+        cur = cur + slen;
+        let name = match(String::from_utf8(sbytes)) {
+            Ok(s) => s,
+            Err(_) => return(None, @deserialize_model_registry)
+        };
+        let model_id = read_bytes32_buf(&p, cur);
+        let total_bytes = read_u64_le_buf(&p, cur + 32);
+        let total_chunks = read_u64_le_buf(&p, cur + 40);
+        cur = cur + 48;
+        Vec::push(&mut models, RegisteredModel {
+            name: name,
+            model_id: model_id,
+            total_bytes: total_bytes,
+            total_chunks: total_chunks,
+        })
+    };
+
+    if(cur + 4 > total) { return(None, @deserialize_model_registry) };
+    let nr = read_u32_le_buf(&p, cur) as usize;
+    cur = cur + 4;
+    let mut replicas: Vec<RegisteredReplica> = Vec::with_capacity(nr);
+    for(0..nr) { _ =>
+        if(cur + 140 > total) { return(None, @deserialize_model_registry) };
+        let provider_pk = read_bytes32_buf(&p, cur);
+        let model_id = read_bytes32_buf(&p, cur + 32);
+        let shard_idx = read_u64_le_buf(&p, cur + 64);
+        let replica_id = read_bytes32_buf(&p, cur + 72);
+        let replica_root = read_bytes32_buf(&p, cur + 104);
+        let nkr = read_u32_le_buf(&p, cur + 136) as usize;
+        cur = cur + 140;
+        if(nkr > 16 or { cur + nkr * 32 + 8 > total }) { return(None, @deserialize_model_registry) };
+        let mut key_roots: Vec<[u8; 32]> = Vec::with_capacity(nkr);
+        for(0..nkr) { _ =>
+            Vec::push(&mut key_roots, read_bytes32_buf(&p, cur));
+            cur = cur + 32
+        };
+        let epochs_verified = read_u64_le_buf(&p, cur);
+        cur = cur + 8;
+        Vec::push(&mut replicas, RegisteredReplica {
+            provider_pk: provider_pk,
+            model_id: model_id,
+            shard_idx: shard_idx,
+            replica_id: replica_id,
+            replica_root: replica_root,
+            key_roots: key_roots,
+            epochs_verified: epochs_verified,
+        })
+    };
+
+    if(cur != total) { None } else { Some(ModelRegistry { models: models, replicas: replicas }) }
+}
+
+// ---- Atomic Disk Save & Cold-Restart Reload ----
+
+pub fn storage_save_node(
+    dir: &str,
+    ledger: &Ledger,
+    reg: &ModelRegistry
+) -> Bool / {FileWrite, FileChange, FileMetadata} {
+    match(create_dir_all(dir)) {
+        Err(_) => return(false, @storage_save_node),
+        Ok(_) => ()
+    };
+    let blocks_blob = serialize_blocks_log(&ledger.blocks);
+    let state_blob = serialize_ledger_state(ledger);
+    let models_blob = serialize_model_registry(reg);
+
+    let p_blocks = String::from(dir) + "/blocks.bin";
+    let p_state  = String::from(dir) + "/state.bin";
+    let p_models = String::from(dir) + "/models.bin";
+
+    let ok1 = match(write_file_atomic(p_blocks, blocks_blob)) { Ok(_) => true, Err(_) => false };
+    let ok2 = match(write_file_atomic(p_state, state_blob)) { Ok(_) => true, Err(_) => false };
+    let ok3 = match(write_file_atomic(p_models, models_blob)) { Ok(_) => true, Err(_) => false };
+    ok1 and { ok2 } and { ok3 }
+}
+
+pub fn storage_load_node(dir: &str) -> Option<(Ledger, ModelRegistry)> / {FileRead} {
+    let p_blocks = String::from(dir) + "/blocks.bin";
+    let p_state  = String::from(dir) + "/state.bin";
+    let p_models = String::from(dir) + "/models.bin";
+
+    let b_raw = match(read(p_blocks.as_str())) { Ok(v) => v, Err(_) => return(None, @storage_load_node) };
+    let s_raw = match(read(p_state.as_str()))  { Ok(v) => v, Err(_) => return(None, @storage_load_node) };
+    let m_raw = match(read(p_models.as_str())) { Ok(v) => v, Err(_) => return(None, @storage_load_node) };
+
+    let blocks = match(deserialize_blocks_log(&b_raw)) {
+        None => return(None, @storage_load_node),
+        Some(b) => b
+    };
+    let ledger = match(deserialize_ledger_state(&s_raw, blocks)) {
+        None => return(None, @storage_load_node),
+        Some(l) => l
+    };
+    let reg = match(deserialize_model_registry(&m_raw)) {
+        None => return(None, @storage_load_node),
+        Some(r) => r
+    };
+    Some((ledger, reg))
+}

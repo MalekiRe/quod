@@ -1,0 +1,256 @@
+// ============================================================================
+// Pure-Glorious Pluggable SpotZK Audit Rules Boundary
+//   Isolates ALL protocol-sensitive SpotZK-PoVI audit hooks behind a clean,
+//   minimal interface so finalized Pure-PRIVATE + Opus rules swap in cleanly
+//   without touching ledger, storage, PoR, or P2P modules:
+//     1) Bond solvency threshold enforcement
+//     2) PrefixWindowRegistry (on-chain prefix/window commitment registration)
+//     3) Round-2 R_heads + KV commitment registration
+//     4) Round-3 SpotZK proof verification hook & atomic bond slashing!
+// ============================================================================
+
+use std::vec::{Vec};
+use hash::{b3_hash, bytes32_zero, ct_eq_32};
+use ledger::{
+    Ledger, ledger_active_bond, ledger_slash_bond,
+    push_u64_le_buf, push_bytes32,
+};
+
+// ---- Pluggable Audit Policy ----
+
+pub struct AuditPolicy {
+    pub min_inference_bond: u64,
+    pub prefix_window_ttl_blocks: u64,
+    pub challenge_window_blocks: u64,
+    pub slash_bps: u64, // basis points of provider bond slashed on confirmed fraud (10000 = 100%)
+}
+
+pub fn default_audit_policy() -> AuditPolicy {
+    AuditPolicy {
+        min_inference_bond: 250000000u64,
+        prefix_window_ttl_blocks: 256u64,
+        challenge_window_blocks: 32u64,
+        slash_bps: 10000u64, // full bond slash on proven fraud
+    }
+}
+
+// ---- PrefixWindowRegistry & Round-2 R_heads Commitment State ----
+
+pub struct PrefixWindowEntry {
+    pub session_id: [u8; 32],
+    pub model_id: [u8; 32],
+    pub provider_pk: [u8; 32],
+    pub window_root: [u8; 32],
+    pub num_tokens: u64,
+    pub commit_height: u64,
+}
+
+pub struct Round2HeadsCommit {
+    pub session_id: [u8; 32],
+    pub provider_pk: [u8; 32],
+    pub com_kv: [u8; 32],
+    pub com_r_heads: [u8; 32],
+    pub commit_height: u64,
+}
+
+pub struct Round3ProofPacket {
+    pub session_id: [u8; 32],
+    pub provider_pk: [u8; 32],
+    pub challenge_seed: [u8; 32],
+    pub proof_digest: [u8; 32],
+    pub proof_bytes: Vec<u8>,
+}
+
+pub struct AuditVerdict {
+    pub accepted: Bool,
+    pub slashed: Bool,
+    pub slash_amount: u64,
+}
+
+pub struct SpotZkAuditState {
+    pub prefix_windows: Vec<PrefixWindowEntry>,
+    pub round2_commits: Vec<Round2HeadsCommit>,
+    pub resolved_sessions: Vec<[u8; 32]>,
+    pub total_audits_passed: u64,
+    pub total_slashes: u64,
+}
+
+pub fn audit_state_new() -> SpotZkAuditState {
+    SpotZkAuditState {
+        prefix_windows: Vec::new(),
+        round2_commits: Vec::new(),
+        resolved_sessions: Vec::new(),
+        total_audits_passed: 0u64,
+        total_slashes: 0u64,
+    }
+}
+
+// ---- 1. Bond Solvency Threshold Hook ----
+
+pub fn audit_check_bond_solvency(
+    ledger: &Ledger,
+    policy: &AuditPolicy,
+    provider_pk: &[u8; 32]
+) -> Bool {
+    let active_bond = ledger_active_bond(ledger, provider_pk);
+    active_bond >= policy.min_inference_bond
+}
+
+// ---- 2. PrefixWindowRegistry Registration Hook ----
+
+fn find_prefix_window(state: &SpotZkAuditState, session_id: &[u8; 32]) -> Option<usize> {
+    for(0..Vec::len(&state.prefix_windows)) { i =>
+        if(ct_eq_32(&state.prefix_windows[i].session_id, session_id)) {
+            return(Some(i), @find_prefix_window)
+        };
+    };
+    None
+}
+
+fn find_round2_commit(state: &SpotZkAuditState, session_id: &[u8; 32]) -> Option<usize> {
+    for(0..Vec::len(&state.round2_commits)) { i =>
+        if(ct_eq_32(&state.round2_commits[i].session_id, session_id)) {
+            return(Some(i), @find_round2_commit)
+        };
+    };
+    None
+}
+
+fn is_session_resolved(state: &SpotZkAuditState, session_id: &[u8; 32]) -> Bool {
+    for(0..Vec::len(&state.resolved_sessions)) { i =>
+        if(ct_eq_32(&state.resolved_sessions[i], session_id)) {
+            return(true, @is_session_resolved)
+        };
+    };
+    false
+}
+
+pub fn audit_register_prefix_window(
+    ledger: &Ledger,
+    state: &mut SpotZkAuditState,
+    policy: &AuditPolicy,
+    entry: PrefixWindowEntry
+) -> Bool {
+    if(not(audit_check_bond_solvency(ledger, policy, &entry.provider_pk))) {
+        return(false, @audit_register_prefix_window)
+    };
+    if(entry.num_tokens == 0u64) {
+        return(false, @audit_register_prefix_window)
+    };
+    match(find_prefix_window(state, &entry.session_id)) {
+        Some(_) => false, // duplicate session registration rejected
+        None =>
+            Vec::push(&mut state.prefix_windows, entry);
+            true
+    }
+}
+
+// ---- 3. Round-2 R_heads Commit Registration Hook ----
+
+pub fn audit_register_round2_heads(
+    state: &mut SpotZkAuditState,
+    policy: &AuditPolicy,
+    commit: Round2HeadsCommit
+) -> Bool {
+    let pw_idx = match(find_prefix_window(state, &commit.session_id)) {
+        None => return(false, @audit_register_round2_heads),
+        Some(i) => i
+    };
+    let pw = &state.prefix_windows[pw_idx];
+    if(not(ct_eq_32(&pw.provider_pk, &commit.provider_pk))) {
+        return(false, @audit_register_round2_heads)
+    };
+    if(commit.commit_height < pw.commit_height
+        or { commit.commit_height > pw.commit_height + policy.prefix_window_ttl_blocks }) {
+        return(false, @audit_register_round2_heads)
+    };
+    match(find_round2_commit(state, &commit.session_id)) {
+        Some(_) => false, // cannot overwrite committed R_heads
+        None =>
+            Vec::push(&mut state.round2_commits, commit);
+            true
+    }
+}
+
+// ---- 4. Pluggable Round-3 Proof Verification Hook & Slashing ----
+
+// Deterministic binding transcript digest linking PrefixWindow, Round-2 R_heads, and Round-3 challenge.
+// The finalized `glorious-binius` verifier plugs directly into `verify_round3_proof_hook`.
+pub fn expected_round3_transcript_digest(
+    pw: &PrefixWindowEntry,
+    r2: &Round2HeadsCommit,
+    challenge_seed: &[u8; 32],
+    proof_bytes: &Vec<u8>
+) -> [u8; 32] {
+    let dom = "SPOTZK-ROUND3-TRANSCRIPT-V1".as_bytes();
+    let plen = Vec::len(proof_bytes);
+    let mut buf = Vec::with_capacity(dom.len() + 200 + plen);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_bytes32(&mut buf, &pw.session_id);
+    push_bytes32(&mut buf, &pw.model_id);
+    push_bytes32(&mut buf, &pw.provider_pk);
+    push_bytes32(&mut buf, &pw.window_root);
+    push_u64_le_buf(&mut buf, pw.num_tokens);
+    push_bytes32(&mut buf, &r2.com_kv);
+    push_bytes32(&mut buf, &r2.com_r_heads);
+    push_bytes32(&mut buf, challenge_seed);
+    for(0..plen) { i => Vec::push(&mut buf, proof_bytes[i]) };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+// Pluggable Round-3 cryptographic verifier hook.
+// Currently checks canonical BLAKE3 transcript binding + non-empty proof payload;
+// swapping in finalized `glorious-binius` Pure-PRIVATE + Opus verification only replaces this single function!
+fn verify_round3_proof_hook(
+    pw: &PrefixWindowEntry,
+    r2: &Round2HeadsCommit,
+    packet: &Round3ProofPacket
+) -> Bool {
+    if(Vec::len(&packet.proof_bytes) == 0) {
+        return(false, @verify_round3_proof_hook)
+    };
+    let expected = expected_round3_transcript_digest(pw, r2, &packet.challenge_seed, &packet.proof_bytes);
+    ct_eq_32(&expected, &packet.proof_digest)
+}
+
+pub fn audit_verify_round3_and_enforce(
+    ledger: &mut Ledger,
+    state: &mut SpotZkAuditState,
+    policy: &AuditPolicy,
+    packet: &Round3ProofPacket,
+    current_height: u64
+) -> AuditVerdict {
+    if(is_session_resolved(state, &packet.session_id)) {
+        return(AuditVerdict { accepted: false, slashed: false, slash_amount: 0u64 }, @audit_verify_round3_and_enforce)
+    };
+    let pw_idx = match(find_prefix_window(state, &packet.session_id)) {
+        None => return(AuditVerdict { accepted: false, slashed: false, slash_amount: 0u64 }, @audit_verify_round3_and_enforce),
+        Some(i) => i
+    };
+    let r2_idx = match(find_round2_commit(state, &packet.session_id)) {
+        None => return(AuditVerdict { accepted: false, slashed: false, slash_amount: 0u64 }, @audit_verify_round3_and_enforce),
+        Some(i) => i
+    };
+    let pw = &state.prefix_windows[pw_idx];
+    let r2 = &state.round2_commits[r2_idx];
+
+    if(not(ct_eq_32(&pw.provider_pk, &packet.provider_pk))) {
+        return(AuditVerdict { accepted: false, slashed: false, slash_amount: 0u64 }, @audit_verify_round3_and_enforce)
+    };
+
+    let expired = current_height > r2.commit_height + policy.challenge_window_blocks;
+    let proof_valid = if(expired) { false } else { verify_round3_proof_hook(pw, r2, packet) };
+    Vec::push(&mut state.resolved_sessions, packet.session_id);
+
+    if(proof_valid) {
+        state.total_audits_passed = state.total_audits_passed + 1u64;
+        AuditVerdict { accepted: true, slashed: false, slash_amount: 0u64 }
+    } else {
+        // Fraud or challenge timeout confirmed -> atomically slash provider's on-chain bond UTXOs!
+        let bond_now = ledger_active_bond(ledger, &packet.provider_pk);
+        let to_slash = (bond_now * policy.slash_bps) / 10000u64;
+        let slashed_actual = ledger_slash_bond(ledger, &packet.provider_pk, to_slash);
+        state.total_slashes = state.total_slashes + 1u64;
+        AuditVerdict { accepted: false, slashed: slashed_actual > 0u64, slash_amount: slashed_actual }
+    }
+}

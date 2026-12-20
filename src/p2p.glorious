@@ -1,0 +1,492 @@
+// ============================================================================
+// Pure-Glorious Iroh-Compatible Gossip & Bitcoin-Style Peer Sync Engine
+//   - Strict SLH-DSA `NodeIdBinding` authentication + expiry + network_id check
+//     (rejects unbound, expired, cross-network, or forged DHT peers!)
+//   - Distributed topic-tracker IDs: `topic_mainnet`, `topic_infer(model_id)`,
+//     `topic_por(model_id)`
+//   - Framed Iroh ALPN stream transport (`LoopbackStream` + BLAKE3-MAC `wrap_frame`)
+//   - Bitcoin-style `inv` -> `getdata` -> header-first `headers` -> `block`/`tx` sync
+// ============================================================================
+
+use std::vec::{Vec};
+use hash::{ct_eq_32};
+use ml_kem::{MLKEM_EK_BYTES, validate_ek};
+use slh_dsa::{NodeIdBinding, verify_node_binding};
+use b3::{Digest, digest_copy, digest_eq};
+use por_wire::{
+    alpn_gossip, alpn_por, alpn_infer, default_spotzk_router, alpn_router_resolve,
+    ALPN_TAG_GOSSIP, ALPN_TAG_POR, ALPN_TAG_INFER,
+    topic_mainnet, topic_infer, topic_por,
+    wrap_frame, unwrap_frame,
+    LoopbackStream, loopback_open, loopback_write_frame, loopback_read_frame,
+};
+use ledger::{
+    push_u32_le_buf, push_u64_le_buf, push_bytes32,
+    read_u32_le_buf, read_u64_le_buf, read_bytes32_buf, clone_u8_vec,
+    BlockHeader, Block, Transaction, Ledger, Mempool,
+    block_header_hash, next_beacon_eta, ledger_apply_block, mempool_add_tx,
+};
+use storage::{
+    encode_header, decode_header,
+    encode_transaction, decode_transaction,
+    encode_block, decode_block,
+};
+use por_consensus::{digest_from_arr, arr_from_digest};
+
+// P2P Gossip & Sync Wire Message Types (disjoint from PoR wire types 1..6)
+pub const MSG_P2P_INV: u8      = 10u8;
+pub const MSG_P2P_GETDATA: u8  = 11u8;
+pub const MSG_P2P_HEADERS: u8  = 12u8;
+pub const MSG_P2P_BLOCK: u8    = 13u8;
+pub const MSG_P2P_TX: u8       = 14u8;
+
+pub const INV_KIND_BLOCK: u8   = 1u8;
+pub const INV_KIND_TX: u8      = 2u8;
+pub const INV_KIND_POR: u8     = 3u8;
+
+// ---- Verified Peer Record & Topic-Tracker Directory ----
+
+pub struct VerifiedPeer {
+    pub pq_pk: [u8; 32],
+    pub iroh_node_id: [u8; 32],
+    pub network_id: u64,
+    pub expiry_epoch: u64,
+    pub kem_ek: Vec<u8>, // optional 1184-byte ML-KEM-768 ek for inference providers
+    pub topics: Vec<[u8; 32]>,
+}
+
+pub struct P2pPeerTable {
+    pub network_id: u64,
+    pub peers: Vec<VerifiedPeer>,
+}
+
+pub fn p2p_table_new(network_id: u64) -> P2pPeerTable {
+    P2pPeerTable {
+        network_id: network_id,
+        peers: Vec::new(),
+    }
+}
+
+pub fn p2p_topic_mainnet() -> [u8; 32] {
+    arr_from_digest(&topic_mainnet())
+}
+
+pub fn p2p_topic_infer(model_id: &[u8; 32]) -> [u8; 32] {
+    let d = digest_from_arr(model_id);
+    arr_from_digest(&topic_infer(&d))
+}
+
+pub fn p2p_topic_por(model_id: &[u8; 32]) -> [u8; 32] {
+    let d = digest_from_arr(model_id);
+    arr_from_digest(&topic_por(&d))
+}
+
+fn find_peer_by_iroh_id(table: &P2pPeerTable, iroh_node_id: &[u8; 32]) -> Option<usize> {
+    for(0..Vec::len(&table.peers)) { i =>
+        if(ct_eq_32(&table.peers[i].iroh_node_id, iroh_node_id)) {
+            return(Some(i), @find_peer_by_iroh_id)
+        };
+    };
+    None
+}
+
+// Authenticate & admit a peer strictly via SLH-DSA NodeIdBinding + network_id + expiry check!
+// Unbound, expired, wrong-network, or forged peers are 100% rejected.
+pub fn p2p_admit_peer(
+    table: &mut P2pPeerTable,
+    binding: &NodeIdBinding,
+    current_epoch: u64,
+    kem_ek_opt: Option<Vec<u8>>
+) -> Bool {
+    if(not(verify_node_binding(binding, table.network_id, current_epoch))) {
+        return(false, @p2p_admit_peer)
+    };
+    let kem_ek = match(kem_ek_opt) {
+        None => Vec::new(),
+        Some(ek) =>
+            if(not(validate_ek(Vec::as_slice(&ek)))) {
+                return(false, @p2p_admit_peer)
+            };
+            ek
+    };
+    let mut topics: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics, p2p_topic_mainnet());
+
+    match(find_peer_by_iroh_id(table, &binding.iroh_node_id)) {
+        Some(idx) =>
+            table.peers[idx].pq_pk = binding.pq_pk;
+            table.peers[idx].expiry_epoch = binding.expiry_epoch;
+            if(Vec::len(&kem_ek) == MLKEM_EK_BYTES) {
+                table.peers[idx].kem_ek = kem_ek
+            };
+            true,
+        None =>
+            Vec::push(&mut table.peers, VerifiedPeer {
+                pq_pk: binding.pq_pk,
+                iroh_node_id: binding.iroh_node_id,
+                network_id: binding.network_id,
+                expiry_epoch: binding.expiry_epoch,
+                kem_ek: kem_ek,
+                topics: topics,
+            });
+            true
+    }
+}
+
+pub fn p2p_is_peer_active(table: &P2pPeerTable, iroh_node_id: &[u8; 32], current_epoch: u64) -> Bool {
+    match(find_peer_by_iroh_id(table, iroh_node_id)) {
+        None => false,
+        Some(idx) => current_epoch <= table.peers[idx].expiry_epoch
+    }
+}
+
+pub fn p2p_subscribe_topic(
+    table: &mut P2pPeerTable,
+    iroh_node_id: &[u8; 32],
+    topic_id: &[u8; 32],
+    current_epoch: u64
+) -> Bool {
+    let idx = match(find_peer_by_iroh_id(table, iroh_node_id)) {
+        None => return(false, @p2p_subscribe_topic),
+        Some(i) => i
+    };
+    if(current_epoch > table.peers[idx].expiry_epoch) {
+        return(false, @p2p_subscribe_topic)
+    };
+    for(0..Vec::len(&table.peers[idx].topics)) { t =>
+        if(ct_eq_32(&table.peers[idx].topics[t], topic_id)) {
+            return(true, @p2p_subscribe_topic)
+        };
+    };
+    Vec::push(&mut table.peers[idx].topics, *topic_id);
+    true
+}
+
+pub fn p2p_peers_for_topic(table: &P2pPeerTable, topic_id: &[u8; 32], current_epoch: u64) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for(0..Vec::len(&table.peers)) { i =>
+        if(current_epoch <= table.peers[i].expiry_epoch) {
+            let mut matched = false;
+            for(0..Vec::len(&table.peers[i].topics)) { t =>
+                if(ct_eq_32(&table.peers[i].topics[t], topic_id)) {
+                    matched = true
+                };
+            };
+            if(matched) {
+                Vec::push(&mut out, i)
+            };
+        };
+    };
+    out
+}
+
+// ---- Bitcoin-Style Inv / GetData / Headers / Block / Tx Wire Codecs ----
+
+pub struct P2pInvMsg {
+    pub sender_iroh_id: [u8; 32],
+    pub topic_id: [u8; 32],
+    pub kind: u8,
+    pub from_height: u64,
+    pub hashes: Vec<[u8; 32]>,
+}
+
+pub struct P2pGetDataMsg {
+    pub requester_iroh_id: [u8; 32],
+    pub kind: u8,
+    pub start_height: u64,
+    pub max_count: u32,
+}
+
+pub fn encode_p2p_inv(msg: &P2pInvMsg) -> Vec<u8> {
+    let n = Vec::len(&msg.hashes);
+    let mut p = Vec::with_capacity(77 + n * 32);
+    push_bytes32(&mut p, &msg.sender_iroh_id);
+    push_bytes32(&mut p, &msg.topic_id);
+    Vec::push(&mut p, msg.kind);
+    push_u64_le_buf(&mut p, msg.from_height);
+    push_u32_le_buf(&mut p, n as u32);
+    for(0..n) { i => push_bytes32(&mut p, &msg.hashes[i]) };
+    wrap_frame(MSG_P2P_INV, &p)
+}
+
+pub fn decode_p2p_inv(frame: &Vec<u8>) -> Option<P2pInvMsg> {
+    let p = match(unwrap_frame(frame, MSG_P2P_INV)) {
+        None => return(None, @decode_p2p_inv),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 77) { return(None, @decode_p2p_inv) };
+    let sender = read_bytes32_buf(&p, 0);
+    let topic = read_bytes32_buf(&p, 32);
+    let kind = p[64];
+    let from_height = read_u64_le_buf(&p, 65);
+    let n = read_u32_le_buf(&p, 73) as usize;
+    if(n > 4096 or { 77 + n * 32 != total }) { return(None, @decode_p2p_inv) };
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut hashes, read_bytes32_buf(&p, 77 + i * 32)) };
+    Some(P2pInvMsg {
+        sender_iroh_id: sender,
+        topic_id: topic,
+        kind: kind,
+        from_height: from_height,
+        hashes: hashes,
+    })
+}
+
+pub fn encode_p2p_getdata(msg: &P2pGetDataMsg) -> Vec<u8> {
+    let mut p = Vec::with_capacity(45);
+    push_bytes32(&mut p, &msg.requester_iroh_id);
+    Vec::push(&mut p, msg.kind);
+    push_u64_le_buf(&mut p, msg.start_height);
+    push_u32_le_buf(&mut p, msg.max_count);
+    wrap_frame(MSG_P2P_GETDATA, &p)
+}
+
+pub fn decode_p2p_getdata(frame: &Vec<u8>) -> Option<P2pGetDataMsg> {
+    let p = match(unwrap_frame(frame, MSG_P2P_GETDATA)) {
+        None => return(None, @decode_p2p_getdata),
+        Some(v) => v
+    };
+    if(Vec::len(&p) != 45) { return(None, @decode_p2p_getdata) };
+    Some(P2pGetDataMsg {
+        requester_iroh_id: read_bytes32_buf(&p, 0),
+        kind: p[32],
+        start_height: read_u64_le_buf(&p, 33),
+        max_count: read_u32_le_buf(&p, 41),
+    })
+}
+
+pub fn encode_p2p_headers(headers: &Vec<BlockHeader>) -> Vec<u8> {
+    let n = Vec::len(headers);
+    let mut p = Vec::with_capacity(4 + n * 176);
+    push_u32_le_buf(&mut p, n as u32);
+    for(0..n) { i => encode_header(&mut p, &headers[i]) };
+    wrap_frame(MSG_P2P_HEADERS, &p)
+}
+
+pub fn decode_p2p_headers(frame: &Vec<u8>) -> Option<Vec<BlockHeader>> {
+    let p = match(unwrap_frame(frame, MSG_P2P_HEADERS)) {
+        None => return(None, @decode_p2p_headers),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 4) { return(None, @decode_p2p_headers) };
+    let n = read_u32_le_buf(&p, 0) as usize;
+    if(n > 2048 or { 4 + n * 176 != total }) { return(None, @decode_p2p_headers) };
+    let mut cur = 4usize;
+    let mut out: Vec<BlockHeader> = Vec::with_capacity(n);
+    for(0..n) { _ =>
+        let (h, next) = match(decode_header(&p, cur)) {
+            None => return(None, @decode_p2p_headers),
+            Some(x) => x
+        };
+        Vec::push(&mut out, h);
+        cur = next
+    };
+    Some(out)
+}
+
+pub fn encode_p2p_block(blk: &Block) -> Vec<u8> {
+    let mut p = Vec::with_capacity(512);
+    encode_block(&mut p, blk);
+    wrap_frame(MSG_P2P_BLOCK, &p)
+}
+
+pub fn decode_p2p_block(frame: &Vec<u8>) -> Option<Block> {
+    let p = match(unwrap_frame(frame, MSG_P2P_BLOCK)) {
+        None => return(None, @decode_p2p_block),
+        Some(v) => v
+    };
+    match(decode_block(&p, 0)) {
+        None => None,
+        Some((blk, end)) => if(end == Vec::len(&p)) { Some(blk) } else { None }
+    }
+}
+
+pub fn encode_p2p_tx(tx: &Transaction) -> Vec<u8> {
+    let mut p = Vec::with_capacity(512);
+    encode_transaction(&mut p, tx);
+    wrap_frame(MSG_P2P_TX, &p)
+}
+
+pub fn decode_p2p_tx(frame: &Vec<u8>) -> Option<Transaction> {
+    let p = match(unwrap_frame(frame, MSG_P2P_TX)) {
+        None => return(None, @decode_p2p_tx),
+        Some(v) => v
+    };
+    match(decode_transaction(&p, 0)) {
+        None => None,
+        Some((tx, end)) => if(end == Vec::len(&p)) { Some(tx) } else { None }
+    }
+}
+
+// ---- Header-First Chain Sync Over Framed Iroh ALPN Loopback Streams ----
+
+// Verify a batch of headers forms a valid unbroken chain extending `dst.tip_hash` & `dst.beacon_eta`
+pub fn verify_header_chain(dst: &Ledger, headers: &Vec<BlockHeader>) -> Bool {
+    let mut cur_height = dst.height;
+    let mut cur_hash = dst.tip_hash;
+    let mut cur_eta = dst.beacon_eta;
+    for(0..Vec::len(headers)) { i =>
+        let h = &headers[i];
+        let exp_h = cur_height + 1u64;
+        if(h.height != exp_h) {
+            return(false, @verify_header_chain)
+        };
+        if(not(ct_eq_32(&h.parent_hash, &cur_hash))) {
+            return(false, @verify_header_chain)
+        };
+        let exp_eta = next_beacon_eta(&cur_eta, exp_h, &cur_hash);
+        if(not(ct_eq_32(&h.beacon_eta, &exp_eta))) {
+            return(false, @verify_header_chain)
+        };
+        cur_height = exp_h;
+        cur_hash = block_header_hash(h);
+        cur_eta = exp_eta
+    };
+    true
+}
+
+// Full Bitcoin-style `inv` -> `getdata` -> header-first `headers` -> `block` sync
+// between `src` and `dst` over framed Iroh `/spotzk/gossip/1` ALPN streams!
+// Requires BOTH peers to have active SLH-DSA NodeIdBindings in `dst_peers`!
+pub fn p2p_sync_blocks_framed(
+    src: &Ledger,
+    src_iroh_id: &[u8; 32],
+    dst: &mut Ledger,
+    dst_iroh_id: &[u8; 32],
+    dst_peers: &P2pPeerTable,
+    current_epoch: u64
+) -> Option<usize> {
+    // 1. Enforce ALPN route resolution & authenticated SLH-DSA NodeIdBinding
+    let router = default_spotzk_router();
+    let alpn_ok = match(alpn_router_resolve(&router, alpn_gossip())) {
+        Some(tag) => tag == ALPN_TAG_GOSSIP,
+        None => false
+    };
+    if(not(alpn_ok)) { return(None, @p2p_sync_blocks_framed) };
+    if(not(p2p_is_peer_active(dst_peers, src_iroh_id, current_epoch))) {
+        return(None, @p2p_sync_blocks_framed)
+    };
+    if(src.height <= dst.height) {
+        return(Some(0usize), @p2p_sync_blocks_framed)
+    };
+
+    let mut s_stream = loopback_open(alpn_gossip());
+    let start_h = dst.height + 1u64;
+
+    // Step 1: Source announces new block hashes via `MSG_P2P_INV`
+    let mut inv_hashes: Vec<[u8; 32]> = Vec::new();
+    let nb_src = Vec::len(&src.blocks);
+    for(0..nb_src) { i =>
+        let b_ref = &src.blocks[i];
+        if(b_ref.header.height >= start_h) {
+            let hh = block_header_hash(&b_ref.header);
+            Vec::push(&mut inv_hashes, hh)
+        };
+    };
+    let inv = P2pInvMsg {
+        sender_iroh_id: *src_iroh_id,
+        topic_id: p2p_topic_mainnet(),
+        kind: INV_KIND_BLOCK,
+        from_height: start_h,
+        hashes: inv_hashes,
+    };
+    loopback_write_frame(&mut s_stream, &encode_p2p_inv(&inv));
+
+    // Destination reads & verifies INV frame + checks sender is authenticated!
+    let rx_inv = match(loopback_read_frame(&mut s_stream)) {
+        None => return(None, @p2p_sync_blocks_framed),
+        Some(f) => match(decode_p2p_inv(&f)) {
+            None => return(None, @p2p_sync_blocks_framed),
+            Some(m) => m
+        }
+    };
+    if(not(p2p_is_peer_active(dst_peers, &rx_inv.sender_iroh_id, current_epoch))) {
+        return(None, @p2p_sync_blocks_framed)
+    };
+    let count = Vec::len(&rx_inv.hashes);
+    if(count == 0) { return(Some(0usize), @p2p_sync_blocks_framed) };
+
+    // Step 2: Destination sends `MSG_P2P_GETDATA` requesting headers + blocks from `start_h`
+    let gd = P2pGetDataMsg {
+        requester_iroh_id: *dst_iroh_id,
+        kind: INV_KIND_BLOCK,
+        start_height: start_h,
+        max_count: count as u32,
+    };
+    loopback_write_frame(&mut s_stream, &encode_p2p_getdata(&gd));
+    let rx_gd = match(loopback_read_frame(&mut s_stream)) {
+        None => return(None, @p2p_sync_blocks_framed),
+        Some(f) => match(decode_p2p_getdata(&f)) {
+            None => return(None, @p2p_sync_blocks_framed),
+            Some(m) => m
+        }
+    };
+
+    // Step 3: Header-first! Source sends `MSG_P2P_HEADERS` batch first; dst validates full header chain
+    let mut hdrs: Vec<BlockHeader> = Vec::with_capacity(count);
+    for(0..nb_src) { i =>
+        let b_ref = &src.blocks[i];
+        let h = b_ref.header.height;
+        if(h >= rx_gd.start_height and { Vec::len(&hdrs) < (rx_gd.max_count as usize) }) {
+            let ch = ledger::clone_header(&b_ref.header);
+            Vec::push(&mut hdrs, ch)
+        };
+    };
+    loopback_write_frame(&mut s_stream, &encode_p2p_headers(&hdrs));
+    let rx_hdrs = match(loopback_read_frame(&mut s_stream)) {
+        None => return(None, @p2p_sync_blocks_framed),
+        Some(f) => match(decode_p2p_headers(&f)) {
+            None => return(None, @p2p_sync_blocks_framed),
+            Some(hs) => hs
+        }
+    };
+    if(Vec::len(&rx_hdrs) != count or { not(verify_header_chain(dst, &rx_hdrs)) }) {
+        return(None, @p2p_sync_blocks_framed)
+    };
+
+    // Step 4: Source streams each full `MSG_P2P_BLOCK`; dst verifies every tx/SLH-DSA sig & SMT state root!
+    let mut synced = 0usize;
+    for(0..nb_src) { i =>
+        let h = src.blocks[i].header.height;
+        if(h >= rx_gd.start_height and { synced < count }) {
+            loopback_write_frame(&mut s_stream, &encode_p2p_block(&src.blocks[i]));
+            let rx_blk = match(loopback_read_frame(&mut s_stream)) {
+                None => return(None, @p2p_sync_blocks_framed),
+                Some(f) => match(decode_p2p_block(&f)) {
+                    None => return(None, @p2p_sync_blocks_framed),
+                    Some(b) => b
+                }
+            };
+            if(not(ledger_apply_block(dst, &rx_blk))) {
+                return(None, @p2p_sync_blocks_framed)
+            };
+            synced = synced + 1
+        };
+    };
+    Some(synced)
+}
+
+// Relay a single transaction over framed Iroh `/spotzk/gossip/1` stream into peer's mempool
+pub fn p2p_relay_tx_framed(
+    tx: &Transaction,
+    sender_iroh_id: &[u8; 32],
+    dst_ledger: &Ledger,
+    dst_mempool: &mut Mempool,
+    dst_peers: &P2pPeerTable,
+    current_epoch: u64
+) -> Bool {
+    if(not(p2p_is_peer_active(dst_peers, sender_iroh_id, current_epoch))) {
+        return(false, @p2p_relay_tx_framed)
+    };
+    let mut s_stream = loopback_open(alpn_gossip());
+    loopback_write_frame(&mut s_stream, &encode_p2p_tx(tx));
+    match(loopback_read_frame(&mut s_stream)) {
+        None => false,
+        Some(f) => match(decode_p2p_tx(&f)) {
+            None => false,
+            Some(rx_tx) => mempool_add_tx(dst_mempool, dst_ledger, &rx_tx)
+        }
+    }
+}
