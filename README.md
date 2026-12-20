@@ -41,17 +41,36 @@ Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference ins
 
 ## Why Quod
 
-- **Crypto** — Replaces Proof-of-Work's wasted energy with useful compute while keeping consensus unforgeable and post-quantum from genesis.
-- **Inference** — Lets anyone verify that a remote GPU ran the full-precision model they paid for without hardware enclaves or public prompt re-execution. Block subsidies push down the cost of normal sampled inference, while exact deterministic (`temperature = 0`) queries remain available at unsubsidized market rates.
-- **Open AI** — Incentivizes permanent decentralized hosting of open weights and gives independent GPU fleets steady, permissionless revenue alongside inference fees.
+<table>
+  <tr>
+    <td valign="top" width="33%">
+      <strong>Crypto</strong><br /><br />
+      Replaces Proof-of-Work's wasted energy with useful compute while keeping consensus unforgeable, post-quantum from genesis, and strictly capped at one billion coins via a circular emission reserve.
+    </td>
+    <td valign="top" width="33%">
+      <strong>Inference</strong><br /><br />
+      Verifies that a remote GPU ran the full-precision model you paid for without hardware enclaves or public prompt re-execution. Block subsidies lower sampled serving costs while deterministic (<code>temperature = 0</code>) queries clear at market rates.
+    </td>
+    <td valign="top" width="33%">
+      <strong>Open AI</strong><br /><br />
+      Incentivizes permanent decentralized hosting of open weights, lets new models and matrix workloads enter permissionlessly via staked curation and fraud proofs, and gives independent GPU fleets steady revenue.
+    </td>
+  </tr>
+</table>
+
+<br />
 
 ## How It Works
 
-1. **Encrypted Serving** — A user picks a bonded GPU provider, sends a prompt over a post-quantum encrypted tunnel, and receives the reply along with a signed commitment. Nothing about the prompt or completion touches the blockchain.
-2. **Proving Fresh Work** — Token sampling is seeded from the chain's latest public randomness. Once the generated reply accumulates enough genuine randomness, the computation could not have been precomputed — turning ordinary LLM traffic into unforgeable consensus work without touching the user's prompt.
-3. **Zero-Knowledge Spot Audits** — After an epoch closes, public randomness selects a single transformer layer and token position to audit. The provider proves that layer's matrix multiplications in zero knowledge on its GPU, and any CPU node can verify the proof without ever seeing the prompt.
-4. **Bonds & Slashing** — Providers lock a refundable coin bond covering both consensus weight and daily serving volume. If an audit catches degraded weights, a swapped model, or an unanswered challenge, the chain slashes the bond automatically — making honest inference strictly more profitable than cheating.
-5. **Storage & Zero-Capital Start** — Storage nodes earn block rewards by proving they hold canonical open-weight shards via Proof-of-Replication. This keeps open models permanently available and lets new operators mint their initial bond from Block 1 without buying in first.
+| Step | Mechanism |
+| :--- | :--- |
+| **`01`** &nbsp;**Encrypted Serving** | A user picks a bonded GPU provider, sends a prompt over a post-quantum encrypted tunnel, and receives the reply with a signed commitment. Zero plaintext touches the blockchain. |
+| **`02`** &nbsp;**Proving Fresh Work** | Token sampling is seeded from the chain's latest public randomness. Once the reply accumulates enough genuine randomness, the work could not have been precomputed — turning ordinary LLM traffic into unforgeable consensus work without touching the prompt. |
+| **`03`** &nbsp;**Zero-Knowledge Spot Audits** | After an epoch closes, public randomness selects a single transformer layer and token position to audit. The provider proves that layer's matrix multiplications in zero knowledge on its GPU; any ordinary CPU node verifies the proof without ever seeing the prompt. |
+| **`04`** &nbsp;**Bonds & Slashing** | Providers lock a refundable coin bond covering both consensus weight and daily serving volume. Degraded weights, swapped models, or missed audit deadlines slash the bond automatically — making honest serving strictly more profitable than cheating. |
+| **`05`** &nbsp;**Storage & Zero-Capital Start** | Storage nodes prove they hold canonical open-weight shards via Proof-of-Replication, keeping open models permanently available and letting new operators mint their initial bond from Block 1 without buying in first. |
+
+<br />
 
 ## Quickstart
 
@@ -59,21 +78,42 @@ Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference ins
 glorious-build build --release                          # Build GPU+CPU node (target/bin/quod) & CPU-only verifier (target/bin/quod-cpu)
 glorious-build run --release -p quod_cpu -- node        # Launch persistent node, local wallet GUI, explorer & private AI chat on 127.0.0.1:8545
 glorious-build run --release -p quod_cpu -- devnet      # Run 3-node local devnet and adversarial checks
-cd proofs && lake build                                 # Check all 23 Lean 4 proofs
+cd proofs && lake build                                 # Verify all 23 Lean 4 theorems
 ```
 
-Run `./target/bin/quod help` for the full CLI (`keygen`, `inspect`, `genesis`, `sidecar-verify`, `cpu-verify-test`, `gov-test`, `audit-test`, `p2p-test`, `daemon-test`, `binius-test`, `qwen-e2e`).
+<details>
+<summary><strong>Full CLI Reference &amp; Verification Suites</strong></summary>
+
+<br />
+
+| Command | Purpose |
+| :--- | :--- |
+| `quod-cpu node` | Persistent P2P QUIC node + local wallet GUI & JSON-RPC (`$XDG_DATA_HOME/quod`) |
+| `quod-cpu keygen <path>` | Generate an encrypted BIP-39 24-word post-quantum wallet (`qod1...`) |
+| `quod-cpu inspect <path>` | Decrypt and inspect a wallet keystore and Bech32m addresses |
+| `quod-cpu genesis verify <path>` | Verify mainnet or testnet genesis manifest, model registry, and SMT root |
+| `quod-cpu cpu-verify-test` | Standalone zero-CUDA CPU verification of serialized FP8 zero-knowledge proofs |
+| `quod-cpu daemon-test` | Live loopback HTTP/JSON-RPC, CSRF/Host/Origin, BIP-39 & UDP QUIC daemon suite |
+| `quod-cpu gov-test` | `u128` 1B supply, 1,460-day vesting, circular reserve, curator fraud proofs & `versionbits` |
+| `quod-cpu audit-test` | Consensus, VRF/XMSS/beacon & unified targeted private audit suite |
+| `quod-cpu p2p-test` | Live UDP Iroh QUIC v1, NAT/Relay/DISCO, atomic reorg & protocol exploit suite |
+| `quod binius-test` | GPU/CPU Binius v4 soundness & verifier-DoS regression suite |
+| `quod qwen-e2e` | Full RTX 3080 `Qwen2.5-7B-FP8` live inference, Spot-ZK audit & on-chain slash E2E |
+
+</details>
+
+<br />
 
 ## Repository
 
-| Path | Description |
+| Path | Role |
 | :--- | :--- |
-| `src/` | Node, post-quantum cryptography, Proof-of-Replication, zero-knowledge (Binius) prover & verifier, consensus, governance, and QUIC networking |
-| `wallet-app/ui/` | Static offline-first GUI wallet, 24-word recovery phrases, `qod1...` addresses, and private AI chat served by the Pure-Glorious node |
-| `adapters/` | Drop-in `vLLM` / `SGLang` adapter and parity tests |
-| `genesis/` | Mainnet and fair-launch testnet genesis manifests |
-| `docs/` | Whitepaper, formal specification, and vector emblems |
-| `proofs/` | Machine-checked Lean 4 proofs |
+| [`src/`](src/) | Pure-Glorious node, post-quantum cryptography, Proof-of-Replication, zero-knowledge (Binius) prover & verifier, consensus, workload curation, and QUIC networking |
+| [`wallet-app/ui/`](wallet-app/ui/) | Static GUI wallet, 24-word recovery flow, `qod1...` addresses, explorer, and private AI chat served by the node |
+| [`adapters/`](adapters/) | Drop-in `vLLM` / `SGLang` adapter and cross-language parity tests |
+| [`genesis/`](genesis/) | Mainnet and fair-launch testnet genesis manifests |
+| [`docs/`](docs/) | Whitepaper, formal specification, and light/dark vector diagrams |
+| [`proofs/`](proofs/) | Machine-checked Lean 4 economic & soundness proofs |
 
 <br />
 
