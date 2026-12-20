@@ -25,8 +25,6 @@
 
 Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference instead of wasted hashing. GPU providers earn consensus weight by serving real models, storage nodes earn rewards by hosting open weights, and random zero-knowledge spot audits catch cheating without exposing user prompts to the chain.
 
-> Modern cryptocurrency has failed to deliver on its original promise, falling instead to the altar of get-rich-quick schemes, speculative tickers, and passive rent-seeking. **Quod rejects that entirely.** There is no ticker, no passive yield, and no way to earn from the network except by serving real AI computation or hosting open weights for real users.
-
 <br />
 
 <p align="center">
@@ -43,11 +41,9 @@ Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference ins
 
 ## Why Quod
 
-**Crypto.** Replaces Proof-of-Work's wasted energy with useful compute while keeping consensus unforgeable, post-quantum from genesis, and strictly capped at one billion coins via a circular emission reserve.
+Modern cryptocurrency has failed to deliver on its original promise, falling instead to the altar of get-rich-quick schemes, speculative tickers, and passive rent-seeking. Quod rejects that entirely. There is no ticker, no passive yield, and no way to earn from the network except by serving real AI computation or hosting open weights for real users — all under a hard cap of one billion coins, post-quantum from genesis.
 
-**Inference.** Verifies that a remote GPU ran the full-precision model you paid for without hardware enclaves or public prompt re-execution. Block subsidies lower sampled serving costs while deterministic (`temperature = 0`) queries clear at market rates.
-
-**Open AI.** Incentivizes permanent decentralized hosting of open weights, lets new models and matrix workloads enter permissionlessly via staked curation and fraud proofs, and gives independent GPU fleets steady revenue.
+Meanwhile, remote AI inference runs on blind trust: users have no way to verify that a provider actually ran the full-precision model they paid for without hardware enclaves or exposing their prompts. Quod solves both problems at once. Replacing wasted hashing with verifiable inference lets block subsidies lower sampled serving costs while deterministic (`temperature = 0`) queries clear at market rates. Open weights gain permanent decentralized hosting, new models and matrix workloads enter permissionlessly through staked curation, and independent GPU fleets earn real, steady revenue.
 
 <br />
 
