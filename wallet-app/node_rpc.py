@@ -93,19 +93,27 @@ _FALLBACK_GENESIS = {
     "mainnet": {
         "network_name": "mainnet",
         "network_id": 1364149297,
-        "max_supply": 1000000000000,
+        "decimals": 18,
+        "max_supply": "1000000000000000000000000000",
+        "founder_alloc": "1000000000000000000000000",
+        "founder_vest_days": 1460,
+        "founder_vest_interval_blocks": 1440,
         "initial_beacon": "d2113e735676978dc5318381399171784ed54ae89688ef25e5d19cd650868524",
-        "state_root": "f607e3ba172968f460d1223dd492a57872320986cf4611a6f8850915f4ba12ee",
-        "genesis_hash": "2875ea49efb7af5baf3b47774a7df3f8e7e5cef44aca08bc90de364e2f441c80",
+        "state_root": "0085b76555d0cbc8e270c324fad0cfdf63bf7a9d052cf512a9abcb984345f1fc",
+        "genesis_hash": "48521351d710e437bbb85c82b03fb7a00e0333f3707908a365fdd9b0b3261962",
         "approved_models": _DEFAULT_APPROVED_MODELS,
     },
     "testnet": {
         "network_name": "testnet",
         "network_id": 1364149332,
-        "max_supply": 1000000000000,
+        "decimals": 18,
+        "max_supply": "1000000000000000000000000000",
+        "founder_alloc": "0",
+        "founder_vest_days": 0,
+        "founder_vest_interval_blocks": 0,
         "initial_beacon": "5974b1da9c139d96aaeaf366dbd24496f4a2075d135c32a3c0606116ce08b291",
         "state_root": "0c117af473386621e00af799b3b80de54bcfd4d3513cd5c4da5d94208029866f",
-        "genesis_hash": "6b57bdd9a4699474b460d0bb8a19c728a3633d6ca1592a54b0c3f6061f246e6c",
+        "genesis_hash": "78e8d177185827c56ae1de5e71efae9c4674da2db5deb6dbc6888c7e0700ae25",
         "approved_models": _DEFAULT_APPROVED_MODELS,
     },
 }
@@ -1052,8 +1060,8 @@ class QuodLocalNode:
             )
         elif any(k in p_lower for k in ("price", "supply", "token", "qod", "fee", "burn")):
             body = (
-                "Quod (QOD) enforces a hard cap of 1,000,000,000,000 base units with UTXO timelocks, "
-                "50% transaction fee burn, and Proof-of-Verified-Inference (PoVI) block/inference rewards "
+                "Quod (QOD) enforces a hard cap of 1,000,000,000 QOD (18 decimals, 10^27 atto-QOD, native u128) "
+                "with UTXO timelocks, 50% transaction fee burn, and Proof-of-Verified-Inference (PoVI) block/inference rewards "
                 "gated by Mode A causal freshness (>= 64 bits realized surprisal) or Mode C prefill headers."
             )
         else:
