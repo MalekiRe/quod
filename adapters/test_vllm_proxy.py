@@ -21,15 +21,20 @@ plus a live `quod_vllm_proxy.py` instance, verifying:
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
+import os
+import stat
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -73,6 +78,24 @@ def _make_mock_vllm_server():
 
             stream = bool(body.get("stream", False))
             want_lp = bool(body.get("logprobs", False))
+
+            if stream and body.get("user") == "trigger-oversized-sse":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                first_chunk = {
+                    "id": "cmpl-mock",
+                    "object": "chat.completion.chunk",
+                    "model": "Qwen2.5-7B-Instruct-FP8",
+                    "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
+                }
+                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                # Emit an oversized (> 64 KiB) SSE line to trigger bounded read error mid-stream
+                self.wfile.write(b"data: " + (b"A" * 70000) + b"\n\n")
+                self.wfile.flush()
+                return
 
             if stream:
                 self.send_response(200)
@@ -132,15 +155,48 @@ def _make_mock_vllm_server():
     return srv, seen_requests
 
 
-def _post_json(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def _post_json(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=hdrs,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _post_json_status(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=hdrs,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"raw": raw}
+        return err.code, body
 
 
 def main() -> None:
@@ -158,12 +214,14 @@ def main() -> None:
     t_mock = threading.Thread(target=mock_srv.serve_forever, daemon=True)
     t_mock.start()
 
+    ingest_token = "quod-test-ingest-bearer-token-9f8e7d6c"
     cfg = QuodVllmProxyConfig(
         upstream=f"http://127.0.0.1:{mock_port}",
         quod_node="http://127.0.0.1:8545",
         n_layers=28,
         hidden_dim=3584,
         inter_dim=18944,
+        ingest_token=ingest_token,
     )
     proxy_srv = create_proxy_server("127.0.0.1:0", cfg)
     proxy_port = proxy_srv.server_address[1]
@@ -280,9 +338,10 @@ def main() -> None:
         assert_eq(len(trace["hidden_in_hash"]), 64, "audit-trace hidden_in_hash 64-hex")
         assert_eq(len(trace["hidden_out_hash"]), 64, "audit-trace hidden_out_hash 64-hex")
 
-        # Ingest raw forward-hook trace for layer 7, token_pos 3
+        # Ingest raw forward-hook trace for layer 7, token_pos 3 (with valid Bearer token)
         hook_hin = blake3_hex(b"RAW-BF16-LAYER7-IN")
         hook_hout = blake3_hex(b"RAW-BF16-LAYER7-OUT")
+        auth_hdr = {"Authorization": f"Bearer {ingest_token}"}
         ing = _post_json(
             f"{base}/v1/audit-trace/ingest",
             {
@@ -293,6 +352,7 @@ def main() -> None:
                 "hidden_out_hash": hook_hout,
                 "layer_commit": blake3_hex(b"RAW-LAYER7-COMMIT"),
             },
+            headers=auth_hdr,
         )
         assert_true(ing["ok"], "audit-trace ingest ok")
         trace_hook = _post_json(
@@ -304,8 +364,192 @@ def main() -> None:
         assert_eq(trace_hook["hidden_out_hash"], hook_hout, "ingested hidden_out_hash matched")
         assert_eq(trace_hook["trace_source"], "worker_forward_hook", "trace_source updated to worker_forward_hook")
         print("  [PASS] 5. POST /v1/audit-trace + /v1/audit-trace/ingest hook merge verified")
+
+        # 6. [H-8] Bearer auth enforcement on /v1/audit-trace/ingest + auto 0600 token file
+        st_no_auth, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": sid_s, "layer": 7, "token_pos": 3},
+        )
+        assert_eq(st_no_auth, 401, "ingest without Authorization rejected with 401")
+
+        st_bad_auth, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": sid_s, "layer": 7, "token_pos": 3},
+            headers={"Authorization": "Bearer wrong-token"},
+        )
+        assert_eq(st_bad_auth, 401, "ingest with wrong Bearer token rejected with 401")
+
+        # Verify auto-generated 0600 token when ingest_token is omitted
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = Path(td) / "auto_ingest.token"
+            old_env = os.environ.pop("QUOD_INGEST_TOKEN", None)
+            try:
+                cfg_auto = QuodVllmProxyConfig(
+                    upstream=f"http://127.0.0.1:{mock_port}",
+                    ingest_token_file=str(tok_file),
+                )
+            finally:
+                if old_env is not None:
+                    os.environ["QUOD_INGEST_TOKEN"] = old_env
+            assert_eq(len(cfg_auto.ingest_token), 64, "auto-generated 32-byte hex token")
+            assert_true(tok_file.exists(), "auto-generated token file created")
+            mode = stat.S_IMODE(tok_file.stat().st_mode)
+            assert_eq(mode, 0o600, "auto-generated token file has 0600 permissions")
+            assert_eq(tok_file.read_text(encoding="utf-8").strip(), cfg_auto.ingest_token, "token file matches")
+        print("  [PASS] 6. /v1/audit-trace/ingest Bearer auth + 0600 auto-token verified")
+
+        # 7. [H-8] Loopback Host header enforcement + Cross-Origin Origin rejection on /v1/audit-trace*
+        conn_host = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+        try:
+            body_bytes = json.dumps({"session_id": sid_s}).encode("utf-8")
+            conn_host.putrequest("POST", "/v1/audit-trace", skip_host=True)
+            conn_host.putheader("Host", "evil.example.com:8089")
+            conn_host.putheader("Content-Type", "application/json")
+            conn_host.putheader("Content-Length", str(len(body_bytes)))
+            conn_host.endheaders(body_bytes)
+            r_host = conn_host.getresponse()
+            r_host.read()
+            assert_eq(r_host.status, 403, "non-loopback Host header rejected with 403")
+        finally:
+            conn_host.close()
+
+        st_origin_lookup, _ = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_s},
+            headers={"Origin": "https://evil.example.com"},
+        )
+        assert_eq(st_origin_lookup, 403, "cross-origin Origin on /v1/audit-trace rejected with 403")
+
+        st_origin_ingest, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": sid_s, "layer": 1},
+            headers={"Origin": "http://localhost:3000", "Authorization": f"Bearer {ingest_token}"},
+        )
+        assert_eq(st_origin_ingest, 403, "cross-origin Origin on /v1/audit-trace/ingest rejected with 403")
+        print("  [PASS] 7. Loopback Host + cross-origin Origin rejection on /v1/audit-trace* verified")
+
+        # 8. [H-8] Surprisal gaming prevention: temperature > 2.0, logit_bias stripping, unverified beacon
+        st_t_huge, _ = _post_json_status(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Game surprisal"}],
+                "temperature": 1e6,
+                "beacon_hex": beacon_hex,
+            },
+        )
+        assert_eq(st_t_huge, 400, "temperature=1e6 rejected with 400")
+
+        st_t_over, _ = _post_json_status(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Game surprisal"}],
+                "temperature": 2.1,
+                "beacon_hex": beacon_hex,
+            },
+        )
+        assert_eq(st_t_over, 400, "temperature=2.1 rejected with 400")
+
+        # Verify logit_bias & sampling-manipulation keys are stripped before upstream
+        sid_strip = blake3_hex(b"QUOD-PROXY-SESSION-STRIP-KEYS")
+        _post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "model": "Qwen2.5-7B-Instruct-FP8",
+                "messages": [{"role": "user", "content": "Strip gaming params"}],
+                "max_tokens": 32,
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid_strip,
+                "logit_bias": {"123": 100.0},
+                "top_k": 50000,
+                "top_p": 0.99,
+                "presence_penalty": 2.0,
+                "frequency_penalty": 2.0,
+                "min_p": 0.01,
+            },
+        )
+        forwarded = seen[-1]
+        for forbidden in ("logit_bias", "top_k", "top_p", "presence_penalty", "frequency_penalty", "min_p", "beacon_hex", "session_id_hex"):
+            assert_true(forbidden not in forwarded, f"forbidden key '{forbidden}' stripped before upstream")
+        assert_eq(forwarded.get("max_tokens"), 32, "allowed key 'max_tokens' forwarded")
+
+        # Unverified beacon (no beacon_hex and no reachable --quod-node) => beacon_seeded=False, meets_mode_a_64bit=False
+        cfg_nob = QuodVllmProxyConfig(
+            upstream=f"http://127.0.0.1:{mock_port}",
+            quod_node=None,
+            ingest_token=ingest_token,
+        )
+        srv_nob = create_proxy_server("127.0.0.1:0", cfg_nob)
+        port_nob = srv_nob.server_address[1]
+        t_nob = threading.Thread(target=srv_nob.serve_forever, daemon=True)
+        t_nob.start()
+        try:
+            res_unverified = _post_json(
+                f"http://127.0.0.1:{port_nob}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "No beacon provided"}],
+                    "temperature": 0.8,
+                },
+            )
+            qs_uv = res_unverified["quod_sampling"]
+            assert_eq(qs_uv["beacon_seeded"], False, "unverified beacon sets beacon_seeded=False")
+            assert_eq(qs_uv["meets_mode_a_64bit"], False, "unverified beacon sets meets_mode_a_64bit=False")
+        finally:
+            srv_nob.shutdown()
+            srv_nob.server_close()
+        print("  [PASS] 8. Surprisal gaming blocked (temp>2.0=400, logit_bias stripped, unverified beacon=False)")
+
+        # 9. [H-8] Strict field type validation returns HTTP 400 (never crashes)
+        st_bad_layer, _ = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_s, "layer": "not-a-number"},
+        )
+        assert_eq(st_bad_layer, 400, "invalid string layer on /v1/audit-trace returns 400")
+
+        st_bool_layer, _ = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_s, "layer": True},
+        )
+        assert_eq(st_bool_layer, 400, "boolean layer on /v1/audit-trace returns 400")
+
+        st_bad_tpos, _ = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_s, "layer": 0, "token_pos": {"bad": 1}},
+        )
+        assert_eq(st_bad_tpos, 400, "dict token_pos on /v1/audit-trace returns 400")
+
+        st_bad_ing, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": sid_s, "layer": "xyz", "token_pos": 0},
+            headers=auth_hdr,
+        )
+        assert_eq(st_bad_ing, 400, "invalid layer on /v1/audit-trace/ingest returns 400")
+        print("  [PASS] 9. Strict type validation returns HTTP 400 on invalid layer/token_pos")
+
+        # 10. [H-8] Mid-stream SSE error (>64 KiB line) emits SSE error event + [DONE], NEVER HTTP 502
+        req_err_sse = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "messages": [{"role": "user", "content": "Trigger SSE cap"}],
+                    "temperature": 0.0,
+                    "stream": True,
+                    "user": "trigger-oversized-sse",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_err_sse, timeout=10) as resp_err:
+            assert_eq(resp_err.status, 200, "SSE stream starts with 200")
+            raw_sse = resp_err.read().decode("utf-8", errors="replace")
+        assert_true("HTTP/1.1 502" not in raw_sse, "NEVER emits HTTP 502 after SSE headers flushed")
+        assert_true('"proxy_stream_error"' in raw_sse, "emits SSE error event on mid-stream failure")
+        assert_true("data: [DONE]" in raw_sse, "emits data: [DONE] after SSE error")
+        print("  [PASS] 10. Oversized SSE line handled cleanly via SSE error + [DONE] (no post-header 502)")
+
         print("============================================================================")
-        print("  ALL 5 PROXY INTEGRATION TESTS PASSED 100%!")
+        print("  ALL 10 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()

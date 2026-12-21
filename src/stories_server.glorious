@@ -40,6 +40,18 @@ extern "C" {
 }
 
 pub const AUDIT_RING_CAP: usize = 16usize;
+pub const AUDIT_TRACE_MAX_POSITIONS: usize = 64usize;
+pub const STORIES_MAX_PROMPT_TOKENS: usize = 1024usize;
+pub const HTTP_MAX_CONTENT_LENGTH: u64 = 131072u64;
+pub const HTTP_READ_DEADLINE_NS: i64 = 5000000000i64;
+
+pub enum HttpReadResult {
+    Request(String, String, String),
+    BadRequest(String),
+    PayloadTooLarge,
+    TimedOut,
+    Closed,
+}
 
 pub struct StoriesLayer {
     pub ln1_w: Vec<f32>,
@@ -130,7 +142,53 @@ pub fn audit_ring_new() -> AuditTraceRing {
     }
 }
 
-pub fn audit_ring_push(ring: &mut AuditTraceRing, entry: AuditTraceEntry) {
+pub fn ss_push_layer_trace_bounded(
+    layer_traces: &mut Vec<LayerActivationTrace>,
+    next_slot: &mut usize,
+    max_traces: usize,
+    lt: LayerActivationTrace
+) {
+    if(max_traces == 0usize) { return((), @ss_push_layer_trace_bounded) };
+    if(layer_traces.len() < max_traces) {
+        Vec::push(layer_traces, lt);
+        *next_slot = layer_traces.len() % max_traces
+    } else {
+        let idx = *next_slot % max_traces;
+        layer_traces[idx] = lt;
+        *next_slot = (idx + 1usize) % max_traces
+    }
+}
+
+pub fn audit_ring_push(ring: &mut AuditTraceRing, mut entry: AuditTraceEntry) {
+    let layers_per_pos = if(entry.n_layers > 0usize) { entry.n_layers } else { 1usize };
+    let max_traces = AUDIT_TRACE_MAX_POSITIONS * layers_per_pos;
+    let cur_len = entry.layer_traces.len();
+    if(cur_len > max_traces) {
+        let start = cur_len - max_traces;
+        let mut trimmed: Vec<LayerActivationTrace> = Vec::with_capacity(max_traces);
+        for(start..cur_len) { i =>
+            let t = &entry.layer_traces[i];
+            Vec::push(&mut trimmed, LayerActivationTrace {
+                layer: t.layer,
+                token_pos: t.token_pos,
+                hidden_dim: t.hidden_dim,
+                inter_dim: t.inter_dim,
+                hidden_in_hash: t.hidden_in_hash,
+                qkv_hash: t.qkv_hash,
+                ffn_hash: t.ffn_hash,
+                hidden_out_hash: t.hidden_out_hash,
+                layer_commit: t.layer_commit,
+                hidden_in_preview: t.hidden_in_preview.clone(),
+                hidden_out_preview: t.hidden_out_preview.clone(),
+                l2_norm_in: t.l2_norm_in,
+                l2_norm_out: t.l2_norm_out,
+                min_out: t.min_out,
+                max_out: t.max_out,
+                mean_out: t.mean_out,
+            })
+        };
+        entry.layer_traces = trimmed
+    };
     if(ring.entries.len() < AUDIT_RING_CAP) {
         Vec::push(&mut ring.entries, entry);
         ring.next_idx = ring.entries.len() % AUDIT_RING_CAP
@@ -496,7 +554,9 @@ fn stories_forward_step_traced(
     compute_logits: Bool,
     com_r_heads: &mut [u8; 32],
     com_kv: &mut [u8; 32],
-    layer_traces: &mut Vec<LayerActivationTrace>
+    layer_traces: &mut Vec<LayerActivationTrace>,
+    layer_trace_next: &mut usize,
+    layer_trace_cap: usize
 ) -> Option<Vec<f32>> {
     let h = m.hidden;
     let nh = m.n_heads;
@@ -569,7 +629,7 @@ fn stories_forward_step_traced(
         let lt = ss_capture_layer_trace(l, pos, h, m.inter, &x_in, &q, &k, &v, &ff_out, &x);
         *com_r_heads = ss_roll_commit("QUOD-RHEADS-STEP-V1", com_r_heads, l, pos, &lt.hidden_out_hash);
         *com_kv = ss_roll_commit("QUOD-KV-STEP-V1", com_kv, l, pos, &lt.qkv_hash);
-        Vec::push(layer_traces, lt)
+        ss_push_layer_trace_bounded(layer_traces, layer_trace_next, layer_trace_cap, lt)
     };
 
     if(not(compute_logits)) {
@@ -708,6 +768,8 @@ pub fn ss_format_f32_array_json(vals: &Vec<f32>) -> String {
 pub fn ss_send_json(stream: &mut TcpStream, status: u32, body: &str) / {Net} {
     let reason = if(status == 200u32) { "OK" }
         else if(status == 400u32) { "Bad Request" }
+        else if(status == 408u32) { "Request Timeout" }
+        else if(status == 413u32) { "Payload Too Large" }
         else if(status == 500u32) { "Internal Server Error" }
         else { "Not Found" };
     let resp = String::from("HTTP/1.1 ") + u64_to_decimal_string(status as u64).as_str() + " " + reason + "\r\n"
@@ -803,58 +865,120 @@ pub fn ss_send_sse_final_chunk(
     let _ = TcpStream::write(stream, frame.as_bytes());
 }
 
-pub fn ss_read_http(stream: &mut TcpStream) -> Option<(String, String, String)> / {Net} {
-    let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_millis(5000u64)));
+fn ss_ascii_lower_byte(b: u8) -> u8 {
+    if(b >= 65u8 and { b <= 90u8 }) { b + 32u8 } else { b }
+}
+
+pub fn ss_eq_ascii_ignore_case(a: &str, b: &str) -> Bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if(ab.len() != bb.len()) { return(false, @ss_eq_ascii_ignore_case) };
+    for(0..ab.len()) { i =>
+        if(ss_ascii_lower_byte(ab[i]) != ss_ascii_lower_byte(bb[i])) {
+            return(false, @ss_eq_ascii_ignore_case)
+        };
+    };
+    true
+}
+
+pub fn ss_read_http(stream: &mut TcpStream) -> HttpReadResult / {Net, Clock} {
+    let deadline_ns = monotonic() + HTTP_READ_DEADLINE_NS;
     let _ = TcpStream::set_write_timeout(stream, Some(Duration::from_millis(60000u64)));
     let mut raw: Vec<u8> = Vec::with_capacity(4096);
     let sep = "\r\n\r\n".as_bytes();
     let mut hdr_end: Option<usize> = None;
     while({ hdr_end.is_none() and { raw.len() < 32768usize } }) {
+        let now = monotonic();
+        if(now >= deadline_ns) { return(HttpReadResult::TimedOut, @ss_read_http) };
+        let rem_ms = ((deadline_ns - now) / 1000000i64) as u64;
+        let wait_ms = if(rem_ms == 0u64) { 1u64 } else { rem_ms };
+        let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_millis(wait_ms)));
         match(TcpStream::read(stream, 4096usize)) {
             Ok(c) =>
-                if(c.len() == 0usize) { return(None, @ss_read_http) };
+                if(c.len() == 0usize) { return(HttpReadResult::Closed, @ss_read_http) };
                 for(0..c.len()) { i => Vec::push(&mut raw, c[i]) };
                 hdr_end = ss_find_sub(&raw, sep),
-            Err(_) => return(None, @ss_read_http)
+            Err(_) =>
+                if(monotonic() >= deadline_ns) {
+                    return(HttpReadResult::TimedOut, @ss_read_http)
+                } else {
+                    return(HttpReadResult::Closed, @ss_read_http)
+                }
         }
     };
-    let he = match(hdr_end) { Some(p) => p, None => return(None, @ss_read_http) };
+    let he = match(hdr_end) {
+        Some(p) => p,
+        None => return(HttpReadResult::BadRequest(String::from("HTTP headers too large or incomplete")), @ss_read_http)
+    };
     let mut hbytes = Vec::with_capacity(he);
     for(0..he) { i => Vec::push(&mut hbytes, raw[i]) };
-    let hstr = match(String::from_utf8(hbytes)) { Ok(s) => s, Err(_) => return(None, @ss_read_http) };
+    let hstr = match(String::from_utf8(hbytes)) {
+        Ok(s) => s,
+        Err(_) => return(HttpReadResult::BadRequest(String::from("Invalid UTF-8 in HTTP headers")), @ss_read_http)
+    };
     let lines = hstr.as_str().split("\r\n");
-    if(lines.len() == 0usize) { return(None, @ss_read_http) };
+    if(lines.len() == 0usize) {
+        return(HttpReadResult::BadRequest(String::from("Empty HTTP request")), @ss_read_http)
+    };
     let rp = lines[0].split(" ");
-    if(rp.len() < 2usize) { return(None, @ss_read_http) };
+    if(rp.len() < 2usize) {
+        return(HttpReadResult::BadRequest(String::from("Malformed HTTP request line")), @ss_read_http)
+    };
     let method = String::from(rp[0]);
     let path = String::from(rp[1]);
     let mut cl = 0usize;
+    let mut saw_cl = false;
     for(1..lines.len()) { i =>
         match(lines[i].find(":")) {
             Some(c) =>
                 let k = ss_trim(lines[i].slice(0, c));
-                if(k.as_str() == "Content-Length" or { k.as_str() == "content-length" }) {
-                    match(parse_u64_strict(ss_trim(lines[i].slice(c + 1usize, lines[i].len())).as_str())) {
-                        Some(v) => if(v <= 131072u64) { cl = v as usize } else { () },
-                        None => ()
+                let v = ss_trim(lines[i].slice(c + 1usize, lines[i].len()));
+                if(ss_eq_ascii_ignore_case(k.as_str(), "transfer-encoding")) {
+                    return(HttpReadResult::BadRequest(String::from("Transfer-Encoding is not supported")), @ss_read_http)
+                } else if(ss_eq_ascii_ignore_case(k.as_str(), "content-length")) {
+                    match(parse_u64_strict(v.as_str())) {
+                        Some(len_u64) =>
+                            if(len_u64 > HTTP_MAX_CONTENT_LENGTH) {
+                                return(HttpReadResult::PayloadTooLarge, @ss_read_http)
+                            };
+                            if(saw_cl and { len_u64 != (cl as u64) }) {
+                                return(HttpReadResult::BadRequest(String::from("Conflicting Content-Length headers")), @ss_read_http)
+                            };
+                            cl = len_u64 as usize;
+                            saw_cl = true,
+                        None =>
+                            return(HttpReadResult::BadRequest(String::from("Invalid Content-Length header")), @ss_read_http)
                     }
-                };,
+                } else { () };,
             None => ()
         }
     };
     let bstart = he + 4usize;
     while({ raw.len() < bstart + cl }) {
+        let now = monotonic();
+        if(now >= deadline_ns) { return(HttpReadResult::TimedOut, @ss_read_http) };
+        let rem_ms = ((deadline_ns - now) / 1000000i64) as u64;
+        let wait_ms = if(rem_ms == 0u64) { 1u64 } else { rem_ms };
+        let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_millis(wait_ms)));
         match(TcpStream::read(stream, 4096usize)) {
             Ok(c) =>
-                if(c.len() == 0usize) { return(None, @ss_read_http) };
+                if(c.len() == 0usize) { return(HttpReadResult::Closed, @ss_read_http) };
                 for(0..c.len()) { i => Vec::push(&mut raw, c[i]) },
-            Err(_) => return(None, @ss_read_http)
+            Err(_) =>
+                if(monotonic() >= deadline_ns) {
+                    return(HttpReadResult::TimedOut, @ss_read_http)
+                } else {
+                    return(HttpReadResult::Closed, @ss_read_http)
+                }
         }
     };
     let mut bbytes = Vec::with_capacity(cl);
     for(bstart..(bstart + cl)) { i => Vec::push(&mut bbytes, raw[i]) };
-    let body = match(String::from_utf8(bbytes)) { Ok(s) => s, Err(_) => String::new() };
-    Some((method, path, body))
+    let body = match(String::from_utf8(bbytes)) {
+        Ok(s) => s,
+        Err(_) => return(HttpReadResult::BadRequest(String::from("Invalid UTF-8 in HTTP body")), @ss_read_http)
+    };
+    HttpReadResult::Request(method, path, body)
 }
 
 pub fn ss_extract_prompt(obj: &Json) -> String {
@@ -1163,9 +1287,19 @@ fn stories_generate_and_respond(
     let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
     let beacon_seeded = req.temperature > 0.000001f32;
 
+    let pn = prompt_ids.len();
+    if(pn == 0usize or { pn >= m.max_pos }) {
+        ss_send_json(stream, 400u32, "{\"error\":\"Prompt token length out of bounds\"}");
+        return((0usize, 0u64), @stories_generate_and_respond)
+    };
+    let avail = m.max_pos - pn;
+    let eff_max_new = if(max_new > avail) { avail } else { max_new };
+
     let mut com_r_heads = b3_hash("QUOD-RHEADS-INIT-V1-TINYSTORIES".as_bytes());
     let mut com_kv = b3_hash("QUOD-KV-INIT-V1-TINYSTORIES".as_bytes());
-    let mut layer_traces: Vec<LayerActivationTrace> = Vec::new();
+    let layer_trace_cap = AUDIT_TRACE_MAX_POSITIONS * m.n_layers;
+    let mut layer_traces: Vec<LayerActivationTrace> = Vec::with_capacity(layer_trace_cap);
+    let mut layer_trace_next = 0usize;
     let mut pending_utf8: Vec<u8> = Vec::new();
 
     if(req.stream) {
@@ -1176,12 +1310,11 @@ fn stories_generate_and_respond(
     let mut pos = 0usize;
     let mut next_tok = 50256u32;
     let mut next_step_mb = 0u64;
-    let pn = prompt_ids.len();
     for(0..pn) { i =>
         let is_last = (i + 1usize) == pn;
         let logits_opt = stories_forward_step_traced(
             m, prompt_ids[i], pos, &mut k_cache, &mut v_cache, is_last,
-            &mut com_r_heads, &mut com_kv, &mut layer_traces
+            &mut com_r_heads, &mut com_kv, &mut layer_traces, &mut layer_trace_next, layer_trace_cap
         );
         match(logits_opt) {
             Some(logits) =>
@@ -1193,11 +1326,11 @@ fn stories_generate_and_respond(
         pos = pos + 1usize
     };
 
-    let mut generated: Vec<u32> = Vec::with_capacity(max_new);
+    let mut generated: Vec<u32> = Vec::with_capacity(eff_max_new);
     let mut total_surprisal = 0u64;
     let mut step = 0usize;
     let mut done = false;
-    while({ step < max_new and { not(done) } and { pos < m.max_pos } }) {
+    while({ step < eff_max_new and { not(done) } and { pos < m.max_pos } }) {
         if(next_tok == 50256u32) { // <|endoftext|>
             done = true
         } else {
@@ -1207,10 +1340,10 @@ fn stories_generate_and_respond(
                 ss_flush_stream_token(stream, tok, next_tok, &mut pending_utf8, req_id.as_str(), "TinyStories-8M")
             };
             step = step + 1usize;
-            if(step < max_new and { pos < m.max_pos }) {
+            if(step < eff_max_new and { pos < m.max_pos }) {
                 let logits_opt = stories_forward_step_traced(
                     m, next_tok, pos, &mut k_cache, &mut v_cache, true,
-                    &mut com_r_heads, &mut com_kv, &mut layer_traces
+                    &mut com_r_heads, &mut com_kv, &mut layer_traces, &mut layer_trace_next, layer_trace_cap
                 );
                 match(logits_opt) {
                     Some(logits) =>
@@ -1322,12 +1455,13 @@ pub fn cli_serve_stories(argv: &Vec<String>) / {Console, Process, ProcessEnviron
 
     let mut audit_ring = audit_ring_new();
     let mut req_seq = 1u64;
+    let model_max_pos = model.max_pos;
 
     while({ true }) {
         match(TcpListener::accept(&tcp)) {
             Ok((mut stream, _peer)) =>
                 match(ss_read_http(&mut stream)) {
-                    Some((method, path, body)) =>
+                    HttpReadResult::Request(method, path, body) =>
                         if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
                             ss_send_json(&mut stream, 200u32, "{\"ok\":true,\"model\":\"TinyStories-8M\",\"sampling\":\"beacon-drbg-v1\",\"streaming\":true,\"audit_trace\":true}")
                         } else if(method.as_str() == "POST" and { path.as_str() == "/v1/audit-trace" }) {
@@ -1340,23 +1474,36 @@ pub fn cli_serve_stories(argv: &Vec<String>) / {Console, Process, ProcessEnviron
                                         ss_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
                                     } else {
                                         let max_toks = ss_extract_max_tokens(&obj);
-                                        let sreq = ss_extract_sampling_req(&obj, prompt.as_str(), req_seq);
-                                        req_seq = req_seq + 1u64;
-                                        let t_inf = monotonic();
-                                        let mut pids = qwen_encode_text(&tok, prompt.as_bytes());
-                                        if(pids.len() == 0usize) { Vec::push(&mut pids, 50256u32) };
-                                        let (ntok, surprisal_mb) = stories_generate_and_respond(
-                                            &mut stream, &model, &tok, &pids, max_toks, &sreq, &mut audit_ring
-                                        );
-                                        let inf_ms = (monotonic() - t_inf) / 1000000i64;
-                                        println(("[serve-stories] " + (ntok as i64) + " tok in " + inf_ms + " ms | temp=" + ss_format_f64_fixed(sreq.temperature as f64, 2usize).as_str() + " | surprisal=" + (surprisal_mb as i64) + " mbit | stream=" + (if(sreq.stream) { "true" } else { "false" })).as_str())
+                                        let pids = qwen_encode_text(&tok, prompt.as_bytes());
+                                        let pn = pids.len();
+                                        if(pn == 0usize or { pn >= model_max_pos } or { pn > STORIES_MAX_PROMPT_TOKENS }) {
+                                            ss_send_json(&mut stream, 400u32, "{\"error\":\"Prompt token length out of bounds (max 1024 and < max_pos)\"}")
+                                        } else {
+                                            let avail = model_max_pos - pn;
+                                            let clamped_max_toks = if(max_toks > avail) { avail } else { max_toks };
+                                            let sreq = ss_extract_sampling_req(&obj, prompt.as_str(), req_seq);
+                                            req_seq = req_seq + 1u64;
+                                            let t_inf = monotonic();
+                                            let (ntok, surprisal_mb) = stories_generate_and_respond(
+                                                &mut stream, &model, &tok, &pids, clamped_max_toks, &sreq, &mut audit_ring
+                                            );
+                                            let inf_ms = (monotonic() - t_inf) / 1000000i64;
+                                            println(("[serve-stories] " + (ntok as i64) + " tok in " + inf_ms + " ms | temp=" + ss_format_f64_fixed(sreq.temperature as f64, 2usize).as_str() + " | surprisal=" + (surprisal_mb as i64) + " mbit | stream=" + (if(sreq.stream) { "true" } else { "false" })).as_str())
+                                        }
                                     },
                                 Err(_) => ss_send_json(&mut stream, 400u32, "{\"error\":\"Invalid JSON\"}")
                             }
                         } else {
                             ss_send_json(&mut stream, 404u32, "{\"error\":\"Not found\"}")
                         },
-                    None => ()
+                    HttpReadResult::BadRequest(msg) =>
+                        let resp = String::from("{\"error\":\"") + json_escape_utf8(msg.as_str()).as_str() + "\"}";
+                        ss_send_json(&mut stream, 400u32, resp.as_str()),
+                    HttpReadResult::PayloadTooLarge =>
+                        ss_send_json(&mut stream, 413u32, "{\"error\":\"Payload too large (max 131072 bytes)\"}"),
+                    HttpReadResult::TimedOut =>
+                        ss_send_json(&mut stream, 408u32, "{\"error\":\"Request read timeout\"}"),
+                    HttpReadResult::Closed => ()
                 },
             Err(_) => ()
         }

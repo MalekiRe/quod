@@ -47,10 +47,12 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hmac
 import http.client
 import json
 import math
 import os
+import secrets
 import struct
 import sys
 import threading
@@ -73,6 +75,127 @@ from adapters.quod_vllm_hook import (  # noqa: E402
 )
 
 LN2 = math.log(2.0)
+
+MAX_TEMPERATURE = 2.0
+MAX_UPSTREAM_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_UPSTREAM_SSE_LINE_BYTES = 64 * 1024     # 64 KiB
+MAX_LAYER_TRACES_PER_ENTRY = 2048
+ALLOWED_OPENAI_KEYS = frozenset(
+    {
+        "model",
+        "messages",
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "stream",
+        "stop",
+        "n",
+        "logprobs",
+        "top_logprobs",
+        "seed",
+        "user",
+    }
+)
+
+
+def _parse_int_field(
+    val: Any,
+    name: str,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> int:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"Invalid integer field '{name}'")
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError(f"Invalid integer field '{name}'")
+        try:
+            n = int(s, 10)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer field '{name}'") from exc
+    else:
+        raise ValueError(f"Invalid integer field '{name}'")
+    if min_val is not None and n < min_val:
+        raise ValueError(f"Field '{name}' must be >= {min_val}")
+    if max_val is not None and n > max_val:
+        raise ValueError(f"Field '{name}' must be <= {max_val}")
+    return n
+
+
+def _parse_temperature(raw_temp: Any) -> float:
+    if raw_temp is None:
+        return 0.0
+    if isinstance(raw_temp, bool):
+        raise ValueError("Invalid temperature: boolean not allowed")
+    try:
+        temp = float(raw_temp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid temperature: must be a finite number") from exc
+    if not math.isfinite(temp) or temp < 0.0 or temp > MAX_TEMPERATURE:
+        raise ValueError(f"Invalid temperature: must be finite and in [0.0, {MAX_TEMPERATURE}]")
+    return temp
+
+
+def _is_loopback_host_header(host_hdr: Optional[str]) -> bool:
+    if not host_hdr or not isinstance(host_hdr, str):
+        return False
+    h = host_hdr.strip().lower()
+    if not h:
+        return False
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        addr = h[1:end]
+        rest = h[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return False
+        return addr == "::1"
+    if ":" in h:
+        host_part, port_part = h.rsplit(":", 1)
+        if not port_part.isdigit():
+            return False
+        h = host_part
+    return h in ("127.0.0.1", "localhost")
+
+
+def _is_cross_origin(origin_hdr: Optional[str], host_hdr: Optional[str]) -> bool:
+    if origin_hdr is None:
+        return False
+    origin = origin_hdr.strip()
+    if not origin:
+        return True
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return True
+    if host_hdr and parsed.netloc.lower() == host_hdr.strip().lower():
+        return False
+    return True
+
+
+def _read_bounded(resp: Any, max_bytes: int) -> bytes:
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Upstream response exceeded {max_bytes} byte limit")
+    return data
+
+
+def _write_token_file_0600(token: str, path: Path) -> Optional[str]:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, (token + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        return str(path)
+    except OSError:
+        return None
 
 
 def _decode_hex_32(val: Any) -> Optional[bytes]:
@@ -187,17 +310,67 @@ class AuditTraceStore:
         (e.g. `QuodLayerCommitmentTap`). If a trace entry already exists in the ring buffer for
         `session_id`, merge immediately; otherwise stage for the completing request.
         """
-        sid = str(payload.get("session_id") or payload.get("session_id_hex") or "").strip()
-        if not sid:
-            raise ValueError("Missing session_id")
+        raw_sid = payload.get("session_id") if "session_id" in payload else payload.get("session_id_hex")
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            raise ValueError("Missing or invalid session_id")
+        sid = raw_sid.strip()
+
+        normalized: Dict[str, Any] = {"session_id": sid}
+        if payload.get("com_r_heads") is not None:
+            if not isinstance(payload["com_r_heads"], str):
+                raise ValueError("Invalid com_r_heads")
+            normalized["com_r_heads"] = payload["com_r_heads"]
+        if payload.get("com_kv") is not None:
+            if not isinstance(payload["com_kv"], str):
+                raise ValueError("Invalid com_kv")
+            normalized["com_kv"] = payload["com_kv"]
+
+        if "layers" in payload and payload["layers"] is not None:
+            raw_layers = payload["layers"]
+            if not isinstance(raw_layers, list):
+                raise ValueError("Field 'layers' must be a list")
+            if len(raw_layers) > MAX_LAYER_TRACES_PER_ENTRY:
+                raise ValueError(f"Too many layers (max {MAX_LAYER_TRACES_PER_ENTRY})")
+            norm_layers: List[Dict[str, Any]] = []
+            for idx, rec in enumerate(raw_layers):
+                if not isinstance(rec, dict) or "layer" not in rec:
+                    raise ValueError(f"Invalid layer record at index {idx}")
+                nrec = dict(rec)
+                nrec["layer"] = _parse_int_field(rec["layer"], "layer", min_val=0)
+                if "token_pos" in rec and rec["token_pos"] is not None:
+                    nrec["token_pos"] = _parse_int_field(rec["token_pos"], "token_pos", min_val=0)
+                if "hidden_dim" in rec and rec["hidden_dim"] is not None:
+                    nrec["hidden_dim"] = _parse_int_field(rec["hidden_dim"], "hidden_dim", min_val=1)
+                if "inter_dim" in rec and rec["inter_dim"] is not None:
+                    nrec["inter_dim"] = _parse_int_field(rec["inter_dim"], "inter_dim", min_val=1)
+                norm_layers.append(nrec)
+            normalized["layers"] = norm_layers
+        elif "layer" in payload:
+            normalized["layer"] = _parse_int_field(payload["layer"], "layer", min_val=0)
+            if "token_pos" in payload and payload["token_pos"] is not None:
+                normalized["token_pos"] = _parse_int_field(payload["token_pos"], "token_pos", min_val=0)
+            if "hidden_dim" in payload and payload["hidden_dim"] is not None:
+                normalized["hidden_dim"] = _parse_int_field(payload["hidden_dim"], "hidden_dim", min_val=1)
+            if "inter_dim" in payload and payload["inter_dim"] is not None:
+                normalized["inter_dim"] = _parse_int_field(payload["inter_dim"], "inter_dim", min_val=1)
+            for hkey in ("hidden_in_hash", "qkv_hash", "ffn_hash", "hidden_out_hash", "layer_commit"):
+                if payload.get(hkey) is not None:
+                    if not isinstance(payload[hkey], str):
+                        raise ValueError(f"Invalid string field '{hkey}'")
+                    normalized[hkey] = payload[hkey]
+            if payload.get("activation_summary") is not None:
+                if not isinstance(payload["activation_summary"], dict):
+                    raise ValueError("Invalid activation_summary")
+                normalized["activation_summary"] = payload["activation_summary"]
+
         with self._lock:
-            self._ingested[sid] = dict(payload)
+            self._ingested[sid] = normalized
             if len(self._ingested) > max(128, (self._ring.maxlen or 64) * 2):
                 oldest_key = next(iter(self._ingested))
                 self._ingested.pop(oldest_key, None)
             for entry in reversed(self._ring):
                 if entry["session_id"] == sid or entry["audit_trace_id"] == sid:
-                    self._merge_ingested_into_entry(entry, payload)
+                    self._merge_ingested_into_entry(entry, normalized)
                     return entry
         return {"ok": True, "staged": True, "session_id": sid}
 
@@ -210,14 +383,45 @@ class AuditTraceStore:
         if isinstance(ext.get("layers"), list):
             for layer_rec in ext["layers"]:
                 if isinstance(layer_rec, dict) and "layer" in layer_rec:
-                    entry["layer_traces"].append(layer_rec)
+                    rec = {
+                        "layer": _parse_int_field(layer_rec["layer"], "layer", min_val=0),
+                        "token_pos": _parse_int_field(
+                            layer_rec.get("token_pos", entry["target_token_pos"]),
+                            "token_pos",
+                            min_val=0,
+                        ),
+                        "hidden_dim": _parse_int_field(
+                            layer_rec.get("hidden_dim", entry["hidden_dim"]),
+                            "hidden_dim",
+                            min_val=1,
+                        ),
+                        "inter_dim": _parse_int_field(
+                            layer_rec.get("inter_dim", entry["inter_dim"]),
+                            "inter_dim",
+                            min_val=1,
+                        ),
+                        "hidden_in_hash": str(layer_rec.get("hidden_in_hash", entry["hidden_in_hash"])),
+                        "qkv_hash": str(layer_rec.get("qkv_hash", entry["qkv_hash"])),
+                        "ffn_hash": str(layer_rec.get("ffn_hash", entry["ffn_hash"])),
+                        "hidden_out_hash": str(layer_rec.get("hidden_out_hash", entry["hidden_out_hash"])),
+                        "layer_commit": str(layer_rec.get("layer_commit", entry["layer_commit"])),
+                        "activation_summary": layer_rec.get("activation_summary") or entry["activation_summary"],
+                        "source": "worker_forward_hook",
+                    }
+                    entry["layer_traces"].append(rec)
         elif "layer" in ext:
             entry["layer_traces"].append(
                 {
-                    "layer": int(ext["layer"]),
-                    "token_pos": int(ext.get("token_pos", entry["target_token_pos"])),
-                    "hidden_dim": int(ext.get("hidden_dim", entry["hidden_dim"])),
-                    "inter_dim": int(ext.get("inter_dim", entry["inter_dim"])),
+                    "layer": _parse_int_field(ext["layer"], "layer", min_val=0),
+                    "token_pos": _parse_int_field(
+                        ext.get("token_pos", entry["target_token_pos"]), "token_pos", min_val=0
+                    ),
+                    "hidden_dim": _parse_int_field(
+                        ext.get("hidden_dim", entry["hidden_dim"]), "hidden_dim", min_val=1
+                    ),
+                    "inter_dim": _parse_int_field(
+                        ext.get("inter_dim", entry["inter_dim"]), "inter_dim", min_val=1
+                    ),
                     "hidden_in_hash": str(ext.get("hidden_in_hash", entry["hidden_in_hash"])),
                     "qkv_hash": str(ext.get("qkv_hash", entry["qkv_hash"])),
                     "ffn_hash": str(ext.get("ffn_hash", entry["ffn_hash"])),
@@ -227,6 +431,8 @@ class AuditTraceStore:
                     "source": "worker_forward_hook",
                 }
             )
+        if len(entry["layer_traces"]) > MAX_LAYER_TRACES_PER_ENTRY:
+            entry["layer_traces"] = entry["layer_traces"][-MAX_LAYER_TRACES_PER_ENTRY:]
         entry["trace_source"] = "worker_forward_hook"
 
     def record(self, entry: Dict[str, Any]) -> None:
@@ -253,19 +459,36 @@ class AuditTraceStore:
             if target_entry is None:
                 return None
 
-            want_layer = target_entry["target_layer"] if layer is None else int(layer)
-            want_pos = target_entry["target_token_pos"] if token_pos is None else int(token_pos)
+            want_layer = (
+                target_entry["target_layer"]
+                if layer is None
+                else _parse_int_field(layer, "layer", min_val=0)
+            )
+            want_pos = (
+                target_entry["target_token_pos"]
+                if token_pos is None
+                else _parse_int_field(token_pos, "token_pos", min_val=0)
+            )
 
             chosen: Optional[Dict[str, Any]] = None
             exact_match = False
             for lt in target_entry.get("layer_traces", []):
-                if int(lt.get("layer", -1)) == want_layer and int(lt.get("token_pos", -1)) == want_pos:
+                try:
+                    lt_layer = int(lt.get("layer", -1))
+                    lt_pos = int(lt.get("token_pos", -1))
+                except (ValueError, TypeError):
+                    continue
+                if lt_layer == want_layer and lt_pos == want_pos:
                     chosen = lt
                     exact_match = True
                     break
             if chosen is None:
                 for lt in target_entry.get("layer_traces", []):
-                    if int(lt.get("layer", -1)) == want_layer:
+                    try:
+                        lt_layer = int(lt.get("layer", -1))
+                    except (ValueError, TypeError):
+                        continue
+                    if lt_layer == want_layer:
                         chosen = lt
                         break
             if chosen is None and target_entry.get("layer_traces"):
@@ -315,6 +538,8 @@ class QuodVllmProxyConfig:
         inter_dim: int = 18944,
         ring_size: int = 64,
         timeout: float = 120.0,
+        ingest_token: Optional[str] = None,
+        ingest_token_file: Optional[str] = None,
     ) -> None:
         self.upstream = upstream.rstrip("/")
         self.upstream_chat_url = _normalize_upstream_chat_url(upstream)
@@ -327,6 +552,25 @@ class QuodVllmProxyConfig:
         self.traces = AuditTraceStore(maxlen=ring_size)
         self._seq_lock = threading.Lock()
         self._req_seq = 0
+
+        explicit = (ingest_token or "").strip()
+        env_tok = os.environ.get("QUOD_INGEST_TOKEN", "").strip()
+        self.ingest_token_path: Optional[str] = None
+        if explicit:
+            self.ingest_token = explicit
+            self.ingest_token_auto = False
+        elif env_tok:
+            self.ingest_token = env_tok
+            self.ingest_token_auto = False
+        else:
+            self.ingest_token = secrets.token_hex(32)
+            self.ingest_token_auto = True
+            tok_path = (
+                Path(ingest_token_file)
+                if ingest_token_file
+                else Path.home() / ".local" / "share" / "quod" / "vllm_proxy_ingest.token"
+            )
+            self.ingest_token_path = _write_token_file_0600(self.ingest_token, tok_path)
 
     def next_seq(self) -> int:
         with self._seq_lock:
@@ -348,7 +592,7 @@ class QuodVllmProxyConfig:
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=1.5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(_read_bounded(resp, 64 * 1024).decode("utf-8"))
             res = data.get("result")
             if isinstance(res, dict):
                 for key in ("epoch_beacon", "beacon_hex", "tip_hash"):
@@ -520,24 +764,65 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
+        def _check_audit_trace_host_and_origin(self) -> bool:
+            host_hdr = self.headers.get("Host")
+            if not _is_loopback_host_header(host_hdr):
+                self._send_json(403, {"ok": False, "error": "Forbidden: loopback Host header required"})
+                return False
+            origin_hdr = self.headers.get("Origin")
+            if _is_cross_origin(origin_hdr, host_hdr):
+                self._send_json(403, {"ok": False, "error": "Forbidden: cross-origin request rejected"})
+                return False
+            return True
+
+        def _check_ingest_auth(self) -> bool:
+            auth = (self.headers.get("Authorization") or "").strip()
+            parts = auth.split(None, 1)
+            if len(parts) != 2 or parts[0].lower() != "bearer":
+                self._send_json(401, {"ok": False, "error": "Unauthorized: Bearer token required"})
+                return False
+            provided = parts[1].strip()
+            if not hmac.compare_digest(provided, cfg.ingest_token):
+                self._send_json(401, {"ok": False, "error": "Unauthorized: invalid Bearer token"})
+                return False
+            return True
+
         def do_POST(self) -> None:
+            if self.path == "/v1/audit-trace" or self.path.startswith("/v1/audit-trace/"):
+                if not self._check_audit_trace_host_and_origin():
+                    return
+                if self.path == "/v1/audit-trace/ingest":
+                    if not self._check_ingest_auth():
+                        return
+
             body = self._read_json_body()
             if body is None:
                 self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
                 return
 
             if self.path == "/v1/audit-trace":
-                sid = str(body.get("session_id") or body.get("session_id_hex") or "").strip()
-                if not sid:
-                    self._send_json(400, {"ok": False, "error": "Missing session_id"})
+                raw_sid = body.get("session_id") if "session_id" in body else body.get("session_id_hex")
+                if not isinstance(raw_sid, str) or not raw_sid.strip():
+                    self._send_json(400, {"ok": False, "error": "Missing or invalid session_id"})
                     return
-                layer = body.get("layer")
-                tpos = body.get("token_pos")
-                res = cfg.traces.lookup(
-                    sid,
-                    layer=int(layer) if layer is not None else None,
-                    token_pos=int(tpos) if tpos is not None else None,
-                )
+                sid = raw_sid.strip()
+                raw_layer = body.get("layer")
+                raw_tpos = body.get("token_pos")
+                try:
+                    layer_val = (
+                        _parse_int_field(raw_layer, "layer", min_val=0)
+                        if raw_layer is not None
+                        else None
+                    )
+                    tpos_val = (
+                        _parse_int_field(raw_tpos, "token_pos", min_val=0)
+                        if raw_tpos is not None
+                        else None
+                    )
+                    res = cfg.traces.lookup(sid, layer=layer_val, token_pos=tpos_val)
+                except (ValueError, TypeError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
                 if res is None:
                     self._send_json(404, {"ok": False, "error": "Audit trace session not found"})
                 else:
@@ -547,7 +832,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             if self.path == "/v1/audit-trace/ingest":
                 try:
                     res = cfg.traces.ingest_external_trace(body)
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 self._send_json(200, {"ok": True, "ingested": True, "session_id": res.get("session_id")})
@@ -564,18 +849,28 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             prompt_text = _extract_prompt_text(body)
             stream = bool(body.get("stream", False))
 
-            raw_temp = body.get("temperature", 0.0)
             try:
-                temperature = float(raw_temp) if raw_temp is not None else 0.0
-            except (TypeError, ValueError):
-                temperature = 0.0
-            if not math.isfinite(temperature) or temperature < 0.0:
-                temperature = 0.0
+                temperature = _parse_temperature(body.get("temperature", 0.0))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
 
+            if "top_logprobs" in body and body["top_logprobs"] is not None:
+                try:
+                    _parse_int_field(body["top_logprobs"], "top_logprobs", min_val=1, max_val=20)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+            has_verified_beacon = False
             beacon_bytes = _decode_hex_32(body.get("beacon_hex"))
-            if beacon_bytes is None and cfg.quod_node:
+            if beacon_bytes is not None:
+                has_verified_beacon = True
+            elif cfg.quod_node:
                 node_beacon = cfg.fetch_node_beacon_hex()
                 beacon_bytes = _decode_hex_32(node_beacon)
+                if beacon_bytes is not None:
+                    has_verified_beacon = True
 
             sid_raw = body.get("session_id_hex") or body.get("session_id")
             session_bytes = _decode_hex_32(sid_raw)
@@ -593,15 +888,12 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             if beacon_bytes is None:
                 beacon_bytes = blake3_hash(b"QUOD-DEFAULT-BEACON-V1" + session_bytes)
 
-            beacon_seeded = temperature > 1e-6
+            beacon_seeded = has_verified_beacon and (temperature > 1e-6)
             seed_val = derive_beacon_seed_int(beacon_bytes, session_bytes, 0)
 
-            # Build clean OpenAI upstream payload (strip Quod-only keys so strict servers don't reject them)
-            up_body = {
-                k: v
-                for k, v in body.items()
-                if k not in ("beacon_hex", "session_id_hex", "session_id")
-            }
+            # Strict OpenAI key allowlist: strips Quod-only keys AND surprisal-gaming parameters
+            # (logit_bias, top_k, top_p, presence_penalty, frequency_penalty, min_p, etc.)
+            up_body = {k: v for k, v in body.items() if k in ALLOWED_OPENAI_KEYS}
             if cfg.default_model and not up_body.get("model"):
                 up_body["model"] = cfg.default_model
             up_body["temperature"] = temperature
@@ -632,11 +924,13 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
 
             payload_bytes = json.dumps(up_body).encode("utf-8")
             conn = conn_cls(host, port, timeout=cfg.timeout)
+            response_started = False
             try:
                 conn.request("POST", path, body=payload_bytes, headers=up_headers)
                 up_resp = conn.getresponse()
                 if up_resp.status >= 400:
-                    err_raw = up_resp.read()
+                    err_raw = _read_bounded(up_resp, MAX_UPSTREAM_JSON_BYTES)
+                    response_started = True
                     self.send_response(up_resp.status)
                     self.send_header("Content-Type", up_resp.getheader("Content-Type", "application/json"))
                     self.send_header("Content-Length", str(len(err_raw)))
@@ -646,6 +940,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                     return
 
                 if stream:
+                    response_started = True
                     self._relay_sse_stream(
                         up_resp=up_resp,
                         prompt_text=prompt_text,
@@ -657,7 +952,8 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         session_bytes=session_bytes,
                     )
                 else:
-                    raw = up_resp.read()
+                    raw = _read_bounded(up_resp, MAX_UPSTREAM_JSON_BYTES)
+                    response_started = True
                     self._relay_json_response(
                         raw=raw,
                         prompt_text=prompt_text,
@@ -669,7 +965,8 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         session_bytes=session_bytes,
                     )
             except Exception as exc:
-                self._send_json(502, {"ok": False, "error": f"Upstream error: {exc}"})
+                if not response_started:
+                    self._send_json(502, {"ok": False, "error": f"Upstream error: {exc}"})
             finally:
                 conn.close()
 
@@ -700,7 +997,8 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 surprisal_mb, lp_count, lp_source, raw_lps = extract_surprisal_from_openai_choice(choice0)
                 token_count = comp_tokens if comp_tokens > 0 else lp_count
             else:
-                surprisal_mb, lp_count, lp_source, raw_lps = 0, 0, "greedy_zero", []
+                lp_tag = "unverified_beacon" if temperature > 1e-6 else "greedy_zero"
+                surprisal_mb, lp_count, lp_source, raw_lps = 0, 0, lp_tag, []
                 token_count = comp_tokens if comp_tokens > 0 else max(0, len(output_text.split()))
 
             trace_entry = _build_proxy_trace_entry(
@@ -750,106 +1048,128 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
+            self.wfile.flush()
 
             model_name = model_fallback
             out_parts: List[str] = []
             raw_lps: List[float] = []
             surprisal_mb = 0
-            lp_source = "greedy_zero" if not beacon_seeded else "unavailable"
+            lp_source = (
+                "unavailable"
+                if beacon_seeded
+                else ("unverified_beacon" if temperature > 1e-6 else "greedy_zero")
+            )
             chunk_tokens = 0
             prompt_tokens = max(1, len(prompt_text.split()))
             saw_done = False
 
-            while True:
-                line_bytes = up_resp.readline()
-                if not line_bytes:
-                    break
-                line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line:
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                payload_str = line[5:].strip()
-                if payload_str == "[DONE]":
-                    saw_done = True
-                    break
+            try:
+                while True:
+                    line_bytes = up_resp.readline(MAX_UPSTREAM_SSE_LINE_BYTES + 1)
+                    if not line_bytes:
+                        break
+                    if len(line_bytes) > MAX_UPSTREAM_SSE_LINE_BYTES:
+                        raise ValueError(
+                            f"Upstream SSE line exceeded {MAX_UPSTREAM_SSE_LINE_BYTES} byte limit"
+                        )
+                    line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not line:
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    payload_str = line[5:].strip()
+                    if payload_str == "[DONE]":
+                        saw_done = True
+                        break
 
-                # Forward token frame IMMEDIATELY to client!
-                self.wfile.write(f"data: {payload_str}\n\n".encode("utf-8"))
+                    # Forward token frame IMMEDIATELY to client!
+                    self.wfile.write(f"data: {payload_str}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                    try:
+                        ev = json.loads(payload_str)
+                    except Exception:
+                        continue
+                    if isinstance(ev, dict):
+                        if ev.get("model"):
+                            model_name = str(ev["model"])
+                        usage = ev.get("usage")
+                        if isinstance(usage, dict):
+                            if usage.get("prompt_tokens"):
+                                prompt_tokens = int(usage["prompt_tokens"])
+                            if usage.get("completion_tokens"):
+                                chunk_tokens = max(chunk_tokens, int(usage["completion_tokens"]))
+                        choices = ev.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            c0 = choices[0]
+                            delta = c0.get("delta") or {}
+                            piece = delta.get("content")
+                            if isinstance(piece, str) and piece:
+                                out_parts.append(piece)
+                                chunk_tokens += 1
+                            if beacon_seeded:
+                                mb, cnt, src, lps = extract_surprisal_from_openai_choice(c0)
+                                if cnt > 0:
+                                    surprisal_mb += mb
+                                    raw_lps.extend(lps)
+                                    lp_source = src
+
+                output_text = "".join(out_parts)
+                token_count = len(raw_lps) if (beacon_seeded and raw_lps) else chunk_tokens
+                trace_entry = _build_proxy_trace_entry(
+                    cfg=cfg,
+                    session_bytes=session_bytes,
+                    beacon_bytes=beacon_bytes,
+                    model_name=model_name,
+                    prompt_text=prompt_text,
+                    output_text=output_text,
+                    prompt_tokens=prompt_tokens,
+                    token_count=token_count,
+                    surprisal_mb=surprisal_mb,
+                    raw_logprobs=raw_lps,
+                    logprobs_source=lp_source,
+                )
+                cfg.traces.record(trace_entry)
+
+                final_chunk = {
+                    "id": f"chatcmpl-{session_bytes.hex()[:16]}",
+                    "object": "chat.completion.chunk",
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": token_count,
+                        "total_tokens": prompt_tokens + token_count,
+                    },
+                    "quod_sampling": {
+                        "surprisal_millibits": surprisal_mb,
+                        "token_count": token_count,
+                        "temperature": temperature,
+                        "beacon_seeded": beacon_seeded,
+                        "session_id": session_bytes.hex(),
+                        "audit_trace_id": trace_entry["audit_trace_id"],
+                        "beacon_hex": beacon_bytes.hex(),
+                        "seed": seed_val,
+                        "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
+                        "logprobs_source": lp_source,
+                    },
+                }
+                self.wfile.write(f"data: {json.dumps(final_chunk, separators=(',', ':'))}\n\n".encode("utf-8"))
+                if saw_done or True:
+                    self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-
+            except Exception as exc:
+                # SSE headers are already sent; NEVER call _send_json(502, ...) here.
                 try:
-                    ev = json.loads(payload_str)
+                    err_ev = json.dumps(
+                        {"error": {"message": f"Upstream stream error: {exc}", "type": "proxy_stream_error"}},
+                        separators=(",", ":"),
+                    )
+                    self.wfile.write(f"data: {err_ev}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
                 except Exception:
-                    continue
-                if isinstance(ev, dict):
-                    if ev.get("model"):
-                        model_name = str(ev["model"])
-                    usage = ev.get("usage")
-                    if isinstance(usage, dict):
-                        if usage.get("prompt_tokens"):
-                            prompt_tokens = int(usage["prompt_tokens"])
-                        if usage.get("completion_tokens"):
-                            chunk_tokens = max(chunk_tokens, int(usage["completion_tokens"]))
-                    choices = ev.get("choices") or []
-                    if choices and isinstance(choices[0], dict):
-                        c0 = choices[0]
-                        delta = c0.get("delta") or {}
-                        piece = delta.get("content")
-                        if isinstance(piece, str) and piece:
-                            out_parts.append(piece)
-                            chunk_tokens += 1
-                        if beacon_seeded:
-                            mb, cnt, src, lps = extract_surprisal_from_openai_choice(c0)
-                            if cnt > 0:
-                                surprisal_mb += mb
-                                raw_lps.extend(lps)
-                                lp_source = src
-
-            output_text = "".join(out_parts)
-            token_count = len(raw_lps) if (beacon_seeded and raw_lps) else chunk_tokens
-            trace_entry = _build_proxy_trace_entry(
-                cfg=cfg,
-                session_bytes=session_bytes,
-                beacon_bytes=beacon_bytes,
-                model_name=model_name,
-                prompt_text=prompt_text,
-                output_text=output_text,
-                prompt_tokens=prompt_tokens,
-                token_count=token_count,
-                surprisal_mb=surprisal_mb,
-                raw_logprobs=raw_lps,
-                logprobs_source=lp_source,
-            )
-            cfg.traces.record(trace_entry)
-
-            final_chunk = {
-                "id": f"chatcmpl-{session_bytes.hex()[:16]}",
-                "object": "chat.completion.chunk",
-                "model": model_name,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": token_count,
-                    "total_tokens": prompt_tokens + token_count,
-                },
-                "quod_sampling": {
-                    "surprisal_millibits": surprisal_mb,
-                    "token_count": token_count,
-                    "temperature": temperature,
-                    "beacon_seeded": beacon_seeded,
-                    "session_id": session_bytes.hex(),
-                    "audit_trace_id": trace_entry["audit_trace_id"],
-                    "beacon_hex": beacon_bytes.hex(),
-                    "seed": seed_val,
-                    "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
-                    "logprobs_source": lp_source,
-                },
-            }
-            self.wfile.write(f"data: {json.dumps(final_chunk, separators=(',', ':'))}\n\n".encode("utf-8"))
-            if saw_done or True:
-                self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+                    pass
 
     return QuodVllmProxyHandler
 
@@ -885,6 +1205,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--inter-dim", type=int, default=18944, help="Model FFN intermediate dim (default: 18944)")
     parser.add_argument("--ring-size", type=int, default=64, help="Audit trace ring buffer capacity (default: 64)")
     parser.add_argument("--timeout", type=float, default=120.0, help="Upstream request timeout in seconds")
+    parser.add_argument(
+        "--ingest-token",
+        default=None,
+        help="Bearer token required for POST /v1/audit-trace/ingest (or QUOD_INGEST_TOKEN env; auto-generated 0600 if omitted)",
+    )
     parser.add_argument("--allow-non-loopback", action="store_true", help="Allow binding non-loopback address")
     args = parser.parse_args(argv)
 
@@ -903,6 +1228,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         inter_dim=args.inter_dim,
         ring_size=args.ring_size,
         timeout=args.timeout,
+        ingest_token=args.ingest_token,
     )
     srv = create_proxy_server(args.listen, cfg)
     print("========================================================================")
@@ -910,7 +1236,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("========================================================================")
     print(f"  Listen     : http://{args.listen}/v1/chat/completions")
     print(f"  Audit API  : http://{args.listen}/v1/audit-trace")
-    print(f"  Hook Ingest: http://{args.listen}/v1/audit-trace/ingest")
+    print(f"  Hook Ingest: http://{args.listen}/v1/audit-trace/ingest (Bearer auth required)")
+    if cfg.ingest_token_auto:
+        if cfg.ingest_token_path:
+            print(f"  Ingest Tok : written (0600) to {cfg.ingest_token_path}")
+        else:
+            print(f"  Ingest Tok : {cfg.ingest_token}")
     print(f"  Upstream   : {cfg.upstream_chat_url}")
     if cfg.quod_node:
         print(f"  Quod Node  : {cfg.quod_node}")
