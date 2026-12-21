@@ -15,7 +15,11 @@ use std::host::{println, eprintln, monotonic, exit, Console, Clock, Process, Fil
 use std::intrinsics::{int_and, int_or, int_xor, int_shr};
 use std::vec::{Vec};
 
-use hash::{b3_hash, bytes32_zero, ct_eq_32, hex_32, file_lock_exclusive, file_lock_exclusive_blocking, file_unlock, disable_core_dumps};
+use hash::{
+    b3_hash, bytes32_zero, ct_eq_32, hex_32,
+    file_lock_exclusive, file_lock_exclusive_blocking, file_unlock,
+    disable_core_dumps, fsync_parent_dir,
+};
 use slh_dsa::{NETWORK_DEVNET, SlhKeypair, slh_keygen};
 use b3::{Digest};
 use merkle::{MerkleTree, compute_model_root, extract_chunk};
@@ -25,16 +29,18 @@ use audit_rules::{audit_check_solvency_with_burn};
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, BLOCKS_PER_DAY, FOUNDER_VEST_DAYS,
     EMISSION_HALF_LIFE_DIVISOR, TX_VERSION, BLOCK_MAX_SUBSIDY, CONSENSUS_KIND_POR,
-    MAX_CONSENSUS_TX_BYTES, MAX_TX_INPUTS_WALLET, TARGET_BLOCK_TIME_SECS,
+    MAX_CONSENSUS_TX_BYTES, MAX_CONSENSUS_TX_OUTPUTS, MAX_TX_INPUTS_WALLET, TARGET_BLOCK_TIME_SECS,
+    MAX_STORED_BLOCKS,
     GOV_OP_PROPOSE_WORKLOAD, GOV_OP_CHALLENGE_WORKLOAD, GOV_OP_RETIRE_WORKLOAD, GOV_OP_REGISTER_POR_REPLICA,
     FRAUD_HASH_MISMATCH, FRAUD_LOW_RANK, FRAUD_SPARSITY,
     ONCHAIN_WL_STATUS_ACTIVE, ONCHAIN_WL_STATUS_INVALIDATED, ONCHAIN_WL_STATUS_RETIRED,
     MAX_ONCHAIN_WORKLOADS, MAX_ONCHAIN_WORKLOADS_TOTAL,
-    TxIn, TxOut, Transaction, SlashRecord, GovernanceOp, OnChainWorkload, GenesisConfig, Ledger, Block, BlockHeader,
+    OutPoint, TxIn, TxOut, Transaction, SlashRecord, GovernanceOp, OnChainWorkload, GenesisConfig, Ledger, Block, BlockHeader,
     LedgerPorModel, LedgerPorReplica,
-    ChainSubmitResult, chain_manager_new, chain_submit_block, clone_genesis_config,
+    ChainSubmitResult, chain_manager_new, chain_submit_block, cm_store_block_bounded, clone_genesis_config,
+    mempool_new, mempool_add_tx, mempool_spent_outpoints,
     u128_max, checked_add_u128, checked_sub_u128,
-    push_u64_le_buf, push_u128_le_buf, read_u128_le_buf,
+    push_u32_le_buf, push_u64_le_buf, push_u128_le_buf, push_bytes32, read_u128_le_buf,
     u128_to_decimal_string, parse_u128_decimal, format_qod_amount,
     ledger_new_genesis, ledger_from_genesis, ledger_state_root,
     ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy,
@@ -56,13 +62,14 @@ use storage::{
     BLOCKS_PER_SEGMENT, CHECKPOINT_INTERVAL, MAX_INDEX_ENTRIES,
     TX_KIND_COINBASE, TX_KIND_SEND, TX_KIND_RECEIVE, TX_KIND_BOND,
     OutpointOwner, OnChainTxSummary,
-    save_chain_to_disk, load_chain_from_disk, append_block_to_disk,
+    save_chain_to_disk, save_chain_to_disk_force, load_chain_from_disk, load_chain_from_disk_with_por, append_block_to_disk,
     serialize_blocks_log, serialize_ledger_state, deserialize_ledger_state,
     storage_reconstruct_wallet_txs, storage_reconstruct_wallet_txs_with_state,
     storage_append_block_wallet_txs,
     save_por_regs_to_disk, load_por_regs_from_disk,
+    save_por_regs_v2_to_disk, load_por_regs_v2_from_disk,
 };
-use wallet::{wallet_generate, wallet_build_signed_tx};
+use wallet::{wallet_generate, wallet_build_signed_tx, wallet_build_signed_tx_excluding};
 use genesis_config::{
     genesis_build_mainnet, genesis_build_testnet,
     genesis_serialize_json, genesis_parse_json, genesis_verify_manifest,
@@ -2460,6 +2467,438 @@ pub fn run_governance_test() / {Console, Process, Clock, FileRead, FileWrite, Fi
     let _ = write_file_atomic(por_reg_file, corrupt_pr);
     check_gov(load_por_regs_from_disk(por_reg_dir).is_none(),
         "Suite 12j [H2]: Corrupted por_regs.bin fails BLAKE3 check and returns None!");
+
+    // 12k. Fixed-Point Round 3A Regressions:
+    //      [R2 H3] Live fork ancestry protected over redundant canonical copies in cm_store_block_bounded
+    //      [R2 H4] Longest valid prefix promoted despite invalid orphan descendant leaf
+    //      [R2 H8] In-block GOV_OP_REGISTER_POR_REPLICA NOT leaked by ledger_copy_registries
+    //      [R2 H5/H6/H11/M3] por_regs.bin v2 envelopes + v1 compat + load_chain_from_disk_with_por + save_chain_to_disk_force + checked parent-dir fsync
+    //      [R2 M1] Zero-duration retarget window clamp (ts == 0 init + actual_span == 0 -> min_span = expected/4)
+    //      [R2 M7] Mempool-excluded coin selection via wallet_build_signed_tx_excluding
+    //      [R2 M8] Shared MAX_CONSENSUS_TX_OUTPUTS = 4096 enforced in validate_spend_tx (4097 rejected, 4096 accepted)
+
+    // [R2 H3] Protect live fork ancestry over redundant canonical blocks & orphan leaves!
+    let mut cm_r3h3 = chain_manager_new(clone_genesis_config(&fair_cfg));
+    let dummy_sr = cm_r3h3.active.blocks[0].header.state_root;
+    let dummy_txr = compute_block_tx_root(&empty_spends, &empty_slashes);
+    // Build a synthetic canonical chain of 4093 blocks in cm_r3h3.active.blocks + all_blocks (total 4094 including genesis)
+    let mut prev_canon_h = cm_r3h3.active.tip_hash;
+    for(1u64..4094u64) { ch =>
+        let hdr_c = BlockHeader {
+            height: ch,
+            parent_hash: prev_canon_h,
+            state_root: dummy_sr,
+            tx_root: dummy_txr,
+            beacon_eta: g_seed32("r3h3-eta", ch),
+            proposer_pk: alice_kp.pk,
+            timestamp: 1785000000u64 + ch * 60u64,
+            consensus_proof_hash: g_seed32("r3h3-cp", ch),
+            version_bits: 0u32,
+        };
+        let hh_c = block_header_hash(&hdr_c);
+        let blk_c = Block {
+            header: hdr_c,
+            proposer_sig: Vec::new(),
+            consensus_kind: CONSENSUS_KIND_POR,
+            consensus_proof_bytes: Vec::new(),
+            txs: Vec::new(),
+            slashes: Vec::new(),
+        };
+        Vec::push(&mut cm_r3h3.active.blocks, clone_block(&blk_c));
+        Vec::push(&mut cm_r3h3.active.canonical_hashes, (hh_c, ch));
+        cm_r3h3.active.height = ch;
+        cm_r3h3.active.tip_hash = hh_c;
+        let _ = cm_store_block_bounded(&mut cm_r3h3, blk_c, hh_c);
+        prev_canon_h = hh_c
+    };
+    let canon_h1_hash = cm_r3h3.active.canonical_hashes[1].0;
+    // Add connected 2-block live fork (F1 -> F2) bringing all_blocks to exact MAX_STORED_BLOCKS (4096)!
+    let f1_hdr = BlockHeader {
+        height: 4093u64,
+        parent_hash: cm_r3h3.active.canonical_hashes[4092].0,
+        state_root: dummy_sr,
+        tx_root: dummy_txr,
+        beacon_eta: g_seed32("r3h3-f1-eta", 1u64),
+        proposer_pk: bob_kp.pk,
+        timestamp: 1785000000u64 + 4093u64 * 60u64,
+        consensus_proof_hash: g_seed32("r3h3-f1-cp", 1u64),
+        version_bits: 0u32,
+    };
+    let f1_hash = block_header_hash(&f1_hdr);
+    let f1_blk = Block {
+        header: f1_hdr, proposer_sig: Vec::new(), consensus_kind: CONSENSUS_KIND_POR,
+        consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new(),
+    };
+    let f2_hdr = BlockHeader {
+        height: 4094u64,
+        parent_hash: f1_hash,
+        state_root: dummy_sr,
+        tx_root: dummy_txr,
+        beacon_eta: g_seed32("r3h3-f2-eta", 1u64),
+        proposer_pk: bob_kp.pk,
+        timestamp: 1785000000u64 + 4094u64 * 60u64,
+        consensus_proof_hash: g_seed32("r3h3-f2-cp", 1u64),
+        version_bits: 0u32,
+    };
+    let f2_hash = block_header_hash(&f2_hdr);
+    let f2_blk = Block {
+        header: f2_hdr, proposer_sig: Vec::new(), consensus_kind: CONSENSUS_KIND_POR,
+        consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new(),
+    };
+    check_gov(cm_store_block_bounded(&mut cm_r3h3, f1_blk, f1_hash)
+        and { cm_store_block_bounded(&mut cm_r3h3, f2_blk, f2_hash) }
+        and { Vec::len(&cm_r3h3.all_blocks) == MAX_STORED_BLOCKS },
+        "Suite 12k [R2 H3]: Filled bounded block store to exact MAX_STORED_BLOCKS=4096 with live fork F1->F2");
+    // Store one more block F3 (child of F2): MUST evict redundant canonical block #1, NOT F1 or F2!
+    let f3_hdr = BlockHeader {
+        height: 4095u64,
+        parent_hash: f2_hash,
+        state_root: dummy_sr,
+        tx_root: dummy_txr,
+        beacon_eta: g_seed32("r3h3-f3-eta", 1u64),
+        proposer_pk: bob_kp.pk,
+        timestamp: 1785000000u64 + 4095u64 * 60u64,
+        consensus_proof_hash: g_seed32("r3h3-f3-cp", 1u64),
+        version_bits: 0u32,
+    };
+    let f3_hash = block_header_hash(&f3_hdr);
+    let f3_blk = Block {
+        header: f3_hdr, proposer_sig: Vec::new(), consensus_kind: CONSENSUS_KIND_POR,
+        consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new(),
+    };
+    check_gov(cm_store_block_bounded(&mut cm_r3h3, f3_blk, f3_hash)
+        and { Vec::len(&cm_r3h3.all_blocks) == MAX_STORED_BLOCKS },
+        "Suite 12k [R2 H3]: Storing F3 at full capacity succeeded");
+    let mut has_f1 = false;
+    let mut has_f2 = false;
+    let mut has_f3 = false;
+    let mut has_c1 = false;
+    for(0..Vec::len(&cm_r3h3.all_hashes)) { i =>
+        if(ct_eq_32(&cm_r3h3.all_hashes[i], &f1_hash)) { has_f1 = true };
+        if(ct_eq_32(&cm_r3h3.all_hashes[i], &f2_hash)) { has_f2 = true };
+        if(ct_eq_32(&cm_r3h3.all_hashes[i], &f3_hash)) { has_f3 = true };
+        if(ct_eq_32(&cm_r3h3.all_hashes[i], &canon_h1_hash)) { has_c1 = true };
+    };
+    check_gov(has_f1 and { has_f2 } and { has_f3 } and { not(has_c1) },
+        "Suite 12k [R2 H3]: Evicted redundant canonical block #1 FIRST while keeping live fork F1->F2->F3 intact!");
+
+    // Also test non-canonical fallback tier: when all_blocks has ONLY genesis + live fork P1->C1 + disconnected orphan leaves,
+    // storing a new block evicts oldest disconnected orphan leaf and NEVER evicts live fork parent P1!
+    let mut cm_r3h3b = chain_manager_new(clone_genesis_config(&fair_cfg));
+    let p1_hdr = BlockHeader {
+        height: 1u64, parent_hash: cm_r3h3b.active.tip_hash, state_root: dummy_sr,
+        tx_root: dummy_txr, beacon_eta: g_seed32("r3h3b-p1", 1u64), proposer_pk: bob_kp.pk,
+        timestamp: 1785000060u64, consensus_proof_hash: g_seed32("r3h3b-p1-cp", 1u64), version_bits: 0u32,
+    };
+    let p1_hash = block_header_hash(&p1_hdr);
+    let _ = cm_store_block_bounded(&mut cm_r3h3b, Block {
+        header: p1_hdr, proposer_sig: Vec::new(), consensus_kind: CONSENSUS_KIND_POR,
+        consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new(),
+    }, p1_hash);
+    let c1_hdr = BlockHeader {
+        height: 2u64, parent_hash: p1_hash, state_root: dummy_sr,
+        tx_root: dummy_txr, beacon_eta: g_seed32("r3h3b-c1", 1u64), proposer_pk: bob_kp.pk,
+        timestamp: 1785000120u64, consensus_proof_hash: g_seed32("r3h3b-c1-cp", 1u64), version_bits: 0u32,
+    };
+    let c1_hash = block_header_hash(&c1_hdr);
+    let _ = cm_store_block_bounded(&mut cm_r3h3b, Block {
+        header: c1_hdr, proposer_sig: Vec::new(), consensus_kind: CONSENSUS_KIND_POR,
+        consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new(),
+    }, c1_hash);
+    let mut first_disc_hash = bytes32_zero();
+    for(0u64..4093u64) { oi =>
+        let ohdr = BlockHeader {
+            height: 5u64, parent_hash: g_seed32("r3h3b-unknown-p", oi + 1u64), state_root: dummy_sr,
+            tx_root: dummy_txr, beacon_eta: g_seed32("r3h3b-o", oi + 1u64), proposer_pk: alice_kp.pk,
+            timestamp: 1785000300u64 + oi, consensus_proof_hash: g_seed32("r3h3b-ocp", oi + 1u64), version_bits: 0u32,
+        };
+        let ohash = block_header_hash(&ohdr);
+        if(oi == 0u64) { first_disc_hash = ohash };
+        let _ = cm_store_block_bounded(&mut cm_r3h3b, Block {
+            header: ohdr, proposer_sig: Vec::new(), consensus_kind: CONSENSUS_KIND_POR,
+            consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new(),
+        }, ohash);
+    };
+    let extra_hdr = BlockHeader {
+        height: 3u64, parent_hash: c1_hash, state_root: dummy_sr,
+        tx_root: dummy_txr, beacon_eta: g_seed32("r3h3b-c2", 1u64), proposer_pk: bob_kp.pk,
+        timestamp: 1785000180u64, consensus_proof_hash: g_seed32("r3h3b-c2-cp", 1u64), version_bits: 0u32,
+    };
+    let extra_hash = block_header_hash(&extra_hdr);
+    check_gov(cm_store_block_bounded(&mut cm_r3h3b, Block {
+        header: extra_hdr, proposer_sig: Vec::new(), consensus_kind: CONSENSUS_KIND_POR,
+        consensus_proof_bytes: Vec::new(), txs: Vec::new(), slashes: Vec::new(),
+    }, extra_hash), "Suite 12k [R2 H3]: Stored fork child c2 at full non-canonical capacity");
+    let mut b_has_p1 = false;
+    let mut b_has_c1 = false;
+    let mut b_has_o0 = false;
+    for(0..Vec::len(&cm_r3h3b.all_hashes)) { i =>
+        if(ct_eq_32(&cm_r3h3b.all_hashes[i], &p1_hash)) { b_has_p1 = true };
+        if(ct_eq_32(&cm_r3h3b.all_hashes[i], &c1_hash)) { b_has_c1 = true };
+        if(ct_eq_32(&cm_r3h3b.all_hashes[i], &first_disc_hash)) { b_has_o0 = true };
+    };
+    check_gov(b_has_p1 and { b_has_c1 } and { not(b_has_o0) },
+        "Suite 12k [R2 H3]: Non-canonical eviction evicted oldest disconnected orphan leaf and PROTECTED fork parent P1 & C1!");
+
+    // [R2 H4] Longest valid prefix promotion on orphan branch despite state-invalid leaf descendant!
+    let mut cm_r3h4 = chain_manager_new(clone_genesis_config(&fair_cfg));
+    let r3h4_a = g_slh_kp("r3h4-a", 1u64);
+    let r3h4_b = g_slh_kp("r3h4-b", 2u64);
+    let r3h4_rep_a = seal_sector(&Digest { bytes: r3h4_a.pk }, &por_mtree.model_id, 0u64, &por_sector0);
+    let r3h4_rep_b = seal_sector(&Digest { bytes: r3h4_b.pk }, &por_mtree.model_id, 0u64, &por_sector0);
+    reg_gov_por_on_ledger(&mut cm_r3h4.active, &r3h4_a.pk, &por_mtree, &r3h4_rep_a);
+    reg_gov_por_on_ledger(&mut cm_r3h4.active, &r3h4_b.pk, &por_mtree, &r3h4_rep_b);
+    let mut r3h4_br_a = ledger_clone_state(&cm_r3h4.active);
+    let mut r3h4_br_b = ledger_clone_state(&cm_r3h4.active);
+    let r3h4_cp_a1 = encode_por_consensus_proof(4u32, &prove_por(&r3h4_rep_a, &por_mtree, &synth_model, &Digest { bytes: r3h4_br_a.beacon_eta }, 4u32));
+    let r3h4_a1 = ledger_produce_block(&mut r3h4_br_a, &r3h4_a, None, &empty_spends, CONSENSUS_KIND_POR, &r3h4_cp_a1, 1786000060u64).unwrap();
+    check_gov(match(chain_submit_block(&mut cm_r3h4, r3h4_a1)) { ChainSubmitResult::Applied => true, _ => false },
+        "Suite 12k [R2 H4]: Active branch A at height 1");
+    // Build valid heavier branch B: B1 -> B2 (height 2 > height 1)
+    let r3h4_cp_b1 = encode_por_consensus_proof(4u32, &prove_por(&r3h4_rep_b, &por_mtree, &synth_model, &Digest { bytes: r3h4_br_b.beacon_eta }, 4u32));
+    let r3h4_b1 = ledger_produce_block(&mut r3h4_br_b, &r3h4_b, None, &empty_spends, CONSENSUS_KIND_POR, &r3h4_cp_b1, 1786000061u64).unwrap();
+    let r3h4_cp_b2 = encode_por_consensus_proof(4u32, &prove_por(&r3h4_rep_b, &por_mtree, &synth_model, &Digest { bytes: r3h4_br_b.beacon_eta }, 4u32));
+    let r3h4_b2 = ledger_produce_block(&mut r3h4_br_b, &r3h4_b, None, &empty_spends, CONSENSUS_KIND_POR, &r3h4_cp_b2, 1786000121u64).unwrap();
+    let r3h4_b2_hash = block_header_hash(&r3h4_b2.header);
+    // Attach a structurally valid (valid SLH-DSA sig, tx_root, consensus_proof_hash) but state-INVALID descendant B3_bad (bad state_root!)
+    let bad_b3_cp = r3h4_cp_b2;
+    let bad_b3_hdr = BlockHeader {
+        height: 3u64,
+        parent_hash: r3h4_b2_hash,
+        state_root: g_seed32("r3h4-corrupt-sr", 99u64),
+        tx_root: dummy_txr,
+        beacon_eta: g_seed32("r3h4-bad-eta", 99u64),
+        proposer_pk: r3h4_b.pk,
+        timestamp: 1786000181u64,
+        consensus_proof_hash: b3_hash(Vec::as_slice(&bad_b3_cp)),
+        version_bits: 0u32,
+    };
+    let bad_b3_sig = sign_block_header(&r3h4_b, &bad_b3_hdr, &g_seed16("r3h4-bad-b3", 1u64));
+    let bad_b3_hash = block_header_hash(&bad_b3_hdr);
+    let bad_b3_blk = Block {
+        header: bad_b3_hdr,
+        proposer_sig: bad_b3_sig,
+        consensus_kind: CONSENSUS_KIND_POR,
+        consensus_proof_bytes: bad_b3_cp,
+        txs: Vec::new(),
+        slashes: Vec::new(),
+    };
+    // Arrive out of order: B2 (orphan), B3_bad (orphan child of B2), then B1 (connects branch!)
+    check_gov(match(chain_submit_block(&mut cm_r3h4, r3h4_b2)) { ChainSubmitResult::StoredFork => true, _ => false }
+        and { match(chain_submit_block(&mut cm_r3h4, bad_b3_blk)) { ChainSubmitResult::StoredFork => true, _ => false } },
+        "Suite 12k [R2 H4]: Stored orphan B2 and state-invalid descendant B3_bad");
+    let r3h4_res = chain_submit_block(&mut cm_r3h4, r3h4_b1);
+    let mut bad_b3_still_stored = false;
+    for(0..Vec::len(&cm_r3h4.all_hashes)) { i =>
+        if(ct_eq_32(&cm_r3h4.all_hashes[i], &bad_b3_hash)) { bad_b3_still_stored = true };
+    };
+    check_gov(match(r3h4_res) { ChainSubmitResult::Reorged(_) => true, _ => false }
+        and { cm_r3h4.active.height == 2u64 }
+        and { ct_eq_32(&cm_r3h4.active.tip_hash, &r3h4_b2_hash) }
+        and { not(bad_b3_still_stored) },
+        "Suite 12k [R2 H4]: Longest valid prefix B1->B2 PROMOTED despite invalid leaf B3_bad, and B3_bad discarded!");
+
+    // [R2 H8] In-block GOV_OP_REGISTER_POR_REPLICA NOT leaked by ledger_copy_registries!
+    // `g_por_sim` (from Suite 12c) has bootstrap replica `rep_gp` AND in-block gov replica `new_prov_rep` (`np_rid`)!
+    let mut h8_fork_dst = ledger_from_genesis(&fair_cfg);
+    ledger_copy_registries(&mut h8_fork_dst, &g_por_sim);
+    let gp_rid = rep_gp.replica_id.bytes;
+    check_gov(ledger_find_por_replica(&h8_fork_dst, &gp_rid).is_some()
+        and { ledger_find_por_replica(&h8_fork_dst, &np_rid).is_none() },
+        "Suite 12k [R2 H8]: ledger_copy_registries copies ONLY bootstrap PoR replicas (NOT in-block GOV_OP_REGISTER_POR_REPLICA)!");
+    let h8_inbranch_clone = ledger_clone_state(&g_por_sim);
+    check_gov(ledger_find_por_replica(&h8_inbranch_clone, &gp_rid).is_some()
+        and { ledger_find_por_replica(&h8_inbranch_clone, &np_rid).is_some() },
+        "Suite 12k [R2 H8]: ledger_clone_state preserves BOTH bootstrap & in-branch PoR replicas!");
+
+    // [R2 H5/H6/H11/M3] por_regs.bin v2 envelopes + v1 compat + load_chain_from_disk_with_por + save_chain_to_disk_force + checked parent-dir fsync!
+    let por_v2_dir = "/tmp/quod-fp3a-por-regs-v2";
+    let mut v2_envs: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    let mut env_raw: Vec<u8> = Vec::new();
+    let env_tag = "QUOD-P2P-POR-REG-SIGNED-FRAME-TEST".as_bytes();
+    for(0..env_tag.len()) { i => Vec::push(&mut env_raw, env_tag[i]) };
+    Vec::push(&mut v2_envs, (h4_rep.replica_id.bytes, env_raw));
+    check_gov(save_por_regs_v2_to_disk(por_v2_dir, &pr_models, &pr_replicas, &v2_envs),
+        "Suite 12k [R2 H5]: save_por_regs_v2_to_disk persists models, replicas & signed_envelopes");
+    let (v2_m, v2_r, v2_e) = match(load_por_regs_v2_from_disk(por_v2_dir)) {
+        Some(t) => t,
+        None => check_gov(false, "Suite 12k [R2 H5]: load_por_regs_v2_from_disk MUST succeed"); exit(1i32)
+    };
+    check_gov(Vec::len(&v2_m) == 1usize
+        and { Vec::len(&v2_r) == 1usize }
+        and { Vec::len(&v2_e) == 1usize }
+        and { ct_eq_32(&v2_e[0].0, &h4_rep.replica_id.bytes) }
+        and { Vec::len(&v2_e[0].1) == env_tag.len() }
+        and { v2_e[0].1[0] == env_tag[0] },
+        "Suite 12k [R2 H5]: por_regs.bin v2 round-trips signed_envelopes bit-exact!");
+
+    // Verify v1 backward-compatible read (version byte = 1u8, no signed_envelopes trailer)
+    let por_v1_dir = "/tmp/quod-fp3a-por-regs-v1-compat";
+    check_gov(match(create_dir_all(por_v1_dir)) { Ok(_) => true, Err(_) => false }, "Suite 12k [R2 H5]: Create v1 compat dir");
+    let mut v1_blob: Vec<u8> = Vec::new();
+    Vec::push(&mut v1_blob, 81u8); Vec::push(&mut v1_blob, 80u8); Vec::push(&mut v1_blob, 82u8); Vec::push(&mut v1_blob, 71u8);
+    Vec::push(&mut v1_blob, 1u8); // v1
+    push_u32_le_buf(&mut v1_blob, 1u32);
+    let v1_mid0 = pr_models[0].model_id;
+    push_bytes32(&mut v1_blob, &v1_mid0);
+    push_u64_le_buf(&mut v1_blob, pr_models[0].total_bytes);
+    push_u64_le_buf(&mut v1_blob, pr_models[0].total_chunks);
+    push_u64_le_buf(&mut v1_blob, pr_models[0].reg_height);
+    push_u32_le_buf(&mut v1_blob, 0u32); // 0 replicas
+    let v1_chk = b3_hash(Vec::as_slice(&v1_blob));
+    push_bytes32(&mut v1_blob, &v1_chk);
+    check_gov(match(write_file_atomic(String::from(por_v1_dir) + "/por_regs.bin", v1_blob)) { Ok(_) => true, Err(_) => false },
+        "Suite 12k [R2 H5]: Write legacy v1 por_regs.bin");
+    let (v1_m, v1_r, v1_e) = match(load_por_regs_v2_from_disk(por_v1_dir)) {
+        Some(t) => t,
+        None => check_gov(false, "Suite 12k [R2 H5]: load_por_regs_v2_from_disk MUST read v1 cleanly"); exit(1i32)
+    };
+    check_gov(Vec::len(&v1_m) == 1usize and { Vec::len(&v1_r) == 0usize } and { Vec::len(&v1_e) == 0usize },
+        "Suite 12k [R2 H5]: por_regs.bin v1 read compatibility PASS!");
+
+    // [R2 H6 & H11] load_chain_from_disk_with_por (both fallback full replay AND checkpoint-tail replay) + save_chain_to_disk_force!
+    let por_chain_dir = "/tmp/quod-fp3a-chain-with-por";
+    let gen_only = ledger_from_genesis(&fair_cfg);
+    let mut por_chain = ledger_from_genesis(&fair_cfg);
+    reg_gov_por_on_ledger(&mut por_chain, &h4_kp.pk, &por_mtree, &h4_rep);
+    for(1u64..4u64) { h =>
+        let cp_p = encode_por_consensus_proof(4u32, &prove_por(&h4_rep, &por_mtree, &synth_model, &Digest { bytes: por_chain.beacon_eta }, 4u32));
+        let _ = ledger_produce_block(&mut por_chain, &h4_kp, None, &empty_spends, CONSENSUS_KIND_POR, &cp_p, 1787000000u64 + h * 60u64).unwrap();
+    };
+    check_gov(save_chain_to_disk_force(por_chain_dir, &por_chain),
+        "Suite 12k [R2 H11]: save_chain_to_disk_force writes segmented chain durably");
+    // Corrupt state_ckpt.bin so reload MUST do full fallback replay from genesis (needs boot_models & boot_replicas!)
+    let ckpt_p = String::from(por_chain_dir) + "/state_ckpt.bin";
+    let bad_ckpt: Vec<u8> = Vec::filled(8usize, 0u8);
+    check_gov(match(write_file_atomic(ckpt_p.clone(), bad_ckpt)) { Ok(_) => true, Err(_) => false },
+        "Suite 12k [R2 H6]: Corrupt state_ckpt.bin to force full fallback replay from genesis");
+    check_gov(load_chain_from_disk(por_chain_dir).is_none(),
+        "Suite 12k [R2 H6]: Plain load_chain_from_disk fails full replay without bootstrap PoR registrations");
+    let por_reloaded_full = match(load_chain_from_disk_with_por(por_chain_dir, &gen_only, &pr_models, &pr_replicas)) {
+        Some(l) => l,
+        None => check_gov(false, "Suite 12k [R2 H6]: load_chain_from_disk_with_por full fallback replay MUST succeed"); exit(1i32)
+    };
+    check_gov(por_reloaded_full.height == 3u64
+        and { ct_eq_32(&por_reloaded_full.tip_hash, &por_chain.tip_hash) }
+        and { ct_eq_32(&ledger_state_root(&por_reloaded_full), &ledger_state_root(&por_chain)) },
+        "Suite 12k [R2 H6]: load_chain_from_disk_with_por full fallback replay from genesis BIT-EXACT!");
+    // Write genesis-only checkpoint (0 PoR replicas inside state_ckpt.bin) to test checkpoint-tail replay with boot_replicas!
+    let gen_ckpt_blob = serialize_ledger_state(&gen_only);
+    check_gov(match(write_file_atomic(ckpt_p.clone(), gen_ckpt_blob)) { Ok(_) => true, Err(_) => false },
+        "Suite 12k [R2 H6]: Write genesis checkpoint without PoR replicas to force checkpoint-tail replay");
+    let por_reloaded_tail = match(load_chain_from_disk_with_por(por_chain_dir, &gen_only, &pr_models, &pr_replicas)) {
+        Some(l) => l,
+        None => check_gov(false, "Suite 12k [R2 H6]: load_chain_from_disk_with_por checkpoint-tail replay MUST succeed"); exit(1i32)
+    };
+    check_gov(por_reloaded_tail.height == 3u64
+        and { ct_eq_32(&por_reloaded_tail.tip_hash, &por_chain.tip_hash) },
+        "Suite 12k [R2 H6]: load_chain_from_disk_with_por checkpoint-tail replay BIT-EXACT!");
+    // [R2 H11] Corrupt blk00000.dat while index.bin still matches exact tip -> save_chain_to_disk_force MUST rewrite & heal it!
+    let seg0_p = String::from(por_chain_dir) + "/blocks/blk00000.dat";
+    let bad_seg0: Vec<u8> = Vec::filled(16usize, 0xFFu8);
+    check_gov(match(write_file_atomic(seg0_p, bad_seg0)) { Ok(_) => true, Err(_) => false },
+        "Suite 12k [R2 H11]: Corrupt blk00000.dat while index.bin tip still matches");
+    check_gov(save_chain_to_disk_force(por_chain_dir, &por_chain),
+        "Suite 12k [R2 H11]: save_chain_to_disk_force bypasses same-tip shortcut and rewrites full chain");
+    let healed_reload = match(load_chain_from_disk_with_por(por_chain_dir, &gen_only, &pr_models, &pr_replicas)) {
+        Some(l) => l,
+        None => check_gov(false, "Suite 12k [R2 H11]: Reload after save_chain_to_disk_force MUST succeed"); exit(1i32)
+    };
+    check_gov(healed_reload.height == 3u64 and { ct_eq_32(&healed_reload.tip_hash, &por_chain.tip_hash) },
+        "Suite 12k [R2 H11]: save_chain_to_disk_force healed corrupted segment despite matching index tip!");
+
+    // [R2 M3] Checked parent-dir fsync returns true for existing dir, false for nonexistent dir!
+    check_gov(fsync_parent_dir(ckpt_p.as_str())
+        and { not(fsync_parent_dir("/tmp/quod-nonexistent-dir-fp3a-999999/file.bin")) },
+        "Suite 12k [R2 M3]: fsync_parent_dir succeeds on existing dir and returns false on nonexistent dir!");
+
+    // [R2 M1] Zero-duration retarget window clamp (ts == 0 init + actual_span == 0 -> clamps to min_span = expected_span / 4)!
+    let mut m1_l = ledger_from_genesis(&fair_cfg);
+    reg_gov_por_on_ledger(&mut m1_l, &h4_kp.pk, &por_mtree, &h4_rep);
+    let m1_start_target = m1_l.por_eligibility_target;
+    for(1u64..65u64) { _h =>
+        let cp_m1 = encode_por_consensus_proof(4u32, &prove_por(&h4_rep, &por_mtree, &synth_model, &Digest { bytes: m1_l.beacon_eta }, 4u32));
+        let _ = ledger_produce_block(&mut m1_l, &h4_kp, None, &empty_spends, CONSENSUS_KIND_POR, &cp_m1, 0u64).unwrap();
+    };
+    check_gov(m1_l.retarget_window_initialized
+        and { m1_l.por_eligibility_target == (m1_start_target / 4u64) },
+        "Suite 12k [R2 M1]: 64 blocks with timestamp==0 (zero-duration window) clamped to min_span (target tightened 4x!)");
+
+    // [R2 M7] Mempool-excluded coin selection (`wallet_build_signed_tx_excluding` & `mempool_spent_outpoints`)!
+    let mut r3m7_w = wallet_generate("fp3a-m7-wallet", NETWORK_DEVNET, &g_seed32("fp3a-m7-seed", 1u64));
+    let r3m7_dest = g_slh_kp("fp3a-m7-dest", 1u64);
+    let mut r3m7_l = ledger_from_genesis(&fair_cfg);
+    let r3m7_rep = seal_sector(&Digest { bytes: r3m7_w.slh.pk }, &por_mtree.model_id, 0u64, &por_sector0);
+    reg_gov_por_on_ledger(&mut r3m7_l, &r3m7_w.slh.pk, &por_mtree, &r3m7_rep);
+    let mut r3m7_outs: Vec<TxOut> = Vec::with_capacity(2);
+    Vec::push(&mut r3m7_outs, TxOut {
+        amount: 30u128 * ONE_QOD, owner_pk: r3m7_w.slh.pk, unlock_height: 2u64,
+        is_bond: false, bond_workload_id: bytes32_zero(),
+    });
+    Vec::push(&mut r3m7_outs, TxOut {
+        amount: 20u128 * ONE_QOD, owner_pk: r3m7_w.slh.pk, unlock_height: 2u64,
+        is_bond: false, bond_workload_id: bytes32_zero(),
+    });
+    let r3m7_cb = Transaction {
+        version: TX_VERSION, network_id: r3m7_l.network_id, is_coinbase: true,
+        inputs: Vec::new(), outputs: r3m7_outs, burn: 0u128, nonce: 1u64,
+    };
+    let r3m7_cp = encode_por_consensus_proof(4u32, &prove_por(&r3m7_rep, &por_mtree, &synth_model, &Digest { bytes: r3m7_l.beacon_eta }, 4u32));
+    let _ = ledger_produce_block(&mut r3m7_l, &r3m7_w.slh, Some(r3m7_cb), &empty_spends, CONSENSUS_KIND_POR, &r3m7_cp, 1788000060u64).unwrap();
+    let mut r3m7_mp = mempool_new();
+    let empty_excl: Vec<OutPoint> = Vec::new();
+    let r3m7_tx1 = wallet_build_signed_tx_excluding(&mut r3m7_w, &r3m7_l, &r3m7_dest.pk, 10u128 * ONE_QOD, 2u64, false, 0u128, &empty_excl).unwrap();
+    check_gov(mempool_add_tx(&mut r3m7_mp, &r3m7_l, &r3m7_tx1), "Suite 12k [R2 M7]: First tx admitted to mempool");
+    let excl1 = mempool_spent_outpoints(&r3m7_mp);
+    let r3m7_tx2 = match(wallet_build_signed_tx_excluding(&mut r3m7_w, &r3m7_l, &r3m7_dest.pk, 10u128 * ONE_QOD, 2u64, false, 0u128, &excl1)) {
+        Some(t) => t,
+        None => check_gov(false, "Suite 12k [R2 M7]: Second back-to-back tx MUST pick second UTXO"); exit(1i32)
+    };
+    check_gov(mempool_add_tx(&mut r3m7_mp, &r3m7_l, &r3m7_tx2)
+        and { r3m7_tx1.inputs[0].prev_vout != r3m7_tx2.inputs[0].prev_vout },
+        "Suite 12k [R2 M7]: wallet_build_signed_tx_excluding skipped mempool-spent UTXO and selected distinct UTXO!");
+    let excl2 = mempool_spent_outpoints(&r3m7_mp);
+    check_gov(wallet_build_signed_tx_excluding(&mut r3m7_w, &r3m7_l, &r3m7_dest.pk, 10u128 * ONE_QOD, 2u64, false, 0u128, &excl2).is_none(),
+        "Suite 12k [R2 M7]: Excluding all spendable UTXOs returns None cleanly!");
+
+    // [R2 M8] Shared MAX_CONSENSUS_TX_OUTPUTS = 4096 enforced in validate_spend_tx (4097 rejected, 4096 accepted)!
+    check_gov(MAX_CONSENSUS_TX_OUTPUTS == 4096usize, "Suite 12k [R2 M8]: MAX_CONSENSUS_TX_OUTPUTS == 4096");
+    let r3m8_utxos = ledger_utxos_for_owner(&r3m7_l, &r3m7_w.slh.pk);
+    let r3m8_u = &r3m8_utxos[0];
+    let mut outs_4097: Vec<TxOut> = Vec::with_capacity(4097);
+    for(0..4097usize) { _ =>
+        Vec::push(&mut outs_4097, TxOut {
+            amount: 1000u128, owner_pk: r3m7_dest.pk, unlock_height: 2u64,
+            is_bond: false, bond_workload_id: bytes32_zero(),
+        })
+    };
+    let mut ins_4097: Vec<TxIn> = Vec::new();
+    Vec::push(&mut ins_4097, TxIn { prev_txid: r3m8_u.txid, prev_vout: r3m8_u.vout, sig: Vec::new() });
+    let mut tx_4097 = Transaction {
+        version: TX_VERSION, network_id: r3m7_l.network_id, is_coinbase: false,
+        inputs: ins_4097, outputs: outs_4097, burn: 0u128, nonce: 8801u64,
+    };
+    sign_transaction_all_inputs(&mut tx_4097, &r3m7_w.slh, &g_seed16("r3m8-4097", 1u64));
+    check_gov(estimate_tx_serialized_bytes(&tx_4097) <= MAX_CONSENSUS_TX_BYTES
+        and { not(validate_spend_tx(&r3m7_l, &tx_4097, 2u64)) },
+        "Suite 12k [R2 M8]: 4097-output spend tx REJECTED by validate_spend_tx even though byte size <= 800 KiB!");
+
+    let mut outs_4096: Vec<TxOut> = Vec::with_capacity(4096);
+    for(0..4096usize) { _ =>
+        Vec::push(&mut outs_4096, TxOut {
+            amount: 1000u128, owner_pk: r3m7_dest.pk, unlock_height: 2u64,
+            is_bond: false, bond_workload_id: bytes32_zero(),
+        })
+    };
+    let mut ins_4096: Vec<TxIn> = Vec::new();
+    Vec::push(&mut ins_4096, TxIn { prev_txid: r3m8_u.txid, prev_vout: r3m8_u.vout, sig: Vec::new() });
+    let mut tx_4096 = Transaction {
+        version: TX_VERSION, network_id: r3m7_l.network_id, is_coinbase: false,
+        inputs: ins_4096, outputs: outs_4096, burn: 0u128, nonce: 8802u64,
+    };
+    sign_transaction_all_inputs(&mut tx_4096, &r3m7_w.slh, &g_seed16("r3m8-4096", 1u64));
+    check_gov(validate_spend_tx(&r3m7_l, &tx_4096, 2u64),
+        "Suite 12k [R2 M8]: 4096-output spend tx ACCEPTED by validate_spend_tx!");
 
     println(("  [PASS] Suite 12: Wave 1 Hardening Regressions (Beacons, First-Seen Fork, TooFarAhead, In-Block PoR Reg, Losing Curator, BF16 +/-Inf, 28% Sparsity, Bao Merkle, Burn Solvency, LOCK_NB, Core Dumps) (" + fmt_gov_ms(monotonic() - t12).as_str() + ")").as_str());
     println("============================================================================");

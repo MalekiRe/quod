@@ -14,11 +14,12 @@ use std::fs::{create_dir_all, read_file, write_file_atomic};
 use std::host::{FileRead, FileWrite, FileChange, FileMetadata};
 use std::intrinsics::{int_and, int_or, int_shl, int_shr, ptr_address, ptr_const, ptr_read};
 use std::vec::{Vec};
-use hash::{b3_hash, bytes32_zero, ct_eq_32, write_file_atomic_0600};
+use hash::{b3_hash, bytes32_zero, ct_eq_32, write_file_atomic_0600, fsync_parent_dir};
 use smt::{SparseMerkleTree, smt_insert, smt_get, smt_root};
 use ledger::{
     MAX_SUPPLY, FOUNDER_ALLOC, MAX_CONSENSUS_PROOF_BYTES, MAX_SLASH_EVIDENCE_BYTES,
-    TXOUT_SERIALIZED_BYTES, MAX_ONCHAIN_REG_ENTRIES, MAX_ONCHAIN_WORKLOADS, MAX_ONCHAIN_WORKLOADS_TOTAL,
+    MAX_CONSENSUS_TX_OUTPUTS, TXOUT_SERIALIZED_BYTES,
+    MAX_ONCHAIN_REG_ENTRIES, MAX_ONCHAIN_WORKLOADS, MAX_ONCHAIN_WORKLOADS_TOTAL,
     push_u32_le_buf, push_u64_le_buf, push_u128_le_buf, push_bytes32,
     read_u32_le_buf, read_u64_le_buf, read_u128_le_buf, read_bytes32_buf,
     checked_add_u128, checked_sub_u128,
@@ -26,7 +27,8 @@ use ledger::{
     ArchivedEpochBeacon, OnChainApprovedModel, LedgerPorModel, LedgerPorReplica, LedgerVrfKey,
     GovernanceOp, OnChainWorkload, OnChainVersionBit,
     utxo_smt_key, serialize_txout, deserialize_txout, block_header_hash, ledger_state_root,
-    ledger_new_genesis, ledger_apply_block, clone_block, tx_id,
+    ledger_new_genesis, ledger_clone_state, ledger_apply_block, clone_block, tx_id,
+    ledger_register_por_model, ledger_register_por_replica,
     encode_governance_op, decode_governance_op, block_extract_gov_ops,
 };
 use por_consensus::{RegisteredModel, RegisteredReplica, ModelRegistry};
@@ -46,6 +48,9 @@ extern "C" {
 }
 
 const STORAGE_VERSION: u8 = 5u8;
+const POR_REGS_VERSION_V1: u8 = 1u8;
+const POR_REGS_VERSION_V2: u8 = 2u8;
+const MAX_POR_ENVELOPE_BYTES: usize = 131072usize;
 pub const BLOCKS_PER_SEGMENT: u64 = 128u64;
 pub const MAX_SEGMENT_BYTES: u64 = 16777216u64;             // 16 MiB per segment
 pub const CHECKPOINT_INTERVAL: u64 = 64u64;                 // Atomic state_ckpt.bin every 64 blocks
@@ -262,7 +267,7 @@ pub fn decode_transaction(buf: &Vec<u8>, off: usize) -> Option<(Transaction, usi
     let n_out = read_u32_le_buf(buf, cur) as usize;
     cur = cur + 4;
     if(total - cur < 24usize) { return(None, @decode_transaction) };
-    if(n_out > 4096usize or { n_out > (total - cur - 24usize) / TXOUT_SERIALIZED_BYTES }) { return(None, @decode_transaction) };
+    if(n_out > MAX_CONSENSUS_TX_OUTPUTS or { n_out > (total - cur - 24usize) / TXOUT_SERIALIZED_BYTES }) { return(None, @decode_transaction) };
     let mut outputs: Vec<TxOut> = Vec::with_capacity(n_out);
     for(0..n_out) { _ =>
         let o = match(deserialize_txout(buf, cur)) {
@@ -537,6 +542,14 @@ pub fn serialize_ledger_state(ledger: &Ledger) -> Vec<u8> {
     push_u128_le_buf(&mut p, ledger.cumulative_work);
     push_u64_le_buf(&mut p, ledger.retarget_window_start_ts);
     push_u64_le_buf(&mut p, ledger.retarget_window_start_h);
+    // FP3 consensus metadata trailer: retarget_window_initialized(1B) | n_boot_pr(4B) | bootstrap_por_replica_ids(n*32B)
+    Vec::push(&mut p, if(ledger.retarget_window_initialized) { 1u8 } else { 0u8 });
+    let n_bpr = Vec::len(&ledger.bootstrap_por_replica_ids);
+    push_u32_le_buf(&mut p, n_bpr as u32);
+    for(0..n_bpr) { i =>
+        let rid_b = ledger.bootstrap_por_replica_ids[i];
+        push_bytes32(&mut p, &rid_b)
+    };
     // Magic "GSTA"
     wrap_disk_blob(71u8, 83u8, 84u8, 65u8, &p)
 }
@@ -713,7 +726,10 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
     let mut cumulative_work = height as u128;
     let mut retarget_window_start_ts = 0u64;
     let mut retarget_window_start_h = 0u64;
+    let mut retarget_window_initialized = false;
+    let mut bootstrap_por_replica_ids: Vec<[u8; 32]> = Vec::new();
     let mut has_wave1_meta = false;
+    let mut has_fp3_meta = false;
     if(cur == total) {
         // Legacy v5 state blob without trailing governance section
         Vec::push(&mut supported_circuits, 1u16);
@@ -789,12 +805,27 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
             });
             cur = cur + ONCHAIN_VB_SERIALIZED_BYTES
         };
-        if(total - cur == 32usize) {
+        if(total - cur >= 32usize) {
             cumulative_work = read_u128_le_buf(&p, cur);
             retarget_window_start_ts = read_u64_le_buf(&p, cur + 16);
             retarget_window_start_h = read_u64_le_buf(&p, cur + 24);
             has_wave1_meta = true;
-            cur = cur + 32usize
+            cur = cur + 32usize;
+            if(total - cur >= 5usize) {
+                let rwi_b = p[cur];
+                if(rwi_b > 1u8) { return(None, @deserialize_ledger_state) };
+                retarget_window_initialized = rwi_b == 1u8;
+                let n_bpr = read_u32_le_buf(&p, cur + 1) as usize;
+                cur = cur + 5usize;
+                if(n_bpr > MAX_ONCHAIN_REG_ENTRIES or { n_bpr > (total - cur) / 32usize }) {
+                    return(None, @deserialize_ledger_state)
+                };
+                for(0..n_bpr) { _ =>
+                    Vec::push(&mut bootstrap_por_replica_ids, read_bytes32_buf(&p, cur));
+                    cur = cur + 32usize
+                };
+                has_fp3_meta = true
+            };
         };
         if(cur != total) { return(None, @deserialize_ledger_state) };
     };
@@ -842,6 +873,14 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
             retarget_window_start_h = blocks[widx].header.height
         };
     };
+    if(not(has_fp3_meta)) {
+        retarget_window_initialized = height > 0u64;
+        for(0..Vec::len(&registered_por_replicas)) { ri =>
+            if(registered_por_replicas[ri].reg_height == 0u64) {
+                Vec::push(&mut bootstrap_por_replica_ids, registered_por_replicas[ri].replica_id)
+            };
+        };
+    };
     let mut canonical_hashes: Vec<([u8; 32], u64)> = Vec::with_capacity(nb);
     for(0..nb) { bi =>
         let bh = block_header_hash(&blocks[bi].header);
@@ -857,6 +896,7 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
         recent_timestamps: recent_timestamps,
         retarget_window_start_ts: retarget_window_start_ts,
         retarget_window_start_h: retarget_window_start_h,
+        retarget_window_initialized: retarget_window_initialized,
         cumulative_work: cumulative_work,
         canonical_hashes: canonical_hashes,
         total_minted: total_minted,
@@ -871,6 +911,7 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
         approved_models: approved_models,
         registered_por_models: registered_por_models,
         registered_por_replicas: registered_por_replicas,
+        bootstrap_por_replica_ids: bootstrap_por_replica_ids,
         registered_vrf_keys: registered_vrf_keys,
         onchain_workloads: onchain_workloads,
         supported_circuits: supported_circuits,
@@ -991,71 +1032,118 @@ pub fn deserialize_model_registry(blob: &Vec<u8>) -> Option<ModelRegistry> {
 
 // ---- Fallback Full Replay from `blocks.bin` if `state.bin` Lags Behind ----
 
-pub fn replay_ledger_from_blocks(blocks: &Vec<Block>, fallback_network_id: u64) -> Option<Ledger> {
+fn apply_boot_por_regs_to_ledger(
+    ledger: &mut Ledger,
+    boot_models: &Vec<LedgerPorModel>,
+    boot_replicas: &Vec<LedgerPorReplica>,
+) {
+    for(0..Vec::len(boot_models)) { i =>
+        let m = &boot_models[i];
+        let _ = ledger_register_por_model(ledger, &m.model_id, m.total_bytes, m.total_chunks);
+    };
+    for(0..Vec::len(boot_replicas)) { i =>
+        let r = &boot_replicas[i];
+        let _ = ledger_register_por_replica(
+            ledger, &r.provider_pk, &r.model_id, r.shard_idx, &r.replica_root, &r.key_roots
+        );
+    }
+}
+
+fn replay_ledger_from_blocks_with_por(
+    blocks: &Vec<Block>,
+    fallback_network_id: u64,
+    genesis_opt: Option<&Ledger>,
+    boot_models: &Vec<LedgerPorModel>,
+    boot_replicas: &Vec<LedgerPorReplica>,
+) -> Option<Ledger> {
     let nb = Vec::len(blocks);
     if(nb == 0usize) {
-        return(None, @replay_ledger_from_blocks)
+        return(None, @replay_ledger_from_blocks_with_por)
     };
     let b0 = &blocks[0];
     if(b0.header.height != 0u64 or { Vec::len(&b0.slashes) != 0usize }) {
-        return(None, @replay_ledger_from_blocks)
+        return(None, @replay_ledger_from_blocks_with_por)
     };
-    let n_tx0 = Vec::len(&b0.txs);
-    let cfg = if(n_tx0 == 0usize) {
-        let nid = if(nb > 1usize and { Vec::len(&blocks[1].txs) > 0usize }) {
-            blocks[1].txs[0].network_id
-        } else {
-            fallback_network_id
-        };
-        GenesisConfig {
-            network_id: nid,
-            fair_launch: true,
-            founder_pk: b0.header.proposer_pk,
-            founder_vest_days: 0u64,
-            founder_vest_interval_blocks: 0u64,
-            initial_beacon: b0.header.beacon_eta,
-        }
-    } else if(n_tx0 == 1usize and { Vec::len(&b0.txs[0].outputs) >= 1usize }) {
-        let n_outs0 = Vec::len(&b0.txs[0].outputs);
-        let mut sum0 = 0u128;
-        for(0..n_outs0) { k =>
-            sum0 = match(checked_add_u128(sum0, b0.txs[0].outputs[k].amount)) {
-                Some(v) => v,
-                None => return(None, @replay_ledger_from_blocks)
-            }
-        };
-        if(sum0 != FOUNDER_ALLOC) {
-            return(None, @replay_ledger_from_blocks)
-        };
-        let interval = if(n_outs0 >= 2usize) {
-            b0.txs[0].outputs[1].unlock_height
-        } else {
-            b0.txs[0].outputs[0].unlock_height
-        };
-        GenesisConfig {
-            network_id: b0.txs[0].network_id,
-            fair_launch: false,
-            founder_pk: b0.txs[0].outputs[0].owner_pk,
-            founder_vest_days: n_outs0 as u64,
-            founder_vest_interval_blocks: interval,
-            initial_beacon: b0.header.beacon_eta,
-        }
-    } else {
-        return(None, @replay_ledger_from_blocks)
+    let b0_hash = block_header_hash(&b0.header);
+
+    let mut ledger = match(genesis_opt) {
+        Some(gen_l) =>
+            let gen_sr = ledger_state_root(gen_l);
+            if(Vec::len(&gen_l.blocks) == 0usize
+                or { not(ct_eq_32(&gen_l.tip_hash, &b0_hash)) }
+                or { not(ct_eq_32(&gen_sr, &b0.header.state_root)) }) {
+                return(None, @replay_ledger_from_blocks_with_por)
+            };
+            let mut l = ledger_clone_state(gen_l);
+            Vec::push(&mut l.blocks, clone_block(&gen_l.blocks[0]));
+            l,
+        None =>
+            let n_tx0 = Vec::len(&b0.txs);
+            let cfg = if(n_tx0 == 0usize) {
+                let nid = if(nb > 1usize and { Vec::len(&blocks[1].txs) > 0usize }) {
+                    blocks[1].txs[0].network_id
+                } else {
+                    fallback_network_id
+                };
+                GenesisConfig {
+                    network_id: nid,
+                    fair_launch: true,
+                    founder_pk: b0.header.proposer_pk,
+                    founder_vest_days: 0u64,
+                    founder_vest_interval_blocks: 0u64,
+                    initial_beacon: b0.header.beacon_eta,
+                }
+            } else if(n_tx0 == 1usize and { Vec::len(&b0.txs[0].outputs) >= 1usize }) {
+                let n_outs0 = Vec::len(&b0.txs[0].outputs);
+                let mut sum0 = 0u128;
+                for(0..n_outs0) { k =>
+                    sum0 = match(checked_add_u128(sum0, b0.txs[0].outputs[k].amount)) {
+                        Some(v) => v,
+                        None => return(None, @replay_ledger_from_blocks_with_por)
+                    }
+                };
+                if(sum0 != FOUNDER_ALLOC) {
+                    return(None, @replay_ledger_from_blocks_with_por)
+                };
+                let interval = if(n_outs0 >= 2usize) {
+                    b0.txs[0].outputs[1].unlock_height
+                } else {
+                    b0.txs[0].outputs[0].unlock_height
+                };
+                GenesisConfig {
+                    network_id: b0.txs[0].network_id,
+                    fair_launch: false,
+                    founder_pk: b0.txs[0].outputs[0].owner_pk,
+                    founder_vest_days: n_outs0 as u64,
+                    founder_vest_interval_blocks: interval,
+                    initial_beacon: b0.header.beacon_eta,
+                }
+            } else {
+                return(None, @replay_ledger_from_blocks_with_por)
+            };
+            let l = ledger_new_genesis(&cfg);
+            let b0_sr = ledger_state_root(&l);
+            if(not(ct_eq_32(&l.tip_hash, &b0_hash)) or { not(ct_eq_32(&b0_sr, &b0.header.state_root)) }) {
+                return(None, @replay_ledger_from_blocks_with_por)
+            };
+            l
     };
 
-    let mut ledger = ledger_new_genesis(&cfg);
-    let b0_hash = block_header_hash(&b0.header);
-    let b0_sr = ledger_state_root(&ledger);
-    if(not(ct_eq_32(&ledger.tip_hash, &b0_hash)) or { not(ct_eq_32(&b0_sr, &b0.header.state_root)) }) {
-        return(None, @replay_ledger_from_blocks)
-    };
+    // [Astra R2 H5/H6] Register bootstrap PoR models & replicas BEFORE full fallback replay from genesis!
+    apply_boot_por_regs_to_ledger(&mut ledger, boot_models, boot_replicas);
+
     for(1..nb) { i =>
         if(not(ledger_apply_block(&mut ledger, &blocks[i]))) {
-            return(None, @replay_ledger_from_blocks)
+            return(None, @replay_ledger_from_blocks_with_por)
         };
     };
     Some(ledger)
+}
+
+pub fn replay_ledger_from_blocks(blocks: &Vec<Block>, fallback_network_id: u64) -> Option<Ledger> {
+    let empty_m: Vec<LedgerPorModel> = Vec::new();
+    let empty_r: Vec<LedgerPorReplica> = Vec::new();
+    replay_ledger_from_blocks_with_por(blocks, fallback_network_id, None, &empty_m, &empty_r)
 }
 
 fn state_blob_network_id(blob: &Vec<u8>) -> Option<u64> {
@@ -1186,17 +1274,23 @@ fn posix_write_file_atomic(path: &str, data: &Vec<u8>) -> Bool {
     };
     let ok_w = posix_write_all_fd(fd, data);
     let ok_s = if(ok_w) { unsafe { fsync(fd) } == 0i32 } else { false };
-    let _ = unsafe { close(fd) };
-    if(not(ok_w) or { not(ok_s) }) {
+    let ok_c = unsafe { close(fd) } == 0i32;
+    if(not(ok_w) or { not(ok_s) } or { not(ok_c) }) {
         let _ = unsafe { unlink(ptr_address(ptr_const(Vec::as_mut_ptr(&tbuf)))) };
         return(false, @posix_write_file_atomic)
     };
     let rc = unsafe { rename(ptr_address(ptr_const(Vec::as_mut_ptr(&tbuf))), ptr_address(ptr_const(Vec::as_mut_ptr(&dbuf)))) };
-    rc == 0i32
+    if(rc != 0i32) {
+        let _ = unsafe { unlink(ptr_address(ptr_const(Vec::as_mut_ptr(&tbuf)))) };
+        return(false, @posix_write_file_atomic)
+    };
+    // [Astra R2 M3] Checked parent-directory fsync after rename!
+    fsync_parent_dir(path)
 }
 
 fn posix_append_and_sync(path: &str, expected_offset: u64, data: &Vec<u8>) -> Bool {
     let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_append_and_sync) };
+    let existed_before = posix_file_exists(path);
     // First ensure file size matches expected_offset (cleans up any unindexed crashed tail!)
     // O_RDWR | O_CREAT = 2 | 64 = 66, mode = 0o644 (420)
     let fd_chk = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 66i32, 420u32) };
@@ -1216,7 +1310,9 @@ fn posix_append_and_sync(path: &str, expected_offset: u64, data: &Vec<u8>) -> Bo
             return(false, @posix_append_and_sync)
         };
     };
-    let _ = unsafe { close(fd_chk) };
+    if(unsafe { close(fd_chk) } != 0i32) {
+        return(false, @posix_append_and_sync)
+    };
 
     // True O_APPEND write + fsync in O(1) disk I/O!
     // O_WRONLY | O_CREAT | O_APPEND = 1 | 64 | 1024 = 1089
@@ -1226,8 +1322,15 @@ fn posix_append_and_sync(path: &str, expected_offset: u64, data: &Vec<u8>) -> Bo
     };
     let ok_w = posix_write_all_fd(fd, data);
     let ok_s = if(ok_w) { unsafe { fsync(fd) } == 0i32 } else { false };
-    let _ = unsafe { close(fd) };
-    ok_w and { ok_s }
+    let ok_c = unsafe { close(fd) } == 0i32;
+    if(not(ok_w) or { not(ok_s) } or { not(ok_c) }) {
+        return(false, @posix_append_and_sync)
+    };
+    // [Astra R2 M3] Checked parent-directory fsync on new segment / file creation!
+    if(not(existed_before) or { expected_offset == 0u64 }) {
+        return(fsync_parent_dir(path), @posix_append_and_sync)
+    };
+    true
 }
 
 fn posix_truncate_and_sync(path: &str, new_len: u64) -> Bool {
@@ -1239,8 +1342,8 @@ fn posix_truncate_and_sync(path: &str, new_len: u64) -> Bool {
     };
     let rc_t = unsafe { ftruncate(fd, new_len as i64) };
     let rc_s = if(rc_t == 0i32) { unsafe { fsync(fd) } } else { -1i32 };
-    let _ = unsafe { close(fd) };
-    rc_t == 0i32 and { rc_s == 0i32 }
+    let rc_c = unsafe { close(fd) };
+    rc_t == 0i32 and { rc_s == 0i32 } and { rc_c == 0i32 }
 }
 
 fn posix_unlink_if_exists(path: &str) -> Bool {
@@ -1678,6 +1781,23 @@ fn verify_canonical_block_linkage(blocks: &Vec<Block>, expected_height: u64, exp
     ct_eq_32(&blocks[nb - 1].header.state_root, expected_state_root)
 }
 
+// [Astra R2 H11] Force a full durable segmented rewrite + fsync + parent-dir fsync + checkpoint,
+// NEVER taking the same-tip shortcut (safe fallback after a failed `append_block_to_disk`!).
+pub fn save_chain_to_disk_force(
+    chain_dir: &str,
+    ledger: &Ledger
+) -> Bool / {FileWrite, FileChange, FileMetadata} {
+    let sr = ledger_state_root(ledger);
+    if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {
+        return(false, @save_chain_to_disk_force)
+    };
+    match(create_dir_all(chain_dir)) {
+        Err(_) => return(false, @save_chain_to_disk_force),
+        Ok(_) => ()
+    };
+    write_full_segmented_chain(chain_dir, ledger)
+}
+
 pub fn save_chain_to_disk(
     dir: &str,
     ledger: &Ledger
@@ -1728,52 +1848,74 @@ pub fn save_chain_to_disk(
     }
 }
 
-fn load_chain_from_disk_legacy(dir: &str) -> Option<Ledger> / {FileRead} {
+fn load_chain_from_disk_legacy_with_por(
+    dir: &str,
+    genesis_opt: Option<&Ledger>,
+    boot_models: &Vec<LedgerPorModel>,
+    boot_replicas: &Vec<LedgerPorReplica>,
+) -> Option<Ledger> / {FileRead} {
     let p_blocks = String::from(dir) + "/blocks.bin";
     let p_state  = String::from(dir) + "/state.bin";
 
-    let b_raw = match(read_file(p_blocks)) { Ok(v) => v, Err(_) => return(None, @load_chain_from_disk_legacy) };
+    let b_raw = match(read_file(p_blocks)) { Ok(v) => v, Err(_) => return(None, @load_chain_from_disk_legacy_with_por) };
     let s_raw_opt = match(read_file(p_state)) { Ok(v) => Some(v), Err(_) => None };
 
     let blocks = match(deserialize_blocks_log(&b_raw)) {
-        None => return(None, @load_chain_from_disk_legacy),
+        None => return(None, @load_chain_from_disk_legacy_with_por),
         Some(b) => b
     };
-    let ledger = match(&s_raw_opt) {
+    let mut ledger = match(&s_raw_opt) {
         Some(s_raw) =>
             let fallback_nid = match(state_blob_network_id(s_raw)) { Some(n) => n, None => 0u64 };
             let blocks_copy = match(deserialize_blocks_log(&b_raw)) {
-                None => return(None, @load_chain_from_disk_legacy),
+                None => return(None, @load_chain_from_disk_legacy_with_por),
                 Some(b) => b
             };
             match(deserialize_ledger_state(s_raw, blocks)) {
-                Some(l) => l,
+                Some(mut l) =>
+                    apply_boot_por_regs_to_ledger(&mut l, boot_models, boot_replicas);
+                    l,
                 None =>
-                    match(replay_ledger_from_blocks(&blocks_copy, fallback_nid)) {
+                    match(replay_ledger_from_blocks_with_por(&blocks_copy, fallback_nid, genesis_opt, boot_models, boot_replicas)) {
                         Some(l) => l,
-                        None => return(None, @load_chain_from_disk_legacy)
+                        None => return(None, @load_chain_from_disk_legacy_with_por)
                     }
             },
         None =>
-            match(replay_ledger_from_blocks(&blocks, 0u64)) {
+            match(replay_ledger_from_blocks_with_por(&blocks, 0u64, genesis_opt, boot_models, boot_replicas)) {
                 Some(l) => l,
-                None => return(None, @load_chain_from_disk_legacy)
+                None => return(None, @load_chain_from_disk_legacy_with_por)
             }
+    };
+    match(genesis_opt) {
+        Some(gen_l) =>
+            if(Vec::len(&ledger.blocks) == 0usize
+                or { not(ct_eq_32(&block_header_hash(&ledger.blocks[0].header), &gen_l.tip_hash)) }
+                or { not(ct_eq_32(&ledger.blocks[0].header.state_root, &ledger_state_root(gen_l))) }) {
+                return(None, @load_chain_from_disk_legacy_with_por)
+            };
+            apply_boot_por_regs_to_ledger(&mut ledger, &gen_l.registered_por_models, &gen_l.registered_por_replicas),
+        None => ()
     };
     let sr = ledger_state_root(&ledger);
     if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {
-        return(None, @load_chain_from_disk_legacy)
+        return(None, @load_chain_from_disk_legacy_with_por)
     };
     Some(ledger)
 }
 
-pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
+fn load_chain_from_disk_inner(
+    dir: &str,
+    genesis_opt: Option<&Ledger>,
+    boot_models: &Vec<LedgerPorModel>,
+    boot_replicas: &Vec<LedgerPorReplica>,
+) -> Option<Ledger> / {FileRead} {
     // [Astra M8] Stream `index.bin` in 64 KiB batches (1024 entries/read) with sanity cap
     // `MAX_INDEX_ENTRIES = 100_000_000` (~190 years of 1-minute blocks), eliminating the 1M cliff!
     let ipath = index_file_path(dir);
     let pbuf = match(c_path_bytes(ipath.as_str())) {
         Some(v) => v,
-        None => return(None, @load_chain_from_disk)
+        None => return(None, @load_chain_from_disk_inner)
     };
     let mut fd_idx = -1i32;
     let mut open_retries = 0usize;
@@ -1791,21 +1933,21 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
     };
     if(fd_idx < 0i32) {
         if(last_err == 2i32) { // ENOENT
-            return(load_chain_from_disk_legacy(dir), @load_chain_from_disk)
+            return(load_chain_from_disk_legacy_with_por(dir, genesis_opt, boot_models, boot_replicas), @load_chain_from_disk_inner)
         } else {
-            return(None, @load_chain_from_disk)
+            return(None, @load_chain_from_disk_inner)
         }
     };
     let sz_i64 = unsafe { lseek(fd_idx, 0i64, 2i32) };
     if(sz_i64 < 0i64 or { unsafe { lseek(fd_idx, 0i64, 0i32) } < 0i64 }) {
         let _ = unsafe { close(fd_idx) };
-        return(None, @load_chain_from_disk)
+        return(None, @load_chain_from_disk_inner)
     };
     let idx_total = sz_i64 as usize;
     let n_entries = idx_total / INDEX_RECORD_BYTES;
     if(n_entries == 0usize or { n_entries > MAX_INDEX_ENTRIES }) {
         let _ = unsafe { close(fd_idx) };
-        return(None, @load_chain_from_disk)
+        return(None, @load_chain_from_disk_inner)
     };
 
     let init_cap = if(n_entries < 65536usize) { n_entries } else { 65536usize };
@@ -1838,7 +1980,7 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
                     eintr_retries = eintr_retries + 1usize
                 } else {
                     let _ = unsafe { close(fd_idx) };
-                    return(None, @load_chain_from_disk)
+                    return(None, @load_chain_from_disk_inner)
                 }
             } else if(rd == 0i64) {
                 hit_eof = true
@@ -1868,7 +2010,7 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
                                 // [Astra H3] Transient I/O error (EACCES/EMFILE/EIO): fail closed WITHOUT
                                 // truncating `index.bin` or unlinking any canonical segment files!
                                 let _ = unsafe { close(fd_idx) };
-                                return(None, @load_chain_from_disk),
+                                return(None, @load_chain_from_disk_inner),
                             PosixReadResult::NotFound =>
                                 hit_corrupt_tail = true
                         }
@@ -1906,20 +2048,33 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
     let _ = unsafe { close(fd_idx) };
 
     if(valid_n == 0usize) {
-        return(None, @load_chain_from_disk)
+        return(None, @load_chain_from_disk_inner)
+    };
+
+    // Verify genesis matches `genesis_ledger` when explicitly provided
+    match(genesis_opt) {
+        Some(gen_l) =>
+            let b0_h = block_header_hash(&blocks[0].header);
+            let gen_sr = ledger_state_root(gen_l);
+            if(not(ct_eq_32(&b0_h, &gen_l.tip_hash))
+                or { not(ct_eq_32(&blocks[0].header.state_root, &gen_sr)) }) {
+                return(None, @load_chain_from_disk_inner)
+            };
+            (),
+        None => ()
     };
 
     // [Astra H7] Crash recovery: safely truncate & fsync any partial or corrupt tail, failing closed on error!
     let expected_idx_len = (valid_n * INDEX_RECORD_BYTES) as u64;
     if(hit_corrupt_tail or { (idx_total as u64) != expected_idx_len }) {
         if(not(posix_truncate_and_sync(ipath.as_str(), expected_idx_len))) {
-            return(None, @load_chain_from_disk)
+            return(None, @load_chain_from_disk_inner)
         };
     };
     let last_sp = segment_file_path(dir, last_valid_seg);
     if(cached_seg_id == last_valid_seg and { (Vec::len(&cached_seg_bytes) as u64) > last_valid_seg_end }) {
         if(not(posix_truncate_and_sync(last_sp.as_str(), last_valid_seg_end))) {
-            return(None, @load_chain_from_disk)
+            return(None, @load_chain_from_disk_inner)
         };
     };
     if(hit_corrupt_tail) {
@@ -1929,7 +2084,8 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
         };
     };
 
-    // Fast reload: load latest valid `state_ckpt.bin` + replay ONLY tail blocks `(H_ckpt + 1)..valid_n`!
+    // Fast reload: load latest valid `state_ckpt.bin`, register bootstrap PoR models & replicas
+    // BEFORE replaying tail blocks `(H_ckpt + 1)..valid_n`!
     let cpath = ckpt_file_path(dir);
     let ckpt_opt = posix_read_all(cpath.as_str());
     let mut loaded_opt: Option<Ledger> = None;
@@ -1944,6 +2100,13 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
                         for(0..ckpt_count) { k => Vec::push(&mut prefix_blocks, clone_block(&blocks[k])) };
                         match(deserialize_ledger_state(c_raw, prefix_blocks)) {
                             Some(mut l) =>
+                                // [Astra R2 H5/H6] Register bootstrap PoR models & replicas BEFORE checkpoint-tail replay!
+                                match(genesis_opt) {
+                                    Some(gen_l) =>
+                                        apply_boot_por_regs_to_ledger(&mut l, &gen_l.registered_por_models, &gen_l.registered_por_replicas),
+                                    None => ()
+                                };
+                                apply_boot_por_regs_to_ledger(&mut l, boot_models, boot_replicas);
                                 let mut tail_ok = true;
                                 for(ckpt_count..valid_n) { k =>
                                     if(tail_ok) {
@@ -1972,17 +2135,34 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
                 Some(c_raw) => match(state_blob_network_id(c_raw)) { Some(n) => n, None => 0u64 },
                 None => 0u64
             };
-            match(replay_ledger_from_blocks(&blocks, fallback_nid)) {
+            match(replay_ledger_from_blocks_with_por(&blocks, fallback_nid, genesis_opt, boot_models, boot_replicas)) {
                 Some(l) => l,
-                None => return(None, @load_chain_from_disk)
+                None => return(None, @load_chain_from_disk_inner)
             }
     };
 
     let sr = ledger_state_root(&ledger);
     if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {
-        return(None, @load_chain_from_disk)
+        return(None, @load_chain_from_disk_inner)
     };
     Some(ledger)
+}
+
+// [Astra R2 H5/H6] Load chain from disk, registering `boot_models` and `boot_replicas` onto the replay
+// ledger BEFORE BOTH checkpoint-tail replay AND full fallback replay from genesis!
+pub fn load_chain_from_disk_with_por(
+    chain_dir: &str,
+    genesis_ledger: &Ledger,
+    boot_models: &Vec<LedgerPorModel>,
+    boot_replicas: &Vec<LedgerPorReplica>,
+) -> Option<Ledger> / {FileRead} {
+    load_chain_from_disk_inner(chain_dir, Some(genesis_ledger), boot_models, boot_replicas)
+}
+
+pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
+    let empty_m: Vec<LedgerPorModel> = Vec::new();
+    let empty_r: Vec<LedgerPorReplica> = Vec::new();
+    load_chain_from_disk_inner(dir, None, &empty_m, &empty_r)
 }
 
 // ---- Wallet Transaction History Reconstruction Across Cold Restarts ----
@@ -2166,36 +2346,88 @@ pub fn storage_reconstruct_wallet_txs(ledger: &Ledger, owner_pk: &[u8; 32]) -> V
     history
 }
 
-// ---- [Astra H2] Durable PoR Bootstrap Registration Store (`<chain_dir>/por_regs.bin`) ----
+// ---- [Astra H2 & R2 H5/H6] Durable PoR Bootstrap Registration Store (`<chain_dir>/por_regs.bin`) ----
 
 fn por_regs_file_path(chain_dir: &str) -> String {
     String::from(chain_dir) + "/por_regs.bin"
 }
 
-pub fn save_por_regs_to_disk(
+fn wrap_por_regs_blob(version: u8, payload: &Vec<u8>) -> Vec<u8> {
+    let plen = Vec::len(payload);
+    let mut out = Vec::with_capacity(5 + plen + 32);
+    // Magic "QPRG" (81, 80, 82, 71) | version(1B) | payload | BLAKE3(32B)
+    Vec::push(&mut out, 81u8);
+    Vec::push(&mut out, 80u8);
+    Vec::push(&mut out, 82u8);
+    Vec::push(&mut out, 71u8);
+    Vec::push(&mut out, version);
+    for(0..plen) { i => Vec::push(&mut out, payload[i]) };
+    let chk = b3_hash(Vec::as_slice(&out));
+    push_bytes32(&mut out, &chk);
+    out
+}
+
+fn unwrap_por_regs_blob(blob: &Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    let total = Vec::len(blob);
+    if(total < 37usize) {
+        return(None, @unwrap_por_regs_blob)
+    };
+    if(blob[0] != 81u8 or { blob[1] != 80u8 } or { blob[2] != 82u8 } or { blob[3] != 71u8 }) {
+        return(None, @unwrap_por_regs_blob)
+    };
+    let ver = blob[4];
+    if(ver != POR_REGS_VERSION_V2 and { ver != POR_REGS_VERSION_V1 } and { ver != STORAGE_VERSION }) {
+        return(None, @unwrap_por_regs_blob)
+    };
+    let body_len = total - 32usize;
+    let mut body = Vec::with_capacity(body_len);
+    for(0..body_len) { i => Vec::push(&mut body, blob[i]) };
+    let expected = b3_hash(Vec::as_slice(&body));
+    let stored = read_bytes32_buf(blob, body_len);
+    if(not(ct_eq_32(&expected, &stored))) {
+        return(None, @unwrap_por_regs_blob)
+    };
+    let mut payload = Vec::with_capacity(body_len - 5usize);
+    for(5usize..body_len) { i => Vec::push(&mut payload, blob[i]) };
+    Some((ver, payload))
+}
+
+pub fn save_por_regs_v2_to_disk(
     chain_dir: &str,
     models: &Vec<LedgerPorModel>,
     replicas: &Vec<LedgerPorReplica>,
+    signed_envelopes: &Vec<([u8; 32], Vec<u8>)>,
 ) -> Bool {
     let n_pm = Vec::len(models);
     let n_pr = Vec::len(replicas);
-    if(n_pm > MAX_ONCHAIN_REG_ENTRIES or { n_pr > MAX_ONCHAIN_REG_ENTRIES }) {
-        return(false, @save_por_regs_to_disk)
+    let n_env = Vec::len(signed_envelopes);
+    if(n_pm > MAX_ONCHAIN_REG_ENTRIES
+        or { n_pr > MAX_ONCHAIN_REG_ENTRIES }
+        or { n_env > MAX_ONCHAIN_REG_ENTRIES }) {
+        return(false, @save_por_regs_v2_to_disk)
     };
     for(0..n_pr) { i =>
         if(Vec::len(&replicas[i].key_roots) > 16usize) {
-            return(false, @save_por_regs_to_disk)
+            return(false, @save_por_regs_v2_to_disk)
         };
+    };
+    let mut env_total_bytes = 0usize;
+    for(0..n_env) { i =>
+        let elen = Vec::len(&signed_envelopes[i].1);
+        if(elen > MAX_POR_ENVELOPE_BYTES) {
+            return(false, @save_por_regs_v2_to_disk)
+        };
+        env_total_bytes = env_total_bytes + 36usize + elen
     };
     // Best-effort create chain_dir (mode 0o700 = 448) if not yet present
     match(c_path_bytes(chain_dir)) {
         Some(dbuf) =>
             let _ = unsafe { mkdir(ptr_address(ptr_const(Vec::as_mut_ptr(&dbuf))), 448u32) };
             (),
-        None => return(false, @save_por_regs_to_disk)
+        None => return(false, @save_por_regs_v2_to_disk)
     };
 
-    let mut p = Vec::with_capacity(8usize + n_pm * 56usize + n_pr * 212usize);
+    let mut p = Vec::with_capacity(12usize + n_pm * 56usize + n_pr * 212usize + env_total_bytes);
     push_u32_le_buf(&mut p, n_pm as u32);
     for(0..n_pm) { i =>
         let m = &models[i];
@@ -2217,33 +2449,51 @@ pub fn save_por_regs_to_disk(
         push_u32_le_buf(&mut p, nkr as u32);
         for(0..nkr) { l => push_bytes32(&mut p, &r.key_roots[l]) }
     };
-    // Magic "QPRG" (81, 80, 82, 71) + version + trailing 32-byte BLAKE3 integrity digest
-    let blob = wrap_disk_blob(81u8, 80u8, 82u8, 71u8, &p);
+    // v2 signed P2P envelopes section: n_env(4B) | (replica_id(32B) | raw_len(4B) | raw_bytes)*
+    push_u32_le_buf(&mut p, n_env as u32);
+    for(0..n_env) { i =>
+        let rid_i = signed_envelopes[i].0;
+        let raw_i = &signed_envelopes[i].1;
+        let rlen = Vec::len(raw_i);
+        push_bytes32(&mut p, &rid_i);
+        push_u32_le_buf(&mut p, rlen as u32);
+        for(0..rlen) { k => Vec::push(&mut p, raw_i[k]) }
+    };
+    let blob = wrap_por_regs_blob(POR_REGS_VERSION_V2, &p);
     let path = por_regs_file_path(chain_dir);
     write_file_atomic_0600(path.as_str(), Vec::as_slice(&blob))
 }
 
-pub fn load_por_regs_from_disk(
+pub fn save_por_regs_to_disk(
     chain_dir: &str,
-) -> Option<(Vec<LedgerPorModel>, Vec<LedgerPorReplica>)> {
+    models: &Vec<LedgerPorModel>,
+    replicas: &Vec<LedgerPorReplica>,
+) -> Bool {
+    let empty_envs: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    save_por_regs_v2_to_disk(chain_dir, models, replicas, &empty_envs)
+}
+
+pub fn load_por_regs_v2_from_disk(
+    chain_dir: &str,
+) -> Option<(Vec<LedgerPorModel>, Vec<LedgerPorReplica>, Vec<([u8; 32], Vec<u8>)>)> {
     let path = por_regs_file_path(chain_dir);
     let raw = match(posix_read_all_classified(path.as_str())) {
-        PosixReadResult::NotFound => return(Some((Vec::new(), Vec::new())), @load_por_regs_from_disk),
-        PosixReadResult::IoError => return(None, @load_por_regs_from_disk),
+        PosixReadResult::NotFound => return(Some((Vec::new(), Vec::new(), Vec::new())), @load_por_regs_v2_from_disk),
+        PosixReadResult::IoError => return(None, @load_por_regs_v2_from_disk),
         PosixReadResult::Bytes(v) => v
     };
-    let p = match(unwrap_disk_blob(&raw, 81u8, 80u8, 82u8, 71u8)) {
-        None => return(None, @load_por_regs_from_disk),
+    let (ver, p) = match(unwrap_por_regs_blob(&raw)) {
+        None => return(None, @load_por_regs_v2_from_disk),
         Some(v) => v
     };
     let total = Vec::len(&p);
     let mut cur = 0usize;
 
-    if(total - cur < 4usize) { return(None, @load_por_regs_from_disk) };
+    if(total - cur < 4usize) { return(None, @load_por_regs_v2_from_disk) };
     let n_pm = read_u32_le_buf(&p, cur) as usize;
     cur = cur + 4usize;
     if(n_pm > MAX_ONCHAIN_REG_ENTRIES or { n_pm > (total - cur) / 56usize }) {
-        return(None, @load_por_regs_from_disk)
+        return(None, @load_por_regs_v2_from_disk)
     };
     let mut models: Vec<LedgerPorModel> = Vec::with_capacity(n_pm);
     for(0..n_pm) { _ =>
@@ -2260,15 +2510,15 @@ pub fn load_por_regs_from_disk(
         cur = cur + 56usize
     };
 
-    if(total - cur < 4usize) { return(None, @load_por_regs_from_disk) };
+    if(total - cur < 4usize) { return(None, @load_por_regs_v2_from_disk) };
     let n_pr = read_u32_le_buf(&p, cur) as usize;
     cur = cur + 4usize;
     if(n_pr > MAX_ONCHAIN_REG_ENTRIES or { n_pr > (total - cur) / 148usize }) {
-        return(None, @load_por_regs_from_disk)
+        return(None, @load_por_regs_v2_from_disk)
     };
     let mut replicas: Vec<LedgerPorReplica> = Vec::with_capacity(n_pr);
     for(0..n_pr) { _ =>
-        if(total - cur < 148usize) { return(None, @load_por_regs_from_disk) };
+        if(total - cur < 148usize) { return(None, @load_por_regs_v2_from_disk) };
         let ppk = read_bytes32_buf(&p, cur);
         let mid = read_bytes32_buf(&p, cur + 32);
         let sidx = read_u64_le_buf(&p, cur + 64);
@@ -2278,7 +2528,7 @@ pub fn load_por_regs_from_disk(
         let nkr = read_u32_le_buf(&p, cur + 144) as usize;
         cur = cur + 148usize;
         if(nkr > 16usize or { nkr > (total - cur) / 32usize }) {
-            return(None, @load_por_regs_from_disk)
+            return(None, @load_por_regs_v2_from_disk)
         };
         let mut krs: Vec<[u8; 32]> = Vec::with_capacity(nkr);
         for(0..nkr) { _ =>
@@ -2295,8 +2545,42 @@ pub fn load_por_regs_from_disk(
             reg_height: rh,
         })
     };
-    if(cur != total) {
-        return(None, @load_por_regs_from_disk)
+
+    let mut signed_envelopes: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    if(ver == POR_REGS_VERSION_V2) {
+        if(total - cur < 4usize) { return(None, @load_por_regs_v2_from_disk) };
+        let n_env = read_u32_le_buf(&p, cur) as usize;
+        cur = cur + 4usize;
+        if(n_env > MAX_ONCHAIN_REG_ENTRIES or { n_env > (total - cur) / 36usize }) {
+            return(None, @load_por_regs_v2_from_disk)
+        };
+        signed_envelopes = Vec::with_capacity(n_env);
+        for(0..n_env) { _ =>
+            if(total - cur < 36usize) { return(None, @load_por_regs_v2_from_disk) };
+            let rid = read_bytes32_buf(&p, cur);
+            let rlen = read_u32_le_buf(&p, cur + 32) as usize;
+            cur = cur + 36usize;
+            if(rlen > MAX_POR_ENVELOPE_BYTES or { total - cur < rlen }) {
+                return(None, @load_por_regs_v2_from_disk)
+            };
+            let mut raw_env: Vec<u8> = Vec::with_capacity(rlen);
+            for(0..rlen) { k => Vec::push(&mut raw_env, p[cur + k]) };
+            cur = cur + rlen;
+            Vec::push(&mut signed_envelopes, (rid, raw_env))
+        };
     };
-    Some((models, replicas))
+
+    if(cur != total) {
+        return(None, @load_por_regs_v2_from_disk)
+    };
+    Some((models, replicas, signed_envelopes))
+}
+
+pub fn load_por_regs_from_disk(
+    chain_dir: &str,
+) -> Option<(Vec<LedgerPorModel>, Vec<LedgerPorReplica>)> {
+    match(load_por_regs_v2_from_disk(chain_dir)) {
+        Some((models, replicas, _envs)) => Some((models, replicas)),
+        None => None
+    }
 }
