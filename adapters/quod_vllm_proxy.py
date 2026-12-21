@@ -329,13 +329,15 @@ class AuditTraceStore:
 
         normalized: Dict[str, Any] = {"session_id": sid}
         if payload.get("com_r_heads") is not None:
-            if not isinstance(payload["com_r_heads"], str):
-                raise ValueError("Invalid com_r_heads")
-            normalized["com_r_heads"] = payload["com_r_heads"]
+            cr_bytes = _decode_hex_32(payload["com_r_heads"])
+            if cr_bytes is None:
+                raise ValueError("Invalid com_r_heads: must be 64-char hex (32 bytes)")
+            normalized["com_r_heads"] = cr_bytes.hex()
         if payload.get("com_kv") is not None:
-            if not isinstance(payload["com_kv"], str):
-                raise ValueError("Invalid com_kv")
-            normalized["com_kv"] = payload["com_kv"]
+            ck_bytes = _decode_hex_32(payload["com_kv"])
+            if ck_bytes is None:
+                raise ValueError("Invalid com_kv: must be 64-char hex (32 bytes)")
+            normalized["com_kv"] = ck_bytes.hex()
 
         if "layers" in payload and payload["layers"] is not None:
             raw_layers = payload["layers"]
@@ -414,37 +416,39 @@ class AuditTraceStore:
                     + ck
                     + struct.pack("<QQ", int(entry["token_count"]), int(entry["surprisal_millibits"]))
                 )
+        new_hook_recs: List[Dict[str, Any]] = []
         if isinstance(ext.get("layers"), list):
             for layer_rec in ext["layers"]:
                 if isinstance(layer_rec, dict) and "layer" in layer_rec:
-                    rec = {
-                        "layer": _parse_int_field(layer_rec["layer"], "layer", min_val=0),
-                        "token_pos": _parse_int_field(
-                            layer_rec.get("token_pos", entry["target_token_pos"]),
-                            "token_pos",
-                            min_val=0,
-                        ),
-                        "hidden_dim": _parse_int_field(
-                            layer_rec.get("hidden_dim", entry["hidden_dim"]),
-                            "hidden_dim",
-                            min_val=1,
-                        ),
-                        "inter_dim": _parse_int_field(
-                            layer_rec.get("inter_dim", entry["inter_dim"]),
-                            "inter_dim",
-                            min_val=1,
-                        ),
-                        "hidden_in_hash": str(layer_rec.get("hidden_in_hash", entry["hidden_in_hash"])),
-                        "qkv_hash": str(layer_rec.get("qkv_hash", entry["qkv_hash"])),
-                        "ffn_hash": str(layer_rec.get("ffn_hash", entry["ffn_hash"])),
-                        "hidden_out_hash": str(layer_rec.get("hidden_out_hash", entry["hidden_out_hash"])),
-                        "layer_commit": str(layer_rec.get("layer_commit", entry["layer_commit"])),
-                        "activation_summary": layer_rec.get("activation_summary") or entry["activation_summary"],
-                        "source": "worker_forward_hook",
-                    }
-                    entry["layer_traces"].append(rec)
+                    new_hook_recs.append(
+                        {
+                            "layer": _parse_int_field(layer_rec["layer"], "layer", min_val=0),
+                            "token_pos": _parse_int_field(
+                                layer_rec.get("token_pos", entry["target_token_pos"]),
+                                "token_pos",
+                                min_val=0,
+                            ),
+                            "hidden_dim": _parse_int_field(
+                                layer_rec.get("hidden_dim", entry["hidden_dim"]),
+                                "hidden_dim",
+                                min_val=1,
+                            ),
+                            "inter_dim": _parse_int_field(
+                                layer_rec.get("inter_dim", entry["inter_dim"]),
+                                "inter_dim",
+                                min_val=1,
+                            ),
+                            "hidden_in_hash": str(layer_rec.get("hidden_in_hash", entry["hidden_in_hash"])),
+                            "qkv_hash": str(layer_rec.get("qkv_hash", entry["qkv_hash"])),
+                            "ffn_hash": str(layer_rec.get("ffn_hash", entry["ffn_hash"])),
+                            "hidden_out_hash": str(layer_rec.get("hidden_out_hash", entry["hidden_out_hash"])),
+                            "layer_commit": str(layer_rec.get("layer_commit", entry["layer_commit"])),
+                            "activation_summary": layer_rec.get("activation_summary") or entry["activation_summary"],
+                            "source": "worker_forward_hook",
+                        }
+                    )
         elif "layer" in ext:
-            entry["layer_traces"].append(
+            new_hook_recs.append(
                 {
                     "layer": _parse_int_field(ext["layer"], "layer", min_val=0),
                     "token_pos": _parse_int_field(
@@ -465,6 +469,19 @@ class AuditTraceStore:
                     "source": "worker_forward_hook",
                 }
             )
+        if new_hook_recs:
+            # Replace any synthetic proxy_io_logprob_commit record for the same (layer, token_pos)
+            # so real worker_forward_hook traces ALWAYS take precedence!
+            hook_keys = {(int(r["layer"]), int(r["token_pos"])) for r in new_hook_recs}
+            entry["layer_traces"] = [
+                lt
+                for lt in entry["layer_traces"]
+                if not (
+                    lt.get("source") == "proxy_io_logprob_commit"
+                    and (int(lt.get("layer", -1)), int(lt.get("token_pos", -1))) in hook_keys
+                )
+            ]
+            entry["layer_traces"].extend(new_hook_recs)
         if len(entry["layer_traces"]) > MAX_LAYER_TRACES_PER_ENTRY:
             entry["layer_traces"] = entry["layer_traces"][-MAX_LAYER_TRACES_PER_ENTRY:]
         entry["trace_source"] = "worker_forward_hook"
@@ -510,7 +527,7 @@ class AuditTraceStore:
             )
 
             chosen: Optional[Dict[str, Any]] = None
-            for lt in target_entry.get("layer_traces", []):
+            for lt in reversed(target_entry.get("layer_traces", [])):
                 try:
                     lt_layer = int(lt.get("layer", -1))
                     lt_pos = int(lt.get("token_pos", -1))
@@ -552,7 +569,7 @@ class AuditTraceStore:
                 "ffn_hash": chosen["ffn_hash"],
                 "hidden_out_hash": chosen["hidden_out_hash"],
                 "activation_summary": chosen.get("activation_summary", target_entry["activation_summary"]),
-                "trace_source": target_entry.get("trace_source", "proxy_io_logprob_commit"),
+                "trace_source": chosen.get("source") or target_entry.get("trace_source", "proxy_io_logprob_commit"),
             }
             return resp
 
