@@ -16,7 +16,7 @@
 use std::env::{var};
 use std::fs::{create_dir_all, is_file};
 use std::host::{
-    println, eprintln, exit, monotonic,
+    println, eprintln, exit, now, monotonic,
     Console, Process, ProcessEnvironment, Clock,
     FileRead, FileWrite, FileChange, FileMetadata
 };
@@ -31,11 +31,15 @@ use ledger::{ledger_state_root};
 use genesis_config::{parse_u64_strict, u64_to_decimal_string};
 use wallet::{wallet_sign_node_binding};
 use p2p::{
-    topic_tracker_announce, p2p_topic_mainnet, make_node_ticket,
+    topic_tracker_announce, p2p_topic_mainnet, p2p_topic_infer, make_node_ticket,
 };
 use p2p_daemon::{
-    p2p_daemon_new, p2p_add_bootstrap_peer, p2p_daemon_handle_udp,
+    p2p_daemon_new, p2p_add_bootstrap_peer, p2p_find_peer_by_addr, p2p_daemon_handle_udp,
     p2p_daemon_tick, run_relay_daemon,
+};
+use dht_tracker::{
+    DttState, dtt_state_new, dtt_state_add_known_peer, dtt_tick,
+    dtt_parse_ipv4_port_str, dtt_format_ipv4_port,
 };
 use wallet_rpc::{
     WalletRpcState, is_loopback_addr_str, wallet_rpc_state_init,
@@ -73,6 +77,8 @@ pub struct NodeDaemonConfig {
     pub block_interval_secs: u64,
     pub signal_bits: u32,
     pub seed_mode: Bool,
+    pub enable_dht: Bool,
+    pub dht_bootstrap: Vec<String>,
 }
 
 pub fn resolve_xdg_datadir() -> Option<String> / {ProcessEnvironment} {
@@ -147,6 +153,8 @@ pub fn default_node_config() -> NodeDaemonConfig / {ProcessEnvironment, FileMeta
         block_interval_secs: 60u64, // 60-second mainnet/testnet block cadence
         signal_bits: 0u32,
         seed_mode: false,
+        enable_dht: true,
+        dht_bootstrap: Vec::new(),
     }
 }
 
@@ -154,6 +162,7 @@ pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Consol
     let mut cfg = default_node_config();
     let mut datadir_explicit = false;
     let mut interval_explicit = false;
+    let mut dht_explicit = false;
     let n = argv.len();
     let mut i = 2usize;
     while({ i < n }) {
@@ -205,7 +214,19 @@ pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Consol
             cfg.sandbox = true;
             cfg.autolock_secs = 0u64;
             if(not(interval_explicit)) { cfg.block_interval_secs = 0u64 };
+            if(not(dht_explicit)) { cfg.enable_dht = false };
             i = i + 1usize
+        } else if(flag == "--dht") {
+            cfg.enable_dht = true;
+            dht_explicit = true;
+            i = i + 1usize
+        } else if(flag == "--no-dht") {
+            cfg.enable_dht = false;
+            dht_explicit = true;
+            i = i + 1usize
+        } else if(flag == "--dht-bootstrap" and { i + 1usize < n }) {
+            Vec::push(&mut cfg.dht_bootstrap, argv[i + 1usize].clone());
+            i = i + 2usize
         } else if(flag == "--block-interval-secs" and { i + 1usize < n }) {
             match(parse_u64_strict(argv[i + 1usize].as_str())) {
                 Some(s) =>
@@ -472,6 +493,41 @@ pub fn run_node_daemon_managed(
         let _ = Epoll::add(&ep, sig_fd, EPOLLIN, 3u64);
     };
 
+    let mut dht_opt: Option<DttState> = if(cfg.enable_dht) {
+        let (lip, lport) = match(dtt_parse_ipv4_port_str(udp_local.as_str())) {
+            Some(pair) => pair,
+            None => ([0u8; 4], udp_port)
+        };
+        let mut dht_topics: Vec<[u8; 32]> = Vec::with_capacity(4);
+        Vec::push(&mut dht_topics, p2p_topic_mainnet());
+        for(0..st.providers.len()) { pi =>
+            let mt = p2p_topic_infer(&st.providers[pi].model_id);
+            let mut dup = false;
+            for(0..dht_topics.len()) { ti =>
+                let mut same = true;
+                for(0..32) { b => if(dht_topics[ti][b] != mt[b]) { same = false }; };
+                if(same) { dup = true };
+            };
+            if(not(dup) and { dht_topics.len() < 8usize }) {
+                Vec::push(&mut dht_topics, mt)
+            };
+        };
+        let mut dht_boot_copy: Vec<String> = Vec::with_capacity(cfg.dht_bootstrap.len());
+        for(0..cfg.dht_bootstrap.len()) { bi => Vec::push(&mut dht_boot_copy, cfg.dht_bootstrap[bi].clone()) };
+        Some(dtt_state_new(
+            st.network_id,
+            &st.proposer_wallet.ed_seed,
+            &st.proposer_wallet.slh.pk,
+            lip,
+            lport,
+            "",
+            dht_topics,
+            dht_boot_copy
+        ))
+    } else {
+        None
+    };
+
     if(not(cfg.quiet)) {
         let sr = ledger_state_root(&st.chain.active);
         println("========================================================================");
@@ -485,6 +541,9 @@ pub fn run_node_daemon_managed(
         };
         if(st.keyring_active) {
             println("  Linux Kernel Keyring  : Auto-unlocked from @u session keyring")
+        };
+        if(cfg.enable_dht) {
+            println("  Mainline DHT Tracker  : Enabled (BEP-5 + BEP-44 zero-seed discovery)")
         };
         println(("  Iroh QUIC v1 P2P UDP  : udp://" + udp_local.as_str()
             + (if(cfg.seed_mode) { " (SEED/RELAY)" } else { "" })).as_str());
@@ -511,6 +570,10 @@ pub fn run_node_daemon_managed(
         None => ()
     };
 
+    let start_ns = monotonic();
+    let mut last_dht_check_ns = 0i64;
+    let mut last_tip_height = st.chain.active.height;
+    let mut last_tip_change_ns = start_ns;
     let mut running = true;
     while({ running }) {
         match(&stop_flag) {
@@ -525,10 +588,18 @@ pub fn run_node_daemon_managed(
                         let tok = ev.token;
                         let is_err = int_and(ev.events, int_or(EPOLLERR, EPOLLHUP)) != 0u32;
                         if(is_err) {
-                            if(not(cfg.quiet)) {
-                                eprintln("[quod node] Fatal EPOLLERR/EPOLLHUP on listener socket; shutting down cleanly")
-                            };
-                            running = false
+                            if(tok == 2u64) {
+                                // Non-fatal UDP EPOLLERR (e.g. ICMP port unreachable): drain socket error & keep running!
+                                let _ = UdpSocket::recv_from(&udp, 2048usize);
+                                if(not(cfg.quiet)) {
+                                    eprintln("[quod node] Warning: transient UDP EPOLLERR drained on P2P socket")
+                                };
+                            } else {
+                                if(not(cfg.quiet)) {
+                                    eprintln("[quod node] Fatal EPOLLERR/EPOLLHUP on listener socket; shutting down cleanly")
+                                };
+                                running = false
+                            }
                         } else if(tok == 3u64 and { sig_fd >= 0i32 }) {
                             // Drain signalfd_siginfo (128 bytes) and trigger clean shutdown
                             let mut sbuf = Vec::filled(128usize, 0u8);
@@ -571,6 +642,46 @@ pub fn run_node_daemon_managed(
             let _ = wallet_rpc_proposer_tick(&mut st);
             let _ = wallet_rpc_audit_tick(&mut st);
             p2p_daemon_tick(&udp, &mut p2p, &mut st);
+
+            // Track tip progress for DHT bubble detection & run non-blocking-cadenced Mainline DHT tick
+            let loop_now_ns = monotonic();
+            if(st.chain.active.height != last_tip_height) {
+                last_tip_height = st.chain.active.height;
+                last_tip_change_ns = loop_now_ns
+            };
+            match(&mut dht_opt) {
+                Some(dht) =>
+                    if(loop_now_ns - start_ns >= 5000000000i64
+                        and { last_dht_check_ns == 0i64 or { loop_now_ns - last_dht_check_ns >= 15000000000i64 } }) {
+                        last_dht_check_ns = loop_now_ns;
+                        for(0..Vec::len(&p2p.peers)) { pi =>
+                            if(p2p.peers[pi].authenticated) {
+                                let pid = p2p.peers[pi].iroh_node_id;
+                                dtt_state_add_known_peer(dht, &pid)
+                            };
+                        };
+                        let wall_ns = now();
+                        let now_unix = if(wall_ns <= 0i64) { 1700000000u64 } else { (wall_ns / 1000000000i64) as u64 };
+                        let secs_since_tip = if(loop_now_ns > last_tip_change_ns) {
+                            ((loop_now_ns - last_tip_change_ns) / 1000000000i64) as u64
+                        } else {
+                            0u64
+                        };
+                        let discovered = dtt_tick(dht, now_unix, st.p2p_peers_connected as usize, secs_since_tip);
+                        for(0..discovered.len()) { di =>
+                            let rec = &discovered[di];
+                            if(rec.direct_port > 0u16) {
+                                let cand_addr = dtt_format_ipv4_port(&rec.direct_ip, rec.direct_port);
+                                if(cand_addr.as_str() != p2p.local_addr.as_str()
+                                    and { p2p_find_peer_by_addr(&p2p, cand_addr.as_str()).is_none() }) {
+                                    // Every DHT-discovered endpoint still undergoes full SLH-DSA NodeIdBinding v3 auth!
+                                    let _ = p2p_add_bootstrap_peer(&udp, &mut p2p, &mut st, cand_addr.as_str());
+                                };
+                            };
+                        };
+                    };,
+                None => ()
+            };
         };
     };
 
@@ -594,7 +705,7 @@ pub fn cli_node_dispatch(
     let cfg = match(parse_node_args(argv)) {
         Some(c) => c,
         None =>
-            println("Usage: quod node [--p2p 127.0.0.1:4001] [--rpc 127.0.0.1:8545] [--datadir <dir>] [--network mainnet|testnet] [--bootstrap <iroh1:...|ip:port>] [--seed] [--block-interval-secs <N>] [--signal-bits <u32>] [--backend-url <url>] [--ui-dir <dir>] [--max-requests <N>]");
+            println("Usage: quod node [--p2p 127.0.0.1:4001] [--rpc 127.0.0.1:8545] [--datadir <dir>] [--network mainnet|testnet] [--bootstrap <iroh1:...|ip:port>] [--dht|--no-dht] [--dht-bootstrap <host:port>] [--seed] [--block-interval-secs <N>] [--signal-bits <u32>] [--backend-url <url>] [--ui-dir <dir>] [--max-requests <N>]");
             exit(1i32);
             default_node_config()
     };

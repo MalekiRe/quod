@@ -29,7 +29,8 @@ use std::vec::{Vec};
 
 use hash::{
     b3_hash, bytes32_zero, ct_eq_32, ct_eq_slice, hex_32,
-    os_csprng_16, os_csprng_24, os_csprng_32, chmod_0600, zeroize_32
+    os_csprng_16, os_csprng_24, os_csprng_32, chmod_0600,
+    zeroize_32, zeroize_vec, zeroize_string_mut,
 };
 use slh_dsa::{NETWORK_MAINNET, NETWORK_TESTNET, SLH_SIG_BYTES};
 use b3::{Digest};
@@ -51,17 +52,19 @@ use ledger::{
     ChainManager,
     u128_max, checked_add_u64, checked_add_u128, u128_to_decimal_string, parse_u128_decimal, format_qod_amount,
     is_active_bond_utxo,
-    ledger_new_genesis, ledger_state_root, ledger_balance, ledger_produce_block,
+    ledger_new_genesis, ledger_state_root, ledger_balance, ledger_active_bond, ledger_produce_block,
     ledger_produce_block_with_gov, ledger_archive_epoch_beacon,
     ledger_register_por_model, ledger_register_por_replica, ledger_copy_registries,
     ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy,
     ledger_utxos_for_owner, sign_transaction_all_inputs,
     sign_governance_op, verify_governance_op_sig, ledger_curator_bond_for_workload,
-    ledger_apply_gov_op, ledger_clone_state, validate_spend_tx, mempool_drain,
-    ledger_compute_workload_id,
+    ledger_apply_gov_op, ledger_apply_slash_record, apply_validated_tx,
+    ledger_clone_state, validate_spend_tx, mempool_drain,
+    ledger_compute_workload_id, MAX_SLASH_EVIDENCE_BYTES,
     chain_manager_new, chain_submit_block, clone_genesis_config, clone_block,
     clone_tx, clone_gov_op, clone_slash_record,
-    block_header_hash, tx_id, encode_por_consensus_proof, push_u64_le_buf, read_u32_le_buf,
+    block_header_hash, tx_id, encode_por_consensus_proof,
+    push_u32_le_buf, push_u64_le_buf, push_bytes32, read_u32_le_buf,
 };
 use storage::{
     save_chain_to_disk, load_chain_from_disk, append_block_to_disk,
@@ -70,9 +73,14 @@ use storage::{
     TX_KIND_COINBASE, TX_KIND_SEND, TX_KIND_RECEIVE, TX_KIND_BOND, TX_KIND_SELF,
 };
 use governance::{build_propose_workload_gov_op};
-use binius_cpu_verify::{cpu_build_e4m3_logup_table, cpu_bb_is_canonical, cpu_decode_fp8_proof};
+use binius_cpu_verify::{
+    CPU_MIN_FRI_QUERIES, CpuTranscript31,
+    cpu_build_e4m3_logup_table, cpu_build_e4m3_gpu_lut_u32,
+    cpu_bb_is_canonical, cpu_decode_fp8_proof, cpu_fp8_matmul_v4_verify,
+};
 use p2p::{
-    chain_mempool_add_tx_bounded, P2pInferReqMsg, P2pInferRespMsg, p2p_udp_remote_infer_rpc,
+    chain_mempool_add_tx_bounded, P2pHelloMsg, encode_p2p_hello,
+    P2pInferReqMsg, P2pInferRespMsg, p2p_udp_remote_infer_rpc,
 };
 use genesis_config::{
     GENESIS_MAINNET_NETWORK_ID, GENESIS_TESTNET_NETWORK_ID,
@@ -82,14 +90,14 @@ use genesis_config::{
     genesis_build_mainnet, genesis_build_testnet,
 };
 use wallet::{
-    Wallet, wallet_generate, wallet_generate_from_mnemonic,
+    Wallet, wallet_generate, wallet_generate_from_mnemonic, wallet_sign_node_binding,
     wallet_address_bech32m, wallet_mlkem_fingerprint, wallet_zeroize,
     wallet_save, wallet_load, wallet_build_signed_tx, wallet_build_self_bond_tx,
 };
 use sidecar::{
     SidecarState, SidecarResponse, sidecar_state_new, local_deterministic_backend,
     json_escape_utf8, sidecar_handle_pq_request,
-    sidecar_begin_pq_session, sidecar_finish_pq_session,
+    sidecar_begin_pq_session, sidecar_finish_pq_session, sidecar_finish_pq_session_with_commits,
     encode_infer_request, encode_token_frame, encode_inference_receipt,
 };
 use client::{
@@ -131,6 +139,8 @@ pub struct AuditReceiptEntry {
     pub beacon_hex: String,
     pub model_name: String,
     pub provider_pk: [u8; 32],
+    pub com_r_heads: [u8; 32],
+    pub com_kv: [u8; 32],
     pub surprisal_millibits: u64,
     pub token_count: u64,
     pub audited: Bool,
@@ -143,6 +153,8 @@ pub struct BackendInferResult {
     pub completion_tokens: u64,
     pub beacon_seeded: Bool,
     pub audit_trace_id: String,
+    pub com_r_heads: Option<[u8; 32]>,
+    pub com_kv: Option<[u8; 32]>,
 }
 
 pub struct RpcTxRecord {
@@ -468,65 +480,91 @@ fn json_get_account_strict(obj: &Json) -> Option<u32> {
     }
 }
 
-// Strict finite decimal grammar validator for AI sampling temperature (eliminates JSON injection!).
-// Accepts finite non-negative ASCII decimals in 0.0..=100.0; requires > 0.0 for mode_a, == 0.0 for unsubsidized.
-fn parse_and_validate_temperature(obj: &Json, mode: &str) -> Option<String> {
-    let raw_s = match(Json::get(obj, "temperature")) {
-        None =>
-            return(Some(if(mode == "mode_a") { String::from("0.8") } else { String::from("0.0") }), @parse_and_validate_temperature),
-        Some(v) => match(v) {
-            Json::Number(s) => trim_ascii(s.as_str()),
-            Json::Text(s) => trim_ascii(s.as_str()),
-            _ => return(None, @parse_and_validate_temperature)
-        }
-    };
+// Strict canonical finite decimal validator for AI sampling temperature (eliminates JSON injection,
+// negative zero `-0.0`, scientific notation `0e0`, non-canonical leading zeros, > 2.0, and `(0.0, 0.01)`!).
+// Returns `Some((canonical_decimal_str, is_exact_zero))` for `T == 0.0` or `0.01 <= T <= 2.0`.
+fn validate_temperature_str(raw_s: &str) -> Option<(String, Bool)> {
     let bs = raw_s.as_bytes();
     if(bs.len() == 0usize or { bs.len() > 16usize }) {
-        return(None, @parse_and_validate_temperature)
+        return(None, @validate_temperature_str)
     };
     let mut dot_pos: Option<usize> = None;
     for(0..bs.len()) { i =>
         let c = bs[i];
         if(c == 46u8) { // '.'
-            if(dot_pos.is_some()) { return(None, @parse_and_validate_temperature) };
+            if(dot_pos.is_some()) { return(None, @validate_temperature_str) };
             dot_pos = Some(i)
         } else if(c < 48u8 or { c > 57u8 }) {
-            return(None, @parse_and_validate_temperature)
+            // Strictly rejects '-', '+', 'e', 'E', whitespace, quotes, JSON syntax, etc.
+            return(None, @validate_temperature_str)
         } else { () }
     };
     let (whole_s, frac_s) = match(dot_pos) {
         Some(dp) =>
             if(dp == 0usize or { dp + 1usize >= bs.len() }) {
-                return(None, @parse_and_validate_temperature)
+                return(None, @validate_temperature_str)
             };
-            (raw_s.as_str().slice(0, dp), raw_s.as_str().slice(dp + 1usize, raw_s.len())),
-        None => (raw_s.as_str(), "")
+            (raw_s.slice(0, dp), raw_s.slice(dp + 1usize, raw_s.len())),
+        None => (raw_s, "")
+    };
+    // Reject non-canonical leading zeros on whole part (e.g. "00", "01")
+    let wbs = whole_s.as_bytes();
+    if(wbs.len() > 1usize and { wbs[0] == 48u8 }) {
+        return(None, @validate_temperature_str)
     };
     let whole = match(parse_u64_ascii(whole_s)) {
         Some(w) => w,
-        None => return(None, @parse_and_validate_temperature)
+        None => return(None, @validate_temperature_str)
     };
     let mut frac_nonzero = false;
     let fbs = frac_s.as_bytes();
     for(0..fbs.len()) { i =>
         if(fbs[i] != 48u8) { frac_nonzero = true };
     };
-    // Enforce finite bound 0.0 <= T <= 100.0
-    if(whole > 100u64 or { (whole == 100u64 and { frac_nonzero }) }) {
-        return(None, @parse_and_validate_temperature)
+    // Enforce strict upper bound T <= 2.0
+    if(whole > 2u64 or { (whole == 2u64 and { frac_nonzero }) }) {
+        return(None, @validate_temperature_str)
     };
     let is_zero = whole == 0u64 and { not(frac_nonzero) };
+    // Reject values strictly in (0.0, 0.01) to prevent near-greedy mode_a spoofing!
+    if(not(is_zero) and { whole == 0u64 }) {
+        let d1 = if(fbs.len() >= 1usize) { fbs[0] - 48u8 } else { 0u8 };
+        let d2 = if(fbs.len() >= 2usize) { fbs[1] - 48u8 } else { 0u8 };
+        if(d1 == 0u8 and { d2 == 0u8 }) {
+            return(None, @validate_temperature_str)
+        };
+    };
+    let canon = if(is_zero) {
+        String::from("0.0")
+    } else if(frac_s.len() > 0usize) {
+        u64_to_decimal_string(whole) + "." + frac_s
+    } else {
+        u64_to_decimal_string(whole)
+    };
+    Some((canon, is_zero))
+}
+
+// Strict finite decimal grammar validator for AI sampling temperature (eliminates JSON injection!).
+// Rejects `Json::Text`, `-0.0`, `0e0`, non-canonical numbers, `> 2.0`, and `(0.0, 0.01)`.
+// Requires `0.01 <= T <= 2.0` for `mode_a`, exact `0.0` for `unsubsidized`.
+fn parse_and_validate_temperature(obj: &Json, mode: &str) -> Option<String> {
+    let raw_s = match(Json::get(obj, "temperature")) {
+        None =>
+            return(Some(if(mode == "mode_a") { String::from("0.8") } else { String::from("0.0") }), @parse_and_validate_temperature),
+        Some(v) => match(v) {
+            Json::Number(s) => s.clone(),
+            _ => return(None, @parse_and_validate_temperature)
+        }
+    };
+    let (canon, is_zero) = match(validate_temperature_str(raw_s.as_str())) {
+        Some(pair) => pair,
+        None => return(None, @parse_and_validate_temperature)
+    };
     if(mode == "mode_a" and { is_zero }) {
         return(None, @parse_and_validate_temperature)
     };
     if(mode == "unsubsidized" and { not(is_zero) }) {
         return(None, @parse_and_validate_temperature)
-    };
-    // Reconstruct canonical sanitized ASCII JSON number
-    let canon = if(frac_s.len() > 0usize) {
-        u64_to_decimal_string(whole) + "." + frac_s
-    } else {
-        u64_to_decimal_string(whole)
     };
     Some(canon)
 }
@@ -1101,8 +1139,10 @@ fn try_keyring_autounlock(st: &mut WalletRpcState) / {FileRead, FileWrite, Clock
     };
     let wpath = st.wallet_path.clone();
     match(keyring_load_password(wpath.as_str())) {
-        Some(kr_pass) =>
-            match(wallet_load(wpath.as_str(), kr_pass.as_str())) {
+        Some(mut kr_pass) =>
+            let loaded_opt = wallet_load(wpath.as_str(), kr_pass.as_str());
+            zeroize_string_mut(&mut kr_pass);
+            match(loaded_opt) {
                 Some(w) =>
                     let is_m = w.network_id != NETWORK_TESTNET and { w.network_id != GENESIS_TESTNET_NETWORK_ID };
                     let addr = wallet_address_bech32m(&w, is_m);
@@ -1667,71 +1707,81 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Clo
         None
     };
 
-    // Drain mempool transactions and keep only valid non-conflicting txs
-    let drained_txs = mempool_drain(&mut st.chain.mempool);
-    let mut valid_txs: Vec<Transaction> = Vec::new();
-    let mut scratch_tx = ledger_clone_state(&st.chain.active);
-    for(0..Vec::len(&drained_txs)) { i =>
-        let tx = &drained_txs[i];
-        if(validate_spend_tx(&scratch_tx, tx, next_h)) {
-            // Confirm sequentially by checking no duplicate input against already-selected valid_txs
-            let mut dup_in = false;
-            for(0..Vec::len(&tx.inputs)) { a =>
-                for(0..Vec::len(&valid_txs)) { b =>
-                    for(0..Vec::len(&valid_txs[b].inputs)) { c =>
-                        if(tx.inputs[a].prev_vout == valid_txs[b].inputs[c].prev_vout
-                            and { ct_eq_32(&tx.inputs[a].prev_txid, &valid_txs[b].inputs[c].prev_txid) }) {
-                            dup_in = true
-                        };
-                    }
-                }
-            };
-            if(not(dup_in)) {
-                Vec::push(&mut valid_txs, clone_tx(tx))
-            };
-        };
+    // Maintain ONE exact consensus-mirroring scratch state (`g_scratch`) across coinbase -> txs -> slashes -> gov_ops!
+    let mut g_scratch = ledger_clone_state(&st.chain.active);
+    match(&coinbase_opt) {
+        Some(cb) => let _ = apply_validated_tx(&mut g_scratch, cb);,
+        None => ()
     };
 
-    // Drain pending GovernanceOps; keep only those that apply cleanly AFTER valid_txs (so bad gov_ops never block!)
+    // Drain mempool transactions and apply each accepted tx to `g_scratch` (removes spent inputs & adds outputs!)
+    let drained_txs = mempool_drain(&mut st.chain.mempool);
+    let mut valid_txs: Vec<Transaction> = Vec::new();
+    let mut overflow_txs: Vec<Transaction> = Vec::new();
+    let max_txs_per_block = 64usize;
+    for(0..Vec::len(&drained_txs)) { i =>
+        let tx = &drained_txs[i];
+        if(Vec::len(&valid_txs) >= max_txs_per_block) {
+            Vec::push(&mut overflow_txs, clone_tx(tx))
+        } else if(validate_spend_tx(&g_scratch, tx, next_h)) {
+            let mut test_s = ledger_clone_state(&g_scratch);
+            if(apply_validated_tx(&mut test_s, tx)) {
+                g_scratch = test_s;
+                Vec::push(&mut valid_txs, clone_tx(tx))
+            };
+        } else { () };
+    };
+
+    // Pre-validate each SlashRecord individually on `g_scratch` so one invalid slash NEVER stalls block production!
+    let mut drained_slashes: Vec<SlashRecord> = Vec::new();
+    for(0..st.pending_slashes.len()) { i => Vec::push(&mut drained_slashes, clone_slash_record(&st.pending_slashes[i])) };
+    st.pending_slashes = Vec::new();
+
+    let mut valid_slashes: Vec<SlashRecord> = Vec::new();
+    let max_slashes_per_block = 16usize;
+    let mut overflow_slashes: Vec<SlashRecord> = Vec::new();
+    for(0..Vec::len(&drained_slashes)) { si =>
+        let sl = &drained_slashes[si];
+        if(Vec::len(&valid_slashes) >= max_slashes_per_block) {
+            Vec::push(&mut overflow_slashes, clone_slash_record(sl))
+        } else {
+            let mut test_s = ledger_clone_state(&g_scratch);
+            let (ok_s, _, _, _) = ledger_apply_slash_record(&mut test_s, sl, next_h, Vec::len(&valid_slashes) as u32);
+            if(ok_s) {
+                g_scratch = test_s;
+                Vec::push(&mut valid_slashes, clone_slash_record(sl))
+            };
+        }
+    };
+    st.pending_slashes = overflow_slashes;
+
+    // Drain pending GovernanceOps; validate individually against the exact post-tx, post-slash `g_scratch`!
     let mut drained_gov: Vec<GovernanceOp> = Vec::new();
     for(0..st.pending_gov_ops.len()) { i => Vec::push(&mut drained_gov, clone_gov_op(&st.pending_gov_ops[i])) };
     st.pending_gov_ops = Vec::new();
 
     let mut valid_gov: Vec<GovernanceOp> = Vec::new();
     let mut deferred_gov: Vec<GovernanceOp> = Vec::new();
-    if(Vec::len(&drained_gov) > 0usize) {
-        // Test each gov_op on a scratch ledger that includes valid_txs's new bond outputs!
-        let mut g_scratch = ledger_clone_state(&st.chain.active);
-        for(0..Vec::len(&valid_txs)) { ti =>
-            let t = &valid_txs[ti];
-            let tid = tx_id(t);
-            for(0..Vec::len(&t.outputs)) { oi =>
-                Vec::push(&mut g_scratch.utxos, UtxoEntry {
-                    txid: tid,
-                    vout: oi as u32,
-                    out: ledger::clone_txout(&t.outputs[oi]),
-                })
+    let max_gov_per_block = 16usize;
+    for(0..Vec::len(&drained_gov)) { gi =>
+        let op = &drained_gov[gi];
+        if(Vec::len(&valid_gov) >= max_gov_per_block) {
+            if(Vec::len(&deferred_gov) < 32usize) {
+                Vec::push(&mut deferred_gov, clone_gov_op(op))
             };
-        };
-        for(0..Vec::len(&drained_gov)) { gi =>
-            let op = &drained_gov[gi];
+        } else {
             let mut test_s = ledger_clone_state(&g_scratch);
             if(ledger_apply_gov_op(&mut test_s, op, next_h)) {
                 g_scratch = test_s;
                 Vec::push(&mut valid_gov, clone_gov_op(op))
             } else if(op.op_kind == GOV_OP_PROPOSE_WORKLOAD or { op.op_kind == GOV_OP_CHALLENGE_WORKLOAD }) {
-                // Keep briefly in case its companion bond tx arrives in the next second (bounded to 16)
                 if(Vec::len(&deferred_gov) < 16usize) {
                     Vec::push(&mut deferred_gov, clone_gov_op(op))
                 };
             } else { () };
-        };
+        }
     };
     st.pending_gov_ops = deferred_gov;
-
-    let mut valid_slashes: Vec<SlashRecord> = Vec::new();
-    for(0..st.pending_slashes.len()) { i => Vec::push(&mut valid_slashes, clone_slash_record(&st.pending_slashes[i])) };
-    st.pending_slashes = Vec::new();
 
     let ts = next_valid_block_ts(&st.chain.active);
     let prev_eta = Digest { bytes: st.chain.active.beacon_eta };
@@ -1760,14 +1810,29 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Clo
             st.auto_provide_por_blocks = st.auto_provide_por_blocks + 1u64;
             st.pending_work_millibits = 0u64;
             Vec::push(&mut st.p2p_outbox_blocks, clone_block(&blk));
+            // Re-queue any valid txs deferred due to per-block cap
+            for(0..Vec::len(&overflow_txs)) { i =>
+                let _ = chain_mempool_add_tx_bounded(&mut st.chain, &overflow_txs[i]);
+            };
             rehydrate_wallet_provider_bonds(st);
             append_block_to_wallet_tx_log(st, &blk);
             let _unused_a = addr;
             Some(blk),
         None =>
-            // Re-queue drained txs so nothing is lost on unexpected transient error
+            // Re-queue ALL unincluded valid txs, gov_ops, & slashes so nothing is lost on failure!
             for(0..Vec::len(&valid_txs)) { i =>
                 let _ = chain_mempool_add_tx_bounded(&mut st.chain, &valid_txs[i]);
+            };
+            for(0..Vec::len(&overflow_txs)) { i =>
+                let _ = chain_mempool_add_tx_bounded(&mut st.chain, &overflow_txs[i]);
+            };
+            for(0..Vec::len(&valid_gov)) { i =>
+                let _ = wallet_rpc_queue_gov_op(st, &valid_gov[i]);
+            };
+            for(0..Vec::len(&valid_slashes)) { i =>
+                if(st.pending_slashes.len() < 32usize) {
+                    Vec::push(&mut st.pending_slashes, clone_slash_record(&valid_slashes[i]))
+                };
             };
             None
     }
@@ -2732,9 +2797,9 @@ fn handle_wallet_create_or_restore(
     stream: &mut TcpStream,
     deadline_ns: i64
 ) / {Net, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
-    let phrase = json_get_str(body, "mnemonic", "");
-    let passphrase = json_get_str(body, "passphrase", "");
-    let password = json_get_str(body, "password", "");
+    let mut phrase = json_get_str(body, "mnemonic", "");
+    let mut passphrase = json_get_str(body, "passphrase", "");
+    let mut password = json_get_str(body, "password", "");
     let net_in = ascii_lower_string(trim_ascii(json_get_str(body, "network", "mainnet").as_str()).as_str());
     let is_main = net_in.as_str() != "testnet";
     let net_s = if(is_main) { "mainnet" } else { "testnet" };
@@ -2745,24 +2810,29 @@ fn handle_wallet_create_or_restore(
     let force_overwrite = json_get_bool(body, "force_overwrite", false);
 
     if(label.as_bytes().len() > RPC_MAX_LABEL_BYTES) {
+        zeroize_string_mut(&mut phrase); zeroize_string_mut(&mut passphrase); zeroize_string_mut(&mut password);
         send_json_error(stream, 400u32, "Wallet label must be <= 64 bytes", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
     if(not(is_valid_ascii_passphrase(passphrase.as_str()))) {
+        zeroize_string_mut(&mut phrase); zeroize_string_mut(&mut passphrase); zeroize_string_mut(&mut password);
         send_json_error(stream, 400u32, "BIP-39 passphrase must contain printable ASCII characters only (0x20..=0x7E)", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
     let account = match(json_get_account_strict(body)) {
         Some(a) => a,
         None =>
+            zeroize_string_mut(&mut phrase); zeroize_string_mut(&mut passphrase); zeroize_string_mut(&mut password);
             send_json_error(stream, 400u32, "Account index must be a non-negative integer < 2147483648", deadline_ns);
             return((), @handle_wallet_create_or_restore)
     };
     if(password.len() < 8usize) {
+        zeroize_string_mut(&mut phrase); zeroize_string_mut(&mut passphrase); zeroize_string_mut(&mut password);
         send_json_error(stream, 400u32, "Keystore password must be at least 8 characters", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
     if(validate_mnemonic_24(phrase.as_str()).is_none()) {
+        zeroize_string_mut(&mut phrase); zeroize_string_mut(&mut passphrase); zeroize_string_mut(&mut password);
         send_json_error(stream, 400u32, "Invalid 24-word BIP-39 mnemonic or checksum", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
@@ -2774,13 +2844,18 @@ fn handle_wallet_create_or_restore(
         or { path_exists(target_wpath.as_str()) }
         or { path_exists(cur_wpath.as_str()) };
     if(already_exists and { not(force_overwrite) }) {
+        zeroize_string_mut(&mut phrase); zeroize_string_mut(&mut passphrase); zeroize_string_mut(&mut password);
         send_json_error(stream, 409u32, "Encrypted keystore already exists; pass force_overwrite: true to replace it", deadline_ns);
         return((), @handle_wallet_create_or_restore)
     };
 
-    let mut w = match(wallet_generate_from_mnemonic(label.as_str(), net_id, phrase.as_str(), passphrase.as_str(), account)) {
+    let w_opt = wallet_generate_from_mnemonic(label.as_str(), net_id, phrase.as_str(), passphrase.as_str(), account);
+    zeroize_string_mut(&mut phrase);
+    zeroize_string_mut(&mut passphrase);
+    let mut w = match(w_opt) {
         Some(wal) => wal,
         None =>
+            zeroize_string_mut(&mut password);
             send_json_error(stream, 400u32, "Failed to derive PQ keys from mnemonic", deadline_ns);
             return((), @handle_wallet_create_or_restore)
     };
@@ -2792,7 +2867,9 @@ fn handle_wallet_create_or_restore(
     };
     st.unlocked_wallet = None;
 
-    if(not(wallet_save(target_wpath.as_str(), &w, password.as_str()))) {
+    let save_ok = wallet_save(target_wpath.as_str(), &w, password.as_str());
+    zeroize_string_mut(&mut password);
+    if(not(save_ok)) {
         wallet_zeroize(&mut w);
         send_json_error(stream, 500u32, "Failed to persist encrypted 0600 keystore", deadline_ns);
         return((), @handle_wallet_create_or_restore)
@@ -2817,6 +2894,7 @@ fn handle_wallet_create_or_restore(
     let pq_json = build_pq_identity_json(&w, is_main, account);
     st.unlocked_wallet = Some(w);
     st.unlocked_account = account;
+    st.last_activity_ns = monotonic();
 
     ensure_devnet_starter_grant(st, &pk32, addr.as_str());
     rehydrate_wallet_provider_bonds(st);
@@ -2902,8 +2980,9 @@ fn handle_wallet_unlock(
         return((), @handle_wallet_unlock)
     };
 
-    let password = json_get_str(body, "password", "");
+    let mut password = json_get_str(body, "password", "");
     if(not(st.wallet_meta.exists)) {
+        zeroize_string_mut(&mut password);
         send_json_error(stream, 400u32, "No encrypted keystore found; create or restore a wallet first", deadline_ns);
         return((), @handle_wallet_unlock)
     };
@@ -2911,6 +2990,7 @@ fn handle_wallet_unlock(
     let w = match(wallet_load(wpath.as_str(), password.as_str())) {
         Some(wal) => wal,
         None =>
+            zeroize_string_mut(&mut password);
             st.failed_unlock_attempts = st.failed_unlock_attempts + 1u32;
             if(st.failed_unlock_attempts >= 3u32) {
                 let shift = if(st.failed_unlock_attempts > 9u32) { 6u32 } else { st.failed_unlock_attempts - 3u32 };
@@ -2925,6 +3005,7 @@ fn handle_wallet_unlock(
     st.unlock_cooldown_until_ns = 0i64;
     let remember_kr = json_get_bool(body, "remember_keyring", not(st.local_sandbox));
     let resp = finish_wallet_unlock(st, w, wpath.as_str(), password.as_str(), remember_kr);
+    zeroize_string_mut(&mut password);
     send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
@@ -2951,6 +3032,7 @@ fn handle_provide_auto(
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_provide_auto)
     };
+    st.last_activity_ns = monotonic();
     let enabled = json_get_bool(body, "enabled", true);
     let model_in = json_get_str(body, "model", st.auto_provide_model.as_str());
     if(model_in.as_str() == "TinyStories-8M") {
@@ -2991,6 +3073,7 @@ fn handle_tx_send(
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_tx_send)
     };
+    st.last_activity_ns = monotonic();
     let to_addr = trim_ascii(json_get_str(body, "to_address", "").as_str());
     let (dest_main, _ver, dest_pk) = match(decode_quod_address(to_addr.as_str())) {
         Some(t) => t,
@@ -3121,6 +3204,7 @@ fn handle_tx_bond(
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_tx_bond)
     };
+    st.last_activity_ns = monotonic();
     let amount = match(json_get_quod_atto(body, "amount", "amount_atto", 0u128)) {
         Some(a) => a,
         None =>
@@ -3314,10 +3398,20 @@ fn http_post_openai_backend_full(
     max_tokens: u32,
     temp_text: &str,
     beacon_hex: &str,
-    session_id_hex: &str
+    session_id_hex: &str,
+    timeout_ms: u64
 ) -> Option<BackendInferResult> / {Net} {
     if(not(backend_url.starts_with("http://127.0.0.1:"))) {
         return(None, @http_post_openai_backend_full)
+    };
+    // Strictly validate temperature before serializing into JSON (ZERO raw string interpolation!)
+    let tval = if(temp_text.len() == 0usize) {
+        String::from("0.7")
+    } else {
+        match(validate_temperature_str(temp_text)) {
+            Some((canon, _)) => canon,
+            None => return(None, @http_post_openai_backend_full)
+        }
     };
     let rest = backend_url.slice(7usize, backend_url.len()); // "127.0.0.1:<port>[/path]"
     let (host_port, req_path) = match(rest.find("/")) {
@@ -3328,14 +3422,14 @@ fn http_post_openai_backend_full(
         Ok(s) => s,
         Err(_) => return(None, @http_post_openai_backend_full)
     };
-    let _ = TcpStream::set_read_timeout(&mut stream, Some(Duration::from_millis(300000u64)));
+    let rto = if(timeout_ms == 0u64) { 30000u64 } else { timeout_ms };
+    let _ = TcpStream::set_read_timeout(&mut stream, Some(Duration::from_millis(rto)));
     let _ = TcpStream::set_write_timeout(&mut stream, Some(Duration::from_millis(5000u64)));
 
-    let tval = if(temp_text.len() > 0usize) { temp_text } else { "0.7" };
     let jbody = String::from("{\"model\":\"") + json_escape_utf8(model_name).as_str()
         + "\",\"messages\":[{\"role\":\"user\",\"content\":\"" + json_escape_utf8(prompt).as_str()
         + "\"}],\"max_tokens\":" + u64_to_decimal_string(max_tokens as u64).as_str()
-        + ",\"temperature\":" + tval
+        + ",\"temperature\":" + tval.as_str()
         + ",\"beacon_hex\":\"" + json_escape_utf8(beacon_hex).as_str() + "\""
         + ",\"session_id_hex\":\"" + json_escape_utf8(session_id_hex).as_str() + "\""
         + ",\"stream\":false}";
@@ -3390,11 +3484,17 @@ fn http_post_openai_backend_full(
     let mut surprisal_mb = 0u64;
     let mut beacon_seeded = false;
     let mut audit_trace_id = String::new();
+    let mut com_r_heads_opt: Option<[u8; 32]> = None;
+    let mut com_kv_opt: Option<[u8; 32]> = None;
     match(Json::get(&obj, "quod_sampling")) {
         Some(qs) =>
             surprisal_mb = json_get_u64(qs, "surprisal_millibits", 0u64);
             beacon_seeded = json_get_bool(qs, "beacon_seeded", false);
-            audit_trace_id = json_get_str(qs, "audit_trace_id", ""),
+            audit_trace_id = json_get_str(qs, "audit_trace_id", "");
+            let cr_s = json_get_str(qs, "com_r_heads", "");
+            let ck_s = json_get_str(qs, "com_kv", "");
+            if(cr_s.len() == 64usize) { com_r_heads_opt = hex_decode_32_strict(cr_s.as_str()) };
+            if(ck_s.len() == 64usize) { com_kv_opt = hex_decode_32_strict(ck_s.as_str()) };,
         None => ()
     };
     let mut p_toks = ((prompt.len() as u64) + 3u64) / 4u64;
@@ -3415,6 +3515,8 @@ fn http_post_openai_backend_full(
         completion_tokens: c_toks,
         beacon_seeded: beacon_seeded,
         audit_trace_id: audit_trace_id,
+        com_r_heads: com_r_heads_opt,
+        com_kv: com_kv_opt,
     })
 }
 
@@ -3428,12 +3530,14 @@ fn record_inference_metering(
     audit_trace_id: &str,
     beacon_hex: &str,
     model_name: &str,
-    prov_pk: &[u8; 32]
+    prov_pk: &[u8; 32],
+    com_r_heads: &[u8; 32],
+    com_kv: &[u8; 32]
 ) {
     st.prompt_tokens_total = st.prompt_tokens_total + prompt_toks;
     st.completion_tokens_total = st.completion_tokens_total + comp_toks;
-    if(mode == "mode_a") {
-        // ONLY Verified (T > 0 / mode_a) completions accumulate consensus work & audit receipts!
+    if(mode == "mode_a" and { surprisal_mb > 0u64 }) {
+        // ONLY Verified (T >= 0.01 / mode_a) beacon-seeded completions with positive surprisal accumulate work!
         st.verified_inferences_total = st.verified_inferences_total + 1u64;
         st.pending_work_millibits = st.pending_work_millibits + surprisal_mb;
         st.total_surprisal_millibits = st.total_surprisal_millibits + surprisal_mb;
@@ -3448,6 +3552,8 @@ fn record_inference_metering(
             beacon_hex: String::from(beacon_hex),
             model_name: String::from(model_name),
             provider_pk: *prov_pk,
+            com_r_heads: *com_r_heads,
+            com_kv: *com_kv,
             surprisal_millibits: surprisal_mb,
             token_count: if(comp_toks > 0u64) { comp_toks } else { 1u64 },
             audited: false,
@@ -3466,7 +3572,8 @@ fn run_local_provider_pq_inference(
     max_tokens: u32,
     mode: &str,
     temp_text: &str,
-    req: &sidecar::PqInferRequest
+    req: &sidecar::PqInferRequest,
+    backend_timeout_ms: u64
 ) -> Option<(SidecarResponse, u64, u64, u64, String)> / {Net} {
     let height = st.chain.active.height;
     let model_name = st.providers[pidx].model.clone();
@@ -3501,7 +3608,10 @@ fn run_local_provider_pq_inference(
     let mut p_toks = (prompt_len + 3u64) / 4u64;
     let mut c_toks = 0u64;
     let mut real_surprisal = 0u64;
+    let mut backend_seeded = false;
     let mut trace_id = String::new();
+    let mut backend_com_r_heads: Option<[u8; 32]> = None;
+    let mut backend_com_kv: Option<[u8; 32]> = None;
 
     // 2. Generate reply tokens: real loopback LLM backend (`quod serve-stories` / `serve-qwen` / vLLM / SGLang)
     //    passing real `temperature`, `beacon_hex`, `session_id_hex` and reading exact `quod_sampling.surprisal_millibits`!
@@ -3509,13 +3619,16 @@ fn run_local_provider_pq_inference(
         let prompt_str = match(String::from_utf8(dec_sess.prompt_plain.clone())) { Ok(s) => s, Err(_) => String::new() };
         match(http_post_openai_backend_full(
             backend_url.as_str(), model_name.as_str(), prompt_str.as_str(),
-            max_tokens, temp_text, beacon_hex.as_str(), sid_hex.as_str()
+            max_tokens, temp_text, beacon_hex.as_str(), sid_hex.as_str(), backend_timeout_ms
         )) {
             Some(res) =>
                 real_surprisal = res.surprisal_millibits;
+                backend_seeded = res.beacon_seeded;
                 p_toks = res.prompt_tokens;
                 c_toks = res.completion_tokens;
                 trace_id = res.audit_trace_id;
+                backend_com_r_heads = res.com_r_heads;
+                backend_com_kv = res.com_kv;
                 split_reply_into_chunks(res.reply.as_str()),
             None =>
                 let fallback = "Inference backend unreachable. Start `quod serve-stories` or `quod serve-qwen` and verify `--backend-url`.";
@@ -3533,28 +3646,34 @@ fn run_local_provider_pq_inference(
         split_reply_into_chunks(notice)
     };
 
-    // 3. Zeroize prompt, AEAD-encrypt response frames, and sign SLH-DSA InferenceReceipt!
+    // 3. Zeroize prompt, AEAD-encrypt response frames, and sign SLH-DSA InferenceReceipt
+    //    (binding real Track B backend `com_r_heads` & `com_kv` when supplied)!
     let sc_opt = if(has_sim) {
         match(&mut st.providers[pidx].sim_wallet) {
-            Some(sw) => Some(sidecar_finish_pq_session(sw, &mut dec_sess, height, &mut tokens)),
+            Some(sw) => Some(sidecar_finish_pq_session_with_commits(
+                sw, &mut dec_sess, height, &mut tokens, backend_com_kv, backend_com_r_heads
+            )),
             None => None
         }
     } else {
         match(&mut st.unlocked_wallet) {
-            Some(uw) => Some(sidecar_finish_pq_session(uw, &mut dec_sess, height, &mut tokens)),
+            Some(uw) => Some(sidecar_finish_pq_session_with_commits(
+                uw, &mut dec_sess, height, &mut tokens, backend_com_kv, backend_com_r_heads
+            )),
             None => None
         }
     };
     match(sc_opt) {
         Some(sc_resp) =>
-            let final_surp = if(mode == "mode_a") {
-                if(real_surprisal > 0u64) {
-                    real_surprisal
-                } else {
-                    // Fallback non-zero deterministic estimate ONLY when no external Track B backend returned surprisal
-                    let n_t = if(c_toks > 0u64) { c_toks } else { 1u64 };
-                    n_t * 2500u64 + ((sc_resp.receipt.output_hash[0] as u64) * 10u64)
-                }
+            // NEVER fabricate surprisal on a live backend or non-sandbox node!
+            let final_surp = if(mode != "mode_a") {
+                0u64
+            } else if(backend_url.len() > 0usize) {
+                if(backend_seeded and { real_surprisal > 0u64 }) { real_surprisal } else { 0u64 }
+            } else if(st.local_sandbox) {
+                // Offline deterministic --sandbox stub ONLY (never live network!)
+                let n_t = if(c_toks > 0u64) { c_toks } else { 1u64 };
+                n_t * 2500u64 + ((sc_resp.receipt.output_hash[0] as u64) * 10u64)
             } else {
                 0u64
             };
@@ -3572,9 +3691,19 @@ fn run_provider_pq_inference_full(
     mode: &str,
     temp_text: &str,
     req: &sidecar::PqInferRequest
-) -> Option<(SidecarResponse, u64, u64, u64, String)> / {Net} {
+) -> Option<(SidecarResponse, u64, u64, u64, String)> / {Net, Clock} {
     let remote_addr = st.providers[pidx].remote_addr.clone();
     if(remote_addr.len() > 0usize) {
+        // Build authenticated `MSG_P2P_HELLO` (SLH-DSA + Ed25519 NodeIdBinding v3) for mutual peer auth!
+        let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
+        let cli_binding = wallet_sign_node_binding(&mut st.proposer_wallet, cur_epoch + 256u64);
+        let hmsg = P2pHelloMsg {
+            binding: cli_binding,
+            chain_height: st.chain.active.height,
+            tip_hash: st.chain.active.tip_hash,
+            node_ticket: st.p2p_local_ticket.clone(),
+        };
+        let hello_frame = encode_p2p_hello(&hmsg);
         // Route encrypted ML-KEM-768 + XChaCha20-Poly1305 request over live UDP `/quod/infer/1` to remote peer!
         let rpc_req = P2pInferReqMsg {
             req_id: os_csprng_32(),
@@ -3593,7 +3722,7 @@ fn run_provider_pq_inference_full(
                 client_pk: req.client_pk,
             },
         };
-        let resp = match(p2p_udp_remote_infer_rpc(remote_addr.as_str(), &rpc_req, 8000u64)) {
+        let resp = match(p2p_udp_remote_infer_rpc(remote_addr.as_str(), &hello_frame, &rpc_req, 8000u64)) {
             Some(r) => r,
             None => return(None, @run_provider_pq_inference_full)
         };
@@ -3611,11 +3740,11 @@ fn run_provider_pq_inference_full(
         let surp = if(mode == "mode_a") { resp.surprisal_millibits } else { 0u64 };
         Some((sc, surp, resp.prompt_tokens, resp.completion_tokens, String::new()))
     } else {
-        run_local_provider_pq_inference(st, pidx, model_id, prov_slh_pk, max_tokens, mode, temp_text, req)
+        run_local_provider_pq_inference(st, pidx, model_id, prov_slh_pk, max_tokens, mode, temp_text, req, 300000u64)
     }
 }
 
-// Serve an inbound encrypted `/quod/infer/1` request from a remote P2P peer using our local unlocked provider!
+// Serve an inbound encrypted `/quod/infer/1` request from an AUTHENTICATED remote P2P peer!
 pub fn handle_p2p_inbound_infer_req(
     st: &mut WalletRpcState,
     req_msg: &P2pInferReqMsg
@@ -3643,18 +3772,36 @@ pub fn handle_p2p_inbound_infer_req(
         Some(i) => i,
         None => return(fail_resp, @handle_p2p_inbound_infer_req)
     };
+    // Strictly validate inbound temperature & classify mode (prevents JSON injection & T=0 spoofing!)
+    let (canon_temp, is_zero) = match(validate_temperature_str(req_msg.temperature.as_str())) {
+        Some(pair) => pair,
+        None => return(fail_resp, @handle_p2p_inbound_infer_req)
+    };
+    let req_mode = req_msg.mode.as_str();
+    let effective_mode = if(is_zero) {
+        if(req_mode == "mode_c") { "mode_c" }
+        else if(req_mode == "unsubsidized") { "unsubsidized" }
+        else { return(fail_resp, @handle_p2p_inbound_infer_req) }
+    } else {
+        if(req_mode == "mode_a") { "mode_a" }
+        else if(req_mode == "mode_c") { "mode_c" }
+        else { return(fail_resp, @handle_p2p_inbound_infer_req) }
+    };
+
     let max_toks = if(req_msg.max_tokens == 0u32) { 64u32 } else if(req_msg.max_tokens > 512u32) { 512u32 } else { req_msg.max_tokens };
+    // Enforce 30s timeout on remote-triggered backend forwarding!
     match(run_local_provider_pq_inference(
         st, pidx, &req_msg.model_id, &local_pk, max_toks,
-        req_msg.mode.as_str(), req_msg.temperature.as_str(), &req_msg.pq_req
+        effective_mode, canon_temp.as_str(), &req_msg.pq_req, 30000u64
     )) {
         Some((sc_resp, surp, p_toks, c_toks, trace_id)) =>
             let beacon_hex = hex_32(&st.chain.active.beacon_eta);
             let sid_hex = hex_32(&req_msg.pq_req.session_id);
             let mname = st.providers[pidx].model.clone();
             record_inference_metering(
-                st, req_msg.mode.as_str(), surp, p_toks, c_toks,
-                sid_hex.as_str(), trace_id.as_str(), beacon_hex.as_str(), mname.as_str(), &local_pk
+                st, effective_mode, surp, p_toks, c_toks,
+                sid_hex.as_str(), trace_id.as_str(), beacon_hex.as_str(), mname.as_str(), &local_pk,
+                &sc_resp.receipt.com_r_heads, &sc_resp.receipt.com_kv
             );
             P2pInferRespMsg {
                 req_id: req_msg.req_id,
@@ -3679,6 +3826,7 @@ fn handle_ai_chat(
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_ai_chat)
     };
+    st.last_activity_ns = monotonic();
     let prompt = trim_ascii(json_get_str(body, "prompt", "").as_str());
     if(prompt.len() == 0usize) {
         send_json_error(stream, 400u32, "Prompt cannot be empty", deadline_ns);
@@ -3807,7 +3955,8 @@ fn handle_ai_chat(
         let mname = st.providers[pidx].model.clone();
         record_inference_metering(
             st, mode.as_str(), surprisal_mb, p_toks, c_toks,
-            sid_hex.as_str(), trace_id.as_str(), beacon_hex.as_str(), mname.as_str(), &prov_slh_pk
+            sid_hex.as_str(), trace_id.as_str(), beacon_hex.as_str(), mname.as_str(), &prov_slh_pk,
+            &sc_resp.receipt.com_r_heads, &sc_resp.receipt.com_kv
         )
     };
 
@@ -3913,6 +4062,8 @@ fn handle_api_key_rotate(st: &mut WalletRpcState, stream: &mut TcpStream, deadli
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_api_key_rotate)
     };
+    st.last_activity_ns = monotonic();
+    zeroize_string_mut(&mut st.api_key);
     st.api_key = generate_and_persist_api_key(st.datadir.as_str());
     let body = build_api_key_info_json(st);
     send_json(stream, 200u32, body.as_str(), deadline_ns)
@@ -4003,6 +4154,7 @@ fn handle_openai_chat_completions(
         );
         return((), @handle_openai_chat_completions)
     };
+    st.last_activity_ns = monotonic();
     if(st.providers.len() == 0usize) {
         send_openai_error(stream, 503u32, "server_error", "no_providers", "No active bonded providers available", deadline_ns);
         return((), @handle_openai_chat_completions)
@@ -4043,18 +4195,38 @@ fn handle_openai_chat_completions(
     let max_tok_raw = json_get_u64(body, "max_tokens", json_get_u64(body, "max_completion_tokens", 256u64));
     let max_toks = if(max_tok_raw == 0u64) { 16u32 } else if(max_tok_raw > 512u64) { 512u32 } else { max_tok_raw as u32 };
 
-    let temp_raw = match(Json::get(body, "temperature")) {
+    let (temp_canon, is_zero_temp) = match(Json::get(body, "temperature")) {
+        None => (String::from("0.7"), false),
         Some(v) => match(v) {
-            Json::Number(s) => trim_ascii(s.as_str()),
-            Json::Text(s) => trim_ascii(s.as_str()),
-            _ => String::from("0.7")
-        },
-        None => String::from("0.7")
+            Json::Number(s) => match(validate_temperature_str(s.as_str())) {
+                Some(pair) => pair,
+                None =>
+                    send_openai_error(
+                        stream, 400u32, "invalid_request_error", "invalid_temperature",
+                        "Invalid temperature (must be exact 0.0 or finite decimal in 0.01..=2.0)",
+                        deadline_ns
+                    );
+                    return((), @handle_openai_chat_completions)
+            },
+            _ =>
+                send_openai_error(
+                    stream, 400u32, "invalid_request_error", "invalid_temperature",
+                    "Temperature must be a JSON number (exact 0.0 or in 0.01..=2.0)",
+                    deadline_ns
+                );
+                return((), @handle_openai_chat_completions)
+        }
     };
-    let mode = if(temp_raw.as_str() == "0" or { temp_raw.as_str() == "0.0" } or { temp_raw.as_str() == "0.00" }) {
-        "unsubsidized"
-    } else {
-        "mode_a"
+    let mode = if(is_zero_temp) { "unsubsidized" } else { "mode_a" };
+    let temp_raw = match(parse_and_validate_temperature(body, mode)) {
+        Some(t) => if(Json::get(body, "temperature").is_some()) { t } else { temp_canon },
+        None =>
+            send_openai_error(
+                stream, 400u32, "invalid_request_error", "invalid_temperature",
+                "Temperature failed strict canonical validation",
+                deadline_ns
+            );
+            return((), @handle_openai_chat_completions)
     };
 
     let model_id = st.providers[pidx].model_id;
@@ -4129,7 +4301,8 @@ fn handle_openai_chat_completions(
         let sid_hex = hex_32(&session_id);
         record_inference_metering(
             st, mode, surprisal_mb, prompt_toks, comp_toks,
-            sid_hex.as_str(), trace_id.as_str(), beacon_hex.as_str(), model_name.as_str(), &prov_slh_pk
+            sid_hex.as_str(), trace_id.as_str(), beacon_hex.as_str(), model_name.as_str(), &prov_slh_pk,
+            &sc_resp.receipt.com_r_heads, &sc_resp.receipt.com_kv
         )
     };
 
@@ -4288,13 +4461,55 @@ fn http_post_audit_trace(
     }
 }
 
+fn audit_recompute_layer_commit(
+    layer: usize,
+    token_pos: usize,
+    hidden_in_hash: &[u8; 32],
+    qkv_hash: &[u8; 32],
+    ffn_hash: &[u8; 32],
+    hidden_out_hash: &[u8; 32]
+) -> [u8; 32] {
+    let dom = "QUOD-LAYER-TRACE-V1".as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(dom.len() + 136usize);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_u32_le_buf(&mut buf, layer as u32);
+    push_u32_le_buf(&mut buf, token_pos as u32);
+    push_bytes32(&mut buf, hidden_in_hash);
+    push_bytes32(&mut buf, qkv_hash);
+    push_bytes32(&mut buf, ffn_hash);
+    push_bytes32(&mut buf, hidden_out_hash);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+fn audit_recompute_trace_id(
+    session_id: &[u8; 32],
+    beacon: &[u8; 32],
+    com_r_heads: &[u8; 32],
+    com_kv: &[u8; 32],
+    token_count: u64,
+    surprisal_mb: u64
+) -> String {
+    let dom = "QUOD-AUDIT-TRACE-ID-V1".as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(dom.len() + 144usize);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    push_bytes32(&mut buf, session_id);
+    push_bytes32(&mut buf, beacon);
+    push_bytes32(&mut buf, com_r_heads);
+    push_bytes32(&mut buf, com_kv);
+    push_u64_le_buf(&mut buf, token_count);
+    push_u64_le_buf(&mut buf, surprisal_mb);
+    let d = b3_hash(Vec::as_slice(&buf));
+    hex_32(&d)
+}
+
 fn run_spot_zk_audit_inner(
     st: &mut WalletRpcState,
     target_epoch: u64,
     explicit_sid: &str,
     explicit_layer_opt: Option<usize>,
     explicit_pos_opt: Option<usize>,
-    proof_hex: &str
+    proof_hex: &str,
+    audit_body_opt: Option<&Json>
 ) -> String / {Net, Clock} {
     // 1. Deterministically derive `(receipt_idx, layer l*, token t*)` from epoch beacon `η`
     let beacon = st.chain.active.beacon_eta;
@@ -4333,18 +4548,24 @@ fn run_spot_zk_audit_inner(
         }
     } else { () };
 
-    let (sid_to_audit, model_name, prov_pk, tok_cnt) = match(rec_idx_opt) {
+    let (sid_to_audit, model_name, prov_pk, tok_cnt, stored_com_r_heads, stored_trace_id, stored_beacon_hex) = match(rec_idx_opt) {
         Some(ri) => (
             st.epoch_audit_receipts[ri].session_id_hex.clone(),
             st.epoch_audit_receipts[ri].model_name.clone(),
             st.epoch_audit_receipts[ri].provider_pk,
-            st.epoch_audit_receipts[ri].token_count as usize
+            st.epoch_audit_receipts[ri].token_count as usize,
+            st.epoch_audit_receipts[ri].com_r_heads,
+            st.epoch_audit_receipts[ri].audit_trace_id.clone(),
+            st.epoch_audit_receipts[ri].beacon_hex.clone()
         ),
         None => (
             String::from(explicit_sid),
             st.auto_provide_model.clone(),
             match(&st.unlocked_wallet) { Some(w) => w.slh.pk, None => bytes32_zero() },
-            1usize
+            1usize,
+            bytes32_zero(),
+            String::new(),
+            beacon_hex.clone()
         )
     };
 
@@ -4361,22 +4582,65 @@ fn run_spot_zk_audit_inner(
     let mut proof_checked = false;
     let mut reason = String::from("verified");
 
-    // If caller supplied a serialized QFP8V4 proof hex, decode & validate canonical (<BB_P) Binius v4 proof!
+    // If caller supplied a serialized QFP8V4 proof hex, invoke the FULL canonical `cpu_fp8_matmul_v4_verify`!
     if(proof_hex.len() > 0usize) {
         proof_checked = true;
         match(hex_decode_vec(proof_hex)) {
             Some(pbytes) =>
                 match(cpu_decode_fp8_proof(&pbytes)) {
                     Some(decoded) =>
-                        let z32 = bytes32_zero();
-                        let roots_ok = not(ct_eq_32(&decoded.root_r1, &z32))
-                            and { not(ct_eq_32(&decoded.root_ym, &z32)) }
-                            and { not(ct_eq_32(&decoded.root_r2, &z32)) }
-                            and { Vec::len(&decoded.batch_open.poly_n_vars) > 0usize };
-                        if(not(roots_ok)) {
-                            binius_ok = false;
-                            reason = String::from("binius_cpu_verify rejected QFP8V4 proof commitments")
-                        };,
+                        match(audit_body_opt) {
+                            Some(ab) =>
+                                let w_hex = trim_ascii(json_get_str(ab, "w_fp8_packed_hex", "").as_str());
+                                let w_bytes_opt = if(w_hex.len() > 0usize) { hex_decode_vec(w_hex.as_str()) } else { None };
+                                let m_active = json_get_u64(ab, "m_active", 0u64) as usize;
+                                let k_active = json_get_u64(ab, "k_active", 0u64) as usize;
+                                let q_queries = json_get_u64(ab, "q_queries", CPU_MIN_FRI_QUERIES as u64) as usize;
+                                let dom_sep = json_get_str(ab, "domain_sep", "QUOD-SPOTZK-FP8-V4");
+                                let mut y_pub_bb: Vec<u32> = Vec::new();
+                                let mut y_ok = false;
+                                match(Json::get(ab, "y_pub_bb")) {
+                                    Some(yv) => match(Json::as_array(yv)) {
+                                        Some(arr) =>
+                                            y_ok = arr.len() > 0usize;
+                                            for(0..arr.len()) { yi =>
+                                                match(Json::as_i64(&arr[yi])) {
+                                                    Some(n) => if(n >= 0i64) { Vec::push(&mut y_pub_bb, n as u32) } else { y_ok = false },
+                                                    None => y_ok = false
+                                                }
+                                            },
+                                        None => ()
+                                    },
+                                    None => ()
+                                };
+                                match(w_bytes_opt) {
+                                    Some(wb) =>
+                                        if(y_ok and { (Vec::len(&wb) % 4usize) == 0usize } and { m_active > 0usize } and { k_active > 0usize }) {
+                                            let nw = Vec::len(&wb) / 4usize;
+                                            let mut w_packed: Vec<u32> = Vec::with_capacity(nw);
+                                            for(0..nw) { wi => Vec::push(&mut w_packed, read_u32_le_buf(&wb, wi * 4usize)) };
+                                            let lut_u32 = cpu_build_e4m3_gpu_lut_u32();
+                                            let mut tr = CpuTranscript31::new(dom_sep.as_str());
+                                            if(not(cpu_fp8_matmul_v4_verify(
+                                                &w_packed, &lut_u32, &y_pub_bb, &lut,
+                                                m_active, k_active, decoded.log_m, decoded.log_k,
+                                                q_queries, &decoded, &mut tr
+                                            ))) {
+                                                binius_ok = false;
+                                                reason = String::from("cpu_fp8_matmul_v4_verify rejected QFP8V4 proof")
+                                            };
+                                        } else {
+                                            binius_ok = false;
+                                            reason = String::from("missing or invalid public inputs for cpu_fp8_matmul_v4_verify")
+                                        },
+                                    None =>
+                                        binius_ok = false;
+                                        reason = String::from("missing w_fp8_packed_hex public input for cpu_fp8_matmul_v4_verify")
+                                },
+                            None =>
+                                binius_ok = false;
+                                reason = String::from("missing public inputs for cpu_fp8_matmul_v4_verify")
+                        },
                     None =>
                         binius_ok = false;
                         reason = String::from("malformed or non-canonical QFP8V4 proof bytes")
@@ -4387,9 +4651,11 @@ fn run_spot_zk_audit_inner(
         }
     };
 
-    // 4. If a live Track B backend is attached & we have a session_id, query `POST /v1/audit-trace`!
+    // 4. If a live Track B backend is attached & we have a session_id, query `POST /v1/audit-trace`
+    //    and cryptographically verify `layer_commit`, `com_r_heads` (against signed InferenceReceipt), & `audit_trace_id`!
     let mut trace_checked = false;
     let mut layer_commit_hex = String::new();
+    let mut observed_lc = bytes32_zero();
     if(binius_ok and { st.backend_url.len() > 0usize } and { sid_to_audit.len() > 0usize }) {
         trace_checked = true;
         match(derive_audit_trace_url(st.backend_url.as_str())) {
@@ -4397,20 +4663,76 @@ fn run_spot_zk_audit_inner(
                 match(http_post_audit_trace(aurl.as_str(), sid_to_audit.as_str(), target_layer, target_pos)) {
                     Some(j) =>
                         let ok_t = json_get_bool(&j, "ok", false);
-                        let lc = json_get_str(&j, "layer_commit", "");
-                        let h_in = json_get_str(&j, "hidden_in_hash", "");
-                        let h_out = json_get_str(&j, "hidden_out_hash", "");
-                        let com_r = json_get_str(&j, "com_r_heads", "");
+                        let lc_s = json_get_str(&j, "layer_commit", "");
+                        let h_in_s = json_get_str(&j, "hidden_in_hash", "");
+                        let h_qkv_s = json_get_str(&j, "qkv_hash", "");
+                        let h_ffn_s = json_get_str(&j, "ffn_hash", "");
+                        let h_out_s = json_get_str(&j, "hidden_out_hash", "");
+                        let com_r_s = json_get_str(&j, "com_r_heads", "");
+                        let com_kv_s = json_get_str(&j, "com_kv", "");
+                        let resp_layer = json_get_u64(&j, "layer", target_layer as u64) as usize;
+                        let resp_pos = json_get_u64(&j, "token_pos", target_pos as u64) as usize;
                         let z32 = bytes32_zero();
-                        let lc_valid = match(hex_decode_32_strict(lc.as_str())) { Some(b) => not(ct_eq_32(&b, &z32)), None => false };
-                        let hi_valid = match(hex_decode_32_strict(h_in.as_str())) { Some(b) => not(ct_eq_32(&b, &z32)), None => false };
-                        let ho_valid = match(hex_decode_32_strict(h_out.as_str())) { Some(b) => not(ct_eq_32(&b, &z32)), None => false };
-                        let cr_valid = match(hex_decode_32_strict(com_r.as_str())) { Some(b) => not(ct_eq_32(&b, &z32)), None => false };
-                        if(ok_t and { lc_valid } and { hi_valid } and { ho_valid } and { cr_valid }) {
-                            layer_commit_hex = lc
-                        } else {
-                            binius_ok = false;
-                            reason = String::from("audit-trace commitment missing or invalid")
+                        match((
+                            hex_decode_32_strict(lc_s.as_str()),
+                            hex_decode_32_strict(h_in_s.as_str()),
+                            hex_decode_32_strict(h_qkv_s.as_str()),
+                            hex_decode_32_strict(h_ffn_s.as_str()),
+                            hex_decode_32_strict(h_out_s.as_str()),
+                            hex_decode_32_strict(com_r_s.as_str()),
+                            hex_decode_32_strict(com_kv_s.as_str())
+                        )) {
+                            (Some(lc), Some(hi), Some(hq), Some(hf), Some(ho), Some(cr), Some(ck)) =>
+                                observed_lc = lc;
+                                let non_zero = not(ct_eq_32(&lc, &z32))
+                                    and { not(ct_eq_32(&hi, &z32)) }
+                                    and { not(ct_eq_32(&hq, &z32)) }
+                                    and { not(ct_eq_32(&hf, &z32)) }
+                                    and { not(ct_eq_32(&ho, &z32)) }
+                                    and { not(ct_eq_32(&cr, &z32)) }
+                                    and { not(ct_eq_32(&ck, &z32)) };
+                                // Recompute canonical `QUOD-LAYER-TRACE-V1` commitment!
+                                let exp_lc = audit_recompute_layer_commit(resp_layer, resp_pos, &hi, &hq, &hf, &ho);
+                                let lc_match = ct_eq_32(&lc, &exp_lc);
+                                // Verify `com_r_heads` matches stored signed `InferenceReceipt.com_r_heads`!
+                                let receipt_cr_match = if(rec_idx_opt.is_some() and { not(ct_eq_32(&stored_com_r_heads, &z32)) }) {
+                                    ct_eq_32(&cr, &stored_com_r_heads)
+                                } else {
+                                    true
+                                };
+                                // Verify `audit_trace_id` recomputation when stored!
+                                let tid_match = if(stored_trace_id.len() == 64usize) {
+                                    match((hex_decode_32_strict(sid_to_audit.as_str()), hex_decode_32_strict(stored_beacon_hex.as_str()))) {
+                                        (Some(sid_b), Some(bcn_b)) =>
+                                            let tr_toks = json_get_u64(&j, "token_count", tok_cnt as u64);
+                                            let tr_surp = json_get_u64(&j, "surprisal_millibits", 0u64);
+                                            let exp_tid = audit_recompute_trace_id(&sid_b, &bcn_b, &cr, &ck, tr_toks, tr_surp);
+                                            let resp_tid = json_get_str(&j, "audit_trace_id", "");
+                                            exp_tid.as_str() == stored_trace_id.as_str()
+                                                and { resp_tid.as_str() == stored_trace_id.as_str() },
+                                        _ => false
+                                    }
+                                } else {
+                                    true
+                                };
+                                if(ok_t and { non_zero } and { lc_match } and { receipt_cr_match } and { tid_match }) {
+                                    layer_commit_hex = lc_s
+                                } else if(not(lc_match)) {
+                                    binius_ok = false;
+                                    reason = String::from("audit-trace layer_commit hash mismatch (QUOD-LAYER-TRACE-V1)")
+                                } else if(not(receipt_cr_match)) {
+                                    binius_ok = false;
+                                    reason = String::from("audit-trace com_r_heads does not match signed InferenceReceipt")
+                                } else if(not(tid_match)) {
+                                    binius_ok = false;
+                                    reason = String::from("audit-trace audit_trace_id binding mismatch")
+                                } else {
+                                    binius_ok = false;
+                                    reason = String::from("audit-trace commitment missing or invalid")
+                                },
+                            _ =>
+                                binius_ok = false;
+                                reason = String::from("audit-trace commitment fields missing or malformed")
                         },
                     None =>
                         binius_ok = false;
@@ -4420,6 +4742,7 @@ fn run_spot_zk_audit_inner(
         }
     };
 
+    let mut slash_queued = false;
     if(binius_ok) {
         st.audits_passed_total = st.audits_passed_total + 1u64;
         match(rec_idx_opt) {
@@ -4433,26 +4756,55 @@ fn run_spot_zk_audit_inner(
         };
     } else {
         st.audits_slashed_total = st.audits_slashed_total + 1u64;
-        // Record an audit failure SlashRecord when a bonded provider fails Spot-ZK / misses audit deadline!
-        let ev_bytes = str_to_bytes_vec((String::from("SPOTZK-AUDIT-FAIL|") + sid_to_audit.as_str() + "|" + reason.as_str()).as_str());
-        let ev_hash = b3_hash(Vec::as_slice(&ev_bytes));
+        // Construct a REAL `SlashRecord` with actual `provider_pk`, non-zero `slash_amount` from
+        // `ledger_active_bond`, and structured `QSPZ` evidence bytes, AND queue into `st.pending_slashes`!
         let z32 = bytes32_zero();
         if(not(ct_eq_32(&prov_pk, &z32))) {
-            let _slash_rec = SlashRecord {
-                provider_pk: prov_pk,
-                requester_pk: match(&st.unlocked_wallet) { Some(w) => w.slh.pk, None => z32 },
-                slash_amount: 0u128,
-                evidence_hash: ev_hash,
-                reason_code: SLASH_REASON_SPOTZK,
-                evidence_bytes: ev_bytes,
+            let bond_amt = ledger_active_bond(&st.chain.active, &prov_pk);
+            let sid_bytes = match(hex_decode_32_strict(sid_to_audit.as_str())) {
+                Some(b) => b,
+                None => b3_hash(sid_to_audit.as_bytes())
             };
-            let _ = _slash_rec;
+            let mut ev_bytes: Vec<u8> = Vec::with_capacity(192);
+            Vec::push(&mut ev_bytes, 81u8); // Q
+            Vec::push(&mut ev_bytes, 83u8); // S
+            Vec::push(&mut ev_bytes, 80u8); // P
+            Vec::push(&mut ev_bytes, 90u8); // Z
+            Vec::push(&mut ev_bytes, 1u8);  // version
+            Vec::push(&mut ev_bytes, 1u8);  // subtype: spot-zk audit failure
+            push_bytes32(&mut ev_bytes, &sid_bytes);
+            push_bytes32(&mut ev_bytes, &prov_pk);
+            push_u32_le_buf(&mut ev_bytes, target_epoch as u32);
+            push_u32_le_buf(&mut ev_bytes, target_layer as u32);
+            push_u32_le_buf(&mut ev_bytes, target_pos as u32);
+            push_bytes32(&mut ev_bytes, &stored_com_r_heads);
+            push_bytes32(&mut ev_bytes, &observed_lc);
+            let rbs = reason.as_bytes();
+            let rlim = if(rbs.len() > 256usize) { 256usize } else { rbs.len() };
+            push_u32_le_buf(&mut ev_bytes, rlim as u32);
+            for(0..rlim) { i => Vec::push(&mut ev_bytes, rbs[i]) };
+            if(Vec::len(&ev_bytes) <= MAX_SLASH_EVIDENCE_BYTES) {
+                let ev_hash = b3_hash(Vec::as_slice(&ev_bytes));
+                let slash_rec = SlashRecord {
+                    provider_pk: prov_pk,
+                    requester_pk: match(&st.unlocked_wallet) { Some(w) => w.slh.pk, None => z32 },
+                    slash_amount: bond_amt,
+                    evidence_hash: ev_hash,
+                    reason_code: SLASH_REASON_SPOTZK,
+                    evidence_bytes: ev_bytes,
+                };
+                if(bond_amt > 0u128 and { st.pending_slashes.len() < 32usize }) {
+                    Vec::push(&mut st.pending_slashes, slash_rec);
+                    slash_queued = true
+                };
+            };
         };
     };
 
     String::from("{")
         + "\"ok\":true"
         + ",\"passed\":" + jbool(binius_ok)
+        + ",\"slash_queued\":" + jbool(slash_queued)
         + ",\"epoch_id\":" + u64_to_decimal_string(target_epoch).as_str()
         + ",\"beacon_hex\":" + jstr(beacon_hex.as_str()).as_str()
         + ",\"session_id\":" + jstr(sid_to_audit.as_str()).as_str()
@@ -4483,7 +4835,7 @@ pub fn wallet_rpc_audit_tick(st: &mut WalletRpcState) -> Bool / {Net, Clock} {
         };
     };
     if(served_in_epoch) {
-        let _ = run_spot_zk_audit_inner(st, completed_epoch, "", None, None, "");
+        let _ = run_spot_zk_audit_inner(st, completed_epoch, "", None, None, "", None);
         true
     } else {
         false
@@ -4500,13 +4852,14 @@ fn handle_audit_run(
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_audit_run)
     };
+    st.last_activity_ns = monotonic();
     let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
     let epoch_in = json_get_u64(body, "epoch_id", cur_epoch);
     let sid_in = trim_ascii(json_get_str(body, "session_id", "").as_str());
     let layer_opt = match(json_get_u64_strict(body, "layer")) { Some(v) => Some(v as usize), None => None };
     let pos_opt = match(json_get_u64_strict(body, "token_pos")) { Some(v) => Some(v as usize), None => None };
     let proof_hex = trim_ascii(json_get_str(body, "proof_hex", "").as_str());
-    let rep = run_spot_zk_audit_inner(st, epoch_in, sid_in.as_str(), layer_opt, pos_opt, proof_hex.as_str());
+    let rep = run_spot_zk_audit_inner(st, epoch_in, sid_in.as_str(), layer_opt, pos_opt, proof_hex.as_str(), Some(body));
     send_json(stream, 200u32, rep.as_str(), deadline_ns)
 }
 
@@ -4674,6 +5027,7 @@ fn handle_gov_propose(
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_gov_propose)
     };
+    st.last_activity_ns = monotonic();
     let mh_hex = trim_ascii(json_get_str(body, "manifest_hash", "").as_str());
     let manifest_hash = match(hex_decode_32_strict(mh_hex.as_str())) {
         Some(h) => h,
@@ -4789,6 +5143,7 @@ fn handle_gov_challenge(
         send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
         return((), @handle_gov_challenge)
     };
+    st.last_activity_ns = monotonic();
     let wid_hex = trim_ascii(json_get_str(body, "workload_id", "").as_str());
     let wid = match(hex_decode_32_strict(wid_hex.as_str())) {
         Some(h) => h,
@@ -4956,11 +5311,8 @@ pub fn handle_http_client(
     st: &mut WalletRpcState
 ) / {Net, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
     st.requests_handled = st.requests_handled + 1u64;
-    if(st.unlocked_wallet.is_some()) {
-        st.last_activity_ns = monotonic()
-    };
     let deadline_ns = monotonic() + HTTP_REQUEST_DEADLINE_NS;
-    let req = match(read_bounded_http_request(stream, deadline_ns)) {
+    let mut req = match(read_bounded_http_request(stream, deadline_ns)) {
         Ok(r) => r,
         Err(code) =>
             let msg = if(code == 413u32) {
@@ -4976,6 +5328,7 @@ pub fn handle_http_client(
 
     // Strict Anti-DNS-Rebinding Host check enforced on EVERY endpoint (static UI + API)!
     if(not(check_host_loopback(req.host.as_str(), st.bound_port))) {
+        zeroize_vec(&mut req.body);
         send_json_error(stream, 403u32, "Invalid or non-loopback Host header rejected (DNS rebinding protection)", deadline_ns);
         return((), @handle_http_client)
     };
@@ -5017,6 +5370,10 @@ pub fn handle_http_client(
             handle_static_get(p, st, stream, deadline_ns)
         }
     } else if(m == "POST") {
+        let is_sensitive_path = p == "/api/wallet/unlock"
+            or { p == "/api/wallet/create" }
+            or { p == "/api/wallet/restore" }
+            or { p.starts_with("/api/keyring/") };
         if(p == "/v1/chat/completions") {
             if(not(check_openai_bearer_auth(&req, st, stream, deadline_ns))) {
                 return((), @handle_http_client)
@@ -5031,11 +5388,13 @@ pub fn handle_http_client(
             return((), @handle_http_client)
         };
         if(not(check_csrf_and_origin(&req, st, stream, deadline_ns))) {
+            if(is_sensitive_path) { zeroize_vec(&mut req.body) };
             return((), @handle_http_client)
         };
         let jbody = match(parse_json_body(&req.body)) {
             Ok(j) => j,
             Err(e) =>
+                if(is_sensitive_path) { zeroize_vec(&mut req.body) };
                 send_json_error(stream, 400u32, e.as_str(), deadline_ns);
                 return((), @handle_http_client)
         };
@@ -5067,7 +5426,8 @@ pub fn handle_http_client(
             handle_api_key_rotate(st, stream, deadline_ns)
         } else {
             send_json_error(stream, 404u32, "Unknown API endpoint", deadline_ns)
-        }
+        };
+        if(is_sensitive_path) { zeroize_vec(&mut req.body) };
     } else {
         send_json_error(stream, 405u32, "Method not allowed", deadline_ns)
     }
@@ -5079,7 +5439,8 @@ pub fn wallet_rpc_shutdown(st: &mut WalletRpcState) / {FileWrite, FileChange, Fi
         None => ()
     };
     st.unlocked_wallet = None;
-    st.api_key = String::new();
+    zeroize_string_mut(&mut st.api_key);
+    zeroize_string_mut(&mut st.session_token);
     wallet_zeroize(&mut st.proposer_wallet);
     zeroize_provider_sim_wallets(&mut st.providers);
     let cdir = chain_dir_path(st);
