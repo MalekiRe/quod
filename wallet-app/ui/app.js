@@ -1,9 +1,6 @@
 (() => {
   "use strict";
 
-  // =========================================================================
-  // Session CSRF Token & API Client
-  // =========================================================================
   const tokenMeta = document.querySelector('meta[name="quod-token"]');
   const SESSION_TOKEN = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
 
@@ -11,17 +8,18 @@
     status: null,
     balances: null,
     explorer: null,
+    apiInfo: null,
+    apiKeyVisible: false,
     generatedMnemonic: "",
     generatedWords: [],
     quizIndices: [],
     seedMasked: false,
-    activeView: "overview",
+    activeView: "wallet",
+    chatMode: "mode_a",
     addrValidateTimer: null,
   };
 
-  function $(id) {
-    return document.getElementById(id);
-  }
+  function $(id) { return document.getElementById(id); }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -39,7 +37,6 @@
     return Number.isFinite(num) ? num.toLocaleString("en-US") : "0";
   }
 
-  // Exact string-based 18-decimal amount formatter (ZERO Number.MAX_SAFE_INTEGER precision loss!)
   function fmtAmount(v) {
     if (v === undefined || v === null) return "0";
     const s = String(v).trim();
@@ -59,9 +56,7 @@
   }
 
   async function api(method, path, body) {
-    const headers = {
-      "X-Quod-Token": SESSION_TOKEN,
-    };
+    const headers = { "X-Quod-Token": SESSION_TOKEN };
     const opts = { method, headers, credentials: "same-origin" };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -69,14 +64,8 @@
     }
     const resp = await fetch(path, opts);
     let data = {};
-    try {
-      data = await resp.json();
-    } catch (_err) {
-      data = { error: `HTTP ${resp.status}` };
-    }
-    if (!resp.ok) {
-      throw new Error(data.error || `Request failed (${resp.status})`);
-    }
+    try { data = await resp.json(); } catch (_err) { data = { error: `HTTP ${resp.status}` }; }
+    if (!resp.ok) throw new Error(data.error || `Request failed (${resp.status})`);
     return data;
   }
 
@@ -87,9 +76,7 @@
     box.classList.remove("hidden");
   }
 
-  function hideAuthAlert() {
-    $("auth-alert").classList.add("hidden");
-  }
+  function hideAuthAlert() { $("auth-alert").classList.add("hidden"); }
 
   let toastTimer = null;
   function showToast(msg, ok = true) {
@@ -98,32 +85,28 @@
     box.className = "toast " + (ok ? "toast-ok" : "toast-err");
     box.classList.remove("hidden");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => box.classList.add("hidden"), 4500);
+    toastTimer = setTimeout(() => box.classList.add("hidden"), 3600);
   }
 
   async function copyText(text, label) {
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-      }
-      showToast(`${label} copied to clipboard.`, true);
+      await navigator.clipboard.writeText(text);
+      showToast(`Copied ${label}.`, true);
     } catch (_err) {
-      showToast(`Unable to copy ${label}; select and copy manually.`, false);
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      showToast(`Copied ${label}.`, true);
     }
   }
 
   // =========================================================================
   // Pure-JS ISO/IEC 18004 QR Code (Version 4-L, Byte Mode, 33x33) -> SVG
-  // Zero external libraries; holds up to 78 ASCII bytes (qod1.../tqod1... = 63-64B).
   // =========================================================================
   const QR_V4_L = (() => {
     const EXP = new Uint8Array(512);
@@ -137,10 +120,7 @@
     }
     for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
 
-    function gfMul(a, b) {
-      return a === 0 || b === 0 ? 0 : EXP[LOG[a] + LOG[b]];
-    }
-
+    function gfMul(a, b) { return a === 0 || b === 0 ? 0 : EXP[LOG[a] + LOG[b]]; }
     function rsGenerator(degree) {
       let poly = [1];
       for (let i = 0; i < degree; i++) {
@@ -154,7 +134,6 @@
       }
       return poly;
     }
-
     function rsRemainder(data, ecCount) {
       const gen = rsGenerator(ecCount);
       const rem = new Uint8Array(ecCount);
@@ -162,34 +141,24 @@
         const factor = data[i] ^ rem[0];
         for (let j = 0; j < ecCount - 1; j++) rem[j] = rem[j + 1];
         rem[ecCount - 1] = 0;
-        for (let j = 0; j < ecCount; j++) {
-          rem[j] ^= gfMul(gen[j + 1], factor);
-        }
+        for (let j = 0; j < ecCount; j++) rem[j] ^= gfMul(gen[j + 1], factor);
       }
       return rem;
     }
-
     function encodeV4L(text) {
       const bytes = new TextEncoder().encode(text);
-      const DATA_CAP = 80; // Version 4-L: 80 data codewords, 20 EC codewords (1 block)
+      const DATA_CAP = 80;
       const EC_LEN = 20;
       const SIZE = 33;
-
       const bits = [];
-      const pushBits = (val, len) => {
-        for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
-      };
-
-      // Mode indicator 0100 (Byte), 8-bit character count (V1-9)
+      const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1); };
       const usableLen = Math.min(bytes.length, DATA_CAP - 2);
       pushBits(0b0100, 4);
       pushBits(usableLen, 8);
       for (let i = 0; i < usableLen; i++) pushBits(bytes[i], 8);
-      // Terminator
       const maxBits = DATA_CAP * 8;
       for (let i = 0; i < 4 && bits.length < maxBits; i++) bits.push(0);
       while (bits.length % 8 !== 0) bits.push(0);
-
       const codewords = [];
       for (let i = 0; i < bits.length; i += 8) {
         let b = 0;
@@ -198,34 +167,23 @@
       }
       const pads = [0xec, 0x11];
       let pi = 0;
-      while (codewords.length < DATA_CAP) {
-        codewords.push(pads[pi % 2]);
-        pi++;
-      }
-
+      while (codewords.length < DATA_CAP) { codewords.push(pads[pi % 2]); pi++; }
       const ec = rsRemainder(codewords, EC_LEN);
       const allBytes = codewords.concat(Array.from(ec));
       const stream = [];
-      for (const b of allBytes) {
-        for (let i = 7; i >= 0; i--) stream.push((b >> i) & 1);
-      }
-      // Version 4 has 7 remainder bits
+      for (const b of allBytes) for (let i = 7; i >= 0; i--) stream.push((b >> i) & 1);
       for (let i = 0; i < 7; i++) stream.push(0);
-
-      const mat = Array.from({ length: SIZE }, () => new Int8Array(SIZE)); // 0 empty, 1 dark, -1 light
+      const mat = Array.from({ length: SIZE }, () => new Int8Array(SIZE));
       const reserved = Array.from({ length: SIZE }, () => new Uint8Array(SIZE));
-
       function setFn(r, c, dark) {
         if (r < 0 || c < 0 || r >= SIZE || c >= SIZE) return;
         mat[r][c] = dark ? 1 : -1;
         reserved[r][c] = 1;
       }
-
       function drawFinder(top, left) {
         for (let dr = -1; dr <= 7; dr++) {
           for (let dc = -1; dc <= 7; dc++) {
-            const r = top + dr;
-            const c = left + dc;
+            const r = top + dr, c = left + dc;
             if (r < 0 || c < 0 || r >= SIZE || c >= SIZE) continue;
             const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
             const isBorder = dr === 0 || dr === 6 || dc === 0 || dc === 6;
@@ -234,41 +192,17 @@
           }
         }
       }
-
       function drawAlign(cr, cc) {
-        for (let dr = -2; dr <= 2; dr++) {
-          for (let dc = -2; dc <= 2; dc++) {
-            const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
-            setFn(cr + dr, cc + dc, dark);
-          }
-        }
+        for (let dr = -2; dr <= 2; dr++)
+          for (let dc = -2; dc <= 2; dc++)
+            setFn(cr + dr, cc + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
       }
-
-      drawFinder(0, 0);
-      drawFinder(0, SIZE - 7);
-      drawFinder(SIZE - 7, 0);
-      drawAlign(26, 26); // Version 4 alignment center (26, 26)
-
-      // Timing patterns
-      for (let i = 8; i < SIZE - 8; i++) {
-        setFn(6, i, i % 2 === 0);
-        setFn(i, 6, i % 2 === 0);
-      }
-
-      // Reserve format info strips + dark module
-      for (let i = 0; i <= 8; i++) {
-        if (!reserved[8][i]) reserved[8][i] = 1;
-        if (!reserved[i][8]) reserved[i][8] = 1;
-      }
-      for (let i = SIZE - 8; i < SIZE; i++) {
-        reserved[8][i] = 1;
-        reserved[i][8] = 1;
-      }
+      drawFinder(0, 0); drawFinder(0, SIZE - 7); drawFinder(SIZE - 7, 0); drawAlign(26, 26);
+      for (let i = 8; i < SIZE - 8; i++) { setFn(6, i, i % 2 === 0); setFn(i, 6, i % 2 === 0); }
+      for (let i = 0; i <= 8; i++) { if (!reserved[8][i]) reserved[8][i] = 1; if (!reserved[i][8]) reserved[i][8] = 1; }
+      for (let i = SIZE - 8; i < SIZE; i++) { reserved[8][i] = 1; reserved[i][8] = 1; }
       setFn(SIZE - 8, 8, true);
-
-      // Zig-zag data placement with mask pattern 0: (r + c) % 2 === 0
-      let bitIdx = 0;
-      let upward = true;
+      let bitIdx = 0, upward = true;
       for (let col = SIZE - 1; col > 0; col -= 2) {
         if (col === 6) col--;
         for (let step = 0; step < SIZE; step++) {
@@ -277,78 +211,52 @@
             const c = col - dc;
             if (!reserved[r][c]) {
               const bit = bitIdx < stream.length ? stream[bitIdx++] : 0;
-              const masked = ((r + c) % 2 === 0) ? (bit ^ 1) : bit;
-              mat[r][c] = masked ? 1 : -1;
+              mat[r][c] = (((r + c) % 2 === 0) ? (bit ^ 1) : bit) ? 1 : -1;
             }
           }
         }
         upward = !upward;
       }
-
-      // Format info for ECC Level L (01) + Mask 0 (000) -> 15-bit BCH + XOR 0x5412 = 0x77c4
       const fmt = 0x77c4;
       const fmtBit = (i) => ((fmt >> i) & 1) === 1;
-      const coords1 = [
-        [8, 0], [8, 1], [8, 2], [8, 3], [8, 4], [8, 5], [8, 7], [8, 8],
-        [7, 8], [5, 8], [4, 8], [3, 8], [2, 8], [1, 8], [0, 8],
-      ];
-      const coords2 = [
-        [SIZE - 1, 8], [SIZE - 2, 8], [SIZE - 3, 8], [SIZE - 4, 8], [SIZE - 5, 8], [SIZE - 6, 8], [SIZE - 7, 8],
-        [8, SIZE - 8], [8, SIZE - 7], [8, SIZE - 6], [8, SIZE - 5], [8, SIZE - 4], [8, SIZE - 3], [8, SIZE - 2], [8, SIZE - 1],
-      ];
+      const coords1 = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+      const coords2 = [[SIZE-1,8],[SIZE-2,8],[SIZE-3,8],[SIZE-4,8],[SIZE-5,8],[SIZE-6,8],[SIZE-7,8],[8,SIZE-8],[8,SIZE-7],[8,SIZE-6],[8,SIZE-5],[8,SIZE-4],[8,SIZE-3],[8,SIZE-2],[8,SIZE-1]];
       for (let i = 0; i < 15; i++) {
         const dark = fmtBit(14 - i);
         mat[coords1[i][0]][coords1[i][1]] = dark ? 1 : -1;
         mat[coords2[i][0]][coords2[i][1]] = dark ? 1 : -1;
       }
-
       return { size: SIZE, mat };
     }
-
     function renderSvg(text) {
       const { size, mat } = encodeV4L(text);
-      const quiet = 2;
-      const dim = size + quiet * 2;
+      const quiet = 2, dim = size + quiet * 2;
       const ns = "http://www.w3.org/2000/svg";
       const svg = document.createElementNS(ns, "svg");
       svg.setAttribute("viewBox", `0 0 ${dim} ${dim}`);
       svg.setAttribute("shape-rendering", "crispEdges");
-
       const bg = document.createElementNS(ns, "rect");
-      bg.setAttribute("width", String(dim));
-      bg.setAttribute("height", String(dim));
-      bg.setAttribute("fill", "#FFFFFF");
+      bg.setAttribute("width", String(dim)); bg.setAttribute("height", String(dim)); bg.setAttribute("fill", "#FFFFFF");
       svg.appendChild(bg);
-
       const dParts = [];
-      for (let r = 0; r < size; r++) {
-        for (let c = 0; c < size; c++) {
-          if (mat[r][c] === 1) {
-            dParts.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
-          }
-        }
-      }
+      for (let r = 0; r < size; r++)
+        for (let c = 0; c < size; c++)
+          if (mat[r][c] === 1) dParts.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
       const path = document.createElementNS(ns, "path");
-      path.setAttribute("d", dParts.join(""));
-      path.setAttribute("fill", "#111318");
+      path.setAttribute("d", dParts.join("")); path.setAttribute("fill", "#111318");
       svg.appendChild(path);
       return svg;
     }
-
     return { renderSvg };
   })();
 
   // =========================================================================
-  // Auth / Onboarding UI Logic
+  // Auth / Onboarding
   // =========================================================================
   function setAuthTab(tabName) {
     hideAuthAlert();
-    document.querySelectorAll(".auth-tab").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.authTab === tabName);
-    });
     ["unlock", "create", "restore"].forEach((name) => {
-      const panel = $("panel-" + name);
-      panel.classList.toggle("hidden", name !== tabName);
+      $("panel-" + name).classList.toggle("hidden", name !== tabName);
     });
   }
 
@@ -370,25 +278,18 @@
 
   function wipeSensitiveAppDom() {
     wipeSeedDom();
-    clearNode($("chat-messages"));
-    clearNode($("ov-tx-tbody"));
-    clearNode($("send-result"));
-    $("send-result").classList.add("hidden");
-    clearNode($("bond-result"));
-    $("bond-result").classList.add("hidden");
+    state.apiInfo = null;
+    state.apiKeyVisible = false;
     clearNode($("qr-container"));
-    $("bal-total").textContent = "0";
-    $("bal-liquid").textContent = "0";
-    $("bal-locked").textContent = "0";
-    $("bal-bonded").textContent = "0";
-    $("sb-liquid-avail").textContent = "0 quods";
-    $("ov-wallet-label").textContent = "—";
+    clearNode($("ov-tx-tbody"));
+    clearNode($("chat-messages"));
     $("ov-address-pill").textContent = "qod1…";
-    $("ov-deriv-path").textContent = "—";
+    $("node-address").textContent = "—";
     $("fp-slh").textContent = "—";
     $("fp-kem").textContent = "—";
     $("fp-iroh").textContent = "—";
-    $("ov-tx-count").textContent = "0 entries";
+    $("api-key-display").textContent = "quod-sk-••••••••••••••••••••••••";
+    $("api-snippet").textContent = "";
     $("chat-input").value = "";
     $("send-to").value = "";
     $("send-amount").value = "";
@@ -404,22 +305,21 @@
     wipeSeedDom();
     $("auth-screen").classList.remove("hidden");
     $("app-shell").classList.add("hidden");
-
     const w = status.wallet || {};
-    $("auth-node-pill").textContent = `Local Node · ${status.network.toUpperCase()} · #${status.height}`;
+    $("auth-node-pill").textContent = status.local_sandbox
+      ? `Local Sandbox · #${status.height}`
+      : `${(status.network || "mainnet").toUpperCase()} · #${status.height}`;
+
+    $("btn-back-unlock-1").classList.toggle("hidden", !w.exists);
+    $("btn-back-unlock-2").classList.toggle("hidden", !w.exists);
 
     if (w.exists) {
-      $("unlock-existing-box").classList.remove("hidden");
-      $("unlock-empty-note").classList.add("hidden");
-      $("form-unlock").classList.remove("hidden");
-      $("unlock-label").textContent = w.label || "Primary Quod Wallet";
-      $("unlock-address").textContent = w.address || "—";
+      $("unlock-label").textContent = w.label || "Quod Wallet";
+      $("unlock-address").textContent = w.address || "Encrypted local keystore";
       $("unlock-net-badge").textContent = (w.network || status.network || "mainnet").toUpperCase();
       setAuthTab("unlock");
+      $("unlock-password").focus();
     } else {
-      $("unlock-existing-box").classList.add("hidden");
-      $("unlock-empty-note").classList.remove("hidden");
-      $("form-unlock").classList.add("hidden");
       setAuthTab("create");
     }
   }
@@ -428,9 +328,7 @@
     const pool = Array.from({ length: 24 }, (_, i) => i);
     for (let i = pool.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
-      const tmp = pool[i];
-      pool[i] = pool[j];
-      pool[j] = tmp;
+      [pool[i], pool[j]] = [pool[j], pool[i]];
     }
     return pool.slice(0, 3).sort((a, b) => a - b);
   }
@@ -438,56 +336,51 @@
   function renderSeedGrid() {
     const grid = $("seed-grid");
     clearNode(grid);
-    grid.classList.toggle("masked", state.seedMasked);
-    state.generatedWords.forEach((word, idx) => {
-      const li = el("li", "seed-word-cell");
-      li.appendChild(el("span", "seed-idx", String(idx + 1).padStart(2, "0")));
-      li.appendChild(el("span", "seed-word-text", state.seedMasked ? "••••••" : word));
+    state.generatedWords.forEach((word, i) => {
+      const li = el("li", "seed-word");
+      li.appendChild(el("span", "seed-idx", String(i + 1).padStart(2, "0")));
+      li.appendChild(el("span", "", state.seedMasked ? "••••••" : word));
       grid.appendChild(li);
     });
   }
 
   function renderQuizFields() {
-    const box = $("quiz-fields");
-    clearNode(box);
-    state.quizIndices.forEach((wordIdx) => {
+    const container = $("quiz-fields");
+    clearNode(container);
+    state.quizIndices.forEach((idx) => {
       const grp = el("div", "form-group");
-      const lbl = el("label", "", `Word #${wordIdx + 1}`);
-      lbl.setAttribute("for", `quiz-word-${wordIdx}`);
+      const lbl = el("label", "", `Word #${idx + 1}`);
+      lbl.setAttribute("for", `quiz-word-${idx}`);
       const inp = document.createElement("input");
+      inp.id = `quiz-word-${idx}`;
       inp.type = "text";
-      inp.id = `quiz-word-${wordIdx}`;
-      inp.dataset.wordIdx = String(wordIdx);
-      inp.className = "mono-input";
       inp.autocomplete = "off";
       inp.spellcheck = false;
-      inp.placeholder = `Type word #${wordIdx + 1}`;
       inp.required = true;
       grp.appendChild(lbl);
       grp.appendChild(inp);
-      box.appendChild(grp);
+      container.appendChild(grp);
     });
   }
 
   async function handleGenerateSeed() {
     hideAuthAlert();
-    const network = $("create-network").value;
-    const passphrase = $("create-passphrase").value || "";
     try {
-      const res = await api("POST", "/api/wallet/generate", { network, passphrase });
+      const res = await api("POST", "/api/wallet/generate", {
+        network: $("create-network").value,
+        passphrase: $("create-passphrase").value,
+      });
       state.generatedMnemonic = res.mnemonic;
       state.generatedWords = res.words;
-      state.seedMasked = false;
       state.quizIndices = pickThreeQuizIndices();
-
-      $("create-preview-addr").textContent = res.preview_address;
-      $("btn-toggle-seed").textContent = "Hide Words";
-      $("btn-toggle-seed").classList.remove("hidden");
-      $("btn-copy-seed").classList.remove("hidden");
-      $("seed-stage").classList.remove("hidden");
-
+      state.seedMasked = false;
+      $("create-preview-addr").textContent = res.address;
       renderSeedGrid();
       renderQuizFields();
+      $("seed-stage").classList.remove("hidden");
+      $("btn-toggle-seed").classList.remove("hidden");
+      $("btn-toggle-seed").textContent = "Hide Words";
+      $("btn-copy-seed").classList.remove("hidden");
     } catch (err) {
       showAuthAlert(err.message);
     }
@@ -496,45 +389,29 @@
   async function handleCreateSubmit(ev) {
     ev.preventDefault();
     hideAuthAlert();
-    if (!state.generatedMnemonic || state.generatedWords.length !== 24) {
-      showAuthAlert("Generate a 24-word seed phrase first.");
-      return;
-    }
-
-    // Verify 3-word backup quiz
-    for (const wordIdx of state.quizIndices) {
-      const inp = $(`quiz-word-${wordIdx}`);
-      const typed = (inp ? inp.value : "").trim().toLowerCase();
-      if (typed !== state.generatedWords[wordIdx]) {
-        showAuthAlert(`Backup quiz mismatch for Word #${wordIdx + 1}. Please verify your written seed phrase.`);
-        if (inp) inp.focus();
+    if (!state.generatedMnemonic) { showAuthAlert("Generate your 24-word phrase first."); return; }
+    for (const idx of state.quizIndices) {
+      const got = ($(`quiz-word-${idx}`).value || "").trim().toLowerCase();
+      if (got !== state.generatedWords[idx]) {
+        showAuthAlert(`Word #${idx + 1} does not match. Check your backup and try again.`);
         return;
       }
     }
-
     const pw = $("create-password").value;
-    const pw2 = $("create-password-confirm").value;
-    if (pw.length < 8) {
-      showAuthAlert("Keystore password must be at least 8 characters.");
-      return;
-    }
-    if (pw !== pw2) {
-      showAuthAlert("Keystore passwords do not match.");
-      return;
-    }
-
+    if (pw.length < 8) { showAuthAlert("Password must be at least 8 characters."); return; }
+    if (pw !== $("create-password-confirm").value) { showAuthAlert("Passwords do not match."); return; }
     try {
       const res = await api("POST", "/api/wallet/create", {
         mnemonic: state.generatedMnemonic,
-        passphrase: $("create-passphrase").value || "",
+        passphrase: $("create-passphrase").value,
         password: pw,
+        label: $("create-label").value.trim() || "Primary Wallet",
         network: $("create-network").value,
-        label: $("create-label").value || "Primary Quod Wallet",
+        force_overwrite: true,
       });
-      // Wipe temporary seed from UI state & DOM immediately!
       wipeSeedDom();
       enterAppShell(res.status, res.balances);
-      showToast("Encrypted keystore created (0600) & PQ identity unlocked.", true);
+      showToast("Wallet created and encrypted.", true);
     } catch (err) {
       showAuthAlert(err.message);
     }
@@ -543,31 +420,25 @@
   async function handleRestoreSubmit(ev) {
     ev.preventDefault();
     hideAuthAlert();
-    const phrase = $("restore-mnemonic").value.trim();
+    const mnemonic = $("restore-mnemonic").value.trim().replace(/\s+/g, " ");
     const pw = $("restore-password").value;
-    const pw2 = $("restore-password-confirm").value;
-    if (pw.length < 8) {
-      showAuthAlert("Keystore password must be at least 8 characters.");
-      return;
-    }
-    if (pw !== pw2) {
-      showAuthAlert("Keystore passwords do not match.");
-      return;
-    }
+    if (pw.length < 8) { showAuthAlert("Password must be at least 8 characters."); return; }
+    if (pw !== $("restore-password-confirm").value) { showAuthAlert("Passwords do not match."); return; }
     try {
       const res = await api("POST", "/api/wallet/restore", {
-        mnemonic: phrase,
-        passphrase: $("restore-passphrase").value || "",
+        mnemonic,
+        passphrase: $("restore-passphrase").value,
         password: pw,
+        label: $("restore-label").value.trim() || "Restored Wallet",
         network: $("restore-network").value,
-        label: $("restore-label").value || "Restored Quod Wallet",
+        force_overwrite: true,
       });
       $("restore-mnemonic").value = "";
       $("restore-passphrase").value = "";
       $("restore-password").value = "";
       $("restore-password-confirm").value = "";
       enterAppShell(res.status, res.balances);
-      showToast("Wallet deterministically restored from 24-word seed phrase.", true);
+      showToast("Wallet restored.", true);
     } catch (err) {
       showAuthAlert(err.message);
     }
@@ -581,27 +452,42 @@
       const res = await api("POST", "/api/wallet/unlock", { password: pw });
       $("unlock-password").value = "";
       enterAppShell(res.status, res.balances);
-      showToast("Encrypted keystore unlocked.", true);
+      showToast("Wallet unlocked.", true);
     } catch (err) {
       showAuthAlert(err.message);
     }
   }
 
   // =========================================================================
-  // Unlocked App Shell & Navigation
+  // Modals (Send / Receive)
+  // =========================================================================
+  function openModal(id) {
+    $(id).classList.remove("hidden");
+    if (id === "modal-send") {
+      $("send-result").classList.add("hidden");
+      $("send-to").focus();
+    }
+  }
+  function closeModal(id) { $(id).classList.add("hidden"); }
+
+  // =========================================================================
+  // Workspace Navigation & Rendering
   // =========================================================================
   function switchView(viewName) {
     state.activeView = viewName;
     document.querySelectorAll(".nav-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === viewName);
     });
-    ["overview", "send-bond", "ai-chat", "explorer"].forEach((v) => {
+    ["wallet", "chat", "provide", "node"].forEach((v) => {
       $("view-" + v).classList.toggle("hidden", v !== viewName);
     });
-    if (viewName === "explorer" || viewName === "ai-chat") {
+    if (viewName === "provide" || viewName === "node" || viewName === "chat") {
       refreshExplorer();
     }
-    if (viewName === "overview" || viewName === "send-bond") {
+    if (viewName === "node") {
+      refreshApiKeyInfo();
+    }
+    if (viewName === "wallet" || viewName === "provide") {
       refreshBalances();
     }
   }
@@ -614,81 +500,69 @@
     renderTopbar(status);
     renderOverview(balances);
     refreshExplorer();
-    switchView("overview");
+    refreshApiKeyInfo();
+    switchView("wallet");
   }
 
   function renderTopbar(status) {
     if (!status) return;
-    $("top-net-badge").textContent = (status.network || "mainnet").toUpperCase();
-    $("top-height-pill").textContent = `Height #${fmtInt(status.height)}`;
+    const isSandbox = Boolean(status.local_sandbox);
+    $("top-mode-badge").textContent = isSandbox
+      ? "LOCAL SANDBOX"
+      : (status.network || "mainnet").toUpperCase();
+    $("sandbox-notice").classList.toggle("hidden", !isSandbox);
+    $("top-height-pill").textContent = `Block #${fmtInt(status.height)}`;
     updateBondUnlockPreview();
   }
 
   function renderOverview(bal) {
     if (!bal) return;
-    $("ov-wallet-label").textContent = bal.label || "Primary Quod Wallet";
+    $("ov-wallet-label").textContent = bal.label || "Quod Wallet";
     $("bal-total").textContent = fmtAmount(bal.total);
     $("bal-liquid").textContent = fmtAmount(bal.liquid_unlocked);
     $("bal-locked").textContent = fmtAmount(bal.locked_nonbond);
     $("bal-bonded").textContent = fmtAmount(bal.bonded_active);
     $("sb-liquid-avail").textContent = `${fmtAmount(bal.liquid_unlocked)} quods`;
+    $("prov-liquid-avail").textContent = `${fmtAmount(bal.liquid_unlocked)} quods`;
 
     const pq = bal.pq_identity || {};
     $("ov-deriv-path").textContent = pq.derivation_path || "m/44'/9001'/0'";
     $("ov-address-pill").textContent = bal.address || "—";
+    $("node-address").textContent = bal.address || "—";
     $("fp-slh").textContent = pq.slh_dsa_pk_hex || "—";
     $("fp-kem").textContent = pq.ml_kem_pk_fp_hex || "—";
     $("fp-iroh").textContent = pq.iroh_node_id_hex || "—";
 
     const qrBox = $("qr-container");
     clearNode(qrBox);
-    if (bal.address) {
-      qrBox.appendChild(QR_V4_L.renderSvg(bal.address));
-    }
+    if (bal.address) qrBox.appendChild(QR_V4_L.renderSvg(bal.address));
 
+    const txs = bal.recent_transactions || [];
+    $("ov-tx-count").textContent = `${txs.length} ${txs.length === 1 ? "entry" : "entries"}`;
     const tbody = $("ov-tx-tbody");
     clearNode(tbody);
-    const txs = bal.tx_history || [];
-    $("ov-tx-count").textContent = `${txs.length} ${txs.length === 1 ? "entry" : "entries"}`;
     if (txs.length === 0) {
       const tr = el("tr");
-      const td = el("td", "empty-cell", "No transactions recorded yet.");
+      const td = el("td", "empty-cell", "No activity yet.");
       td.colSpan = 6;
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
     }
-
     txs.forEach((tx) => {
       const tr = el("tr");
-      tr.appendChild(el("td", "mono-code", `#${tx.block_height}`));
-
+      tr.appendChild(el("td", "mono-code", `#${fmtInt(tx.block_height)}`));
       const kindTd = el("td");
-      const badgeCls =
-        tx.kind === "provider_bond"
-          ? "badge badge-bronze"
-          : tx.kind === "devnet_grant"
-          ? "badge badge-emerald"
-          : "badge badge-ink";
-      const kindLabel =
-        tx.kind === "provider_bond"
-          ? "BOND"
-          : tx.kind === "devnet_grant"
-          ? "GRANT"
-          : tx.from_address === bal.address
-          ? "SENT"
-          : "RECV";
-      kindTd.appendChild(el("span", badgeCls, kindLabel));
+      const labelMap = {
+        devnet_grant: "Sandbox Grant",
+        transfer: "Sent",
+        provider_bond: "Provider Bond",
+      };
+      kindTd.appendChild(el("span", "badge badge-ink", labelMap[tx.kind] || tx.kind));
       tr.appendChild(kindTd);
-
-      const desc =
-        tx.memo ||
-        (tx.from_address === bal.address ? `To ${shortHex(tx.to_address, 12, 8)}` : `From ${shortHex(tx.from_address, 12, 8)}`);
-      tr.appendChild(el("td", "", desc));
-
-      const sign = tx.kind === "transfer" && tx.from_address === bal.address ? "-" : "+";
-      tr.appendChild(el("td", "num mono-code", `${sign}${fmtAmount(tx.amount)}`));
-      tr.appendChild(el("td", "num mono-code", `${fmtAmount(tx.fee)} / ${fmtAmount(tx.burn)}`));
+      tr.appendChild(el("td", "", tx.memo || shortHex(tx.to_address, 14, 8)));
+      tr.appendChild(el("td", "num", `${fmtAmount(tx.amount)} quods`));
+      tr.appendChild(el("td", "num muted", tx.fee && tx.fee !== "0" ? `${fmtAmount(tx.fee)}` : "—"));
       tr.appendChild(el("td", "mono-code", shortHex(tx.tx_id, 10, 6)));
       tbody.appendChild(tr);
     });
@@ -710,14 +584,14 @@
   }
 
   // =========================================================================
-  // Send & Bond Handlers
+  // Send & Provider Bond
   // =========================================================================
   function scheduleAddressValidation() {
     if (state.addrValidateTimer) clearTimeout(state.addrValidateTimer);
     const val = $("send-to").value.trim();
     const ind = $("send-addr-status");
     if (!val) {
-      ind.textContent = "Enter a Quod Bech32m address to verify checksum";
+      ind.textContent = "Enter a valid Quod address";
       ind.className = "addr-indicator muted";
       return;
     }
@@ -725,61 +599,50 @@
       try {
         const res = await api("GET", `/api/address/validate?addr=${encodeURIComponent(val)}`);
         if (res.valid) {
-          const netLabel = res.network === "testnet" ? "Testnet" : "Mainnet";
-          const walletNet = state.balances ? state.balances.network : "mainnet";
-          if (res.network !== walletNet) {
-            ind.textContent = `Valid ${netLabel} Address — Warning: wallet is on ${walletNet}`;
-            ind.className = "addr-indicator addr-invalid";
-          } else {
-            ind.textContent = `Valid ${netLabel} Address ✓ (Bech32m v${res.version})`;
-            ind.className = "addr-indicator addr-valid";
-          }
+          ind.textContent = `Valid ${(res.network || "").toUpperCase()} address`;
+          ind.className = "addr-indicator addr-valid";
         } else {
-          ind.textContent = `Invalid Checksum ✗ — ${res.error || "invalid Bech32m address"}`;
+          ind.textContent = res.error || "Invalid address checksum";
           ind.className = "addr-indicator addr-invalid";
         }
-      } catch (err) {
-        ind.textContent = `Validation error: ${err.message}`;
+      } catch (_err) {
+        ind.textContent = "Could not validate address";
         ind.className = "addr-indicator addr-invalid";
       }
-    }, 150);
+    }, 180);
   }
 
   function updateBondUnlockPreview() {
-    const blocks = parseInt($("bond-lock-blocks").value, 10);
-    const curHeight = state.status ? Number(state.status.height) : 0;
+    const blocks = parseInt($("bond-lock-blocks").value || "0", 10);
+    const curHeight = state.status ? Number(state.status.height || 0) : 0;
     const prev = $("bond-unlock-preview");
-    if (!Number.isFinite(blocks) || blocks < 16) {
-      prev.textContent = "Invalid lock duration: Quod v0.33 strictly requires lock_blocks >= 16.";
-      prev.className = "small-note addr-invalid";
+    if (Number.isFinite(blocks) && blocks >= 16) {
+      prev.textContent = `Unlocks at block #${fmtInt(curHeight + 1 + blocks)} (${blocks} blocks from next block).`;
     } else {
-      const unlockH = curHeight + 1 + blocks;
-      prev.textContent = `Bond unlocks at block #${fmtInt(unlockH)} (current #${fmtInt(curHeight)} + ${blocks} lock blocks).`;
-      prev.className = "small-note";
+      prev.textContent = "Minimum lock duration is 16 blocks.";
     }
   }
 
   async function handleSendSubmit(ev) {
     ev.preventDefault();
-    const to = $("send-to").value.trim();
-    const amount = $("send-amount").value.trim();
-    const fee = $("send-fee").value.trim();
-    const memo = $("send-memo").value.trim();
-
+    const box = $("send-result");
+    box.classList.add("hidden");
     try {
-      const res = await api("POST", "/api/tx/send", { to_address: to, amount, fee, memo });
+      const res = await api("POST", "/api/tx/send", {
+        to_address: $("send-to").value.trim(),
+        amount: $("send-amount").value.trim(),
+        fee: $("send-fee").value.trim(),
+        memo: $("send-memo").value.trim(),
+      });
+      state.status = res.status;
       state.balances = res.balances;
+      renderTopbar(res.status);
       renderOverview(res.balances);
-      const box = $("send-result");
-      clearNode(box);
-      box.appendChild(el("strong", "", `Confirmed in Block #${res.block.height} · `));
-      box.appendChild(el("span", "", `Sent ${fmtAmount(res.tx.amount)} quods (Fee ${fmtAmount(res.tx.fee)}, 100% Burned & Recycled ${fmtAmount(res.tx.burn)}). `));
-      box.appendChild(el("code", "mono-code", `tx ${shortHex(res.tx.tx_id, 12, 8)}`));
+      box.textContent = `Confirmed in block #${res.tx.block_height} · Tx ${shortHex(res.tx.tx_id, 12, 8)}`;
       box.classList.remove("hidden");
       $("send-amount").value = "";
       $("send-memo").value = "";
-      await refreshExplorer();
-      showToast(`Transfer confirmed in block #${res.block.height}.`, true);
+      showToast(`Sent ${fmtAmount(res.tx.amount)} quods.`, true);
     } catch (err) {
       showToast(err.message, false);
     }
@@ -787,278 +650,251 @@
 
   async function handleBondSubmit(ev) {
     ev.preventDefault();
-    const amount = $("bond-amount").value.trim();
-    const lockBlocks = parseInt($("bond-lock-blocks").value, 10);
-    const model = $("bond-model").value;
-    const providerName = $("bond-name").value.trim();
-
+    const box = $("bond-result");
+    box.classList.add("hidden");
     try {
       const res = await api("POST", "/api/tx/bond", {
-        amount,
-        lock_blocks: lockBlocks,
-        model,
-        provider_name: providerName,
+        amount: $("bond-amount").value.trim(),
+        lock_blocks: parseInt($("bond-lock-blocks").value, 10),
+        model: $("bond-model").value,
+        provider_name: $("bond-name").value.trim(),
       });
+      state.status = res.status;
       state.balances = res.balances;
+      renderTopbar(res.status);
       renderOverview(res.balances);
-      const box = $("bond-result");
-      clearNode(box);
-      box.appendChild(el("strong", "", `Bond Locked in Block #${res.block.height} · `));
-      box.appendChild(
-        el(
-          "span",
-          "",
-          `${fmtAmount(res.tx.amount)} quods locked until height #${fmtInt(res.tx.unlock_height)} for ${res.bond.model}.`
-        )
-      );
+      refreshExplorer();
+      box.textContent = `Bonded ${fmtAmount(res.tx.amount)} quods until block #${fmtInt(res.tx.unlock_height)} for ${res.bond.model}.`;
       box.classList.remove("hidden");
-      await refreshExplorer();
-      showToast(`Provider bond active until block #${res.tx.unlock_height}.`, true);
+      showToast("Provider bond confirmed.", true);
     } catch (err) {
       showToast(err.message, false);
     }
   }
 
   // =========================================================================
-  // Private AI Chat Logic
+  // Private AI Chat
   // =========================================================================
-  function syncChatModeControls() {
-    const mode = $("chat-mode").value;
-    const tempInp = $("chat-temp");
-    if (mode === "unsubsidized") {
-      tempInp.value = "0";
-      tempInp.disabled = true;
-    } else if (mode === "mode_c") {
-      tempInp.disabled = false;
-      if (!tempInp.value) tempInp.value = "0";
-    } else {
-      tempInp.disabled = false;
-      if (!tempInp.value || Number(tempInp.value) <= 0) tempInp.value = "0.8";
-    }
-  }
-
-  function populateProviderSelect(providers) {
-    const sel = $("chat-provider");
-    const prev = sel.value;
-    clearNode(sel);
-    const active = (providers || []).filter((p) => p.status === "active");
-    active.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p.address;
-      opt.textContent = `${p.name} — ${p.model} (${fmtAmount(p.bond_amount)} quods bond)`;
-      sel.appendChild(opt);
+  function setChatMode(mode) {
+    state.chatMode = mode;
+    document.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.chatMode === mode);
     });
-    if (prev && active.some((p) => p.address === prev)) {
-      sel.value = prev;
-    }
   }
 
-  function appendUserBubble(text) {
-    const wrap = $("chat-messages");
-    const welcome = wrap.querySelector(".chat-welcome");
+  function appendChatMessage(role, text, receipt) {
+    const feed = $("chat-messages");
+    const welcome = feed.querySelector(".chat-welcome");
     if (welcome) welcome.remove();
-    const bubble = el("div", "chat-bubble chat-user", text);
-    wrap.appendChild(bubble);
-    wrap.scrollTop = wrap.scrollHeight;
-  }
 
-  function appendAssistantBubble(res) {
-    const wrap = $("chat-messages");
-    const bubble = el("div", "chat-bubble chat-assistant");
+    const row = el("div", `msg-row msg-${role}`);
+    row.appendChild(el("div", "msg-bubble", text));
 
-    const meta = el("div", "chat-meta-line");
-    meta.appendChild(el("strong", "", `${res.provider_name} · ${res.model}`));
-    const modeTag =
-      res.mode === "mode_a"
-        ? `Mode A · ${res.surprisal_bits} bits`
-        : res.mode === "mode_c"
-        ? "Mode C · [sid]"
-        : "Unsubsidized · T=0";
-    meta.appendChild(el("span", "badge badge-bronze", modeTag));
-    bubble.appendChild(meta);
-
-    bubble.appendChild(el("div", "", res.response));
-
-    // Expandable Cryptographic Proof Badge
-    const details = document.createElement("details");
-    details.className = "proof-details";
-
-    const summary = document.createElement("summary");
-    summary.className = "proof-summary";
-    summary.appendChild(el("span", "", "✓ Cryptographic Proof Verified"));
-    summary.appendChild(el("span", "badge badge-emerald", `${res.plaintext_leaks} B plaintext on wire`));
-    summary.appendChild(el("span", "badge badge-ink", res.cipher_suite));
-    summary.appendChild(
-      el(
-        "span",
-        res.spot_zk_eligible ? "badge badge-bronze" : "badge badge-ink",
-        res.spot_zk_eligible ? "Spot-ZK Audit Eligible" : "Unsubsidized"
-      )
-    );
-    details.appendChild(summary);
-
-    const grid = el("div", "proof-grid");
-    const items = [
-      ["Cipher Suite", res.cipher_suite],
-      ["Encrypted Wire Traffic", `${fmtInt(res.wire_bytes)} B (${res.plaintext_leaks} plaintext leaks)`],
-      ["Receipt Signature", `${res.sig_scheme} (${fmtInt(res.slh_dsa_sig_bytes)} B)`],
-      ["Receipt Hash", shortHex(res.receipt_hash, 14, 10)],
-      ["Receipt Verification", res.quod_cpu_verified ? "Verified locally" : "Verified locally"],
-      ["Realized Surprisal", res.mode === "mode_a" ? `${res.surprisal_bits} bits (>= 64.0 min)` : `${res.surprisal_bits} bits`],
-      ["Provider Address", shortHex(res.provider_address, 14, 10)],
-      ["Epoch / Beacon", `Epoch #${res.epoch_id} · ${res.epoch_beacon_prefix}…`],
-    ];
-    if (res.sid_header_hex) {
-      items.push(["Mode C [sid] Header", shortHex(res.sid_header_hex, 16, 10)]);
+    if (receipt) {
+      const det = document.createElement("details");
+      det.className = "receipt-disclosure";
+      det.appendChild(el("summary", "", `Verified receipt · ${receipt.plaintext_leaks} wire leaks · ${receipt.model}`));
+      const grid = el("div", "receipt-grid");
+      const rows = [
+        ["Provider", receipt.provider_name || shortHex(receipt.provider_address, 12, 8)],
+        ["Encryption", receipt.cipher_suite || "ML-KEM-768 + XChaCha20-Poly1305"],
+        ["Signature", `${receipt.sig_scheme || "SLH-DSA"} (${fmtInt(receipt.slh_dsa_sig_bytes)} B)`],
+        ["Receipt", shortHex(receipt.receipt_hash, 14, 10)],
+        ["Spot-ZK", receipt.spot_zk_eligible ? "Eligible" : "Deterministic (T = 0)"],
+      ];
+      rows.forEach(([k, v]) => {
+        grid.appendChild(el("span", "muted", k));
+        grid.appendChild(el("span", "", v));
+      });
+      det.appendChild(grid);
+      row.appendChild(det);
     }
 
-    items.forEach(([k, v]) => {
-      const kv = el("div", "proof-kv");
-      kv.appendChild(el("span", "proof-k", k));
-      kv.appendChild(el("code", "mono-code", v));
-      grid.appendChild(kv);
-    });
-
-    details.appendChild(grid);
-    bubble.appendChild(details);
-    wrap.appendChild(bubble);
-    wrap.scrollTop = wrap.scrollHeight;
+    feed.appendChild(row);
+    feed.scrollTop = feed.scrollHeight;
   }
 
   async function handleChatSubmit(ev) {
     ev.preventDefault();
-    const inp = $("chat-input");
-    const prompt = inp.value.trim();
+    const input = $("chat-input");
+    const prompt = input.value.trim();
     if (!prompt) return;
+    const provAddr = $("chat-provider").value;
+    const mode = state.chatMode;
+    const temp = mode === "unsubsidized" ? 0 : 0.7;
 
-    const mode = $("chat-mode").value;
-    const providerAddress = $("chat-provider").value || undefined;
-    const temperature = mode === "unsubsidized" ? 0.0 : Number($("chat-temp").value);
-
-    appendUserBubble(prompt);
-    inp.value = "";
-    const btn = $("btn-chat-send");
-    btn.disabled = true;
-    btn.textContent = "Encrypting…";
+    appendChatMessage("user", prompt, null);
+    input.value = "";
+    $("btn-chat-send").disabled = true;
 
     try {
       const res = await api("POST", "/api/ai/chat", {
         prompt,
         mode,
-        provider_address: providerAddress,
-        temperature,
+        temperature: temp,
+        provider_address: provAddr,
       });
-      appendAssistantBubble(res);
+      appendChatMessage("assistant", res.response, res);
     } catch (err) {
-      showToast(err.message, false);
+      appendChatMessage("assistant", `Error: ${err.message}`, null);
     } finally {
-      btn.disabled = false;
-      btn.textContent = "Send Encrypted";
+      $("btn-chat-send").disabled = false;
+      input.focus();
     }
   }
 
   // =========================================================================
-  // Explorer Rendering
+  // OpenAI-Compatible API Key Panel (Node Tab)
+  // =========================================================================
+  function renderApiKeyPanel() {
+    if (!state.apiInfo) return;
+    const { base_url, api_key, models } = state.apiInfo;
+    const defaultModel = (models && models.length > 0) ? models[0] : "Qwen2.5-7B-Instruct-FP8-dynamic";
+    $("api-base-url").textContent = base_url;
+    $("api-key-display").textContent = state.apiKeyVisible
+      ? api_key
+      : `${api_key.slice(0, 11)}••••••••••••••••••••••••`;
+    $("btn-toggle-api-key").textContent = state.apiKeyVisible ? "Hide" : "Reveal";
+
+    const keyForSnippet = state.apiKeyVisible ? api_key : "<YOUR_QUOD_API_KEY>";
+    $("api-snippet").textContent =
+`# Any OpenAI-compatible client (OMP, OpenAI SDK, curl)
+export OPENAI_BASE_URL="${base_url}"
+export OPENAI_API_KEY="${keyForSnippet}"
+
+curl -sS ${base_url}/chat/completions \\
+  -H "Authorization: Bearer ${keyForSnippet}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${defaultModel}","messages":[{"role":"user","content":"Hello Quod"}]}'`;
+  }
+
+  async function refreshApiKeyInfo() {
+    try {
+      state.apiInfo = await api("GET", "/api/api-key");
+      renderApiKeyPanel();
+    } catch (_err) {
+      // Wallet may be locked
+    }
+  }
+
+  async function handleRotateApiKey() {
+    try {
+      state.apiInfo = await api("POST", "/api/api-key/rotate", {});
+      state.apiKeyVisible = true;
+      renderApiKeyPanel();
+      showToast("Rotated local API key.", true);
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  }
+
+  // =========================================================================
+  // Explorer & Providers
   // =========================================================================
   async function refreshExplorer() {
     try {
       const data = await api("GET", "/api/explorer");
       state.explorer = data;
-      state.status = data.status;
-      renderTopbar(data.status);
-      renderExplorer(data);
-      populateProviderSelect(data.providers);
+      const st = data.status || {};
+      renderTopbar(st);
+      $("ex-height").textContent = fmtInt(st.height);
+      $("ex-epoch").textContent = fmtInt(st.epoch_id);
+      $("ex-state-root").textContent = shortHex(st.state_root, 14, 10);
+      $("ex-beacon").textContent = shortHex(st.epoch_beacon, 14, 10);
+
+      const provs = data.providers || [];
+      $("ex-prov-count").textContent = `${provs.length} active`;
+      const pBody = $("ex-providers-tbody");
+      clearNode(pBody);
+
+      const sel = $("chat-provider");
+      const prevSel = sel.value;
+      clearNode(sel);
+      if (provs.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No active providers — bond a node in Provide";
+        sel.appendChild(opt);
+        const tr = el("tr");
+        const td = el("td", "empty-cell", "No bonded providers yet. Post a bond on the left or connect to peers.");
+        td.colSpan = 5;
+        tr.appendChild(td);
+        pBody.appendChild(tr);
+      } else {
+        provs.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.address;
+          opt.textContent = `${p.model} · ${p.name}`;
+          sel.appendChild(opt);
+
+          const tr = el("tr");
+          tr.appendChild(el("td", "", p.name));
+          tr.appendChild(el("td", "mono-code", p.model));
+          tr.appendChild(el("td", "num", `${fmtAmount(p.bond_amount)} quods`));
+          tr.appendChild(el("td", "num mono-code", `#${fmtInt(p.unlock_height)}`));
+          const sTd = el("td");
+          sTd.appendChild(el("span", "badge badge-emerald", p.status || "active"));
+          tr.appendChild(sTd);
+          pBody.appendChild(tr);
+        });
+      }
+      if (prevSel && Array.from(sel.options).some((o) => o.value === prevSel)) sel.value = prevSel;
+
+      const blocks = data.blocks || [];
+      $("ex-block-count").textContent = `${blocks.length}`;
+      const bBody = $("ex-blocks-tbody");
+      clearNode(bBody);
+      blocks.forEach((b) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono-code", `#${fmtInt(b.height)}`));
+        tr.appendChild(el("td", "mono-code", shortHex(b.hash, 12, 8)));
+        tr.appendChild(el("td", "num", fmtInt(b.tx_count)));
+        bBody.appendChild(tr);
+      });
+
+      const utxos = data.utxos || [];
+      $("ex-utxo-count").textContent = `${utxos.length}`;
+      const uBody = $("ex-utxos-tbody");
+      clearNode(uBody);
+      utxos.forEach((u) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono-code", `${shortHex(u.tx_id, 8, 4)}:${u.vout}`));
+        tr.appendChild(el("td", "num", `${fmtAmount(u.amount)} quods`));
+        const stTd = el("td");
+        if (u.is_bond) stTd.appendChild(el("span", "badge badge-bronze", `Bond #${fmtInt(u.unlock_height)}`));
+        else if (u.unlock_height > (st.height || 0)) stTd.appendChild(el("span", "badge badge-ink", `Locked #${fmtInt(u.unlock_height)}`));
+        else stTd.appendChild(el("span", "badge badge-emerald", "Available"));
+        tr.appendChild(stTd);
+        uBody.appendChild(tr);
+      });
     } catch (err) {
       showToast(err.message, false);
     }
   }
 
-  function renderExplorer(data) {
-    const st = data.status || {};
-    $("ex-height").textContent = fmtInt(st.height);
-    $("ex-epoch").textContent = fmtInt(st.epoch_id);
-    const qc = st.quod_cpu || {};
-    $("ex-quod-cpu").textContent = qc.available ? "Ready" : "Unavailable";
-    $("ex-state-root").textContent = st.state_root || "—";
-    $("ex-beacon").textContent = st.epoch_beacon || "—";
-
-    // Providers table
-    const pBody = $("ex-providers-tbody");
-    clearNode(pBody);
-    const provs = data.providers || [];
-    $("ex-prov-count").textContent = `${provs.length} active`;
-    provs.forEach((p) => {
-      const tr = el("tr");
-      tr.appendChild(el("td", "", p.name));
-      tr.appendChild(el("td", "mono-code", shortHex(p.address, 14, 8)));
-      tr.appendChild(el("td", "", p.model));
-      tr.appendChild(el("td", "num mono-code", fmtAmount(p.bond_amount)));
-      tr.appendChild(el("td", "num mono-code", `#${fmtInt(p.unlock_height)}`));
-      const stTd = el("td");
-      stTd.appendChild(el("span", "badge badge-emerald", (p.status || "active").toUpperCase()));
-      tr.appendChild(stTd);
-      pBody.appendChild(tr);
-    });
-
-    // Blocks table
-    const bBody = $("ex-blocks-tbody");
-    clearNode(bBody);
-    const blocks = data.blocks || [];
-    $("ex-block-count").textContent = `${blocks.length} shown`;
-    blocks.forEach((b) => {
-      const tr = el("tr");
-      tr.appendChild(el("td", "mono-code", `#${b.height}`));
-      tr.appendChild(el("td", "mono-code", shortHex(b.block_hash, 10, 6)));
-      tr.appendChild(el("td", "mono-code", shortHex(b.state_root, 10, 6)));
-      tr.appendChild(el("td", "num mono-code", fmtInt(b.tx_count)));
-      bBody.appendChild(tr);
-    });
-
-    // UTXOs table
-    const uBody = $("ex-utxos-tbody");
-    clearNode(uBody);
-    const utxos = data.utxos || [];
-    $("ex-utxo-count").textContent = `${utxos.length} UTXOs`;
-    utxos.forEach((u) => {
-      const tr = el("tr");
-      tr.appendChild(el("td", "mono-code", u.utxo_id));
-      tr.appendChild(el("td", "mono-code", shortHex(u.owner_address, 12, 6)));
-      tr.appendChild(el("td", "num mono-code", fmtAmount(u.amount)));
-      const lockTd = el("td");
-      if (u.is_bond) {
-        lockTd.appendChild(el("span", "badge badge-bronze", `BOND #${fmtInt(u.unlock_height)}`));
-      } else if (u.unlock_height > (st.height || 0)) {
-        lockTd.appendChild(el("span", "badge badge-ink", `LOCK #${fmtInt(u.unlock_height)}`));
-      } else {
-        lockTd.appendChild(el("span", "badge badge-emerald", "LIQUID"));
-      }
-      tr.appendChild(lockTd);
-      uBody.appendChild(tr);
-    });
-  }
-
   // =========================================================================
-  // Lock & Bootstrap
+  // Lock & Event Wiring
   // =========================================================================
   async function handleLockWallet() {
     try {
       await api("POST", "/api/wallet/lock", {});
       state.balances = null;
+      closeModal("modal-send");
+      closeModal("modal-receive");
       wipeSensitiveAppDom();
       const status = await api("GET", "/api/status");
       state.status = status;
       renderAuthScreen(status);
-      showAuthAlert("Wallet locked and in-memory private key buffers wiped.", "success");
+      showAuthAlert("Wallet locked.", "success");
     } catch (err) {
       showToast(err.message, false);
     }
   }
 
   function bindEvents() {
-    document.querySelectorAll(".auth-tab").forEach((btn) => {
+    document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
       btn.addEventListener("click", () => setAuthTab(btn.dataset.authTab));
     });
-
     $("btn-generate-seed").addEventListener("click", handleGenerateSeed);
     $("btn-toggle-seed").addEventListener("click", () => {
       state.seedMasked = !state.seedMasked;
@@ -1066,7 +902,7 @@
       renderSeedGrid();
     });
     $("btn-copy-seed").addEventListener("click", () => {
-      if (state.generatedMnemonic) copyText(state.generatedMnemonic, "24-word seed phrase");
+      if (state.generatedMnemonic) copyText(state.generatedMnemonic, "24-word phrase");
     });
 
     $("form-unlock").addEventListener("submit", handleUnlockSubmit);
@@ -1077,27 +913,55 @@
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     });
 
+    $("btn-open-send").addEventListener("click", () => openModal("modal-send"));
+    $("btn-open-receive").addEventListener("click", () => openModal("modal-receive"));
+    $("btn-open-api-tab").addEventListener("click", () => switchView("node"));
+
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    });
+    document.querySelectorAll(".modal-backdrop").forEach((bg) => {
+      bg.addEventListener("click", (ev) => { if (ev.target === bg) closeModal(bg.id); });
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { closeModal("modal-send"); closeModal("modal-receive"); }
+    });
+
+    document.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setChatMode(btn.dataset.chatMode));
+    });
+
     $("btn-lock-wallet").addEventListener("click", handleLockWallet);
     $("btn-refresh-overview").addEventListener("click", refreshBalances);
     $("btn-refresh-explorer").addEventListener("click", refreshExplorer);
     $("btn-copy-address").addEventListener("click", () => {
-      if (state.balances && state.balances.address) {
-        copyText(state.balances.address, "Quod Bech32m address");
-      }
+      if (state.balances && state.balances.address) copyText(state.balances.address, "Quod address");
+    });
+
+    $("btn-copy-api-url").addEventListener("click", () => {
+      if (state.apiInfo) copyText(state.apiInfo.base_url, "API base URL");
+    });
+    $("btn-toggle-api-key").addEventListener("click", () => {
+      state.apiKeyVisible = !state.apiKeyVisible;
+      renderApiKeyPanel();
+    });
+    $("btn-copy-api-key").addEventListener("click", () => {
+      if (state.apiInfo) copyText(state.apiInfo.api_key, "local API key");
+    });
+    $("btn-rotate-api-key").addEventListener("click", handleRotateApiKey);
+    $("btn-copy-snippet").addEventListener("click", () => {
+      copyText($("api-snippet").textContent, "quick-connect snippet");
     });
 
     $("send-to").addEventListener("input", scheduleAddressValidation);
     $("bond-lock-blocks").addEventListener("input", updateBondUnlockPreview);
     $("form-send").addEventListener("submit", handleSendSubmit);
     $("form-bond").addEventListener("submit", handleBondSubmit);
-
-    $("chat-mode").addEventListener("change", syncChatModeControls);
     $("form-chat").addEventListener("submit", handleChatSubmit);
   }
 
   async function bootstrap() {
     bindEvents();
-    syncChatModeControls();
     try {
       const status = await api("GET", "/api/status");
       state.status = status;
@@ -1108,7 +972,7 @@
         renderAuthScreen(status);
       }
     } catch (err) {
-      showAuthAlert(`Failed to connect to local Quod RPC daemon: ${err.message}`);
+      showAuthAlert(`Failed to connect to local Quod node: ${err.message}`);
     }
   }
 
