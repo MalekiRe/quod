@@ -205,9 +205,43 @@ def _decode_hex_32(val: Any) -> Optional[bytes]:
     if len(s) != 64:
         return None
     try:
-        return bytes.fromhex(s)
+        raw = bytes.fromhex(s)
     except ValueError:
         return None
+    return raw if len(raw) == 32 else None
+
+
+def _fetch_node_beacon(quod_node_url: Optional[str], timeout: float = 1.5) -> Optional[str]:
+    """
+    Fetch live consensus `epoch_beacon` from a loopback Quod node via `GET <quod_node_url>/api/status`.
+    Enforces loopback host check, bounded response size, timeout, and strict 32-byte hex validation.
+    """
+    if not quod_node_url or not isinstance(quod_node_url, str):
+        return None
+    base = quod_node_url.strip().rstrip("/")
+    if not base:
+        return None
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme not in ("http", "https") or not _is_loopback_host_header(parsed.netloc):
+        return None
+    status_url = base if base.endswith("/api/status") else (base + "/api/status")
+    try:
+        req = urllib.request.Request(
+            status_url,
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            data = json.loads(_read_bounded(resp, 64 * 1024).decode("utf-8"))
+        if isinstance(data, dict):
+            cand = _decode_hex_32(data.get("epoch_beacon"))
+            if cand is not None:
+                return cand.hex()
+    except Exception:
+        return None
+    return None
 
 
 def derive_beacon_seed_int(beacon_bytes: bytes, session_bytes: bytes, step: int = 0) -> int:
@@ -626,30 +660,8 @@ class QuodVllmProxyConfig:
             return self._req_seq
 
     def fetch_node_beacon_hex(self) -> Optional[str]:
-        """Best-effort JSON-RPC lookup against `--quod-node` for live chain tip / epoch beacon."""
-        if not self.quod_node:
-            return None
-        try:
-            payload = json.dumps(
-                {"jsonrpc": "2.0", "id": 1, "method": "quod_getChainInfo", "params": []}
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                self.quod_node,
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                data = json.loads(_read_bounded(resp, 64 * 1024).decode("utf-8"))
-            res = data.get("result")
-            if isinstance(res, dict):
-                for key in ("epoch_beacon", "beacon_hex", "tip_hash"):
-                    cand = _decode_hex_32(res.get(key))
-                    if cand is not None:
-                        return cand.hex()
-        except Exception:
-            return None
-        return None
+        """Best-effort `GET /api/status` lookup against loopback `--quod-node` for live `epoch_beacon`."""
+        return _fetch_node_beacon(self.quod_node)
 
 
 def _build_proxy_trace_entry(
@@ -935,8 +947,12 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                     return
 
             has_verified_beacon = False
-            beacon_bytes = _decode_hex_32(body.get("beacon_hex"))
-            if beacon_bytes is not None:
+            beacon_bytes: Optional[bytes] = None
+            if body.get("beacon_hex") is not None:
+                beacon_bytes = _decode_hex_32(body.get("beacon_hex"))
+                if beacon_bytes is None:
+                    self._send_json(400, {"ok": False, "error": "Invalid beacon_hex: must be 64-char hex (32 bytes)"})
+                    return
                 has_verified_beacon = True
             elif cfg.quod_node:
                 node_beacon = cfg.fetch_node_beacon_hex()
@@ -1135,6 +1151,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             chunk_tokens = 0
             prompt_tokens = max(1, len(prompt_text.split()))
             saw_done = False
+            stream_error = False
 
             try:
                 while True:
@@ -1147,6 +1164,10 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         )
                     line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
                     if not line:
+                        continue
+                    if line.startswith("event:"):
+                        if line[6:].strip().lower() == "error":
+                            stream_error = True
                         continue
                     if not line.startswith("data:"):
                         continue
@@ -1164,6 +1185,9 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                     except Exception:
                         continue
                     if isinstance(ev, dict):
+                        if ev.get("error") is not None:
+                            stream_error = True
+                            continue
                         if ev.get("model"):
                             model_name = str(ev["model"])
                         usage = ev.get("usage")
@@ -1187,52 +1211,66 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                                     raw_lps.extend(lps)
                                     lp_source = src
 
-                output_text = "".join(out_parts)
-                token_count = len(raw_lps) if (beacon_seeded and raw_lps) else chunk_tokens
-                trace_entry = _build_proxy_trace_entry(
-                    cfg=cfg,
-                    session_bytes=session_bytes,
-                    beacon_bytes=beacon_bytes,
-                    model_name=model_name,
-                    prompt_text=prompt_text,
-                    output_text=output_text,
-                    prompt_tokens=prompt_tokens,
-                    token_count=token_count,
-                    surprisal_mb=surprisal_mb,
-                    raw_logprobs=raw_lps,
-                    logprobs_source=lp_source,
-                )
-                cfg.traces.record(trace_entry, credited=beacon_seeded)
+                if saw_done and not stream_error:
+                    output_text = "".join(out_parts)
+                    token_count = len(raw_lps) if (beacon_seeded and raw_lps) else chunk_tokens
+                    trace_entry = _build_proxy_trace_entry(
+                        cfg=cfg,
+                        session_bytes=session_bytes,
+                        beacon_bytes=beacon_bytes,
+                        model_name=model_name,
+                        prompt_text=prompt_text,
+                        output_text=output_text,
+                        prompt_tokens=prompt_tokens,
+                        token_count=token_count,
+                        surprisal_mb=surprisal_mb,
+                        raw_logprobs=raw_lps,
+                        logprobs_source=lp_source,
+                    )
+                    cfg.traces.record(trace_entry, credited=beacon_seeded)
 
-                final_chunk = {
-                    "id": f"chatcmpl-{session_bytes.hex()[:16]}",
-                    "object": "chat.completion.chunk",
-                    "model": model_name,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    "usage": {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": token_count,
-                        "total_tokens": prompt_tokens + token_count,
-                    },
-                    "quod_sampling": {
-                        "surprisal_millibits": surprisal_mb,
-                        "token_count": token_count,
-                        "temperature": temperature,
-                        "beacon_seeded": beacon_seeded,
-                        "session_id": session_bytes.hex(),
-                        "audit_trace_id": trace_entry["audit_trace_id"],
-                        "com_r_heads": trace_entry["com_r_heads"],
-                        "com_kv": trace_entry["com_kv"],
-                        "beacon_hex": beacon_bytes.hex(),
-                        "seed": seed_val,
-                        "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
-                        "logprobs_source": lp_source,
-                    },
-                }
-                self.wfile.write(f"data: {json.dumps(final_chunk, separators=(',', ':'))}\n\n".encode("utf-8"))
-                if saw_done or True:
+                    final_chunk = {
+                        "id": f"chatcmpl-{session_bytes.hex()[:16]}",
+                        "object": "chat.completion.chunk",
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": token_count,
+                            "total_tokens": prompt_tokens + token_count,
+                        },
+                        "quod_sampling": {
+                            "surprisal_millibits": surprisal_mb,
+                            "token_count": token_count,
+                            "temperature": temperature,
+                            "beacon_seeded": beacon_seeded,
+                            "session_id": session_bytes.hex(),
+                            "audit_trace_id": trace_entry["audit_trace_id"],
+                            "com_r_heads": trace_entry["com_r_heads"],
+                            "com_kv": trace_entry["com_kv"],
+                            "beacon_hex": beacon_bytes.hex(),
+                            "seed": seed_val,
+                            "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
+                            "logprobs_source": lp_source,
+                        },
+                    }
+                    self.wfile.write(f"data: {json.dumps(final_chunk, separators=(',', ':'))}\n\n".encode("utf-8"))
                     self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                    self.wfile.flush()
+                else:
+                    # Premature EOF (missing [DONE]) or upstream error event:
+                    # NEVER finalize synthetic [DONE], record traces, or claim verified surprisal!
+                    err_msg = (
+                        "Upstream SSE stream emitted error event"
+                        if stream_error
+                        else "Upstream SSE stream terminated prematurely without [DONE]"
+                    )
+                    err_ev = json.dumps(
+                        {"error": {"message": err_msg, "type": "proxy_stream_error"}},
+                        separators=(",", ":"),
+                    )
+                    self.wfile.write(f"data: {err_ev}\n\n".encode("utf-8"))
+                    self.wfile.flush()
             except Exception as exc:
                 # SSE headers are already sent; NEVER call _send_json(502, ...) here.
                 try:

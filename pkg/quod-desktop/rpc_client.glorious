@@ -485,6 +485,11 @@ pub struct ChatReply {
     pub slh_dsa_sig_bytes: u64,
 }
 
+pub struct SendTxResult {
+    pub tx_id: String,
+    pub pending: Bool,
+}
+
 pub struct RpcHttpResp {
     pub status_code: u32,
     pub body: String,
@@ -865,7 +870,7 @@ fn http_request_ex(
     let _ = TcpStream::set_read_timeout(&mut stream, Some(Duration::from_millis(timeout_ms)));
     let _ = TcpStream::set_write_timeout(&mut stream, Some(Duration::from_millis(2000u64)));
 
-    let cookie_str = if(include_cookie) { cli.rpc_cookie.as_str() } else { "" };
+    let cookie_str = if(include_cookie and { cli.cookie_verified }) { cli.rpc_cookie.as_str() } else { "" };
     let nonce_str = match(challenge_nonce) { Some(n) => n, None => "" };
     let body_str = match(json_body) { Some(b) => b, None => "" };
     let cl_str = u64_dec(body_str.len() as u64);
@@ -975,6 +980,9 @@ fn http_request(
     json_body: Option<&str>,
     timeout_ms: u64
 ) -> Option<RpcHttpResp> / {Net} {
+    if(not(cli.cookie_verified)) {
+        return(None, @http_request)
+    };
     http_request_ex(cli, method, path, json_body, timeout_ms, true, None)
 }
 
@@ -1111,21 +1119,30 @@ fn authed_request(
     json_body: Option<&str>,
     timeout_ms: u64
 ) -> Option<RpcHttpResp> / {Net, FileRead, ProcessEnvironment} {
-    if(cli.rpc_cookie.len() == 0usize) {
-        let _ = rpc_load_cookie(cli, None);
+    // Central zero-disclosure enforcement: NEVER transmit X-Quod-Rpc-Cookie to an unverified server!
+    if(not(cli.cookie_verified)) {
+        match(rpc_verify_server_cookie(cli)) {
+            Ok(_) => (),
+            Err(_) => return(None, @authed_request)
+        }
     };
     ensure_token(cli);
-    let r1 = match(http_request(cli, method, path, json_body, timeout_ms)) {
+    let mut r1 = match(http_request(cli, method, path, json_body, timeout_ms)) {
         Some(r) => r,
         None => return(None, @authed_request)
     };
-    // If node restarted and rotated its session CSRF token or .rpc_cookie, refresh once and retry!
+    // If node restarted and rotated its session CSRF token or .rpc_cookie, re-verify server
+    // possession via zero-disclosure X-Quod-Challenge MAC before retrying with cookie!
     if(r1.status_code == 403u32) {
+        zeroize_string(&mut r1.body);
+        zeroize_string(&mut r1.challenge_mac);
+        cli.cookie_verified = false;
         let _ = rpc_load_cookie(cli, None);
         zeroize_string(&mut cli.session_token);
-        if(rpc_fetch_csrf_token(cli)) {
-            return(http_request(cli, method, path, json_body, timeout_ms), @authed_request)
-        };
+        match(rpc_verify_server_cookie(cli)) {
+            Ok(_) => return(http_request(cli, method, path, json_body, timeout_ms), @authed_request),
+            Err(_) => return(None, @authed_request)
+        }
     };
     Some(r1)
 }
@@ -1140,29 +1157,21 @@ fn extract_err_msg(body: &str, fallback: &str) -> String {
 }
 
 pub fn rpc_get_status(cli: &mut RpcClient) -> NodeStatus / {Net, FileRead, ProcessEnvironment} {
-    // Omit X-Quod-Rpc-Cookie on passive status polls so a node restart / rotated cookie never
-    // locks quod-desktop into "Node Offline" AND never leaks .rpc_cookie to an unverified server.
+    // Passive GET /api/status is strictly credential-free (include_cookie = false) so a node
+    // restart or untrusted loopback listener NEVER receives .rpc_cookie.
     let mut resp = match(http_request_ex(cli, "GET", "/api/status", None, 1500u64, false, None)) {
         Some(r) => r,
         None => return(default_node_status(), @rpc_get_status)
-    };
-    if(resp.status_code == 401u32 or { resp.status_code == 403u32 }) {
-        zeroize_string(&mut resp.body);
-        zeroize_string(&mut resp.challenge_mac);
-        let _ = rpc_load_cookie(cli, None);
-        zeroize_string(&mut cli.session_token);
-        let _ = rpc_fetch_csrf_token(cli);
-        resp = match(http_request_ex(cli, "GET", "/api/status", None, 1500u64, true, None)) {
-            Some(r) => r,
-            None => return(default_node_status(), @rpc_get_status)
-        };
     };
     if(resp.status_code != 200u32) {
         zeroize_string(&mut resp.body);
         zeroize_string(&mut resp.challenge_mac);
         return(default_node_status(), @rpc_get_status)
     };
-    let obj = match(Json::parse(resp.body.as_str())) {
+    let parsed = Json::parse(resp.body.as_str());
+    zeroize_string(&mut resp.body);
+    zeroize_string(&mut resp.challenge_mac);
+    let obj = match(parsed) {
         Ok(j) => j,
         Err(_) => return(default_node_status(), @rpc_get_status)
     };
@@ -1372,16 +1381,40 @@ pub fn rpc_unlock_wallet(cli: &mut RpcClient, password: &mut String, remember_ke
     }
 }
 
-pub fn rpc_lock_wallet(cli: &mut RpcClient) -> Bool / {Net, FileRead, ProcessEnvironment} {
-    let ok = match(authed_request(cli, "POST", "/api/wallet/lock", Some("{}"), 2000u64)) {
-        Some(r) => r.status_code == 200u32,
-        None => false
-    };
+pub fn rpc_lock_wallet(cli: &mut RpcClient) -> (Bool, Bool, String) / {Net, FileRead, ProcessEnvironment} {
+    let resp_opt = authed_request(cli, "POST", "/api/wallet/lock", Some("{}"), 2000u64);
     rpc_zeroize_cookie(cli);
-    ok
+    let mut resp = match(resp_opt) {
+        Some(r) => r,
+        None => return((false, false, String::from("Node unreachable or RPC authentication failed")), @rpc_lock_wallet)
+    };
+    if(resp.status_code != 200u32) {
+        let em = extract_err_msg(resp.body.as_str(), "Failed to lock wallet on local node");
+        zeroize_string(&mut resp.body);
+        zeroize_string(&mut resp.challenge_mac);
+        return((false, false, em), @rpc_lock_wallet)
+    };
+    let parsed = Json::parse(resp.body.as_str());
+    zeroize_string(&mut resp.body);
+    zeroize_string(&mut resp.challenge_mac);
+    match(parsed) {
+        Ok(j) =>
+            let ok_flag = match(Json::get(&j, "ok")) {
+                Some(_) => j_bool(&j, "ok", false),
+                None => j_bool(&j, "locked", false)
+            };
+            let keyring_cleared = j_bool(&j, "keyring_cleared", false);
+            if(ok_flag) {
+                (true, keyring_cleared, String::new())
+            } else {
+                let em = j_str(&j, "error", "Local node did not confirm wallet lock");
+                (false, keyring_cleared, em)
+            },
+        Err(_) => (false, false, String::from("Malformed lock response from local node"))
+    }
 }
 
-pub fn rpc_send_tx(cli: &mut RpcClient, to_addr: &str, amount: &str, memo: &str) -> Result<String, String> / {Net, FileRead, ProcessEnvironment} {
+pub fn rpc_send_tx(cli: &mut RpcClient, to_addr: &str, amount: &str, memo: &str) -> Result<SendTxResult, String> / {Net, FileRead, ProcessEnvironment} {
     let mut body_buf: Vec<u8> = Vec::with_capacity((to_addr.len() + amount.len() + memo.len()) * 2usize + 80usize);
     push_str_bytes(&mut body_buf, "{\"to_address\":\"");
     json_escape_bytes(&mut body_buf, to_addr);
@@ -1406,16 +1439,22 @@ pub fn rpc_send_tx(cli: &mut RpcClient, to_addr: &str, amount: &str, memo: &str)
     if(resp.status_code != 200u32) {
         let em = extract_err_msg(resp.body.as_str(), "Transaction failed");
         zeroize_string(&mut resp.body);
+        zeroize_string(&mut resp.challenge_mac);
         return(Err(em), @rpc_send_tx)
     };
     let parsed = Json::parse(resp.body.as_str());
     zeroize_string(&mut resp.body);
+    zeroize_string(&mut resp.challenge_mac);
     match(parsed) {
-        Ok(j) => match(Json::get(&j, "tx")) {
-            Some(txo) => Ok(j_str(txo, "tx_id", "confirmed")),
-            None => Ok(String::from("confirmed"))
-        },
-        Err(_) => Ok(String::from("confirmed"))
+        Ok(j) =>
+            let pending = j_bool(&j, "pending", false) or { j_bool(&j, "mempool", false) };
+            let def_id = if(pending) { "pending" } else { "confirmed" };
+            let tx_id = match(Json::get(&j, "tx")) {
+                Some(txo) => j_str(txo, "tx_id", def_id),
+                None => j_str(&j, "tx_id", def_id)
+            };
+            Ok(SendTxResult { tx_id: tx_id, pending: pending }),
+        Err(_) => Err(String::from("Malformed transaction response from local node"))
     }
 }
 
