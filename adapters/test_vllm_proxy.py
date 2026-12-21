@@ -1486,8 +1486,119 @@ def main() -> None:
             srv19.server_close()
         print("  [PASS] 19. Sub-64k Mode-A does not evict credited ring + identical retry after staged hook merge returns 200 idempotently (Astra M18 & M19)")
 
+        # 20. [Astra #15] `inference_mode="mode_c"` with T=0.8 + 64,000 mbit surprisal (JSON & SSE)
+        #     MUST NOT evict credited Mode-A traces from the bounded ring, and `inference_mode` is stripped upstream!
+        cfg20 = QuodVllmProxyConfig(
+            upstream=f"http://127.0.0.1:{mock_port}",
+            n_layers=28,
+            hidden_dim=3584,
+            inter_dim=18944,
+            ring_size=2,
+            ingest_token=ingest_token,
+        )
+        srv20 = create_proxy_server("127.0.0.1:0", cfg20)
+        port20 = srv20.server_address[1]
+        t20 = threading.Thread(target=srv20.serve_forever, daemon=True)
+        t20.start()
+        base20 = f"http://127.0.0.1:{port20}"
+        try:
+            # Fill 2-slot credited ring with 2 credited Mode-A traces (1 explicit "mode_a", 1 default omitted)
+            sid20_a1 = blake3_hex(b"ASTRA-15-MODE-A-1")
+            sid20_a2 = blake3_hex(b"ASTRA-15-MODE-A-2")
+            res20_a1 = _post_json(
+                f"{base20}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Credited Mode A 1"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid20_a1,
+                    "inference_mode": "mode_a",
+                },
+            )
+            assert_eq(res20_a1["quod_sampling"]["meets_mode_a_64bit"], True, "Astra #15 Mode-A JSON credited")
+            assert_true("inference_mode" not in seen[-1], "Astra #15 inference_mode stripped before upstream")
+
+            res20_a2 = _post_json(
+                f"{base20}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Credited Mode A 2"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid20_a2,
+                },
+            )
+            assert_eq(res20_a2["quod_sampling"]["meets_mode_a_64bit"], True, "Astra #15 default mode_a credited")
+            assert_eq(cfg20.traces.count(), 2, "Astra #15 2-slot credited ring filled")
+
+            # Flood Mode-C (JSON + SSE) and unsubsidized requests with T=0.8 and full 64,000 mbit surprisal
+            for idx_mc in range(2):
+                sid_mc_j = blake3_hex(f"ASTRA-15-MODE-C-JSON-{idx_mc}".encode("utf-8"))
+                res_mc_j = _post_json(
+                    f"{base20}/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": f"Mode C high-temp JSON {idx_mc}"}],
+                        "temperature": 0.8,
+                        "beacon_hex": beacon_hex,
+                        "session_id_hex": sid_mc_j,
+                        "inference_mode": "mode_c",
+                    },
+                )
+                qs_mc_j = res_mc_j["quod_sampling"]
+                assert_eq(qs_mc_j["surprisal_millibits"], 64000, "Astra #15 Mode-C JSON still reports 64k surprisal")
+                assert_eq(qs_mc_j["beacon_seeded"], True, "Astra #15 Mode-C JSON beacon_seeded=True")
+                assert_eq(qs_mc_j["meets_mode_a_64bit"], False, "Astra #15 Mode-C JSON meets_mode_a_64bit=False")
+                assert_true("inference_mode" not in seen[-1], "Astra #15 Mode-C inference_mode stripped upstream")
+                st_mc_j_lk, _ = _post_json_status(f"{base20}/v1/audit-trace", {"session_id": sid_mc_j})
+                assert_eq(st_mc_j_lk, 404, "Astra #15 Mode-C JSON trace NOT stored in credited ring")
+
+                sid_mc_s = blake3_hex(f"ASTRA-15-MODE-C-SSE-{idx_mc}".encode("utf-8"))
+                req_mc_s = urllib.request.Request(
+                    f"{base20}/v1/chat/completions",
+                    data=json.dumps(
+                        {
+                            "messages": [{"role": "user", "content": f"Mode C high-temp SSE {idx_mc}"}],
+                            "temperature": 0.8,
+                            "beacon_hex": beacon_hex,
+                            "session_id_hex": sid_mc_s,
+                            "inference_mode": "MODE_C",
+                            "stream": True,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_mc_s, timeout=10) as r_mcs:
+                    raw_mcs = r_mcs.read().decode("utf-8")
+                assert_true("data: [DONE]" in raw_mcs, "Astra #15 Mode-C SSE completes cleanly")
+                assert_true('"meets_mode_a_64bit":false' in raw_mcs, "Astra #15 Mode-C SSE meets_mode_a_64bit=false")
+                st_mc_s_lk, _ = _post_json_status(f"{base20}/v1/audit-trace", {"session_id": sid_mc_s})
+                assert_eq(st_mc_s_lk, 404, "Astra #15 Mode-C SSE trace NOT stored in credited ring")
+
+            # Invalid non-string inference_mode rejected with HTTP 400
+            st_bad_mode, _ = _post_json_status(
+                f"{base20}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Bad mode type"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "inference_mode": 123,
+                },
+            )
+            assert_eq(st_bad_mode, 400, "Astra #15 non-string inference_mode rejected with HTTP 400")
+
+            # Verify BOTH credited Mode-A traces survived un-evicted in the 2-slot ring!
+            assert_eq(cfg20.traces.count(), 2, "Astra #15 credited ring size remained 2 after Mode-C flood")
+            st_a1_still, _ = _post_json_status(f"{base20}/v1/audit-trace", {"session_id": sid20_a1})
+            st_a2_still, _ = _post_json_status(f"{base20}/v1/audit-trace", {"session_id": sid20_a2})
+            assert_eq(st_a1_still, 200, "Astra #15 Mode-A trace 1 NOT evicted by Mode-C T=0.8 + 64k mbit flood")
+            assert_eq(st_a2_still, 200, "Astra #15 Mode-A trace 2 NOT evicted by Mode-C T=0.8 + 64k mbit flood")
+        finally:
+            srv20.shutdown()
+            srv20.server_close()
+        print("  [PASS] 20. inference_mode='mode_c' with T=0.8 + 64k mbit (JSON & SSE) does NOT evict credited Mode-A ring (Astra #15)")
+
         print("============================================================================")
-        print("  ALL 19 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 20 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()

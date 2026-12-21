@@ -35,32 +35,44 @@ use std::thread::{AtomicInt, Shared, load, store, share, with_shared, spawn_os, 
 use std::time::{Duration};
 use std::vec::{Vec};
 
-use hash::{b3_hash, b3_keyed, ct_eq_32, hex_32, os_csprng_32};
+use hash::{b3_hash, b3_keyed, ct_eq_32, hex_32, os_csprng_32, os_csprng_16, write_file_atomic_0600};
 use b3::{Digest};
 use merkle::{compute_model_root};
 use seal::{SECTOR_BYTES, SEAL_LAYERS, seal_sector, replica_key_roots};
 use challenge::{prove_por};
-use slh_dsa::{NETWORK_MAINNET};
+use slh_dsa::{NETWORK_MAINNET, slh_sign};
 use bech32m::{encode_quod_address};
 use mnemonic::{
     WORDLIST_SHA256, wordlist_sha256_hex, verify_wordlist_integrity,
     entropy_to_mnemonic_24, is_valid_ascii_passphrase, mnemonic_to_master_seed,
 };
 use ledger::{
-    ONE_QOD, CONSENSUS_KIND_POR,
-    GenesisConfig, Ledger, Transaction,
+    ONE_QOD, CONSENSUS_KIND_POR, SLASH_REASON_SPOTZK, MIN_BOND_UNBOND_LOCK_BLOCKS,
+    ONCHAIN_MIN_CURATOR_BOND, ONCHAIN_WL_UNBOND_DELAY,
+    GenesisConfig, Ledger, Transaction, SlashRecord,
     ledger_new_genesis, ledger_state_root, ledger_balance, ledger_produce_block,
     ledger_register_por_model, ledger_register_por_replica, ledger_copy_registries,
-    chain_manager_new, encode_por_consensus_proof,
+    ledger_compute_workload_id, ledger_total_slashable_bond,
+    encode_spotzk_r2_r3_conflict_evidence, compute_spotzk_evidence_hash, compute_r3_submit_digest_v33,
+    chain_manager_new, encode_por_consensus_proof, mempool_spent_outpoints,
+    push_u32_le_buf, push_u64_le_buf, push_bytes32,
 };
 use storage::{load_chain_from_disk};
+use governance::{build_propose_workload_gov_op};
 use genesis_config::{u64_to_decimal_string};
 use wallet::{
     WALLET_FILE_VERSION,
     wallet_generate, wallet_sign_node_binding, wallet_serialize, wallet_deserialize,
     wallet_save, wallet_load, wallet_build_signed_tx, wallet_build_self_bond_tx, wallet_zeroize,
 };
-use p2p::{P2pAuditMsg, make_node_ticket, iroh_live_udp_sync_chain};
+use p2p::{P2pAuditMsg, make_node_ticket, iroh_live_udp_sync_chain, chain_mempool_add_tx_bounded};
+use wallet_rpc::{
+    wallet_rpc_state_init, wallet_rpc_shutdown,
+    mark_provider_audit_unverified, clear_provider_audit_unverified, is_provider_audit_unverified,
+    save_audit_unverified_pks_to_disk, load_audit_unverified_pks_from_disk,
+    chain_dir_path, build_curator_bond_tx, wallet_rpc_queue_gov_op,
+    wallet_rpc_reconcile_pending_gov_ops, wallet_rpc_auto_provide_tick, wallet_rpc_proposer_tick,
+};
 use dht_tracker::{dtt_mini_node_bind, dtt_mini_node_poll};
 use node_daemon::{
     NodeDaemonConfig, MIN_QUODPING_BYTES,
@@ -1072,15 +1084,28 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
             and { jstr_field(&j_ep_miss, "error").as_str() == "no_receipt_for_epoch" },
             "[Astra #19] Empty target_epoch returns error: no_receipt_for_epoch without cross-epoch fallback");
 
-        // [Astra M14] Explicit session_id from epoch 1 passed with mismatched epoch_id=99 MUST return no_receipt_for_epoch!
+        // [Astra #14 & M14] Explicit session_id from epoch 1 passed with mismatched epoch_id=99
+        // OR unknown/evicted explicit session_id MUST return receipt_not_found_for_epoch cleanly
+        // WITHOUT substituting the unlocked wallet key or mutating provider health!
         let m14_body = String::from("{\"epoch_id\":99,\"session_id\":\"") + ep_sid.as_str() + "\"}";
         let r_m14 = http_request(dht_rpc_port, "POST", "/api/audit/run", Some(dht_tok.as_str()), Some(dht_origin.as_str()), m14_body.as_str());
-        check_dt(r_m14.status == 200u32, "[Astra M14] Explicit session_id with mismatched epoch returns 200 JSON");
+        check_dt(r_m14.status == 200u32, "[Astra #14] Explicit session_id with mismatched epoch returns 200 JSON");
         let j_m14 = Json::parse(r_m14.body.as_str()).unwrap();
         check_dt(not(jbool_field(&j_m14, "ok"))
             and { jbool_field(&j_m14, "not_auditable") }
-            and { jstr_field(&j_m14, "error").as_str() == "no_receipt_for_epoch" },
-            "[Astra M14] Explicit session_id from epoch 1 with epoch_id=99 returns error: no_receipt_for_epoch");
+            and { jstr_field(&j_m14, "error").as_str() == "receipt_not_found_for_epoch" },
+            "[Astra #14] Explicit session_id from epoch 1 with epoch_id=99 returns error: receipt_not_found_for_epoch");
+
+        let unknown_sid = hex_32(&b3_hash("unknown-evicted-session-id-astra14".as_bytes()));
+        let m14_unk_body = String::from("{\"epoch_id\":1,\"session_id\":\"") + unknown_sid.as_str() + "\"}";
+        let r_m14_unk = http_request(dht_rpc_port, "POST", "/api/audit/run", Some(dht_tok.as_str()), Some(dht_origin.as_str()), m14_unk_body.as_str());
+        check_dt(r_m14_unk.status == 200u32, "[Astra #14] Unknown/evicted explicit session_id returns 200 JSON");
+        let j_m14_unk = Json::parse(r_m14_unk.body.as_str()).unwrap();
+        check_dt(not(jbool_field(&j_m14_unk, "ok"))
+            and { jbool_field(&j_m14_unk, "not_auditable") }
+            and { jstr_field(&j_m14_unk, "error").as_str() == "receipt_not_found_for_epoch" }
+            and { ji64_field(&j_m14_unk, "audits_failed_total") == 0i64 },
+            "[Astra #14] Unknown/evicted explicit session_id returns receipt_not_found_for_epoch with ZERO failure mutation");
 
         // [Astra #9] POST /api/gov/retire: unauthenticated 403, invalid/inactive workload_id 400,
         // active workload with locked curator bond (< bond_unlock_height) enforced by consensus pre-validation (400)!
@@ -1133,7 +1158,294 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
     };
     println("  [PASS] 11. [Fable B C1/M1/M2/M3] High-bit 0xFF pack/unpack + live enable_dht:true daemon + RPC range guards + Auto-Provide autolock exemption PASS");
 
+    // 12. [FP8-B / Astra #5, #10, #11, #13, #16] Direct state-level hardening tests!
+    {
+        let fp8_dir = String::from("/tmp/quod_fp8b_test_") + u64_to_decimal_string((monotonic() as u64) & 0xffffffffu64).as_str();
+        let mut st8 = match(wallet_rpc_state_init(fp8_dir.as_str(), "web", "mainnet", true, true, "", 0u64)) {
+            Some(s) => s,
+            None =>
+                check_dt(false, "[FP8-B] wallet_rpc_state_init failed");
+                exit(1i32);
+                wallet_rpc_state_init(fp8_dir.as_str(), "web", "mainnet", true, true, "", 0u64).unwrap()
+        };
+        let cdir8 = chain_dir_path(&st8);
+
+        // 12a. [Astra #13] Durable `audit_unverified.bin` persistence across restart + corrupt fail-closed + 256 cap!
+        let bad_pk1 = b3_hash("fp8b-unverified-pk-1".as_bytes());
+        mark_provider_audit_unverified(&mut st8, &bad_pk1);
+        check_dt(is_provider_audit_unverified(&st8, &bad_pk1), "[Astra #13] bad_pk1 marked unverified in memory");
+        let loaded_disk1 = match(load_audit_unverified_pks_from_disk(cdir8.as_str())) {
+            Some(v) => v,
+            None => Vec::new()
+        };
+        check_dt(loaded_disk1.len() == 1usize and { ct_eq_32(&loaded_disk1[0], &bad_pk1) },
+            "[Astra #13] audit_unverified.bin persisted atomically to disk with QAUV magic + BLAKE3 checksum");
+
+        // Reload full WalletRpcState from same datadir and verify bad_pk1 persists across restart!
+        wallet_rpc_shutdown(&mut st8);
+        let mut st8_re = match(wallet_rpc_state_init(fp8_dir.as_str(), "web", "mainnet", true, true, "", 0u64)) {
+            Some(s) => s,
+            None =>
+                check_dt(false, "[Astra #13] wallet_rpc_state_init reload failed");
+                exit(1i32);
+                wallet_rpc_state_init(fp8_dir.as_str(), "web", "mainnet", true, true, "", 0u64).unwrap()
+        };
+        check_dt(is_provider_audit_unverified(&st8_re, &bad_pk1),
+            "[Astra #13] audit_unverified_pks reloaded from disk across restart BEFORE provider rehydration");
+
+        // Clear bad_pk1 -> persisted empty set survives restart
+        clear_provider_audit_unverified(&mut st8_re, &bad_pk1);
+        check_dt(not(is_provider_audit_unverified(&st8_re, &bad_pk1)), "[Astra #13] bad_pk1 cleared");
+        let loaded_disk2 = match(load_audit_unverified_pks_from_disk(cdir8.as_str())) {
+            Some(v) => v,
+            None => Vec::new()
+        };
+        check_dt(loaded_disk2.len() == 0usize, "[Astra #13] cleared audit_unverified.bin persisted empty");
+
+        // Corrupt checksum in audit_unverified.bin MUST fail closed (return None)!
+        let auv_path = cdir8.clone() + "/audit_unverified.bin";
+        let mut corrupt_bytes: Vec<u8> = Vec::filled(40usize, 0u8);
+        corrupt_bytes[0] = 81u8; corrupt_bytes[1] = 65u8; corrupt_bytes[2] = 85u8; corrupt_bytes[3] = 86u8;
+        corrupt_bytes[39] = 0xffu8; // bad checksum
+        check_dt(write_file_atomic_0600(auv_path.as_str(), Vec::as_slice(&corrupt_bytes)), "[Astra #13] wrote corrupt audit_unverified.bin");
+        check_dt(load_audit_unverified_pks_from_disk(cdir8.as_str()).is_none(),
+            "[Astra #13] corrupt audit_unverified.bin fails closed on load");
+        // Restore clean empty file for remaining tests
+        let empty_pks: Vec<[u8; 32]> = Vec::new();
+        check_dt(save_audit_unverified_pks_to_disk(cdir8.as_str(), &empty_pks), "[Astra #13] restored clean audit_unverified.bin");
+
+        // 256-entry cap fail-closed: fill 256 entries, then mark provider 0 -> prov.status becomes "unverified"
+        for(0usize..256usize) { fi =>
+            let mut sb: Vec<u8> = Vec::with_capacity(16);
+            push_u64_le_buf(&mut sb, fi as u64);
+            Vec::push(&mut st8_re.audit_unverified_pks, b3_hash(Vec::as_slice(&sb)))
+        };
+        check_dt(st8_re.providers.len() > 0usize, "[Astra #13] sandbox has genesis provider");
+        let prov0_pk = st8_re.providers[0].slh_pk;
+        st8_re.providers[0].status = String::from("active");
+        mark_provider_audit_unverified(&mut st8_re, &prov0_pk);
+        check_dt(st8_re.providers[0].status.as_str() == "unverified",
+            "[Astra #13] at 256-entry cap, mark_provider_audit_unverified fails closed by marking prov.status = unverified");
+        st8_re.audit_unverified_pks = Vec::new();
+        st8_re.providers[0].status = String::from("active");
+        let _ = save_audit_unverified_pks_to_disk(cdir8.as_str(), &st8_re.audit_unverified_pks);
+
+        // 12b. [Astra #10] Pending same-manifest collision cleanup in `wallet_rpc_reconcile_pending_gov_ops`!
+        let seed_c1 = b3_hash("fp8b-curator-1".as_bytes());
+        let seed_c2 = b3_hash("fp8b-curator-2".as_bytes());
+        let mut w_c1 = wallet_generate("curator-1", st8_re.network_id, &seed_c1);
+        let mut w_c2 = wallet_generate("curator-2", st8_re.network_id, &seed_c2);
+        let next_h_f = st8_re.chain.active.height + 1u64;
+        // Fund curator 1 and curator 2 from proposer_wallet in 2 blocks
+        let fund_amt = 2000u128 * ONE_QOD;
+        let tx_f1 = wallet_build_signed_tx(&mut st8_re.proposer_wallet, &st8_re.chain.active, &w_c1.slh.pk, fund_amt, next_h_f, false, 0u128).unwrap();
+        let mut v_f1: Vec<Transaction> = Vec::with_capacity(1); Vec::push(&mut v_f1, tx_f1);
+        let prev_e1 = Digest { bytes: st8_re.chain.active.beacon_eta };
+        let cp1 = encode_por_consensus_proof(4u32, &prove_por(&st8_re.por_replica, &st8_re.por_tree, &st8_re.por_model_data, &prev_e1, 4u32));
+        let ts1 = st8_re.chain.active.last_timestamp + 1u64;
+        let b_f1 = ledger_produce_block(&mut st8_re.chain.active, &st8_re.proposer_wallet.slh, None, &v_f1, CONSENSUS_KIND_POR, &cp1, ts1).unwrap();
+        let _ = b_f1;
+        let next_h_f2 = st8_re.chain.active.height + 1u64;
+        let tx_f2 = wallet_build_signed_tx(&mut st8_re.proposer_wallet, &st8_re.chain.active, &w_c2.slh.pk, fund_amt, next_h_f2, false, 0u128).unwrap();
+        let mut v_f2: Vec<Transaction> = Vec::with_capacity(1); Vec::push(&mut v_f2, tx_f2);
+        let prev_e2 = Digest { bytes: st8_re.chain.active.beacon_eta };
+        let cp2 = encode_por_consensus_proof(4u32, &prove_por(&st8_re.por_replica, &st8_re.por_tree, &st8_re.por_model_data, &prev_e2, 4u32));
+        let ts2 = st8_re.chain.active.last_timestamp + 1u64;
+        let b_f2 = ledger_produce_block(&mut st8_re.chain.active, &st8_re.proposer_wallet.slh, None, &v_f2, CONSENSUS_KIND_POR, &cp2, ts2).unwrap();
+        let _ = b_f2;
+
+        // Same manifest_hash, DIFFERENT workload_ids (total_chunks=16,rows_m=16 vs total_chunks=32,rows_m=32)
+        let shared_mh = b3_hash("fp8b-shared-manifest-collision".as_bytes());
+        let wid1 = ledger_compute_workload_id(1u8, 1u16, &shared_mh, 16u32, 16u64, 128u64, 4u64, 1000u64);
+        let wid2 = ledger_compute_workload_id(1u8, 1u16, &shared_mh, 32u32, 32u64, 128u64, 4u64, 1000u64);
+        check_dt(not(ct_eq_32(&wid1, &wid2)), "[Astra #10] two distinct workload_ids share the same manifest_hash");
+
+        let excl0 = mempool_spent_outpoints(&st8_re.chain.mempool);
+        let cbtx1 = build_curator_bond_tx(&mut w_c1, &st8_re.chain.active, &wid1, ONCHAIN_MIN_CURATOR_BOND, ONCHAIN_WL_UNBOND_DELAY + 64u64, 0u128, &excl0).unwrap();
+        check_dt(chain_mempool_add_tx_bounded(&mut st8_re.chain, &cbtx1), "[Astra #10] added curator 1 bond tx to mempool");
+        let excl1 = mempool_spent_outpoints(&st8_re.chain.mempool);
+        let cbtx2 = build_curator_bond_tx(&mut w_c2, &st8_re.chain.active, &wid2, ONCHAIN_MIN_CURATOR_BOND, ONCHAIN_WL_UNBOND_DELAY + 64u64, 0u128, &excl1).unwrap();
+        check_dt(chain_mempool_add_tx_bounded(&mut st8_re.chain, &cbtx2), "[Astra #10] added curator 2 bond tx to mempool");
+
+        let op_r1 = os_csprng_16();
+        let op_r2 = os_csprng_16();
+        let gop1 = build_propose_workload_gov_op(&w_c1.slh, st8_re.chain.active.network_id, 1u8, 1u16, &shared_mh, 16u32, 16u64, 128u64, 4u64, 1000u64, ONCHAIN_MIN_CURATOR_BOND, &op_r1);
+        let gop2 = build_propose_workload_gov_op(&w_c2.slh, st8_re.chain.active.network_id, 1u8, 1u16, &shared_mh, 32u32, 32u64, 128u64, 4u64, 1000u64, ONCHAIN_MIN_CURATOR_BOND, &op_r2);
+        check_dt(wallet_rpc_queue_gov_op(&mut st8_re, &gop1), "[Astra #10] queued pending proposal 1");
+        check_dt(wallet_rpc_queue_gov_op(&mut st8_re, &gop2), "[Astra #10] queued conflicting pending proposal 2 (same manifest)");
+        check_dt(st8_re.chain.mempool.txs.len() == 2usize, "[Astra #10] mempool holds both curator bond txs before reconcile");
+
+        wallet_rpc_reconcile_pending_gov_ops(&mut st8_re);
+        check_dt(st8_re.pending_gov_ops.len() == 1usize and { ct_eq_32(&st8_re.pending_gov_ops[0].workload_id, &wid1) },
+            "[Astra #10] reconcile kept winning pending proposal 1 and dropped losing same-manifest proposal 2");
+        check_dt(st8_re.chain.mempool.txs.len() == 1usize,
+            "[Astra #10] reconcile purged losing proposal 2 curator bond tx from mempool");
+        let mut kept_has_wid1 = false;
+        for(0..st8_re.chain.mempool.txs[0].outputs.len()) { oi =>
+            if(ct_eq_32(&st8_re.chain.mempool.txs[0].outputs[oi].bond_workload_id, &wid1)) { kept_has_wid1 = true };
+        };
+        check_dt(kept_has_wid1, "[Astra #10] winning proposal 1 curator bond tx preserved in mempool");
+        check_dt(st8_re.chain.mempool.spent_txids.len() == st8_re.chain.mempool.txs[0].inputs.len(),
+            "[Astra #10] mempool spent outpoints rebuilt cleanly after purging losing bond tx");
+
+        // 12c. [Astra #11 & #5] 16-block self-bond does NOT immediately rebond after 1 block while still locked,
+        //      AND proposer_tick evaluates coinbase starter-bond at next_h = cur_h + 1 AND recomputes full QSZK slash_amount!
+        st8_re.pending_gov_ops = Vec::new();
+        st8_re.chain.mempool.txs = Vec::new();
+        st8_re.chain.mempool.spent_txids = Vec::new();
+        st8_re.chain.mempool.spent_vouts = Vec::new();
+
+        // Unlock curator 1 as local wallet, configure 16-block Auto-Provide lock & 5% target
+        let c1_pk = w_c1.slh.pk;
+        st8_re.unlocked_wallet = Some(w_c1);
+        st8_re.auto_provide_enabled = true;
+        st8_re.auto_provide_lock_blocks = MIN_BOND_UNBOND_LOCK_BLOCKS; // 16 blocks
+        st8_re.auto_provide_target_pct = 5u64;
+        st8_re.auto_provide_target_pct_explicit = true;
+
+        // Tick 1: creates 16-block self-bond (unlock_height = H + 16)
+        check_dt(wallet_rpc_auto_provide_tick(&mut st8_re, true), "[Astra #11] initial 16-block Auto-Provide tick succeeded");
+        let mut bond_cnt_1 = 0usize;
+        for(0..st8_re.chain.active.utxos.len()) { ui =>
+            let o = &st8_re.chain.active.utxos[ui].out;
+            if(ct_eq_32(&o.owner_pk, &c1_pk) and { o.is_bond }) { bond_cnt_1 = bond_cnt_1 + 1usize };
+        };
+        check_dt(bond_cnt_1 == 1usize, "[Astra #11] exactly 1 self-bond output created on tick 1");
+
+        // Advance chain by 1 block (now unlock_height - cur_h = 15 < 16 => NOT active, yet STILL LOCKED!)
+        let empty_t: Vec<Transaction> = Vec::new();
+        let prev_e3 = Digest { bytes: st8_re.chain.active.beacon_eta };
+        let cp3 = encode_por_consensus_proof(4u32, &prove_por(&st8_re.por_replica, &st8_re.por_tree, &st8_re.por_model_data, &prev_e3, 4u32));
+        let ts3 = st8_re.chain.active.last_timestamp + 1u64;
+        let _ = ledger_produce_block(&mut st8_re.chain.active, &st8_re.proposer_wallet.slh, None, &empty_t, CONSENSUS_KIND_POR, &cp3, ts3).unwrap();
+
+        // Tick 2 (1 block later): MUST NOT rebond while the 16-block bond's funds are still locked!
+        check_dt(wallet_rpc_auto_provide_tick(&mut st8_re, true), "[Astra #11] second Auto-Provide tick after 1 block succeeded");
+        let mut bond_cnt_2 = 0usize;
+        for(0..st8_re.chain.active.utxos.len()) { ui =>
+            let o = &st8_re.chain.active.utxos[ui].out;
+            if(ct_eq_32(&o.owner_pk, &c1_pk) and { o.is_bond }) { bond_cnt_2 = bond_cnt_2 + 1usize };
+        };
+        check_dt(bond_cnt_2 == 1usize, "[Astra #11] 16-block bond did NOT immediately rebond after 1 block while still locked");
+
+        // [Astra #5] Queue an in-block bond addition for w_c2 PLUS a valid QSZK SlashRecord for w_c2
+        // whose `slash_amount` only reflects w_c2's OLD bond (before the in-block bond addition)!
+        // Proposer tick MUST recompute `sr.slash_amount = ledger_total_slashable_bond(&g_scratch, &c2_pk)`
+        // and slash the FULL combined bond (instead of dropping the valid QSZK evidence)!
+        let c2_pk = w_c2.slh.pk;
+        let b1_c2 = wallet_build_self_bond_tx(&mut w_c2, &st8_re.chain.active, 100u128 * ONE_QOD, 64u64, 0u128).unwrap();
+        let mut v_b1: Vec<Transaction> = Vec::with_capacity(1); Vec::push(&mut v_b1, b1_c2);
+        let prev_e4 = Digest { bytes: st8_re.chain.active.beacon_eta };
+        let cp4 = encode_por_consensus_proof(4u32, &prove_por(&st8_re.por_replica, &st8_re.por_tree, &st8_re.por_model_data, &prev_e4, 4u32));
+        let ts4 = st8_re.chain.active.last_timestamp + 1u64;
+        let _ = ledger_produce_block(&mut st8_re.chain.active, &st8_re.proposer_wallet.slh, None, &v_b1, CONSENSUS_KIND_POR, &cp4, ts4).unwrap();
+        let old_c2_bond = ledger_total_slashable_bond(&st8_re.chain.active, &c2_pk);
+        check_dt(old_c2_bond == 100u128 * ONE_QOD, "[Astra #5] c2 initial slashable bond == 100 QOD");
+
+        // Submit second 50 QOD self-bond tx for w_c2 into mempool (same-block bond addition!)
+        let b2_c2 = wallet_build_self_bond_tx(&mut w_c2, &st8_re.chain.active, 50u128 * ONE_QOD, 64u64, 0u128).unwrap();
+        check_dt(chain_mempool_add_tx_bounded(&mut st8_re.chain, &b2_c2), "[Astra #5] queued in-block +50 QOD bond tx for c2");
+
+        // Build REAL cryptographically signed R2/R3 conflict QSZK SlashRecord for c2 with STALE slash_amount = 100 QOD!
+        let sid_s5 = b3_hash("astra5-slash-session".as_bytes());
+        let mid_s5 = b3_hash("astra5-model".as_bytes());
+        let ep_s5 = 1u32;
+        let z32_s5 = [0u8; 32];
+        let mut rbuf_s5: Vec<u8> = Vec::with_capacity(420);
+        let rtag = "QUOD-RECEIPT-V33".as_bytes();
+        for(0..rtag.len()) { ti => Vec::push(&mut rbuf_s5, rtag[ti]) };
+        push_bytes32(&mut rbuf_s5, &sid_s5);
+        push_bytes32(&mut rbuf_s5, &c2_pk);
+        push_bytes32(&mut rbuf_s5, &mid_s5);
+        push_u32_le_buf(&mut rbuf_s5, ep_s5);
+        push_u32_le_buf(&mut rbuf_s5, 1u32);
+        push_u64_le_buf(&mut rbuf_s5, 16u64);
+        push_u64_le_buf(&mut rbuf_s5, 8u64);
+        push_u64_le_buf(&mut rbuf_s5, 0u64);
+        push_u64_le_buf(&mut rbuf_s5, 0u64);
+        push_u64_le_buf(&mut rbuf_s5, 32000u64);
+        push_u64_le_buf(&mut rbuf_s5, 64000u64);
+        push_u64_le_buf(&mut rbuf_s5, 8u64);
+        push_bytes32(&mut rbuf_s5, &z32_s5);
+        push_bytes32(&mut rbuf_s5, &z32_s5);
+        push_bytes32(&mut rbuf_s5, &z32_s5);
+        push_bytes32(&mut rbuf_s5, &z32_s5);
+        push_bytes32(&mut rbuf_s5, &z32_s5);
+        push_bytes32(&mut rbuf_s5, &z32_s5);
+        push_bytes32(&mut rbuf_s5, &z32_s5);
+        let rdig_s5 = b3_hash(Vec::as_slice(&rbuf_s5));
+        let mut rmsg_s5: Vec<u8> = Vec::with_capacity(56);
+        let slhtag = "QUOD-SLH-RECEIPT-V33".as_bytes();
+        for(0..slhtag.len()) { ti => Vec::push(&mut rmsg_s5, slhtag[ti]) };
+        push_bytes32(&mut rmsg_s5, &rdig_s5);
+        let r_opt1 = os_csprng_16();
+        let rsig_s5 = slh_sign(&w_c2.slh.sk, Vec::as_slice(&rmsg_s5), &r_opt1);
+
+        let r2_root_s5 = b3_hash("astra5-r2-root-a".as_bytes());
+        let mut r2b_s5: Vec<u8> = Vec::with_capacity(128);
+        let r2tag = "QUOD-R2-COMMIT-V33".as_bytes();
+        for(0..r2tag.len()) { ti => Vec::push(&mut r2b_s5, r2tag[ti]) };
+        push_bytes32(&mut r2b_s5, &sid_s5);
+        push_u32_le_buf(&mut r2b_s5, ep_s5);
+        push_bytes32(&mut r2b_s5, &mid_s5);
+        push_bytes32(&mut r2b_s5, &r2_root_s5);
+        let r2_dig_v = Vec::from_array(b3_hash(Vec::as_slice(&r2b_s5)));
+        let r_opt2 = os_csprng_16();
+        let r2_sig_s5 = slh_sign(&w_c2.slh.sk, Vec::as_slice(&r2_dig_v), &r_opt2);
+
+        let r3_pdig_s5 = b3_hash("astra5-r3-proof".as_bytes());
+        let r3_conflict_root = b3_hash("astra5-r2-root-CONFLICT".as_bytes());
+        let r3_dig_v = Vec::from_array(compute_r3_submit_digest_v33(&sid_s5, ep_s5, &mid_s5, &r3_pdig_s5, &r3_conflict_root));
+        let r_opt3 = os_csprng_16();
+        let r3_sig_s5 = slh_sign(&w_c2.slh.sk, Vec::as_slice(&r3_dig_v), &r_opt3);
+
+        let ev_s5 = encode_spotzk_r2_r3_conflict_evidence(
+            &sid_s5, &c2_pk, &mid_s5, ep_s5, 1u32, 16u64, 8u64, 0u64, 0u64, 32000u64, 64000u64, 8u64,
+            &z32_s5, &z32_s5, &z32_s5, &z32_s5, &z32_s5, &z32_s5, &z32_s5, &rsig_s5,
+            &r2_root_s5, &r2_sig_s5, &r3_pdig_s5, &r3_conflict_root, &r3_sig_s5,
+        );
+        let ev_h5 = compute_spotzk_evidence_hash(&c1_pk, &ev_s5);
+        Vec::push(&mut st8_re.pending_slashes, SlashRecord {
+            provider_pk: c2_pk,
+            requester_pk: c1_pk,
+            slash_amount: old_c2_bond, // Stale 100 QOD (before in-block +50 QOD bond!)
+            evidence_hash: ev_h5,
+            reason_code: SLASH_REASON_SPOTZK,
+            evidence_bytes: ev_s5,
+        });
+
+        st8_re.block_interval_secs = 1u64;
+        st8_re.last_propose_tick_ns = 0i64;
+        match(wallet_rpc_proposer_tick(&mut st8_re)) {
+            Some(prop_blk) =>
+                // Note: `Block.slashes` carries both slashes and encoded gov_ops (e.g., PoR replica registration)
+                check_dt(prop_blk.slashes.len() >= 1usize and { prop_blk.slashes[0].reason_code == SLASH_REASON_SPOTZK },
+                    "[Astra #5] QSZK slash was INCLUDED (not dropped!) alongside in-block bond addition");
+                check_dt(prop_blk.slashes[0].slash_amount == 150u128 * ONE_QOD,
+                    "[Astra #5] QSZK slash_amount recomputed to full 150 QOD on production scratch ledger");
+                check_dt(ledger_total_slashable_bond(&st8_re.chain.active, &c2_pk) == 0u128,
+                    "[Astra #5] malicious provider c2 fully slashed to 0 QOD"),
+            None =>
+                check_dt(false, "[Astra #5] wallet_rpc_proposer_tick failed to produce block with in-block bond + QSZK slash")
+        };
+
+        // [Astra #16] Verify coinbase tx_log deduplication: no duplicate tx_id_hex in st8_re.tx_log!
+        let mut dup_tx_found = false;
+        for(0..st8_re.tx_log.len()) { i =>
+            for((i + 1usize)..st8_re.tx_log.len()) { j =>
+                if(st8_re.tx_log[i].tx_id_hex.as_str() == st8_re.tx_log[j].tx_id_hex.as_str()) {
+                    dup_tx_found = true
+                };
+            };
+        };
+        check_dt(not(dup_tx_found), "[Astra #16] zero duplicate tx_id_hex records in st.tx_log");
+
+        wallet_zeroize(&mut w_c2);
+        wallet_rpc_shutdown(&mut st8_re);
+    };
+    println("  [PASS] 12. [FP8-B / Astra #5, #10, #11, #13, #14, #16] QSZK slash recompute + pending manifest collision cleanup + 16-blk Auto-Provide + durable audit_unverified.bin + tx_log dedup PASS");
+
     let elapsed = monotonic() - t0;
-    println(("  [OK]   Pure-Glorious Daemon + ALL 17 Red-Team B & Fable 5B Hardening Checks PASSED in " + fmt_dt_ms(elapsed).as_str()).as_str());
+    println(("  [OK]   Pure-Glorious Daemon + ALL 18 Red-Team B, Fable 5B & FP8-B Hardening Checks PASSED in " + fmt_dt_ms(elapsed).as_str()).as_str());
     println("========================================================================")
 }
