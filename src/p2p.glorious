@@ -13,7 +13,7 @@ use std::host::{monotonic, Clock};
 use std::net::{UdpSocket, SocketAddr, Net};
 use std::time::{Duration};
 use std::intrinsics::{int_and, int_or, int_shl, int_shr};
-use hash::{b3_hash, bytes32_zero, ct_eq_32, os_csprng_bytes, os_csprng_16, os_csprng_32};
+use hash::{b3_hash, b3_keyed, b3_derive_key, bytes32_zero, ct_eq_16, ct_eq_32, os_csprng_bytes, os_csprng_16, os_csprng_32};
 use ml_kem::{MLKEM_EK_BYTES, validate_ek};
 use slh_dsa::{
     SLH_SIG_BYTES, NodeIdBinding,
@@ -2296,13 +2296,152 @@ pub fn decode_p2p_peers(frame: &Vec<u8>) -> Option<P2pPeersMsg> {
 // Live UDP P2P Framing & Fragmentation ("QP2P" single / "QFRG" <= 1120B chunks)
 // ============================================================================
 
-pub const UDP_FRAG_PAYLOAD_MAX: usize        = 1100usize;
-pub const UDP_FRAG_HEADER_BYTES: usize       = 20usize;
-pub const UDP_FRAG_MAX_CHUNKS: usize         = 1024usize;
-pub const UDP_FRAG_MAX_INFLIGHT: usize       = 32usize;
+pub const UDP_FRAG_PAYLOAD_MAX: usize         = 1100usize;
+pub const UDP_FRAG_HEADER_BYTES: usize        = 20usize;
+pub const UDP_FRAG_MAX_CHUNKS: usize          = 1024usize;
+pub const UDP_FRAG_MAX_INFLIGHT: usize        = 32usize;
+pub const UDP_FRAG_MAX_UNAUTH_INFLIGHT: usize = 16usize; // Reserve half of global slots for authenticated peers!
 pub const UDP_FRAG_MAX_PER_PEER_UNAUTH: usize = 2usize;
-pub const UDP_FRAG_MAX_PER_PEER_AUTH: usize  = 4usize;
-pub const UDP_FRAG_MAX_UNAUTH_BYTES: usize   = 24576usize;
+pub const UDP_FRAG_MAX_PER_PEER_AUTH: usize   = 4usize;
+pub const UDP_FRAG_MAX_UNAUTH_BYTES: usize    = 24576usize;
+
+// Stateless Address Cookie (`QUODCOOK`) & Keyed Session MAC (`QP2M`) Constants
+pub const QUODCOOK_CHALLENGE: u8              = 1u8;
+pub const QUODCOOK_ECHO: u8                   = 2u8;
+pub const QUODCOOK_PACKET_BYTES: usize        = 25usize;
+pub const QP2M_HEADER_BYTES: usize            = 28usize; // "QP2M"(4) + seq(8) + mac16(16)
+
+// Derive deterministic stateless 16-byte address cookie:
+//   BLAKE3_keyed(cookie_secret, "QUOD-ADDR-COOK1" || peer_addr || bucket_u64_le)[0..16]
+pub fn p2p_compute_addr_cookie(secret: &[u8; 32], peer_addr: &str, bucket: u64) -> [u8; 16] {
+    let tag = "QUOD-ADDR-COOK1".as_bytes();
+    let ab = peer_addr.as_bytes();
+    let mut buf = Vec::with_capacity(tag.len() + ab.len() + 8usize);
+    for(0..tag.len()) { i => Vec::push(&mut buf, tag[i]) };
+    for(0..ab.len()) { i => Vec::push(&mut buf, ab[i]) };
+    push_u64_le_buf(&mut buf, bucket);
+    let h = b3_keyed(secret, Vec::as_slice(&buf));
+    let mut out = [0u8; 16];
+    for(0..16) { i => out[i] = h[i] };
+    out
+}
+
+// Verify a stateless 16-byte address cookie against current and previous 60-second monotonic buckets.
+pub fn p2p_verify_addr_cookie(secret: &[u8; 32], peer_addr: &str, mono_ns: i64, cookie: &[u8; 16]) -> Bool {
+    let bucket = if(mono_ns <= 0i64) { 0u64 } else { (mono_ns / 60000000000i64) as u64 };
+    let cur = p2p_compute_addr_cookie(secret, peer_addr, bucket);
+    if(ct_eq_16(&cur, cookie)) {
+        return(true, @p2p_verify_addr_cookie)
+    };
+    if(bucket > 0u64) {
+        let prev = p2p_compute_addr_cookie(secret, peer_addr, bucket - 1u64);
+        ct_eq_16(&prev, cookie)
+    } else {
+        false
+    }
+}
+
+pub fn p2p_encode_cookie_pkt(kind: u8, cookie: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(QUODCOOK_PACKET_BYTES);
+    let magic = "QUODCOOK".as_bytes();
+    for(0..8) { i => Vec::push(&mut out, magic[i]) };
+    Vec::push(&mut out, kind);
+    for(0..16) { i => Vec::push(&mut out, cookie[i]) };
+    out
+}
+
+pub fn p2p_decode_cookie_pkt(pkt: &Vec<u8>) -> Option<(u8, [u8; 16])> {
+    if(Vec::len(pkt) != QUODCOOK_PACKET_BYTES) {
+        return(None, @p2p_decode_cookie_pkt)
+    };
+    if(pkt[0] != 81u8 or { pkt[1] != 85u8 } or { pkt[2] != 79u8 } or { pkt[3] != 68u8 }
+        or { pkt[4] != 67u8 } or { pkt[5] != 79u8 } or { pkt[6] != 79u8 } or { pkt[7] != 75u8 }) {
+        return(None, @p2p_decode_cookie_pkt)
+    };
+    let kind = pkt[8];
+    if(kind != QUODCOOK_CHALLENGE and { kind != QUODCOOK_ECHO }) {
+        return(None, @p2p_decode_cookie_pkt)
+    };
+    let mut cook = [0u8; 16];
+    for(0..16) { i => cook[i] = pkt[9usize + i] };
+    Some((kind, cook))
+}
+
+// Derive per-peer 32-byte symmetric session MAC key upon mutual HELLO:
+//   b3_derive_key("QUOD-P2P-SESSION-V1", min(id_a, id_b) || max(id_a, id_b) || network_id_le)
+pub fn p2p_derive_session_mac_key(id_a: &[u8; 32], id_b: &[u8; 32], network_id: u64) -> [u8; 32] {
+    let mut a_less = false;
+    let mut decided = false;
+    for(0..32) { i =>
+        if(not(decided) and { id_a[i] != id_b[i] }) {
+            a_less = id_a[i] < id_b[i];
+            decided = true
+        };
+    };
+    let mut mat = Vec::with_capacity(72);
+    if(a_less) {
+        push_bytes32(&mut mat, id_a);
+        push_bytes32(&mut mat, id_b)
+    } else {
+        push_bytes32(&mut mat, id_b);
+        push_bytes32(&mut mat, id_a)
+    };
+    push_u64_le_buf(&mut mat, network_id);
+    b3_derive_key("QUOD-P2P-SESSION-V1", Vec::as_slice(&mat))
+}
+
+pub fn is_qp2m_frame(frame: &Vec<u8>) -> Bool {
+    Vec::len(frame) >= QP2M_HEADER_BYTES
+        and { frame[0] == 81u8 } and { frame[1] == 80u8 }
+        and { frame[2] == 50u8 } and { frame[3] == 77u8 }
+}
+
+fn compute_qp2m_mac16(session_key: &[u8; 32], seq: u64, inner: &[u8]) -> [u8; 16] {
+    let tag = "QUOD-QP2M-TAG-V1".as_bytes();
+    let mut buf = Vec::with_capacity(tag.len() + 8usize + inner.len());
+    for(0..tag.len()) { i => Vec::push(&mut buf, tag[i]) };
+    push_u64_le_buf(&mut buf, seq);
+    for(0..inner.len()) { i => Vec::push(&mut buf, inner[i]) };
+    let h = b3_keyed(session_key, Vec::as_slice(&buf));
+    let mut out = [0u8; 16];
+    for(0..16) { i => out[i] = h[i] };
+    out
+}
+
+pub fn p2p_wrap_qp2m(session_key: &[u8; 32], seq: u64, inner_frame: &Vec<u8>) -> Vec<u8> {
+    let ilen = Vec::len(inner_frame);
+    let mac = compute_qp2m_mac16(session_key, seq, Vec::as_slice(inner_frame));
+    let mut out = Vec::with_capacity(QP2M_HEADER_BYTES + ilen);
+    Vec::push(&mut out, 81u8); // Q
+    Vec::push(&mut out, 80u8); // P
+    Vec::push(&mut out, 50u8); // 2
+    Vec::push(&mut out, 77u8); // M
+    push_u64_le_buf(&mut out, seq);
+    for(0..16) { i => Vec::push(&mut out, mac[i]) };
+    for(0..ilen) { i => Vec::push(&mut out, inner_frame[i]) };
+    out
+}
+
+pub fn p2p_unwrap_qp2m(session_key: &[u8; 32], frame: &Vec<u8>) -> Option<(u64, Vec<u8>)> {
+    if(not(is_qp2m_frame(frame))) {
+        return(None, @p2p_unwrap_qp2m)
+    };
+    let flen = Vec::len(frame);
+    let ilen = flen - QP2M_HEADER_BYTES;
+    if(ilen < 18usize or { ilen > MAX_P2P_FRAME_BYTES }) {
+        return(None, @p2p_unwrap_qp2m)
+    };
+    let seq = read_u64_le_buf(frame, 4usize);
+    let mut rx_mac = [0u8; 16];
+    for(0..16) { i => rx_mac[i] = frame[12usize + i] };
+    let mut inner = Vec::with_capacity(ilen);
+    for(QP2M_HEADER_BYTES..flen) { i => Vec::push(&mut inner, frame[i]) };
+    let exp_mac = compute_qp2m_mac16(session_key, seq, Vec::as_slice(&inner));
+    if(not(ct_eq_16(&rx_mac, &exp_mac))) {
+        return(None, @p2p_unwrap_qp2m)
+    };
+    Some((seq, inner))
+}
 
 fn push_u16_le_p2p(buf: &mut Vec<u8>, v: u16) {
     Vec::push(buf, int_and(v, 0xffu16) as u8);
@@ -2377,6 +2516,7 @@ pub struct UdpFragChunk {
 
 pub struct UdpFragSlot {
     pub peer_key: String,
+    pub is_authenticated: Bool,
     pub msg_id: u64,
     pub total_chunks: usize,
     pub total_len: usize,
@@ -2478,39 +2618,75 @@ pub fn udp_frag_ingest(
             i,
         None =>
             if(peer_slot_count >= peer_cap) {
-                if(is_authenticated) {
-                    // For authenticated peers, evict THIS peer's oldest incomplete slot (keeps cap <= 4
-                    // without banning honest peers on UDP packet loss/reordering!).
-                    let mut oldest_for_peer: Option<usize> = None;
-                    for(0..Vec::len(slots)) { k =>
-                        if(slots[k].peer_key.as_str() == peer_key) {
-                            match(oldest_for_peer) {
-                                None => oldest_for_peer = Some(k),
-                                Some(oi) => if(slots[k].created_ns < slots[oi].created_ns) { oldest_for_peer = Some(k) };
-                            }
-                        };
+                // H9: Evict THIS peer's own oldest incomplete slot instead of returning Malformed
+                // and banning honest peers on UDP packet loss/reordering!
+                let mut oldest_for_peer: Option<usize> = None;
+                for(0..Vec::len(slots)) { k =>
+                    if(slots[k].peer_key.as_str() == peer_key) {
+                        match(oldest_for_peer) {
+                            None => oldest_for_peer = Some(k),
+                            Some(oi) => if(slots[k].created_ns < slots[oi].created_ns) { oldest_for_peer = Some(k) };
+                        }
                     };
-                    match(oldest_for_peer) {
+                };
+                match(oldest_for_peer) {
+                    Some(oi) =>
+                        Vec::swap_remove(slots, oi);
+                        (),
+                    None => return(UdpReasmResult::Incomplete, @udp_frag_ingest)
+                }
+            };
+            // Reserve half of global inflight slots exclusively for authenticated peers!
+            if(not(is_authenticated)) {
+                let mut unauth_count = 0usize;
+                let mut oldest_unauth: Option<usize> = None;
+                for(0..Vec::len(slots)) { k =>
+                    if(not(slots[k].is_authenticated)) {
+                        unauth_count = unauth_count + 1usize;
+                        match(oldest_unauth) {
+                            None => oldest_unauth = Some(k),
+                            Some(oi) => if(slots[k].created_ns < slots[oi].created_ns) { oldest_unauth = Some(k) };
+                        }
+                    };
+                };
+                if(unauth_count >= UDP_FRAG_MAX_UNAUTH_INFLIGHT) {
+                    match(oldest_unauth) {
                         Some(oi) =>
                             Vec::swap_remove(slots, oi);
                             (),
-                        None => return(UdpReasmResult::Malformed, @udp_frag_ingest)
+                        None => return(UdpReasmResult::Incomplete, @udp_frag_ingest)
                     }
-                } else {
-                    // Unauthenticated peer exceeding 2-slot cap -> reject & penalize!
-                    return(UdpReasmResult::Malformed, @udp_frag_ingest)
-                }
+                };
             };
             if(Vec::len(slots) >= UDP_FRAG_MAX_INFLIGHT) {
-                let mut oldest = 0usize;
-                for(1..Vec::len(slots)) { k =>
-                    if(slots[k].created_ns < slots[oldest].created_ns) { oldest = k };
+                // Prefer evicting oldest unauthenticated slot first; never evict auth slot for unauth peer!
+                let mut evict_idx: Option<usize> = None;
+                for(0..Vec::len(slots)) { k =>
+                    if(not(slots[k].is_authenticated)) {
+                        match(evict_idx) {
+                            None => evict_idx = Some(k),
+                            Some(oi) => if(slots[k].created_ns < slots[oi].created_ns) { evict_idx = Some(k) };
+                        }
+                    };
                 };
-                Vec::swap_remove(slots, oldest);
+                if(evict_idx.is_none() and { is_authenticated }) {
+                    let mut oldest = 0usize;
+                    for(1..Vec::len(slots)) { k =>
+                        if(slots[k].created_ns < slots[oldest].created_ns) { oldest = k };
+                    };
+                    evict_idx = Some(oldest)
+                };
+                match(evict_idx) {
+                    Some(ei) =>
+                        Vec::swap_remove(slots, ei);
+                        (),
+                    None => return(UdpReasmResult::Incomplete, @udp_frag_ingest)
+                }
             };
             // Lazy allocation: store ONLY received chunks (ZERO upfront `total_len` allocation!)
             Vec::push(slots, UdpFragSlot {
                 peer_key: String::from(peer_key),
+                is_authenticated: is_authenticated,
                 msg_id: msg_id,
                 total_chunks: total_chunks,
                 total_len: total_len,
@@ -2574,14 +2750,21 @@ pub fn udp_frag_ingest(
 }
 
 // Synchronous client-side mutually authenticated encrypted `/quod/infer/1` RPC over live UDP!
-// Authenticates first with SLH-DSA `NodeIdBinding v3` `MSG_P2P_HELLO`, verifies `peer == target`,
-// passes real `monotonic()` timestamps, and awaits the matching `MSG_P2P_INFER_RESP`.
+// Authenticates first with stateless `QUODCOOK` cookie echo + SLH-DSA `NodeIdBinding v3` `MSG_P2P_HELLO`,
+// derives per-session `QP2M` BLAKE3-keyed MAC, verifies `peer == target`,
+// passes real `monotonic()` timestamps, and awaits the matching `QP2M`-authenticated `MSG_P2P_INFER_RESP`.
 pub fn p2p_udp_remote_infer_rpc(
     remote_addr: &str,
     hello_frame: &Vec<u8>,
     req_msg: &P2pInferReqMsg,
     timeout_ms: u64
 ) -> Option<P2pInferRespMsg> / {Net, Clock} {
+    let local_hello = match(decode_p2p_hello(hello_frame)) {
+        Some(h) => h,
+        None => return(None, @p2p_udp_remote_infer_rpc)
+    };
+    let local_iroh_id = local_hello.binding.iroh_node_id;
+    let local_net_id = local_hello.binding.network_id;
     let target = match(SocketAddr::parse(remote_addr)) {
         Ok(sa) => sa,
         Err(_) => return(None, @p2p_udp_remote_infer_rpc)
@@ -2597,13 +2780,16 @@ pub fn p2p_udp_remote_infer_rpc(
     let _ = UdpSocket::set_read_timeout(&sock, Some(Duration::from_millis(timeout_ms)));
     let _ = UdpSocket::set_write_timeout(&sock, Some(Duration::from_millis(2000u64)));
 
-    // Step 1: Send authenticated `MSG_P2P_HELLO` so provider authenticates our ephemeral socket
+    // Step 1: Send authenticated `MSG_P2P_HELLO` (server may challenge with `QUODCOOK` first!)
     if(not(p2p_udp_send_frame(&sock, target, hello_frame))) {
         return(None, @p2p_udp_remote_infer_rpc)
     };
 
     let req_frame = encode_p2p_infer_req(req_msg);
+    let mut cookie_echoed = false;
     let mut req_sent = false;
+    let mut has_session_key = false;
+    let mut session_key = bytes32_zero();
     let start_ns = monotonic();
     let deadline_ns = start_ns + ((timeout_ms as i64) * 1000000i64);
     let mut slots: Vec<UdpFragSlot> = Vec::new();
@@ -2617,29 +2803,53 @@ pub fn p2p_udp_remote_infer_rpc(
             Ok((pkt, peer)) =>
                 let pkey = SocketAddr::to_string(peer);
                 if(pkey.as_str() == target_str.as_str()) {
-                    let rx_ns = monotonic();
-                    match(udp_frag_ingest(&mut slots, pkey.as_str(), true, &pkt, rx_ns)) {
-                        UdpReasmResult::Complete(in_frame) =>
-                            if(Vec::len(&in_frame) >= 18usize) {
-                                let mtype = in_frame[5];
-                                if(mtype == MSG_P2P_HELLO and { not(req_sent) }) {
-                                    if(decode_p2p_hello(&in_frame).is_some()) {
-                                        if(not(p2p_udp_send_frame(&sock, target, &req_frame))) {
-                                            return(None, @p2p_udp_remote_infer_rpc)
-                                        };
-                                        req_sent = true
-                                    };
-                                } else if(mtype == MSG_P2P_INFER_RESP and { req_sent }) {
-                                    match(decode_p2p_infer_resp(&in_frame)) {
-                                        Some(resp) =>
-                                            if(ct_eq_32(&resp.req_id, &req_msg.req_id)) {
-                                                return(Some(resp), @p2p_udp_remote_infer_rpc)
-                                            };,
-                                        None => ()
-                                    }
-                                } else { () }
+                    // Handle stateless QUODCOOK address validation challenge (echo once)!
+                    match(p2p_decode_cookie_pkt(&pkt)) {
+                        Some((kind, cook)) =>
+                            if(kind == QUODCOOK_CHALLENGE and { not(cookie_echoed) } and { not(req_sent) }) {
+                                cookie_echoed = true;
+                                let echo = p2p_encode_cookie_pkt(QUODCOOK_ECHO, &cook);
+                                let _ = UdpSocket::send_to(&sock, Vec::as_slice(&echo), target);
+                                let _ = p2p_udp_send_frame(&sock, target, hello_frame);
                             };,
-                        _ => ()
+                        None =>
+                            let rx_ns = monotonic();
+                            match(udp_frag_ingest(&mut slots, pkey.as_str(), true, &pkt, rx_ns)) {
+                                UdpReasmResult::Complete(in_frame) =>
+                                    if(is_qp2m_frame(&in_frame) and { has_session_key } and { req_sent }) {
+                                        match(p2p_unwrap_qp2m(&session_key, &in_frame)) {
+                                            Some((_, inner)) =>
+                                                if(Vec::len(&inner) >= 18usize and { inner[5] == MSG_P2P_INFER_RESP }) {
+                                                    match(decode_p2p_infer_resp(&inner)) {
+                                                        Some(resp) =>
+                                                            if(ct_eq_32(&resp.req_id, &req_msg.req_id)) {
+                                                                return(Some(resp), @p2p_udp_remote_infer_rpc)
+                                                            };,
+                                                        None => ()
+                                                    }
+                                                };,
+                                            None => ()
+                                        }
+                                    } else if(Vec::len(&in_frame) >= 18usize) {
+                                        let mtype = in_frame[5];
+                                        if(mtype == MSG_P2P_HELLO and { not(req_sent) }) {
+                                            match(decode_p2p_hello(&in_frame)) {
+                                                Some(srv_h) =>
+                                                    session_key = p2p_derive_session_mac_key(
+                                                        &local_iroh_id, &srv_h.binding.iroh_node_id, local_net_id
+                                                    );
+                                                    has_session_key = true;
+                                                    let mac_req = p2p_wrap_qp2m(&session_key, 1u64, &req_frame);
+                                                    if(not(p2p_udp_send_frame(&sock, target, &mac_req))) {
+                                                        return(None, @p2p_udp_remote_infer_rpc)
+                                                    };
+                                                    req_sent = true,
+                                                None => ()
+                                            }
+                                        } else { () }
+                                    } else { () },
+                                _ => ()
+                            }
                     }
                 };,
             Err(_) => return(None, @p2p_udp_remote_infer_rpc)

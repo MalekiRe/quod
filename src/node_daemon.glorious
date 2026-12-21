@@ -16,17 +16,21 @@
 use std::env::{var};
 use std::fs::{create_dir_all, is_file};
 use std::host::{
-    println, eprintln, exit, now, monotonic,
-    Console, Process, ProcessEnvironment, Clock,
+    run_host, println, eprintln, exit, now, monotonic, sleep,
+    Console, Process, ProcessEnvironment, Clock, Sleep,
     FileRead, FileWrite, FileChange, FileMetadata
 };
-use std::intrinsics::{int_and, int_or, ptr_address, ptr_const};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, ptr_address, ptr_const};
 use std::net::{TcpListener, TcpStream, UdpSocket, SocketAddr, Net};
 use std::reactor::{Epoll, EPOLLIN, EPOLLERR, EPOLLHUP, set_nonblocking};
-use std::thread::{AtomicInt, load, store};
+use std::thread::{AtomicInt, Shared, load, store, share, with_shared, spawn_os, join_os};
+use std::time::{Duration};
 use std::vec::{Vec};
 
-use hash::{hex_32, chmod_0700, file_lock_exclusive, file_unlock};
+use hash::{
+    hex_32, chmod_0700, file_lock_exclusive, file_unlock,
+    disable_core_dumps, os_csprng_16, ct_eq_slice, zeroize_32,
+};
 use ledger::{ledger_state_root};
 use genesis_config::{parse_u64_strict, u64_to_decimal_string};
 use wallet::{wallet_sign_node_binding};
@@ -34,12 +38,13 @@ use p2p::{
     topic_tracker_announce, p2p_topic_mainnet, p2p_topic_infer, make_node_ticket,
 };
 use p2p_daemon::{
-    p2p_daemon_new, p2p_add_bootstrap_peer, p2p_find_peer_by_addr, p2p_daemon_handle_udp,
+    p2p_daemon_new, p2p_daemon_zeroize, p2p_wall_clock_hour, p2p_is_local_loopback,
+    p2p_add_bootstrap_peer, p2p_find_peer_by_addr, p2p_daemon_handle_udp,
     p2p_daemon_tick, run_relay_daemon,
 };
 use dht_tracker::{
-    DttState, dtt_state_new, dtt_state_add_known_peer, dtt_tick,
-    dtt_parse_ipv4_port_str, dtt_format_ipv4_port,
+    DttState, dtt_state_new, dtt_state_zeroize, dtt_tick,
+    dtt_parse_ipv4_port_str, dtt_format_ipv4_port, dtt_is_disallowed_ip,
 };
 use wallet_rpc::{
     WalletRpcState, is_loopback_addr_str, wallet_rpc_state_init,
@@ -359,12 +364,135 @@ fn teardown_graceful_signalfd(sfd: i32, old_mask: &mut Vec<u8>) {
     };
 }
 
+struct DhtWorkerInit {
+    network_id: u64,
+    slh_pk: [u8; 32],
+    lip: [u8; 4],
+    lport: u16,
+    topics: Vec<[u8; 32]>,
+    boot_addrs: Vec<String>,
+    notify_addr: String,
+    notify_tag: [u8; 8],
+    allow_loopback: Bool,
+}
+
+fn pack_8_bytes_i64(b: &[u8; 32], off: usize) -> i64 {
+    let mut v = 0u64;
+    for(0u32..8u32) { i =>
+        v = int_or(v, int_shl(b[off + (i as usize)] as u64, (i * 8u32) as u64))
+    };
+    v as i64
+}
+
+fn unpack_8_bytes_i64(val: i64, out: &mut [u8; 32], off: usize) {
+    let u = val as u64;
+    for(0u32..8u32) { i =>
+        out[off + (i as usize)] = int_and(int_shr(u, (i * 8u32) as u64), 0xffu64) as u8
+    }
+}
+
+// H3: Dedicated background OS thread for Mainline DHT ticks (`dtt_tick`), keeping `node_daemon`'s
+// main `epoll` loop 100% free of blocking DNS `getaddrinfo` or DHT UDP round-trips!
+fn run_dht_worker_loop(
+    init_sh: Shared<DhtWorkerInit>,
+    seed_a0: AtomicInt,
+    seed_a1: AtomicInt,
+    seed_a2: AtomicInt,
+    seed_a3: AtomicInt,
+    stop_a: AtomicInt,
+    peers_a: AtomicInt,
+    tip_ns_a: AtomicInt,
+    start_ns: i64
+) -> Bool / {Clock, Sleep, Net} {
+    // Extract ed_seed from atomic handoff & scrub atomics immediately!
+    let mut ed_seed = [0u8; 32];
+    unpack_8_bytes_i64(load(&seed_a0), &mut ed_seed, 0usize);
+    unpack_8_bytes_i64(load(&seed_a1), &mut ed_seed, 8usize);
+    unpack_8_bytes_i64(load(&seed_a2), &mut ed_seed, 16usize);
+    unpack_8_bytes_i64(load(&seed_a3), &mut ed_seed, 24usize);
+    store(&seed_a0, 0i64);
+    store(&seed_a1, 0i64);
+    store(&seed_a2, 0i64);
+    store(&seed_a3, 0i64);
+
+    let (net_id, slh_pk, lip, lport, topics, boot_addrs, notify_addr, notify_tag, allow_lo) = with_shared(
+        &init_sh,
+        fn(w: &DhtWorkerInit) -> (u64, [u8; 32], [u8; 4], u16, Vec<[u8; 32]>, Vec<String>, String, [u8; 8], Bool) {
+            let mut tc: Vec<[u8; 32]> = Vec::with_capacity(w.topics.len());
+            for(0..w.topics.len()) { i => Vec::push(&mut tc, w.topics[i]) };
+            let mut bc: Vec<String> = Vec::with_capacity(w.boot_addrs.len());
+            for(0..w.boot_addrs.len()) { i => Vec::push(&mut bc, w.boot_addrs[i].clone()) };
+            (w.network_id, w.slh_pk, w.lip, w.lport, tc, bc, w.notify_addr.clone(), w.notify_tag, w.allow_loopback)
+        }
+    );
+
+    let mut dht = dtt_state_new(net_id, &ed_seed, &slh_pk, lip, lport, "", topics, boot_addrs);
+    zeroize_32(&mut ed_seed);
+
+    let notify_tx_opt = match(UdpSocket::bind("127.0.0.1:0")) {
+        Ok(s) => Some(s),
+        Err(_) => None
+    };
+    let notify_sa_opt = match(SocketAddr::parse(notify_addr.as_str())) {
+        Ok(sa) => Some(sa),
+        Err(_) => None
+    };
+
+    let mut last_tick_ns = 0i64;
+    while({ load(&stop_a) == 0i64 }) {
+        let now_ns = monotonic();
+        if(now_ns - start_ns >= 5000000000i64
+            and { last_tick_ns == 0i64 or { now_ns - last_tick_ns >= 15000000000i64 } }) {
+            last_tick_ns = now_ns;
+            let wall_ns = now();
+            let now_unix = if(wall_ns <= 0i64) { 1700000000u64 } else { (wall_ns / 1000000000i64) as u64 };
+            let peers_cnt_raw = load(&peers_a);
+            let peers_cnt = if(peers_cnt_raw > 0i64) { peers_cnt_raw as usize } else { 0usize };
+            let tip_ns = load(&tip_ns_a);
+            let secs_since_tip = if(now_ns > tip_ns) { ((now_ns - tip_ns) / 1000000000i64) as u64 } else { 0u64 };
+
+            let discovered = dtt_tick(&mut dht, now_unix, peers_cnt, secs_since_tip);
+            match(&notify_tx_opt) {
+                Some(tx) =>
+                    match(&notify_sa_opt) {
+                        Some(nsa) =>
+                            for(0..discovered.len()) { di =>
+                                let rec = &discovered[di];
+                                if(rec.direct_port > 0u16 and { not(dtt_is_disallowed_ip(&rec.direct_ip, allow_lo)) }) {
+                                    let mut msg = Vec::with_capacity(18usize);
+                                    Vec::push(&mut msg, 81u8); // Q
+                                    Vec::push(&mut msg, 68u8); // D
+                                    Vec::push(&mut msg, 72u8); // H
+                                    Vec::push(&mut msg, 84u8); // T
+                                    for(0..8) { ti => Vec::push(&mut msg, notify_tag[ti]) };
+                                    for(0..4) { bi => Vec::push(&mut msg, rec.direct_ip[bi]) };
+                                    Vec::push(&mut msg, int_and(int_shr(rec.direct_port, 8u16), 0xffu16) as u8);
+                                    Vec::push(&mut msg, int_and(rec.direct_port, 0xffu16) as u8);
+                                    let _ = UdpSocket::send_to(tx, Vec::as_slice(&msg), *nsa);
+                                };
+                            },
+                        None => ()
+                    },
+                None => ()
+            };
+        } else {
+            sleep(Duration::from_millis(100u64))
+        }
+    };
+
+    // C1 + H3: Always zeroize DHT secret material cleanly before thread exit!
+    dtt_state_zeroize(&mut dht);
+    true
+}
+
 pub fn run_node_daemon_managed(
     cfg: &NodeDaemonConfig,
     rpc_port_out: Option<AtomicInt>,
     p2p_port_out: Option<AtomicInt>,
     stop_flag: Option<AtomicInt>
 ) -> Bool / {Console, Clock, Net, FileRead, FileWrite, FileChange, FileMetadata} {
+    // C1: Disable core dumps immediately on daemon startup!
+    let _ = disable_core_dumps();
     if(cfg.datadir.len() == 0usize) {
         eprintln("[quod node] Refusing to start with empty datadir");
         return(false, @run_node_daemon_managed)
@@ -385,10 +513,16 @@ pub fn run_node_daemon_managed(
             return(false, @run_node_daemon_managed)
     };
 
-    let mut st = wallet_rpc_state_init(
+    let mut st = match(wallet_rpc_state_init(
         cfg.datadir.as_str(), cfg.ui_dir.as_str(), cfg.network.as_str(),
         cfg.sandbox, cfg.backend_url.as_str(), cfg.autolock_secs
-    );
+    )) {
+        Some(s) => s,
+        None =>
+            eprintln("[quod node] Refusing to start due to corrupt or mismatched on-disk chain state");
+            file_unlock(lock_fd);
+            return(false, @run_node_daemon_managed)
+    };
     st.block_interval_secs = cfg.block_interval_secs;
     st.signal_bits = cfg.signal_bits;
 
@@ -429,7 +563,7 @@ pub fn run_node_daemon_managed(
     };
     st.bound_port = tcp_port;
 
-    // Build real Iroh NodeIdBinding v3 + NodeTicket & initialize live P2P daemon state
+    // Build real Iroh NodeIdBinding v3 (wall-clock 1h epoch!) + NodeTicket & initialize live P2P daemon state
     let mut direct_addrs: Vec<String> = Vec::with_capacity(1);
     Vec::push(&mut direct_addrs, udp_local.clone());
     let local_ticket = make_node_ticket(&st.proposer_wallet.iroh_node_id, "", &direct_addrs);
@@ -437,11 +571,12 @@ pub fn run_node_daemon_managed(
     st.p2p_local_addr = udp_local.clone();
 
     let mut p2p = p2p_daemon_new(udp_local.as_str(), local_ticket.as_str(), st.network_id, cfg.seed_mode);
-    let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
-    let local_binding = wallet_sign_node_binding(&mut st.proposer_wallet, cur_epoch + 128u64);
+    let now_hr = p2p_wall_clock_hour();
+    let local_binding = wallet_sign_node_binding(&mut st.proposer_wallet, now_hr + 24u64);
     let mut topics: Vec<[u8; 32]> = Vec::with_capacity(1);
     Vec::push(&mut topics, p2p_topic_mainnet());
-    let _ = topic_tracker_announce(&mut p2p.tracker, &local_binding, local_ticket.as_str(), &topics, cur_epoch);
+    let min_hr = if(now_hr > 2u64) { now_hr - 2u64 } else { 1u64 };
+    let _ = topic_tracker_announce(&mut p2p.tracker, &local_binding, local_ticket.as_str(), &topics, min_hr);
 
     let mut boot_peers = 0usize;
     match(&cfg.bootstrap) {
@@ -470,6 +605,7 @@ pub fn run_node_daemon_managed(
         Ok(e) => e,
         Err(_) =>
             eprintln("[quod node] Failed to create epoll instance");
+            p2p_daemon_zeroize(&mut p2p);
             wallet_rpc_shutdown(&mut st);
             file_unlock(lock_fd);
             return(false, @run_node_daemon_managed)
@@ -479,6 +615,7 @@ pub fn run_node_daemon_managed(
     let add_udp_ok = match(Epoll::add(&ep, udp_fd, ev_mask, 2u64)) { Ok(_) => true, Err(_) => false };
     if(not(add_tcp_ok) or { not(add_udp_ok) }) {
         eprintln("[quod node] Epoll::add failed for daemon sockets");
+        p2p_daemon_zeroize(&mut p2p);
         wallet_rpc_shutdown(&mut st);
         file_unlock(lock_fd);
         return(false, @run_node_daemon_managed)
@@ -493,39 +630,88 @@ pub fn run_node_daemon_managed(
         let _ = Epoll::add(&ep, sig_fd, EPOLLIN, 3u64);
     };
 
-    let mut dht_opt: Option<DttState> = if(cfg.enable_dht) {
-        let (lip, lport) = match(dtt_parse_ipv4_port_str(udp_local.as_str())) {
-            Some(pair) => pair,
-            None => ([0u8; 4], udp_port)
-        };
-        let mut dht_topics: Vec<[u8; 32]> = Vec::with_capacity(4);
-        Vec::push(&mut dht_topics, p2p_topic_mainnet());
-        for(0..st.providers.len()) { pi =>
-            let mt = p2p_topic_infer(&st.providers[pi].model_id);
-            let mut dup = false;
-            for(0..dht_topics.len()) { ti =>
-                let mut same = true;
-                for(0..32) { b => if(dht_topics[ti][b] != mt[b]) { same = false }; };
-                if(same) { dup = true };
-            };
-            if(not(dup) and { dht_topics.len() < 8usize }) {
-                Vec::push(&mut dht_topics, mt)
-            };
-        };
-        let mut dht_boot_copy: Vec<String> = Vec::with_capacity(cfg.dht_bootstrap.len());
-        for(0..cfg.dht_bootstrap.len()) { bi => Vec::push(&mut dht_boot_copy, cfg.dht_bootstrap[bi].clone()) };
-        Some(dtt_state_new(
-            st.network_id,
-            &st.proposer_wallet.ed_seed,
-            &st.proposer_wallet.slh.pk,
-            lip,
-            lport,
-            "",
-            dht_topics,
-            dht_boot_copy
-        ))
+    let start_ns = monotonic();
+    let local_is_loopback = p2p_is_local_loopback(udp_local.as_str());
+
+    // H3: Offload Mainline DHT tick loop to a dedicated background OS thread communicating
+    // via a tag-authenticated loopback UDP notify socket registered in `ep` (token 4)!
+    let dht_stop_a = AtomicInt::new(0i64);
+    let dht_peers_a = AtomicInt::new(0i64);
+    let dht_tip_ns_a = AtomicInt::new(start_ns);
+    let mut dht_notify_tag = [0u8; 8];
+    let rand16 = os_csprng_16();
+    for(0..8) { i => dht_notify_tag[i] = rand16[i] };
+
+    let dht_notify_rx_opt: Option<UdpSocket> = if(cfg.enable_dht) {
+        match(UdpSocket::bind("127.0.0.1:0")) {
+            Ok(rx) =>
+                let rfd = UdpSocket::as_raw_fd(&rx);
+                let _ = set_nonblocking(rfd, true);
+                let _ = Epoll::add(&ep, rfd, ev_mask, 4u64);
+                Some(rx),
+            Err(_) => None
+        }
     } else {
         None
+    };
+
+    let dht_thread_opt = match(&dht_notify_rx_opt) {
+        Some(rx) =>
+            let notify_addr = match(UdpSocket::local_addr(rx)) {
+                Ok(sa) => SocketAddr::to_string(sa),
+                Err(_) => String::new()
+            };
+            let (lip, lport) = match(dtt_parse_ipv4_port_str(udp_local.as_str())) {
+                Some(pair) => pair,
+                None => ([0u8; 4], udp_port)
+            };
+            let mut dht_topics: Vec<[u8; 32]> = Vec::with_capacity(4);
+            Vec::push(&mut dht_topics, p2p_topic_mainnet());
+            for(0..st.providers.len()) { pi =>
+                let mt = p2p_topic_infer(&st.providers[pi].model_id);
+                let mut dup = false;
+                for(0..dht_topics.len()) { ti =>
+                    let mut same = true;
+                    for(0..32) { b => if(dht_topics[ti][b] != mt[b]) { same = false }; };
+                    if(same) { dup = true };
+                };
+                if(not(dup) and { dht_topics.len() < 8usize }) {
+                    Vec::push(&mut dht_topics, mt)
+                };
+            };
+            let mut dht_boot_copy: Vec<String> = Vec::with_capacity(cfg.dht_bootstrap.len());
+            for(0..cfg.dht_bootstrap.len()) { bi => Vec::push(&mut dht_boot_copy, cfg.dht_bootstrap[bi].clone()) };
+
+            let w_init = Shared::new(DhtWorkerInit {
+                network_id: st.network_id,
+                slh_pk: st.proposer_wallet.slh.pk,
+                lip: lip,
+                lport: lport,
+                topics: dht_topics,
+                boot_addrs: dht_boot_copy,
+                notify_addr: notify_addr,
+                notify_tag: dht_notify_tag,
+                allow_loopback: local_is_loopback,
+            });
+            let w_init_s = share(&w_init);
+            let sa0 = AtomicInt::new(pack_8_bytes_i64(&st.proposer_wallet.ed_seed, 0usize));
+            let sa1 = AtomicInt::new(pack_8_bytes_i64(&st.proposer_wallet.ed_seed, 8usize));
+            let sa2 = AtomicInt::new(pack_8_bytes_i64(&st.proposer_wallet.ed_seed, 16usize));
+            let sa3 = AtomicInt::new(pack_8_bytes_i64(&st.proposer_wallet.ed_seed, 24usize));
+            let sa0_s = share(&sa0);
+            let sa1_s = share(&sa1);
+            let sa2_s = share(&sa2);
+            let sa3_s = share(&sa3);
+            let stop_s = share(&dht_stop_a);
+            let peers_s = share(&dht_peers_a);
+            let tip_s = share(&dht_tip_ns_a);
+            let th = spawn_os(fn() -> Bool / {Console} {
+                run_host({
+                    run_dht_worker_loop(w_init_s, sa0_s, sa1_s, sa2_s, sa3_s, stop_s, peers_s, tip_s, start_ns)
+                })
+            });
+            Some(th),
+        None => None
     };
 
     if(not(cfg.quiet)) {
@@ -543,7 +729,7 @@ pub fn run_node_daemon_managed(
             println("  Linux Kernel Keyring  : Auto-unlocked from @u session keyring")
         };
         if(cfg.enable_dht) {
-            println("  Mainline DHT Tracker  : Enabled (BEP-5 + BEP-44 zero-seed discovery)")
+            println("  Mainline DHT Tracker  : Enabled (background OS thread, BEP-5 + BEP-44)")
         };
         println(("  Iroh QUIC v1 P2P UDP  : udp://" + udp_local.as_str()
             + (if(cfg.seed_mode) { " (SEED/RELAY)" } else { "" })).as_str());
@@ -570,10 +756,7 @@ pub fn run_node_daemon_managed(
         None => ()
     };
 
-    let start_ns = monotonic();
-    let mut last_dht_check_ns = 0i64;
     let mut last_tip_height = st.chain.active.height;
-    let mut last_tip_change_ns = start_ns;
     let mut running = true;
     while({ running }) {
         match(&stop_flag) {
@@ -589,11 +772,15 @@ pub fn run_node_daemon_managed(
                         let is_err = int_and(ev.events, int_or(EPOLLERR, EPOLLHUP)) != 0u32;
                         if(is_err) {
                             if(tok == 2u64) {
-                                // Non-fatal UDP EPOLLERR (e.g. ICMP port unreachable): drain socket error & keep running!
                                 let _ = UdpSocket::recv_from(&udp, 2048usize);
                                 if(not(cfg.quiet)) {
                                     eprintln("[quod node] Warning: transient UDP EPOLLERR drained on P2P socket")
                                 };
+                            } else if(tok == 4u64) {
+                                match(&dht_notify_rx_opt) {
+                                    Some(rx) => let _ = UdpSocket::recv_from(rx, 64usize);,
+                                    None => ()
+                                }
                             } else {
                                 if(not(cfg.quiet)) {
                                     eprintln("[quod node] Fatal EPOLLERR/EPOLLHUP on listener socket; shutting down cleanly")
@@ -601,7 +788,6 @@ pub fn run_node_daemon_managed(
                                 running = false
                             }
                         } else if(tok == 3u64 and { sig_fd >= 0i32 }) {
-                            // Drain signalfd_siginfo (128 bytes) and trigger clean shutdown
                             let mut sbuf = Vec::filled(128usize, 0u8);
                             let _ = unsafe { read(sig_fd, ptr_address(ptr_const(Vec::as_mut_ptr(&sbuf))), 128usize) };
                             if(not(cfg.quiet)) {
@@ -609,7 +795,6 @@ pub fn run_node_daemon_managed(
                             };
                             running = false
                         } else if(tok == 1u64) {
-                            // Drain ready TCP connections
                             let mut accepting = true;
                             while({ accepting and { running } }) {
                                 match(TcpListener::accept(&tcp)) {
@@ -624,10 +809,42 @@ pub fn run_node_daemon_managed(
                             }
                         } else if(tok == 2u64) {
                             p2p_daemon_handle_udp(&udp, &mut p2p, &mut st)
+                        } else if(tok == 4u64) {
+                            // Drain background DHT worker peer discoveries (non-blocking!)
+                            match(&dht_notify_rx_opt) {
+                                Some(rx) =>
+                                    let mut n_rx = 0usize;
+                                    let mut more_d = true;
+                                    let tag_v = Vec::from_array(dht_notify_tag);
+                                    while({ more_d and { n_rx < 32usize } }) {
+                                        match(UdpSocket::recv_from(rx, 64usize)) {
+                                            Ok((msg, _from)) =>
+                                                n_rx = n_rx + 1usize;
+                                                if(Vec::len(&msg) == 18usize
+                                                    and { msg[0] == 81u8 } and { msg[1] == 68u8 }
+                                                    and { msg[2] == 72u8 } and { msg[3] == 84u8 }) {
+                                                    let mut rx_tag: Vec<u8> = Vec::with_capacity(8usize);
+                                                    for(4usize..12usize) { k => Vec::push(&mut rx_tag, msg[k]) };
+                                                    if(ct_eq_slice(Vec::as_slice(&rx_tag), Vec::as_slice(&tag_v))) {
+                                                        let ip = [msg[12], msg[13], msg[14], msg[15]];
+                                                        let port = int_or(int_shl(msg[16] as u16, 8u16), msg[17] as u16);
+                                                        if(port > 0u16 and { not(dtt_is_disallowed_ip(&ip, local_is_loopback)) }) {
+                                                            let cand_addr = dtt_format_ipv4_port(&ip, port);
+                                                            if(cand_addr.as_str() != p2p.local_addr.as_str()
+                                                                and { p2p_find_peer_by_addr(&p2p, cand_addr.as_str()).is_none() }) {
+                                                                let _ = p2p_add_bootstrap_peer(&udp, &mut p2p, &mut st, cand_addr.as_str());
+                                                            };
+                                                        };
+                                                    };
+                                                };,
+                                            Err(_) => more_d = false
+                                        }
+                                    },
+                                None => ()
+                            }
                         } else { () }
                     },
                 Err(e) =>
-                    // Only retry on EINTR (4); exit on any persistent epoll error to prevent 100% CPU busy-spin!
                     if(e.code != 4) {
                         if(not(cfg.quiet)) {
                             eprintln("[quod node] Fatal epoll_wait error; shutting down cleanly")
@@ -643,48 +860,22 @@ pub fn run_node_daemon_managed(
             let _ = wallet_rpc_audit_tick(&mut st);
             p2p_daemon_tick(&udp, &mut p2p, &mut st);
 
-            // Track tip progress for DHT bubble detection & run non-blocking-cadenced Mainline DHT tick
             let loop_now_ns = monotonic();
             if(st.chain.active.height != last_tip_height) {
                 last_tip_height = st.chain.active.height;
-                last_tip_change_ns = loop_now_ns
+                store(&dht_tip_ns_a, loop_now_ns)
             };
-            match(&mut dht_opt) {
-                Some(dht) =>
-                    if(loop_now_ns - start_ns >= 5000000000i64
-                        and { last_dht_check_ns == 0i64 or { loop_now_ns - last_dht_check_ns >= 15000000000i64 } }) {
-                        last_dht_check_ns = loop_now_ns;
-                        for(0..Vec::len(&p2p.peers)) { pi =>
-                            if(p2p.peers[pi].authenticated) {
-                                let pid = p2p.peers[pi].iroh_node_id;
-                                dtt_state_add_known_peer(dht, &pid)
-                            };
-                        };
-                        let wall_ns = now();
-                        let now_unix = if(wall_ns <= 0i64) { 1700000000u64 } else { (wall_ns / 1000000000i64) as u64 };
-                        let secs_since_tip = if(loop_now_ns > last_tip_change_ns) {
-                            ((loop_now_ns - last_tip_change_ns) / 1000000000i64) as u64
-                        } else {
-                            0u64
-                        };
-                        let discovered = dtt_tick(dht, now_unix, st.p2p_peers_connected as usize, secs_since_tip);
-                        for(0..discovered.len()) { di =>
-                            let rec = &discovered[di];
-                            if(rec.direct_port > 0u16) {
-                                let cand_addr = dtt_format_ipv4_port(&rec.direct_ip, rec.direct_port);
-                                if(cand_addr.as_str() != p2p.local_addr.as_str()
-                                    and { p2p_find_peer_by_addr(&p2p, cand_addr.as_str()).is_none() }) {
-                                    // Every DHT-discovered endpoint still undergoes full SLH-DSA NodeIdBinding v3 auth!
-                                    let _ = p2p_add_bootstrap_peer(&udp, &mut p2p, &mut st, cand_addr.as_str());
-                                };
-                            };
-                        };
-                    };,
-                None => ()
-            };
+            store(&dht_peers_a, st.p2p_peers_connected as i64);
         };
     };
 
+    // Signal background DHT thread to stop, wait for clean `dtt_state_zeroize`, and scrub all secrets!
+    store(&dht_stop_a, 1i64);
+    match(dht_thread_opt) {
+        Some(th) => let _ = join_os(th);,
+        None => ()
+    };
+    p2p_daemon_zeroize(&mut p2p);
     wallet_rpc_shutdown(&mut st);
     teardown_graceful_signalfd(sig_fd, &mut old_sigmask);
     file_unlock(lock_fd);
