@@ -1,0 +1,493 @@
+// ============================================================================
+// Quod v1.0-dev: 100% Pure-Glorious CPU `TinyStories-8M` Inference Server
+//   - Subcommand: `quod-cpu serve-stories [--listen 127.0.0.1:8088] [--model-dir <dir>]`
+//   - Zero CUDA / Zero GPU VRAM / ~90 MB RAM / ~10-20 ms per token on CPU!
+//   - Exact GPT-Neo 8-layer architecture (vocab=50257, d=256, inter=1024, H=16,
+//     alternating global & window=256 local attention, LayerNorm 1e-5, GELU,
+//     weight-tied lm_head) + KV cache + real GPT-2 BPE tokenizer!
+//   - Serves loopback-only OpenAI-compatible `POST /v1/chat/completions` & `GET /health`
+// ============================================================================
+
+use std::bytes::{ByteReader};
+use std::env::{var};
+use std::fs::{read};
+use std::host::{println, eprintln, exit, monotonic, Console, Process, ProcessEnvironment, Clock, FileRead};
+use std::json::{Json};
+use std::net::{TcpListener, TcpStream, Net};
+use std::time::{Duration};
+use std::vec::{Vec};
+
+use qwen_tok::{qwen_tokenizer_load, qwen_encode_text, qwen_decode_tokens_to_string};
+use sidecar::{json_escape_utf8};
+use genesis_config::{u64_to_decimal_string, parse_u64_strict};
+
+#[link(name = "m")]
+extern "C" {
+    fn sqrtf(x: f32) -> f32;
+    fn expf(x: f32) -> f32;
+    fn tanhf(x: f32) -> f32;
+}
+
+struct StoriesLayer {
+    ln1_w: Vec<f32>,
+    ln1_b: Vec<f32>,
+    q_w: Vec<f32>,
+    k_w: Vec<f32>,
+    v_w: Vec<f32>,
+    out_w: Vec<f32>,
+    out_b: Vec<f32>,
+    ln2_w: Vec<f32>,
+    ln2_b: Vec<f32>,
+    fc_w: Vec<f32>,
+    fc_b: Vec<f32>,
+    proj_w: Vec<f32>,
+    proj_b: Vec<f32>,
+    is_local: Bool,
+}
+
+struct StoriesModel {
+    vocab_size: usize,
+    max_pos: usize,
+    hidden: usize,
+    inter: usize,
+    n_layers: usize,
+    n_heads: usize,
+    window_size: usize,
+    wte: Vec<f32>,
+    wpe: Vec<f32>,
+    layers: Vec<StoriesLayer>,
+    ln_f_w: Vec<f32>,
+    ln_f_b: Vec<f32>,
+}
+
+fn st_read_u32(r: &mut ByteReader) -> u32 / {Console, Process} {
+    ByteReader::read_u32_le(r) else { _ => eprintln("[serve-stories] Unexpected EOF reading tinystories_8m.bin"); exit(3i32) }
+}
+
+fn st_read_f32s(r: &mut ByteReader, n: usize) -> Vec<f32> / {Console, Process} {
+    let mut out = Vec::with_capacity(n);
+    for(0..n) { _ => Vec::push(&mut out, f32::from_bits(st_read_u32(r))) };
+    out
+}
+
+fn load_stories_model(path: &str) -> StoriesModel / {FileRead, Console, Process} {
+    let raw = read(path) else { _ => eprintln(("[serve-stories] Cannot read " + path).as_str()); exit(4i32) };
+    let mut r = ByteReader::new(Vec::as_slice(&raw));
+    let magic = st_read_u32(&mut r);
+    if(magic != 0x4D544C47u32) { eprintln("[serve-stories] Bad GLTM magic header"); exit(5i32) };
+    let _ver = st_read_u32(&mut r);
+    let vocab_size = st_read_u32(&mut r) as usize;
+    let max_pos = st_read_u32(&mut r) as usize;
+    let hidden = st_read_u32(&mut r) as usize;
+    let inter = st_read_u32(&mut r) as usize;
+    let n_layers = st_read_u32(&mut r) as usize;
+    let n_heads = st_read_u32(&mut r) as usize;
+    let window_size = st_read_u32(&mut r) as usize;
+    let mut flags = Vec::with_capacity(n_layers);
+    for(0..n_layers) { _ => Vec::push(&mut flags, st_read_u32(&mut r) == 1u32) };
+    let wte = st_read_f32s(&mut r, vocab_size * hidden);
+    let wpe = st_read_f32s(&mut r, max_pos * hidden);
+    let mut layers: Vec<StoriesLayer> = Vec::with_capacity(n_layers);
+    for(0..n_layers) { l =>
+        let ln1_w = st_read_f32s(&mut r, hidden);
+        let ln1_b = st_read_f32s(&mut r, hidden);
+        let q_w = st_read_f32s(&mut r, hidden * hidden);
+        let k_w = st_read_f32s(&mut r, hidden * hidden);
+        let v_w = st_read_f32s(&mut r, hidden * hidden);
+        let out_w = st_read_f32s(&mut r, hidden * hidden);
+        let out_b = st_read_f32s(&mut r, hidden);
+        let ln2_w = st_read_f32s(&mut r, hidden);
+        let ln2_b = st_read_f32s(&mut r, hidden);
+        let fc_w = st_read_f32s(&mut r, inter * hidden);
+        let fc_b = st_read_f32s(&mut r, inter);
+        let proj_w = st_read_f32s(&mut r, hidden * inter);
+        let proj_b = st_read_f32s(&mut r, hidden);
+        Vec::push(&mut layers, StoriesLayer {
+            ln1_w: ln1_w, ln1_b: ln1_b, q_w: q_w, k_w: k_w, v_w: v_w,
+            out_w: out_w, out_b: out_b, ln2_w: ln2_w, ln2_b: ln2_b,
+            fc_w: fc_w, fc_b: fc_b, proj_w: proj_w, proj_b: proj_b,
+            is_local: flags[l],
+        })
+    };
+    let ln_f_w = st_read_f32s(&mut r, hidden);
+    let ln_f_b = st_read_f32s(&mut r, hidden);
+    StoriesModel {
+        vocab_size: vocab_size, max_pos: max_pos, hidden: hidden, inter: inter,
+        n_layers: n_layers, n_heads: n_heads, window_size: window_size,
+        wte: wte, wpe: wpe, layers: layers, ln_f_w: ln_f_w, ln_f_b: ln_f_b,
+    }
+}
+
+fn st_ln_1(x: &Vec<f32>, w: &Vec<f32>, b: &Vec<f32>, h: usize) -> Vec<f32> {
+    let inv_h = 1.0f32 / (h as f32);
+    let mut mean = 0.0f32;
+    for(0..h) { i => mean = mean + x[i] };
+    mean = mean * inv_h;
+    let mut var = 0.0f32;
+    for(0..h) { i => let d = x[i] - mean; var = var + d * d };
+    let inv_std = 1.0f32 / unsafe { sqrtf(var * inv_h + 0.00001f32) };
+    let mut out = Vec::with_capacity(h);
+    for(0..h) { i => Vec::push(&mut out, (x[i] - mean) * inv_std * w[i] + b[i]) };
+    out
+}
+
+fn st_matvec(x: &Vec<f32>, w: &Vec<f32>, b_opt: Option<&Vec<f32>>, in_d: usize, out_d: usize) -> Vec<f32> {
+    let mut y = Vec::with_capacity(out_d);
+    for(0..out_d) { o =>
+        let row = o * in_d;
+        let mut acc = match(b_opt) { Some(b) => b[o], None => 0.0f32 };
+        for(0..in_d) { k => acc = acc + x[k] * w[row + k] };
+        Vec::push(&mut y, acc)
+    };
+    y
+}
+
+fn st_gelu(v: f32) -> f32 {
+    let inner = 0.7978845608f32 * (v + 0.044715f32 * v * v * v);
+    0.5f32 * v * (1.0f32 + unsafe { tanhf(inner) })
+}
+
+// Fast KV-cached single-token forward step at position `pos`
+fn stories_forward_step(
+    m: &StoriesModel,
+    tok_id: u32,
+    pos: usize,
+    k_cache: &mut Vec<Vec<f32>>,
+    v_cache: &mut Vec<Vec<f32>>,
+    compute_logits: Bool
+) -> u32 {
+    let h = m.hidden;
+    let nh = m.n_heads;
+    let hd = h / nh;
+    let tid = (tok_id as usize) % m.vocab_size;
+    let p = pos % m.max_pos;
+
+    let mut x = Vec::with_capacity(h);
+    let te_off = tid * h;
+    let pe_off = p * h;
+    for(0..h) { i => Vec::push(&mut x, m.wte[te_off + i] + m.wpe[pe_off + i]) };
+
+    let ctx_len = pos + 1usize;
+    for(0..m.n_layers) { l =>
+        let ly = &m.layers[l];
+        let h1 = st_ln_1(&x, &ly.ln1_w, &ly.ln1_b, h);
+        let q = st_matvec(&h1, &ly.q_w, None, h, h);
+        let k = st_matvec(&h1, &ly.k_w, None, h, h);
+        let v = st_matvec(&h1, &ly.v_w, None, h, h);
+
+        // Append K, V to layer cache
+        for(0..h) { i => Vec::push(&mut k_cache[l], k[i]) };
+        for(0..h) { i => Vec::push(&mut v_cache[l], v[i]) };
+
+        let win_start = if(ly.is_local and { ctx_len > m.window_size }) {
+            ctx_len - m.window_size
+        } else { 0usize };
+        let span = ctx_len - win_start;
+
+        let mut attn = Vec::filled(h, 0.0f32);
+        let mut scores = Vec::filled(span, 0.0f32);
+        for(0..nh) { head =>
+            let hoff = head * hd;
+            let mut max_s = -1000000000.0f32;
+            for(0..span) { si =>
+                let s = win_start + si;
+                let kbase = s * h + hoff;
+                let mut dot = 0.0f32;
+                for(0..hd) { d => dot = dot + q[hoff + d] * k_cache[l][kbase + d] };
+                scores[si] = dot;
+                if(dot > max_s) { max_s = dot };
+            };
+            let mut sum_e = 0.0f32;
+            for(0..span) { si =>
+                let e = unsafe { expf(scores[si] - max_s) };
+                scores[si] = e;
+                sum_e = sum_e + e
+            };
+            let inv_s = 1.0f32 / sum_e;
+            for(0..hd) { d =>
+                let mut acc = 0.0f32;
+                for(0..span) { si =>
+                    let s = win_start + si;
+                    acc = acc + (scores[si] * inv_s) * v_cache[l][s * h + hoff + d]
+                };
+                attn[hoff + d] = acc
+            }
+        };
+
+        let attn_out = st_matvec(&attn, &ly.out_w, Some(&ly.out_b), h, h);
+        for(0..h) { i => x[i] = x[i] + attn_out[i] };
+
+        let h2 = st_ln_1(&x, &ly.ln2_w, &ly.ln2_b, h);
+        let mut ff = st_matvec(&h2, &ly.fc_w, Some(&ly.fc_b), h, m.inter);
+        for(0..m.inter) { i => ff[i] = st_gelu(ff[i]) };
+        let ff_out = st_matvec(&ff, &ly.proj_w, Some(&ly.proj_b), m.inter, h);
+        for(0..h) { i => x[i] = x[i] + ff_out[i] }
+    };
+
+    if(not(compute_logits)) {
+        return(0u32, @stories_forward_step)
+    };
+
+    let xn = st_ln_1(&x, &m.ln_f_w, &m.ln_f_b, h);
+    let mut best_id = 0u32;
+    let mut best_v = -1000000000.0f32;
+    for(0..m.vocab_size) { vid =>
+        let row = vid * h;
+        let mut dot = 0.0f32;
+        for(0..h) { k => dot = dot + xn[k] * m.wte[row + k] };
+        if(dot > best_v) {
+            best_v = dot;
+            best_id = vid as u32
+        };
+    };
+    best_id
+}
+
+fn stories_generate(m: &StoriesModel, prompt_ids: &Vec<u32>, max_new: usize) -> Vec<u32> {
+    let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(m.n_layers);
+    let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(m.n_layers);
+    for(0..m.n_layers) { _ =>
+        Vec::push(&mut k_cache, Vec::new());
+        Vec::push(&mut v_cache, Vec::new())
+    };
+    let mut pos = 0usize;
+    let mut next_tok = 50256u32;
+    let pn = prompt_ids.len();
+    for(0..pn) { i =>
+        let is_last = (i + 1usize) == pn;
+        next_tok = stories_forward_step(m, prompt_ids[i], pos, &mut k_cache, &mut v_cache, is_last);
+        pos = pos + 1usize
+    };
+    let mut generated: Vec<u32> = Vec::with_capacity(max_new);
+    let mut step = 0usize;
+    let mut done = false;
+    while({ step < max_new and { not(done) } and { pos < m.max_pos } }) {
+        if(next_tok == 50256u32) { // <|endoftext|>
+            done = true
+        } else {
+            Vec::push(&mut generated, next_tok);
+            step = step + 1usize;
+            if(step < max_new) {
+                next_tok = stories_forward_step(m, next_tok, pos, &mut k_cache, &mut v_cache, true);
+                pos = pos + 1usize
+            };
+        }
+    };
+    generated
+}
+
+// ---- Minimal Loopback HTTP Server (OpenAI /v1/chat/completions + /health) ----
+
+fn ss_find_sub(hay: &Vec<u8>, needle: &[u8]) -> Option<usize> {
+    let hl = hay.len();
+    let nl = needle.len();
+    if(nl == 0usize or { nl > hl }) { return(None, @ss_find_sub) };
+    let lim = hl - nl + 1usize;
+    for(0..lim) { i =>
+        let mut ok = true;
+        for(0..nl) { j => if(hay[i + j] != needle[j]) { ok = false }; };
+        if(ok) { return(Some(i), @ss_find_sub) };
+    };
+    None
+}
+
+fn ss_trim(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut a = 0usize;
+    let mut b = bs.len();
+    while({ a < b and { bs[a] == 32u8 or { bs[a] == 9u8 } or { bs[a] == 10u8 } or { bs[a] == 13u8 } } }) { a = a + 1usize };
+    while({ b > a and { bs[b - 1usize] == 32u8 or { bs[b - 1usize] == 9u8 } or { bs[b - 1usize] == 10u8 } or { bs[b - 1usize] == 13u8 } } }) { b = b - 1usize };
+    String::from(s.slice(a, b))
+}
+
+fn ss_send_json(stream: &mut TcpStream, status: u32, body: &str) / {Net} {
+    let reason = if(status == 200u32) { "OK" } else if(status == 400u32) { "Bad Request" } else { "Not Found" };
+    let resp = String::from("HTTP/1.1 ") + u64_to_decimal_string(status as u64).as_str() + " " + reason + "\r\n"
+        + "Content-Type: application/json; charset=utf-8\r\n"
+        + "Content-Length: " + u64_to_decimal_string(body.len() as u64).as_str() + "\r\n"
+        + "Connection: close\r\n\r\n" + body;
+    let _ = TcpStream::write(stream, resp.as_bytes());
+}
+
+fn ss_read_http(stream: &mut TcpStream) -> Option<(String, String, String)> / {Net} {
+    let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_millis(5000u64)));
+    let _ = TcpStream::set_write_timeout(stream, Some(Duration::from_millis(10000u64)));
+    let mut raw: Vec<u8> = Vec::with_capacity(4096);
+    let sep = "\r\n\r\n".as_bytes();
+    let mut hdr_end: Option<usize> = None;
+    while({ hdr_end.is_none() and { raw.len() < 32768usize } }) {
+        match(TcpStream::read(stream, 4096usize)) {
+            Ok(c) =>
+                if(c.len() == 0usize) { return(None, @ss_read_http) };
+                for(0..c.len()) { i => Vec::push(&mut raw, c[i]) };
+                hdr_end = ss_find_sub(&raw, sep),
+            Err(_) => return(None, @ss_read_http)
+        }
+    };
+    let he = match(hdr_end) { Some(p) => p, None => return(None, @ss_read_http) };
+    let mut hbytes = Vec::with_capacity(he);
+    for(0..he) { i => Vec::push(&mut hbytes, raw[i]) };
+    let hstr = match(String::from_utf8(hbytes)) { Ok(s) => s, Err(_) => return(None, @ss_read_http) };
+    let lines = hstr.as_str().split("\r\n");
+    if(lines.len() == 0usize) { return(None, @ss_read_http) };
+    let rp = lines[0].split(" ");
+    if(rp.len() < 2usize) { return(None, @ss_read_http) };
+    let method = String::from(rp[0]);
+    let path = String::from(rp[1]);
+    let mut cl = 0usize;
+    for(1..lines.len()) { i =>
+        match(lines[i].find(":")) {
+            Some(c) =>
+                let k = ss_trim(lines[i].slice(0, c));
+                if(k.as_str() == "Content-Length" or { k.as_str() == "content-length" }) {
+                    match(parse_u64_strict(ss_trim(lines[i].slice(c + 1usize, lines[i].len())).as_str())) {
+                        Some(v) => if(v <= 131072u64) { cl = v as usize } else { () },
+                        None => ()
+                    }
+                };,
+            None => ()
+        }
+    };
+    let bstart = he + 4usize;
+    while({ raw.len() < bstart + cl }) {
+        match(TcpStream::read(stream, 4096usize)) {
+            Ok(c) =>
+                if(c.len() == 0usize) { return(None, @ss_read_http) };
+                for(0..c.len()) { i => Vec::push(&mut raw, c[i]) },
+            Err(_) => return(None, @ss_read_http)
+        }
+    };
+    let mut bbytes = Vec::with_capacity(cl);
+    for(bstart..(bstart + cl)) { i => Vec::push(&mut bbytes, raw[i]) };
+    let body = match(String::from_utf8(bbytes)) { Ok(s) => s, Err(_) => String::new() };
+    Some((method, path, body))
+}
+
+fn ss_extract_prompt(obj: &Json) -> String {
+    match(Json::get(obj, "messages")) {
+        Some(mv) => match(Json::as_array(mv)) {
+            Some(arr) =>
+                let mut last_user = String::new();
+                for(0..arr.len()) { i =>
+                    let role = match(Json::get(&arr[i], "role")) {
+                        Some(rv) => match(Json::as_str(rv)) { Some(s) => s, None => "user" },
+                        None => "user"
+                    };
+                    let txt = match(Json::get(&arr[i], "content")) {
+                        Some(cv) => match(Json::as_str(cv)) { Some(s) => s, None => "" },
+                        None => ""
+                    };
+                    if(role == "user" and { txt.len() > 0usize }) {
+                        last_user = String::from(txt)
+                    };
+                };
+                if(last_user.len() > 0usize) { return(last_user, @ss_extract_prompt) };,
+            None => ()
+        },
+        None => ()
+    };
+    match(Json::get(obj, "prompt")) {
+        Some(pv) => match(Json::as_str(pv)) { Some(s) => String::from(s), None => String::new() },
+        None => String::new()
+    }
+}
+
+fn ss_extract_max_tokens(obj: &Json) -> usize {
+    match(Json::get(obj, "max_tokens")) {
+        Some(v) => match(v) {
+            Json::Number(s) => match(parse_u64_strict(s.as_str())) {
+                Some(n) =>
+                    if(n >= 1u64 and { n <= 160u64 }) { n as usize }
+                    else if(n > 160u64) { 160usize }
+                    else { 64usize },
+                None => 64usize
+            },
+            _ => 64usize
+        },
+        None => 64usize
+    }
+}
+
+pub fn cli_serve_stories(argv: &Vec<String>) / {Console, Process, ProcessEnvironment, Clock, FileRead, Net} {
+    let mut listen_addr = String::from("127.0.0.1:8088");
+    let default_dir = match(var("HOME")) {
+        Ok(h) => h + "/.local/share/quod/models/TinyStories-8M",
+        Err(_) => String::from("/home/malek/.local/share/quod/models/TinyStories-8M")
+    };
+    let mut model_dir = default_dir;
+    let n = argv.len();
+    let mut i = 2usize;
+    while({ i < n }) {
+        if(argv[i].as_str() == "--listen" and { i + 1usize < n }) {
+            listen_addr = argv[i + 1usize].clone();
+            i = i + 2usize
+        } else if(argv[i].as_str() == "--model-dir" and { i + 1usize < n }) {
+            model_dir = argv[i + 1usize].clone();
+            i = i + 2usize
+        } else {
+            i = i + 1usize
+        }
+    };
+
+    if(not(listen_addr.as_str().starts_with("127.0.0.1:"))) {
+        eprintln("[quod serve-stories] Refusing non-loopback --listen address (must start with 127.0.0.1:)");
+        exit(1i32)
+    };
+
+    println("========================================================================");
+    println("  QUOD PURE-GLORIOUS CPU `TinyStories-8M` SERVER (0 MB VRAM, ~90 MB RAM)");
+    println("========================================================================");
+    let t0 = monotonic();
+    let wpath = model_dir.clone() + "/tinystories_8m.bin";
+    let model = load_stories_model(wpath.as_str());
+    let tok = qwen_tokenizer_load(model_dir.as_str());
+    let load_ms = (monotonic() - t0) / 1000000i64;
+
+    let tcp = match(TcpListener::bind(listen_addr.as_str())) {
+        Ok(l) => l,
+        Err(_) =>
+            eprintln(("[quod serve-stories] Failed to bind " + listen_addr.as_str()).as_str());
+            exit(1i32)
+    };
+    println(("  Model Dir  : " + model_dir.as_str() + " (loaded in " + load_ms + " ms)").as_str());
+    println(("  Endpoint   : http://" + listen_addr.as_str() + "/v1/chat/completions").as_str());
+    println("========================================================================");
+
+    while({ true }) {
+        match(TcpListener::accept(&tcp)) {
+            Ok((mut stream, _peer)) =>
+                match(ss_read_http(&mut stream)) {
+                    Some((method, path, body)) =>
+                        if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
+                            ss_send_json(&mut stream, 200u32, "{\"ok\":true,\"model\":\"TinyStories-8M\"}")
+                        } else if(method.as_str() == "POST" and { path.as_str() == "/v1/chat/completions" }) {
+                            match(Json::parse(body.as_str())) {
+                                Ok(obj) =>
+                                    let prompt = ss_trim(ss_extract_prompt(&obj).as_str());
+                                    if(prompt.len() == 0usize) {
+                                        ss_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
+                                    } else {
+                                        let max_toks = ss_extract_max_tokens(&obj);
+                                        let t_inf = monotonic();
+                                        let mut pids = qwen_encode_text(&tok, prompt.as_bytes());
+                                        if(pids.len() == 0usize) { Vec::push(&mut pids, 50256u32) };
+                                        let gen_ids = stories_generate(&model, &pids, max_toks);
+                                        let reply = ss_trim(qwen_decode_tokens_to_string(&tok, &gen_ids).as_str());
+                                        let inf_ms = (monotonic() - t_inf) / 1000000i64;
+                                        println(("[serve-stories] " + (gen_ids.len() as i64) + " tok in " + inf_ms + " ms").as_str());
+                                        let resp = String::from("{\"object\":\"chat.completion\",\"model\":\"TinyStories-8M\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
+                                            + json_escape_utf8(reply.as_str()).as_str()
+                                            + "\"},\"finish_reason\":\"stop\"}]}";
+                                        ss_send_json(&mut stream, 200u32, resp.as_str())
+                                    },
+                                Err(_) => ss_send_json(&mut stream, 400u32, "{\"error\":\"Invalid JSON\"}")
+                            }
+                        } else {
+                            ss_send_json(&mut stream, 404u32, "{\"error\":\"Not found\"}")
+                        },
+                    None => ()
+                },
+            Err(_) => ()
+        }
+    }
+}
