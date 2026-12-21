@@ -338,14 +338,14 @@ class AuditTraceStore:
         self._lock = threading.Lock()
         self._ring: Deque[Dict[str, Any]] = collections.deque(maxlen=max(1, int(maxlen)))
         self._ingested: Dict[str, Dict[str, Any]] = {}
-        self._finalized: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+        self._finalized: "collections.OrderedDict[str, str]" = collections.OrderedDict()
 
     def count(self) -> int:
         with self._lock:
             return len(self._ring)
 
-    def _mark_finalized_locked(self, key: str) -> None:
-        self._finalized[key] = None
+    def _mark_finalized_locked(self, key: str, trace_id: str) -> None:
+        self._finalized[key] = trace_id
         self._finalized.move_to_end(key)
         while len(self._finalized) > 4096:
             self._finalized.popitem(last=False)
@@ -520,30 +520,58 @@ class AuditTraceStore:
             entry["layer_traces"] = entry["layer_traces"][-MAX_LAYER_TRACES_PER_ENTRY:]
         entry["trace_source"] = "worker_forward_hook"
 
-    def record(self, entry: Dict[str, Any], *, credited: bool = True) -> None:
+    def record(self, entry: Dict[str, Any], *, credited: bool = True) -> Dict[str, Any]:
         sid = entry["session_id"]
         with self._lock:
+            # [Astra #23] Finalized-session immutability:
+            # - If `session_id` already finalized with matching `audit_trace_id`, return existing entry idempotently!
+            # - If `session_id` already finalized with a conflicting `audit_trace_id`, reject without appending!
+            existing_entry: Optional[Dict[str, Any]] = None
+            for cur in reversed(self._ring):
+                if cur["session_id"] == sid:
+                    existing_entry = cur
+                    break
+            existing_tid = (
+                existing_entry["audit_trace_id"]
+                if existing_entry is not None
+                else self._finalized.get(sid)
+            )
+            if existing_tid is not None:
+                self._ingested.pop(sid, None)
+                self._ingested.pop(entry["audit_trace_id"], None)
+                if existing_tid == entry["audit_trace_id"]:
+                    return existing_entry if existing_entry is not None else entry
+                raise TraceImmutableError(
+                    "Audit trace session already finalized with a different audit_trace_id; conflicting overwrite rejected"
+                )
+
             # Pop staged payload immediately so it can NEVER leak onto later requests!
             ext = self._ingested.pop(sid, None)
             if ext is not None:
                 self._merge_ingested_into_entry(entry, ext)
-            self._ingested.pop(entry["audit_trace_id"], None)
-            self._mark_finalized_locked(sid)
-            self._mark_finalized_locked(entry["audit_trace_id"])
+            tid = entry["audit_trace_id"]
+            self._ingested.pop(tid, None)
+            self._mark_finalized_locked(sid, tid)
+            self._mark_finalized_locked(tid, tid)
             if credited:
                 self._ring.append(entry)
+            return entry
 
     def lookup(
         self,
         session_id: str,
         layer: Optional[int] = None,
         token_pos: Optional[int] = None,
+        audit_trace_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         sid = session_id.strip()
+        want_tid = audit_trace_id.strip() if isinstance(audit_trace_id, str) and audit_trace_id.strip() else None
         with self._lock:
             target_entry: Optional[Dict[str, Any]] = None
             for entry in reversed(self._ring):
                 if entry["session_id"] == sid or entry["audit_trace_id"] == sid:
+                    if want_tid is not None and entry["audit_trace_id"] != want_tid:
+                        continue
                     target_entry = entry
                     break
             if target_entry is None:
@@ -879,6 +907,10 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 sid = raw_sid.strip()
                 raw_layer = body.get("layer")
                 raw_tpos = body.get("token_pos")
+                raw_tid = body.get("audit_trace_id")
+                if raw_tid is not None and (not isinstance(raw_tid, str) or not raw_tid.strip()):
+                    self._send_json(400, {"ok": False, "error": "Invalid audit_trace_id"})
+                    return
                 try:
                     layer_val = (
                         _parse_int_field(raw_layer, "layer", min_val=0)
@@ -890,7 +922,12 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         if raw_tpos is not None
                         else None
                     )
-                    res = cfg.traces.lookup(sid, layer=layer_val, token_pos=tpos_val)
+                    res = cfg.traces.lookup(
+                        sid,
+                        layer=layer_val,
+                        token_pos=tpos_val,
+                        audit_trace_id=raw_tid.strip() if isinstance(raw_tid, str) else None,
+                    )
                 except (ValueError, TypeError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
@@ -1052,6 +1089,9 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         beacon_bytes=beacon_bytes,
                         session_bytes=session_bytes,
                     )
+            except TraceImmutableError as exc:
+                if not self._response_started:
+                    self._send_json(409, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 if not self._response_started:
                     self._send_json(502, {"ok": False, "error": f"Upstream error: {exc}"})
@@ -1102,7 +1142,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 raw_logprobs=raw_lps,
                 logprobs_source=lp_source,
             )
-            cfg.traces.record(trace_entry, credited=beacon_seeded)
+            trace_entry = cfg.traces.record(trace_entry, credited=beacon_seeded)
 
             data["quod_sampling"] = {
                 "surprisal_millibits": surprisal_mb,
@@ -1235,7 +1275,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         raw_logprobs=raw_lps,
                         logprobs_source=lp_source,
                     )
-                    cfg.traces.record(trace_entry, credited=beacon_seeded)
+                    trace_entry = cfg.traces.record(trace_entry, credited=beacon_seeded)
 
                     final_chunk = {
                         "id": f"chatcmpl-{session_bytes.hex()[:16]}",
