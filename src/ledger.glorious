@@ -499,6 +499,7 @@ pub struct Mempool {
     pub spent_vouts: Vec<u32>,
     pub finality_ckpt: Option<Ledger>,
     pub rejected_hashes: Vec<[u8; 32]>,
+    pub last_reorg_disconnected_gov_ops: Vec<GovernanceOp>,
 }
 
 // ---- Deep Clone Helpers ----
@@ -3585,6 +3586,7 @@ pub fn mempool_new() -> Mempool {
         spent_vouts: Vec::new(),
         finality_ckpt: None,
         rejected_hashes: Vec::new(),
+        last_reorg_disconnected_gov_ops: Vec::new(),
     }
 }
 
@@ -4002,11 +4004,61 @@ fn cm_attach_canonical_prefix_blocks(active: &Ledger, candidate: &mut Ledger) ->
     true
 }
 
-// [Fable HIGH-4, Astra #2, & FP7 C1] Detect duplicate `(proposer_pk, height, consensus_proof_hash)` blocks
+// [FP8 Astra #1] Look up a block's parent timestamp (from `all_blocks` or `active.blocks`)
+// to compare effective block difficulty weight BEFORE duplicate-proof suppression!
+fn cm_parent_timestamp(cm: &ChainManager, blk: &Block) -> Option<u64> {
+    if(blk.header.height == 0u64) {
+        return(None, @cm_parent_timestamp)
+    };
+    match(cm_find_block_idx(cm, &blk.header.parent_hash)) {
+        Some(pidx) => Some(cm.all_blocks[pidx].header.timestamp),
+        None =>
+            let p_h = blk.header.height - 1u64;
+            let p_idx = p_h as usize;
+            if(p_idx < Vec::len(&cm.active.blocks) and { cm.active.blocks[p_idx].header.height == p_h }) {
+                let ah = block_header_hash(&cm.active.blocks[p_idx].header);
+                if(ct_eq_32(&ah, &blk.header.parent_hash)) {
+                    Some(cm.active.blocks[p_idx].header.timestamp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+    }
+}
+
+fn cm_block_effective_weight(cm: &ChainManager, blk: &Block) -> Option<u128> {
+    let base_target = cm.active.por_eligibility_target;
+    if(blk.header.height <= 1u64) {
+        Some(block_difficulty_weight(base_target, blk.consensus_kind))
+    } else {
+        match(cm_parent_timestamp(cm, blk)) {
+            Some(prev_ts) =>
+                let eff_target = por_eligibility_effective_target(base_target, prev_ts, blk.header.timestamp);
+                Some(block_difficulty_weight(eff_target, blk.consensus_kind)),
+            None => None
+        }
+    }
+}
+
+fn cm_block_strictly_heavier_than(cm: &ChainManager, cand: &Block, exist: &Block) -> Bool {
+    match(cm_block_effective_weight(cm, cand)) {
+        Some(w_cand) =>
+            match(cm_block_effective_weight(cm, exist)) {
+                Some(w_exist) => w_cand > w_exist,
+                None => false
+            },
+        None => false
+    }
+}
+
+// [Fable HIGH-4, Astra #2, FP7 C1, & FP8 Astra #1] Detect duplicate `(proposer_pk, height, consensus_proof_hash)` blocks
 // BEFORE lineage tracing or branch replay:
-//   - Immediate match against canonical `cm.active.blocks[h]` (prevents canonical-height proof grinding!)
+//   - Immediate match against canonical `cm.active.blocks[h]` UNLESS the incoming block has strictly greater
+//     effective difficulty weight (`block_difficulty_weight(por_eligibility_effective_target(...))`)!
 //   - Bounded cap of 2 non-canonical siblings per `(proposer_pk, height, consensus_proof_hash)` in `cm.all_blocks`
-//     (allows legitimate competing non-canonical branches while capping non-canonical proof-grinding DoS at O(1)!)
+//     (strictly heavier incoming blocks are NEVER suppressed as Duplicate so they can enter fork choice!)
 fn cm_has_duplicate_consensus_proof(cm: &ChainManager, blk: &Block) -> Bool {
     let h = blk.header.height;
     let ppk = &blk.header.proposer_pk;
@@ -4018,7 +4070,9 @@ fn cm_has_duplicate_consensus_proof(cm: &ChainManager, blk: &Block) -> Bool {
         if(ab.header.height == h
             and { ct_eq_32(&ab.header.proposer_pk, ppk) }
             and { ct_eq_32(&ab.header.consensus_proof_hash, cph) }) {
-            return(true, @cm_has_duplicate_consensus_proof)
+            if(not(cm_block_strictly_heavier_than(cm, blk, ab))) {
+                return(true, @cm_has_duplicate_consensus_proof)
+            };
         };
     };
     // Bounded check across non-canonical `cm.all_blocks` (allow up to 2 competing non-canonical siblings)
@@ -4028,9 +4082,11 @@ fn cm_has_duplicate_consensus_proof(cm: &ChainManager, blk: &Block) -> Bool {
         if(b.header.height == h
             and { ct_eq_32(&b.header.proposer_pk, ppk) }
             and { ct_eq_32(&b.header.consensus_proof_hash, cph) }) {
-            non_canon_matches = non_canon_matches + 1usize;
-            if(non_canon_matches >= 2usize) {
-                return(true, @cm_has_duplicate_consensus_proof)
+            if(not(cm_block_strictly_heavier_than(cm, blk, b))) {
+                non_canon_matches = non_canon_matches + 1usize;
+                if(non_canon_matches >= 2usize) {
+                    return(true, @cm_has_duplicate_consensus_proof)
+                };
             };
         };
     };
@@ -4058,6 +4114,7 @@ fn trace_lineage_to_genesis(cm: &ChainManager, blk: &Block) -> LineageTrace {
 
     let mut rev: Vec<Block> = Vec::new();
     Vec::push(&mut rev, clone_block(blk));
+    let mut cur_hash = block_header_hash(&blk.header);
     let mut cur_parent = blk.header.parent_hash;
     let mut cur_height = blk.header.height;
     let max_hops = Vec::len(&cm.all_blocks) + Vec::len(&cm.active.blocks) + 2;
@@ -4069,8 +4126,10 @@ fn trace_lineage_to_genesis(cm: &ChainManager, blk: &Block) -> LineageTrace {
         if(has_ckpt and { cur_height == ckpt_h + 1u64 } and { ct_eq_32(&cur_parent, &ckpt_tip) }) {
             reached_base = true
         } else {
-            // Early reject if a non-canonical fork branch crosses below FINALITY_PRUNE_DEPTH!
-            if(has_cutoff and { cur_height <= finality_cutoff } and { not(cm_is_canonical_block_fast(cm, &cur_parent, cur_height - 1u64)) }) {
+            // [FP8 Fable MEDIUM-A] Early finality exit: if a non-canonical block at `cur_height <= finality_cutoff`
+            // steps to parent `cur_height - 1` (whose `height + FINALITY_PRUNE_DEPTH < cm.active.height`),
+            // IMMEDIATELY return `LineageTrace::Broken` without cloning the canonical prefix!
+            if(has_cutoff and { cur_height <= finality_cutoff } and { not(cm_is_canonical_block_fast(cm, &cur_hash, cur_height)) }) {
                 return(LineageTrace::Broken, @trace_lineage_to_genesis)
             };
             hops = hops + 1;
@@ -4090,6 +4149,7 @@ fn trace_lineage_to_genesis(cm: &ChainManager, blk: &Block) -> LineageTrace {
                         cur_height = 0u64
                     } else {
                         Vec::push(&mut rev, clone_block(&cm.all_blocks[pidx]));
+                        cur_hash = cur_parent;
                         cur_parent = cm.all_blocks[pidx].header.parent_hash;
                         cur_height = p_height
                     },
@@ -4105,6 +4165,7 @@ fn trace_lineage_to_genesis(cm: &ChainManager, blk: &Block) -> LineageTrace {
                                 cur_height = 0u64
                             } else {
                                 Vec::push(&mut rev, clone_block(&cm.active.blocks[want_idx]));
+                                cur_hash = cur_parent;
                                 cur_parent = cm.active.blocks[want_idx].header.parent_hash;
                                 cur_height = want_h
                             }
@@ -4282,8 +4343,11 @@ fn commit_atomic_reorg(cm: &mut ChainManager, mut new_active: Ledger) -> u64 {
 
     let reorg_depth = if(cm.active.height >= fork_height) { cm.active.height - fork_height } else { 0u64 };
 
-    // 2. Collect non-coinbase transactions from orphaned blocks on the old canonical branch
+    // 2. Collect non-coinbase transactions AND governance ops directly from orphaned blocks on old `cm.active.blocks`!
+    // [FP8 Astra #9] Populate `cm.mempool.last_reorg_disconnected_gov_ops` BEFORE replacing `cm.active` so
+    // disconnected gov_ops are recovered 100% reliably even if canonical blocks were evicted from `cm.all_blocks`!
     let mut orphan_txs: Vec<Transaction> = Vec::new();
+    let mut disc_gov_ops: Vec<GovernanceOp> = Vec::new();
     let start_idx = (fork_height as usize) + 1;
     for(start_idx..old_len) { bi =>
         let b = &cm.active.blocks[bi];
@@ -4292,10 +4356,15 @@ fn commit_atomic_reorg(cm: &mut ChainManager, mut new_active: Ledger) -> u64 {
                 Vec::push(&mut orphan_txs, clone_tx(&b.txs[ti]))
             };
         };
+        let b_gops = block_extract_gov_ops(b);
+        for(0..Vec::len(&b_gops)) { gi =>
+            Vec::push(&mut disc_gov_ops, clone_gov_op(&b_gops[gi]))
+        };
     };
 
     // 3. Collect existing queued mempool transactions before swap
     let prev_mp_txs = mempool_drain(&mut cm.mempool);
+    cm.mempool.last_reorg_disconnected_gov_ops = disc_gov_ops;
 
     // 4. Atomically swap canonical active ledger & record reorg telemetry
     cm.active = new_active;
@@ -4316,15 +4385,19 @@ fn cm_is_canonical_hash(cm: &ChainManager, hash: &[u8; 32]) -> Bool {
     cm_find_canonical_hash(&cm.active, hash).is_some()
 }
 
+// [FP8 Fable MEDIUM-B] Strictly O(1): `canonical_hashes` is dense by height `0..=active.height`,
+// so any future-height block (`height >= len`) immediately returns `false` without O(H) linear fallback!
 fn cm_is_canonical_block_fast(cm: &ChainManager, hash: &[u8; 32], height: u64) -> Bool {
-    let idx = height as usize;
-    if(idx < Vec::len(&cm.active.canonical_hashes)) {
-        let (ch, cht) = cm.active.canonical_hashes[idx];
-        if(cht == height) {
-            return(ct_eq_32(&ch, hash), @cm_is_canonical_block_fast)
-        };
+    if(height >= (Vec::len(&cm.active.canonical_hashes) as u64)) {
+        return(false, @cm_is_canonical_block_fast)
     };
-    cm_is_canonical_hash(cm, hash)
+    let idx = height as usize;
+    let (ch, cht) = cm.active.canonical_hashes[idx];
+    if(cht == height) {
+        ct_eq_32(&ch, hash)
+    } else {
+        cm_is_canonical_hash(cm, hash)
+    }
 }
 
 fn cm_is_in_active_blocks(cm: &ChainManager, hash: &[u8; 32], height: u64) -> Bool {
@@ -4638,8 +4711,27 @@ pub fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 
     true
 }
 
-// [Astra R2 H4 & Fable HIGH-4] Replay candidate branch sequentially from canonical finality snapshot
+// [FP8 Astra #3] Extract exact `replica_id` from a PoR block's `consensus_proof_bytes` (`"QPOR" | 1 | n_chal | PorProof`)
+fn ledger_extract_block_por_replica_id(blk: &Block) -> Option<[u8; 32]> {
+    if(blk.consensus_kind != CONSENSUS_KIND_POR) {
+        return(None, @ledger_extract_block_por_replica_id)
+    };
+    let cb = &blk.consensus_proof_bytes;
+    let n = Vec::len(cb);
+    if(n < 10usize or { cb[0] != 81u8 } or { cb[1] != 80u8 } or { cb[2] != 79u8 } or { cb[3] != 82u8 } or { cb[4] != 1u8 }) {
+        return(None, @ledger_extract_block_por_replica_id)
+    };
+    let mut inner: Vec<u8> = Vec::with_capacity(n - 9usize);
+    for(9usize..n) { i => Vec::push(&mut inner, cb[i]) };
+    match(decode_por_proof(&inner)) {
+        Some(proof) => Some(proof.replica_id.bytes),
+        None => None
+    }
+}
+
+// [Astra R2 H4, Fable HIGH-4, & FP8 Astra #3] Replay candidate branch sequentially from canonical finality snapshot
 // (or genesis for shallow chains) and return the longest valid connected prefix PLUS invalid hashes!
+// Orphans failing specifically due to an unregistered PoR `replica_id` are PRESERVED (NOT added to `invalid_hashes`)!
 fn validate_branch_longest_valid_prefix(
     genesis: &GenesisConfig,
     base_ledger: &Ledger,
@@ -4668,20 +4760,33 @@ fn validate_branch_longest_valid_prefix(
     let mut valid_count = 0usize;
     let mut invalid_hashes: Vec<[u8; 32]> = Vec::new();
     let mut hit_invalid = false;
+    let mut stopped_pending_por = false;
     for(0..Vec::len(branch)) { i =>
         let blk_ref = &branch[i];
-        if(not(hit_invalid)) {
+        if(not(hit_invalid) and { not(stopped_pending_por) }) {
             if(ledger_apply_block(&mut scratch, blk_ref)) {
                 valid_count = valid_count + 1usize
             } else {
-                hit_invalid = true;
-                let bad_h = block_header_hash(&blk_ref.header);
-                Vec::push(&mut invalid_hashes, bad_h)
+                let waiting_for_por_reg = if(blk_ref.consensus_kind == CONSENSUS_KIND_POR) {
+                    match(ledger_extract_block_por_replica_id(blk_ref)) {
+                        Some(rid) => ledger_find_por_replica(&scratch, &rid).is_none(),
+                        None => false
+                    }
+                } else {
+                    false
+                };
+                if(waiting_for_por_reg) {
+                    stopped_pending_por = true
+                } else {
+                    hit_invalid = true;
+                    let bad_h = block_header_hash(&blk_ref.header);
+                    Vec::push(&mut invalid_hashes, bad_h)
+                }
             }
-        } else {
+        } else if(hit_invalid) {
             let bad_h = block_header_hash(&blk_ref.header);
             Vec::push(&mut invalid_hashes, bad_h)
-        }
+        } else { () }
     };
     if(valid_count > 0usize) {
         (Some(scratch), invalid_hashes)
@@ -4773,10 +4878,21 @@ pub fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
 }
 
 // [FP7 Astra H4 + M1-ledger] Shared post-commit hook: advance rolling `finality_ckpt` AND run
-// bounded `cm_try_promote_best_valid_tip` (with rolling finality snapshot + MAX_REORG_MEMPOOL_TXS cap!)
+// bounded `cm_try_promote_best_valid_tip` unconditionally (used by `POR_REG` revival path!)
 pub fn cm_advance_finality_ckpt_and_promote(cm: &mut ChainManager) -> Option<u64> {
     cm_maybe_update_finality_ckpt(cm);
     cm_try_promote_best_valid_tip(cm)
+}
+
+// [FP8 Fable MEDIUM-A] Gated post-commit hook: ALWAYS updates `finality_ckpt`, and runs
+// `cm_try_promote_best_valid_tip` ONLY when `cm_has_children(cm, committed_hash)` is `true`!
+pub fn cm_advance_finality_ckpt_and_promote_for(cm: &mut ChainManager, committed_hash: &[u8; 32]) -> Option<u64> {
+    cm_maybe_update_finality_ckpt(cm);
+    if(cm_has_children(cm, committed_hash)) {
+        cm_try_promote_best_valid_tip(cm)
+    } else {
+        None
+    }
 }
 
 pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResult {
@@ -4845,13 +4961,9 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
         };
         let _ = cm_store_block_bounded(cm, blk, blk_hash);
         prune_mempool_for_active(cm);
-        if(cm_has_children(cm, &blk_hash)) {
-            match(cm_advance_finality_ckpt_and_promote(cm)) {
-                Some(depth) => return(ChainSubmitResult::Reorged(depth), @chain_submit_block),
-                None => ()
-            }
-        } else {
-            cm_maybe_update_finality_ckpt(cm)
+        match(cm_advance_finality_ckpt_and_promote_for(cm, &blk_hash)) {
+            Some(depth) => return(ChainSubmitResult::Reorged(depth), @chain_submit_block),
+            None => ()
         };
         return(ChainSubmitResult::Applied, @chain_submit_block)
     };
@@ -5990,7 +6102,8 @@ fn onchain_workload_is_representable(dtype: u16, total_chunks: u32, rows_m: u64,
     let depth = merkle_tree_max_depth_u32(total_chunks);
     let n_samp = if(rows_m < 64u64) { rows_m } else { 64u64 };
     let gov_overhead = 174u64 + (SLH_SIG_BYTES as u64);
-    let per_sample_bytes = 12u64 + row_bytes + (depth * 32u64) + 8u64;
+    // [FP8 Astra #4] Exact 16B per-sample fixed overhead: chunk_idx(4) + tc(4) + dlen(4) + nsib(4)!
+    let per_sample_bytes = 16u64 + row_bytes + (depth * 32u64) + 8u64;
     let worst_lr_gov_bytes = gov_overhead + 65u64 + (n_samp * per_sample_bytes) + (cols_n * 8u64);
     worst_lr_gov_bytes <= (MAX_GOV_OP_BYTES as u64)
 }
