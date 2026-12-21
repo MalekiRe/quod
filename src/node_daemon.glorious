@@ -28,7 +28,7 @@ use std::time::{Duration};
 use std::vec::{Vec};
 
 use hash::{
-    hex_32, chmod_0700, file_lock_exclusive, file_unlock,
+    b3_hash, ct_eq_32, hex_32, chmod_0700, file_lock_exclusive, file_unlock,
     disable_core_dumps, os_csprng_16, ct_eq_slice, zeroize_32,
 };
 use ledger::{ledger_state_root};
@@ -53,6 +53,7 @@ use wallet_rpc::{
     WalletRpcState, is_loopback_addr_str, wallet_rpc_state_init,
     wallet_rpc_check_idle_autolock, wallet_rpc_auto_provide_tick,
     wallet_rpc_proposer_tick, wallet_rpc_audit_tick,
+    is_provider_audit_unverified,
     handle_http_client, wallet_rpc_shutdown,
 };
 
@@ -435,7 +436,9 @@ fn collect_daemon_dht_topics(st: &WalletRpcState) -> Vec<[u8; 32]> {
         };
     };
     for(0..st.providers.len()) { pi =>
-        if(st.providers[pi].status.as_str() == "active") {
+        let ppk = st.providers[pi].slh_pk;
+        if(st.providers[pi].status.as_str() == "active"
+            and { not(is_provider_audit_unverified(st, &ppk)) }) {
             let mt = p2p_topic_infer(&st.providers[pi].model_id);
             let mut dup = false;
             for(0..topics.len()) { ti =>
@@ -449,6 +452,39 @@ fn collect_daemon_dht_topics(st: &WalletRpcState) -> Vec<[u8; 32]> {
         };
     };
     topics
+}
+
+fn topic_lt_32(a: &[u8; 32], b: &[u8; 32]) -> Bool {
+    for(0..32) { i =>
+        if(a[i] < b[i]) { return(true, @topic_lt_32) };
+        if(a[i] > b[i]) { return(false, @topic_lt_32) };
+    };
+    false
+}
+
+// [Astra M13] Canonical BLAKE3 digest of the active DHT topic set (sorted) so ANY local OR remote
+// provider addition, expiry, audit-failure, or model change triggers a `"QTOP"` sync!
+fn hash_daemon_dht_topics(topics: &Vec<[u8; 32]>) -> [u8; 32] {
+    let n = topics.len();
+    let mut sorted: Vec<[u8; 32]> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut sorted, topics[i]) };
+    for(1..n) { i =>
+        let key = sorted[i];
+        let mut j = i;
+        while({ j > 0usize and { topic_lt_32(&key, &sorted[j - 1usize]) } }) {
+            sorted[j] = sorted[j - 1usize];
+            j = j - 1usize
+        };
+        sorted[j] = key
+    };
+    let dom = "QUOD-DHT-TOPICS-V1".as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(dom.len() + 1usize + n * 32usize);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    Vec::push(&mut buf, n as u8);
+    for(0..n) { ti =>
+        for(0..32) { bi => Vec::push(&mut buf, sorted[ti][bi]) }
+    };
+    b3_hash(Vec::as_slice(&buf))
 }
 
 // H3 + [Astra #17]: Dedicated background OS thread for Mainline DHT ticks (`dtt_tick`), keeping `node_daemon`'s
@@ -799,6 +835,10 @@ pub fn run_node_daemon_managed(
         None
     };
 
+    let init_dht_topics = collect_daemon_dht_topics(&st);
+    let mut last_dht_topics_hash = hash_daemon_dht_topics(&init_dht_topics);
+    let mut dht_ctrl_seq = 0u64;
+
     let dht_thread_opt = match(&dht_notify_rx_opt) {
         Some(rx) =>
             let notify_addr = match(UdpSocket::local_addr(rx)) {
@@ -818,7 +858,8 @@ pub fn run_node_daemon_managed(
                     None => ([0u8; 4], udp_port)
                 }
             };
-            let dht_topics = collect_daemon_dht_topics(&st);
+            let mut dht_topics: Vec<[u8; 32]> = Vec::with_capacity(init_dht_topics.len());
+            for(0..init_dht_topics.len()) { ti => Vec::push(&mut dht_topics, init_dht_topics[ti]) };
             let mut dht_boot_copy: Vec<String> = Vec::with_capacity(cfg.dht_bootstrap.len());
             for(0..cfg.dht_bootstrap.len()) { bi => Vec::push(&mut dht_boot_copy, cfg.dht_bootstrap[bi].clone()) };
 
@@ -854,7 +895,6 @@ pub fn run_node_daemon_managed(
             Some(th),
         None => None
     };
-    let mut last_dht_topic_ver = st.prov_adv_version;
 
     if(not(cfg.quiet)) {
         let sr = ledger_state_root(&st.chain.active);
@@ -974,6 +1014,7 @@ pub fn run_node_daemon_managed(
                                                             let cand_addr = dtt_format_ipv4_port(&ip, port);
                                                             if(cand_addr.as_str() != p2p.local_addr.as_str()
                                                                 and { p2p_find_peer_by_addr(&p2p, cand_addr.as_str()).is_none() }) {
+                                                                // [Astra M5-daemon] Wire to ping-first `p2p_add_discovered_peer` immediately after FP7-A merge!
                                                                 let _ = p2p_add_bootstrap_peer(&udp, &mut p2p, &mut st, cand_addr.as_str());
                                                             };
                                                         };
@@ -1009,15 +1050,18 @@ pub fn run_node_daemon_managed(
             let _ = wallet_rpc_audit_tick(&mut st);
             p2p_daemon_tick(&udp, &mut p2p, &mut st);
 
-            // [Astra #17] Push live model topic updates to the DHT worker thread whenever provider/model state changes!
-            if(st.prov_adv_version != last_dht_topic_ver) {
-                let cport_i = load(&dht_ctrl_port_a);
-                if(cport_i > 0i64 and { cport_i <= 65535i64 }) {
-                    match(&dht_notify_rx_opt) {
-                        Some(ctrl_tx) =>
-                            let cur_topics = collect_daemon_dht_topics(&st);
+            // [Astra #17 & M13] Push live model topic updates to the DHT worker thread whenever
+            // ANY local OR remote active provider/model set changes — and advance the synced digest
+            // ONLY when `UdpSocket::send_to` succeeds!
+            let cur_topics = collect_daemon_dht_topics(&st);
+            let cur_topics_hash = hash_daemon_dht_topics(&cur_topics);
+            if(not(ct_eq_32(&cur_topics_hash, &last_dht_topics_hash))) {
+                match(&dht_notify_rx_opt) {
+                    Some(ctrl_tx) =>
+                        let cport_i = load(&dht_ctrl_port_a);
+                        if(cport_i > 0i64 and { cport_i <= 65535i64 }) {
                             let n_top = if(cur_topics.len() > 8usize) { 8usize } else { cur_topics.len() };
-                            let ver = st.prov_adv_version;
+                            let next_ver = dht_ctrl_seq + 1u64;
                             let mut pkt: Vec<u8> = Vec::with_capacity(21usize + n_top * 32usize);
                             Vec::push(&mut pkt, 81u8); // Q
                             Vec::push(&mut pkt, 84u8); // T
@@ -1025,7 +1069,7 @@ pub fn run_node_daemon_managed(
                             Vec::push(&mut pkt, 80u8); // P
                             for(0..8) { ti => Vec::push(&mut pkt, dht_notify_tag[ti]) };
                             for(0u32..8u32) { vi =>
-                                Vec::push(&mut pkt, int_and(int_shr(ver, (vi * 8u32) as u64), 0xffu64) as u8)
+                                Vec::push(&mut pkt, int_and(int_shr(next_ver, (vi * 8u32) as u64), 0xffu64) as u8)
                             };
                             Vec::push(&mut pkt, n_top as u8);
                             for(0..n_top) { ti =>
@@ -1034,13 +1078,18 @@ pub fn run_node_daemon_managed(
                             let caddr = String::from("127.0.0.1:") + u64_to_decimal_string(cport_i as u64).as_str();
                             match(SocketAddr::parse(caddr.as_str())) {
                                 Ok(csa) =>
-                                    let _ = UdpSocket::send_to(ctrl_tx, Vec::as_slice(&pkt), csa);
-                                    last_dht_topic_ver = ver,
+                                    match(UdpSocket::send_to(ctrl_tx, Vec::as_slice(&pkt), csa)) {
+                                        Ok(_) =>
+                                            dht_ctrl_seq = next_ver;
+                                            last_dht_topics_hash = cur_topics_hash,
+                                        Err(_) => ()
+                                    },
                                 Err(_) => ()
-                            },
-                        None => last_dht_topic_ver = st.prov_adv_version
-                    }
-                };
+                            };
+                        };
+                        (),
+                    None => last_dht_topics_hash = cur_topics_hash
+                }
             };
 
             let loop_now_ns = monotonic();

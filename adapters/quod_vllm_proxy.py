@@ -338,14 +338,17 @@ class AuditTraceStore:
         self._lock = threading.Lock()
         self._ring: Deque[Dict[str, Any]] = collections.deque(maxlen=max(1, int(maxlen)))
         self._ingested: Dict[str, Dict[str, Any]] = {}
-        self._finalized: "collections.OrderedDict[str, str]" = collections.OrderedDict()
+        # Maps key -> (final_audit_trace_id, pre_merge_base_trace_id, final_com_r_heads, final_com_kv)
+        self._finalized: "collections.OrderedDict[str, Tuple[str, str, str, str]]" = collections.OrderedDict()
 
     def count(self) -> int:
         with self._lock:
             return len(self._ring)
 
-    def _mark_finalized_locked(self, key: str, trace_id: str) -> None:
-        self._finalized[key] = trace_id
+    def _mark_finalized_locked(
+        self, key: str, trace_id: str, base_trace_id: str, com_r_heads: str, com_kv: str
+    ) -> None:
+        self._finalized[key] = (trace_id, base_trace_id, com_r_heads, com_kv)
         self._finalized.move_to_end(key)
         while len(self._finalized) > 4096:
             self._finalized.popitem(last=False)
@@ -522,25 +525,45 @@ class AuditTraceStore:
 
     def record(self, entry: Dict[str, Any], *, credited: bool = True) -> Dict[str, Any]:
         sid = entry["session_id"]
+        base_tid = entry["audit_trace_id"]
         with self._lock:
-            # [Astra #23] Finalized-session immutability:
-            # - If `session_id` already finalized with matching `audit_trace_id`, return existing entry idempotently!
-            # - If `session_id` already finalized with a conflicting `audit_trace_id`, reject without appending!
+            # [Astra #23 & M19] Finalized-session immutability with pre-merge fingerprint tracking:
+            # - If `session_id` already finalized and incoming `base_tid` matches EITHER the finalized
+            #   `audit_trace_id` OR the pre-merge `base_trace_id` (identical retry after staged hook merge!),
+            #   return the finalized entry idempotently without appending!
+            # - Otherwise reject conflicting overwrites with TraceImmutableError (HTTP 409)!
             existing_entry: Optional[Dict[str, Any]] = None
             for cur in reversed(self._ring):
                 if cur["session_id"] == sid:
                     existing_entry = cur
                     break
-            existing_tid = (
-                existing_entry["audit_trace_id"]
-                if existing_entry is not None
-                else self._finalized.get(sid)
-            )
+            fin_rec = self._finalized.get(sid)
+            if fin_rec is not None:
+                existing_tid, existing_base_tid, existing_cr, existing_ck = fin_rec
+            elif existing_entry is not None:
+                existing_tid = existing_entry["audit_trace_id"]
+                existing_base_tid = existing_entry.get("_base_trace_id", existing_tid)
+                existing_cr = existing_entry["com_r_heads"]
+                existing_ck = existing_entry["com_kv"]
+            else:
+                existing_tid = None
+                existing_base_tid = None
+                existing_cr = ""
+                existing_ck = ""
+
             if existing_tid is not None:
                 self._ingested.pop(sid, None)
-                self._ingested.pop(entry["audit_trace_id"], None)
-                if existing_tid == entry["audit_trace_id"]:
-                    return existing_entry if existing_entry is not None else entry
+                self._ingested.pop(base_tid, None)
+                if base_tid == existing_tid or base_tid == existing_base_tid:
+                    if existing_entry is not None:
+                        return existing_entry
+                    ret = dict(entry)
+                    ret["audit_trace_id"] = existing_tid
+                    if existing_cr:
+                        ret["com_r_heads"] = existing_cr
+                    if existing_ck:
+                        ret["com_kv"] = existing_ck
+                    return ret
                 raise TraceImmutableError(
                     "Audit trace session already finalized with a different audit_trace_id; conflicting overwrite rejected"
                 )
@@ -550,9 +573,10 @@ class AuditTraceStore:
             if ext is not None:
                 self._merge_ingested_into_entry(entry, ext)
             tid = entry["audit_trace_id"]
+            entry["_base_trace_id"] = base_tid
             self._ingested.pop(tid, None)
-            self._mark_finalized_locked(sid, tid)
-            self._mark_finalized_locked(tid, tid)
+            self._mark_finalized_locked(sid, tid, base_tid, entry["com_r_heads"], entry["com_kv"])
+            self._mark_finalized_locked(tid, tid, base_tid, entry["com_r_heads"], entry["com_kv"])
             if credited:
                 self._ring.append(entry)
             return entry
@@ -1142,7 +1166,10 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 raw_logprobs=raw_lps,
                 logprobs_source=lp_source,
             )
-            trace_entry = cfg.traces.record(trace_entry, credited=beacon_seeded)
+            # [Astra M18] Gate credited ring retention on BOTH beacon_seeded AND >= 64,000 mbit surprisal
+            # so sub-threshold Mode-A sessions cannot evict qualifying traces (finalized immutability still tracked)!
+            is_credited = beacon_seeded and (surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS)
+            trace_entry = cfg.traces.record(trace_entry, credited=is_credited)
 
             data["quod_sampling"] = {
                 "surprisal_millibits": surprisal_mb,
@@ -1275,7 +1302,10 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         raw_logprobs=raw_lps,
                         logprobs_source=lp_source,
                     )
-                    trace_entry = cfg.traces.record(trace_entry, credited=beacon_seeded)
+                    # [Astra M18] Gate credited ring retention on BOTH beacon_seeded AND >= 64,000 mbit surprisal
+                    # so sub-threshold Mode-A SSE sessions cannot evict qualifying traces!
+                    is_credited = beacon_seeded and (surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS)
+                    trace_entry = cfg.traces.record(trace_entry, credited=is_credited)
 
                     final_chunk = {
                         "id": f"chatcmpl-{session_bytes.hex()[:16]}",
