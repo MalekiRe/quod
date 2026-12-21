@@ -10,14 +10,13 @@
 //     50,257-vocab lm_head (~50-200 ms for a full story!), and automatically
 //     evicts all GPU buffers + CUDA context after `idle_unload_secs` of idle!
 //   - Real BLAKE3-DRBG beacon-seeded multinomial sampling (`temperature > 0`)
-//     with exact real Shannon surprisal in millibits (`round(-log2(p) * 1000)`)
+//     with exact lower-bound Shannon surprisal in millibits (`floor(-log2(p) * 1000)`)
 //   - True token-by-token live SSE streaming (`"stream": true`)
-//   - Bounded 16-slot host-RAM activation trace ring buffer & `POST /v1/audit-trace`
+//   - Bounded 256-slot credited-only host-RAM activation trace ring buffer & `POST /v1/audit-trace`
 //     (persists even after GPU auto-evicts back to 0 MB VRAM!)
 // ============================================================================
 
 use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
-use std::env::{var};
 use std::gpu::{
     gpu_tid_x, gpu_bid_x,
     gpu_ld_global_f32, gpu_st_global_f32,
@@ -43,8 +42,8 @@ use stories_server::{
     ss_compute_audit_trace_id, ss_handle_audit_trace_http,
     ss_trim, ss_format_f64_fixed, ss_send_json, ss_read_http,
     ss_extract_prompt, ss_extract_max_tokens, ss_extract_sampling_req,
-    ss_format_quod_sampling_json, ss_format_quod_sampling_json_with_commits, ss_send_sse_headers, ss_send_sse_role_chunk,
-    ss_flush_stream_token, ss_send_sse_final_chunk,
+    ss_format_quod_sampling_json_with_commits, ss_send_sse_headers, ss_send_sse_role_chunk,
+    ss_flush_stream_token, ss_flush_stream_trailing_utf8, ss_send_sse_final_chunk, ss_default_model_dir,
 };
 
 #[link(name = "m")]
@@ -474,7 +473,7 @@ fn stories_gpu_generate_and_respond(
     let sid_hex = hex_32(&req.session_id);
     let beacon_hex = hex_32(&req.beacon);
     let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
-    let beacon_seeded = req.temperature > 0.000001f32;
+    let beacon_seeded = req.beacon_provided and { req.temperature >= 0.01f32 } and { req.temperature <= 2.0f32 };
 
     let mut com_r_heads = b3_hash("QUOD-RHEADS-INIT-V1-TINYSTORIES".as_bytes());
     let mut com_kv = b3_hash("QUOD-KV-INIT-V1-TINYSTORIES".as_bytes());
@@ -500,9 +499,14 @@ fn stories_gpu_generate_and_respond(
         };
         match(logits_opt) {
             Some(logits) =>
-                let (t_id, mb) = sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, 0u32);
-                next_tok = t_id;
-                next_step_mb = mb,
+                match(sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, 0u32)) {
+                    Some((t_id, mb)) =>
+                        next_tok = t_id;
+                        next_step_mb = mb,
+                    None =>
+                        ss_send_json(stream, 500u32, "{\"error\":\"Non-finite logit encountered during sampling\"}");
+                        return(Ok((0usize, 0u64)), @stories_gpu_generate_and_respond)
+                },
             None => ()
         };
         pos = pos + 1usize
@@ -545,9 +549,19 @@ fn stories_gpu_generate_and_respond(
                 };
                 match(logits_opt) {
                     Some(logits) =>
-                        let (t_id, mb) = sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, step as u32);
-                        next_tok = t_id;
-                        next_step_mb = mb,
+                        match(sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, step as u32)) {
+                            Some((t_id, mb)) =>
+                                next_tok = t_id;
+                                next_step_mb = mb,
+                            None =>
+                                if(sse_started) {
+                                    let err_sse = "data: {\"error\":\"Non-finite logit encountered during sampling\"}\n\ndata: [DONE]\n\n";
+                                    let _ = TcpStream::write(stream, err_sse.as_bytes());
+                                } else {
+                                    ss_send_json(stream, 500u32, "{\"error\":\"Non-finite logit encountered during sampling\"}")
+                                };
+                                return(Ok((0usize, 0u64)), @stories_gpu_generate_and_respond)
+                        },
                     None => done = true
                 };
                 pos = pos + 1usize
@@ -561,29 +575,32 @@ fn stories_gpu_generate_and_respond(
     );
     let target_layer = (req.beacon[0] as usize) % m.n_layers;
     let target_pos = if(pn > 0usize) { pn - 1usize } else { 0usize };
-    audit_ring_push(audit_ring, AuditTraceEntry {
-        audit_trace_id: audit_trace_id.clone(),
-        session_id_hex: sid_hex.clone(),
-        beacon_hex: beacon_hex,
-        model_name: String::from("TinyStories-8M"),
-        n_layers: m.n_layers,
-        hidden_dim: m.hidden,
-        inter_dim: m.inter,
-        prompt_tokens: pn,
-        token_count: tok_count,
-        surprisal_millibits: total_surprisal,
-        target_layer: target_layer,
-        target_token_pos: target_pos,
-        com_r_heads: com_r_heads,
-        com_kv: com_kv,
-        layer_traces: layer_traces,
-    });
+    if(beacon_seeded) {
+        audit_ring_push(audit_ring, AuditTraceEntry {
+            audit_trace_id: audit_trace_id.clone(),
+            session_id_hex: sid_hex.clone(),
+            beacon_hex: beacon_hex,
+            model_name: String::from("TinyStories-8M"),
+            n_layers: m.n_layers,
+            hidden_dim: m.hidden,
+            inter_dim: m.inter,
+            prompt_tokens: pn,
+            token_count: tok_count,
+            surprisal_millibits: total_surprisal,
+            target_layer: target_layer,
+            target_token_pos: target_pos,
+            com_r_heads: com_r_heads,
+            com_kv: com_kv,
+            layer_traces: layer_traces,
+        });
+    };
 
     if(req.stream) {
+        ss_flush_stream_trailing_utf8(stream, &mut pending_utf8, req_id.as_str(), "TinyStories-8M");
         ss_send_sse_final_chunk(
             stream, req_id.as_str(), "TinyStories-8M", pn, tok_count,
             total_surprisal, req.temperature, beacon_seeded,
-            sid_hex.as_str(), audit_trace_id.as_str()
+            sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv
         )
     } else {
         let reply = ss_trim(qwen_decode_tokens_to_string(tok, &generated).as_str());
@@ -611,11 +628,7 @@ fn stories_gpu_generate_and_respond(
 
 pub fn cli_serve_stories_gpu(argv: &Vec<String>) / {Console, Process, ProcessEnvironment, Clock, FileRead, Net} {
     let mut listen_addr = String::from("127.0.0.1:8088");
-    let default_dir = match(var("HOME")) {
-        Ok(h) => h + "/.local/share/quod/models/TinyStories-8M",
-        Err(_) => String::from("/home/malek/.local/share/quod/models/TinyStories-8M")
-    };
-    let mut model_dir = default_dir;
+    let mut model_dir = ss_default_model_dir("TinyStories-8M");
     let mut idle_unload_secs = 60u64;
 
     let n = argv.len();
@@ -629,7 +642,7 @@ pub fn cli_serve_stories_gpu(argv: &Vec<String>) / {Console, Process, ProcessEnv
             i = i + 2usize
         } else if(argv[i].as_str() == "--idle-unload-secs" and { i + 1usize < n }) {
             match(parse_u64_strict(argv[i + 1usize].as_str())) {
-                Some(v) => idle_unload_secs = v,
+                Some(v) => idle_unload_secs = if(v > 86400u64) { 86400u64 } else { v },
                 None => ()
             };
             i = i + 2usize

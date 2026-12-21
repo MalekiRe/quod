@@ -79,6 +79,40 @@ def _make_mock_vllm_server():
             stream = bool(body.get("stream", False))
             want_lp = bool(body.get("logprobs", False))
 
+            if not stream and body.get("user") == "trigger-bad-json":
+                bad = b"{not valid json"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(bad)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(bad)
+                return
+
+            if not stream and body.get("user") == "trigger-positive-logprob":
+                bad_lp_resp = {
+                    "id": "cmpl-badlp",
+                    "object": "chat.completion",
+                    "model": "Qwen2.5-7B-Instruct-FP8",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "bad"},
+                            "finish_reason": "stop",
+                            "logprobs": {"content": [{"token": "bad", "logprob": 1.5}]},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+                }
+                raw_b = json.dumps(bad_lp_resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw_b)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw_b)
+                return
+
             if stream and body.get("user") == "trigger-oversized-sse":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -204,9 +238,10 @@ def main() -> None:
     print("  QUOD vLLM / SGLang ADAPTER PROXY INTEGRATION TEST SUITE")
     print("============================================================================")
 
-    # Unit check exact logprob -> millibits
+    # Unit check exact lower-bound floor logprob -> millibits (matching Lean SpotSoundness.lean)
     assert_eq(logprob_to_surprisal_millibits(math.log(0.5)), 1000, "p=0.5 -> 1000 mbit")
     assert_eq(logprob_to_surprisal_millibits(math.log(0.25)), 2000, "p=0.25 -> 2000 mbit")
+    assert_eq(logprob_to_surprisal_millibits(math.log(1.0 / 3.0)), 1584, "p=1/3 -> floor(1584.9625) = 1584 mbit")
     assert_eq(logprob_to_surprisal_millibits(0.0), 0, "p=1.0 -> 0 mbit")
 
     mock_srv, seen = _make_mock_vllm_server()
@@ -285,10 +320,13 @@ def main() -> None:
         assert_eq(qs_a1["beacon_seeded"], True, "beacon_seeded == True")
         assert_eq(qs_a1["seed"], expected_seed, "deterministic BLAKE3 seed")
         assert_eq(qs_a1["audit_trace_id"], qs_a2["audit_trace_id"], "reproducible audit_trace_id")
+        assert_eq(len(qs_a1["com_r_heads"]), 64, "JSON quod_sampling includes 64-hex com_r_heads")
+        assert_eq(len(qs_a1["com_kv"]), 64, "JSON quod_sampling includes 64-hex com_kv")
         assert_eq(seen[-1]["logprobs"], True, "proxy auto-enabled logprobs=True for upstream")
-        print("  [PASS] 3. temperature=0.8 beacon-seeded exact 64,000 mbit surprisal + reproducible seed")
+        assert_eq(seen[-1]["n"], 1, "proxy forces n=1 upstream")
+        print("  [PASS] 3. temperature=0.8 beacon-seeded exact 64,000 mbit surprisal + commits + reproducible seed")
 
-        # 4. Live SSE streaming (`stream: true`)
+        # 4. Live SSE streaming (`stream: true`) with com_r_heads + com_kv on final chunk!
         sid_s = blake3_hex(b"QUOD-PROXY-SESSION-STREAM")
         req_s = urllib.request.Request(
             f"{base}/v1/chat/completions",
@@ -323,47 +361,101 @@ def main() -> None:
         assert_eq(final_qs["surprisal_millibits"], 64000, "streaming exact 64000 mbit surprisal")
         assert_eq(final_qs["token_count"], 32, "streaming token_count == 32")
         assert_eq(final_qs["session_id"], sid_s, "streaming session_id match")
-        print("  [PASS] 4. stream=true live SSE passthrough + final quod_sampling + [DONE]")
+        assert_eq(len(final_qs["com_r_heads"]), 64, "SSE final chunk emits 64-hex com_r_heads")
+        assert_eq(len(final_qs["com_kv"]), 64, "SSE final chunk emits 64-hex com_kv")
+        print("  [PASS] 4. stream=true live SSE passthrough + final quod_sampling (with com_r_heads/com_kv) + [DONE]")
 
-        # 5. Audit trace lookup + worker forward-hook ingestion
+        # 5. Exact (layer, pos) audit trace matching + pre-response staged ingest + immutable 409 post-response!
         target_layer = bytes.fromhex(beacon_hex)[0] % 28
         trace = _post_json(
             f"{base}/v1/audit-trace",
             {"session_id": sid_s, "layer": target_layer},
         )
         assert_true(trace["ok"], "audit-trace ok")
+        assert_eq(trace["exact_match"], True, "audit-trace exact_match == True")
         assert_eq(trace["session_id"], sid_s, "audit-trace session_id")
+        assert_eq(trace["com_r_heads"], final_qs["com_r_heads"], "SSE com_r_heads matches /v1/audit-trace")
+        assert_eq(trace["com_kv"], final_qs["com_kv"], "SSE com_kv matches /v1/audit-trace")
         assert_eq(trace["surprisal_millibits"], 64000, "audit-trace surprisal")
         assert_eq(trace["hidden_dim"], 3584, "audit-trace hidden_dim")
         assert_eq(len(trace["hidden_in_hash"]), 64, "audit-trace hidden_in_hash 64-hex")
         assert_eq(len(trace["hidden_out_hash"]), 64, "audit-trace hidden_out_hash 64-hex")
 
-        # Ingest raw forward-hook trace for layer 7, token_pos 3 (with valid Bearer token)
+        # Exact (layer, pos) miss MUST return HTTP 404 with exact_layer_pos_not_found (NEVER ok:true fallback!)
+        st_miss, body_miss = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_s, "layer": (target_layer + 1) % 28, "token_pos": 999},
+        )
+        assert_eq(st_miss, 404, "missing (layer, pos) returns HTTP 404")
+        assert_eq(body_miss.get("ok"), False, "missing (layer, pos) ok == False")
+        assert_eq(body_miss.get("exact_match"), False, "missing (layer, pos) exact_match == False")
+        assert_eq(body_miss.get("error"), "exact_layer_pos_not_found", "missing (layer, pos) error tag")
+
+        # Post-response /v1/audit-trace/ingest for already-sent session `sid_s` MUST fail with HTTP 409!
+        auth_hdr = {"Authorization": f"Bearer {ingest_token}"}
+        st_immut, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": sid_s, "layer": 7, "token_pos": 3},
+            headers=auth_hdr,
+        )
+        assert_eq(st_immut, 409, "post-response ingest overwrite rejected with HTTP 409")
+
+        # Pre-response staged ingest for a NEW session `sid_hook` merges on completion and pops immediately!
+        sid_hook = blake3_hex(b"QUOD-PROXY-SESSION-PRE-STAGED-HOOK")
         hook_hin = blake3_hex(b"RAW-BF16-LAYER7-IN")
         hook_hout = blake3_hex(b"RAW-BF16-LAYER7-OUT")
-        auth_hdr = {"Authorization": f"Bearer {ingest_token}"}
+        hook_com_r = blake3_hex(b"RAW-HOOK-COM-R-HEADS")
+        hook_com_kv = blake3_hex(b"RAW-HOOK-COM-KV")
         ing = _post_json(
             f"{base}/v1/audit-trace/ingest",
             {
-                "session_id": sid_s,
+                "session_id": sid_hook,
                 "layer": 7,
                 "token_pos": 3,
+                "com_r_heads": hook_com_r,
+                "com_kv": hook_com_kv,
                 "hidden_in_hash": hook_hin,
                 "hidden_out_hash": hook_hout,
                 "layer_commit": blake3_hex(b"RAW-LAYER7-COMMIT"),
             },
             headers=auth_hdr,
         )
-        assert_true(ing["ok"], "audit-trace ingest ok")
+        assert_true(ing["ok"], "pre-response audit-trace ingest ok")
+        res_hook = _post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Run with worker hook"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid_hook,
+            },
+        )
+        assert_eq(res_hook["quod_sampling"]["com_r_heads"], hook_com_r, "merged hook com_r_heads emitted in response")
+        assert_eq(res_hook["quod_sampling"]["com_kv"], hook_com_kv, "merged hook com_kv emitted in response")
         trace_hook = _post_json(
             f"{base}/v1/audit-trace",
-            {"session_id": sid_s, "layer": 7, "token_pos": 3},
+            {"session_id": sid_hook, "layer": 7, "token_pos": 3},
         )
         assert_eq(trace_hook["exact_match"], True, "ingested layer trace exact_match")
         assert_eq(trace_hook["hidden_in_hash"], hook_hin, "ingested hidden_in_hash matched")
         assert_eq(trace_hook["hidden_out_hash"], hook_hout, "ingested hidden_out_hash matched")
         assert_eq(trace_hook["trace_source"], "worker_forward_hook", "trace_source updated to worker_forward_hook")
-        print("  [PASS] 5. POST /v1/audit-trace + /v1/audit-trace/ingest hook merge verified")
+
+        # Staged payload was popped immediately: another request with same session_id does NOT see stale staged payload
+        res_hook_2 = _post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Second request must not see popped hook"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid_hook,
+            },
+        )
+        assert_true(
+            res_hook_2["quod_sampling"]["com_r_heads"] != hook_com_r,
+            "staged hook payload popped immediately after merge (no leak onto later requests)",
+        )
+        print("  [PASS] 5. Exact (layer, pos) 404 + pre-staged hook merge/pop + post-response 409 immutability verified")
 
         # 6. [H-8] Bearer auth enforcement on /v1/audit-trace/ingest + auto 0600 token file
         st_no_auth, _ = _post_json_status(
@@ -548,8 +640,80 @@ def main() -> None:
         assert_true("data: [DONE]" in raw_sse, "emits data: [DONE] after SSE error")
         print("  [PASS] 10. Oversized SSE line handled cleanly via SSE error + [DONE] (no post-header 502)")
 
+        # 11. [Wave 2] Force n=1 (reject n != 1 with 400), loopback Host/Origin on /v1/chat/completions,
+        #     handler socket timeout, credited-only ring (uncredited T=0 not stored), and clean 502 on bad JSON/logprob!
+        for bad_n in (0, 2, 8, True, "8"):
+            st_n, _ = _post_json_status(
+                f"{base}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Try n!=1"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "n": bad_n,
+                },
+            )
+            assert_eq(st_n, 400, f"n={bad_n!r} rejected with HTTP 400")
+
+        # Loopback Host & cross-origin Origin enforcement on /v1/chat/completions
+        conn_chat_host = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+        try:
+            b_chat = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+            conn_chat_host.putrequest("POST", "/v1/chat/completions", skip_host=True)
+            conn_chat_host.putheader("Host", "evil.example.com:8089")
+            conn_chat_host.putheader("Content-Type", "application/json")
+            conn_chat_host.putheader("Content-Length", str(len(b_chat)))
+            conn_chat_host.endheaders(b_chat)
+            r_ch = conn_chat_host.getresponse()
+            r_ch.read()
+            assert_eq(r_ch.status, 403, "non-loopback Host on /v1/chat/completions rejected with 403")
+        finally:
+            conn_chat_host.close()
+
+        st_chat_origin, _ = _post_json_status(
+            f"{base}/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}]},
+            headers={"Origin": "https://evil.example.com"},
+        )
+        assert_eq(st_chat_origin, 403, "cross-origin Origin on /v1/chat/completions rejected with 403")
+
+        # Uncredited greedy T=0 session MUST NOT be stored in credited-only audit trace ring!
+        st_greedy_trace, _ = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_greedy},
+        )
+        assert_eq(st_greedy_trace, 404, "uncredited T=0 trace not stored in credited-only ring")
+
+        # Handler socket timeout configured to 30s
+        assert_eq(proxy_srv.RequestHandlerClass.timeout, 30.0, "handler socket timeout == 30.0s")
+
+        # Exceptions inside _relay_json_response cleanly return HTTP 502 JSON (not hang/empty!)
+        st_badj, body_badj = _post_json_status(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Bad upstream JSON"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "user": "trigger-bad-json",
+            },
+        )
+        assert_eq(st_badj, 502, "malformed upstream JSON in _relay_json_response returns HTTP 502")
+        assert_eq(body_badj.get("ok"), False, "502 response is valid JSON with ok=False")
+
+        st_badlp, body_badlp = _post_json_status(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Positive logprob fail-closed"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "user": "trigger-positive-logprob",
+            },
+        )
+        assert_eq(st_badlp, 502, "positive logprob exception in _relay_json_response returns HTTP 502")
+        assert_eq(body_badlp.get("ok"), False, "502 positive-logprob response is valid JSON")
+        print("  [PASS] 11. Wave 2 hardening: n!=1->400, /v1/chat/completions Host/Origin->403, 30s timeout, credited-only ring, 502 ordering PASS")
+
         print("============================================================================")
-        print("  ALL 10 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 11 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()

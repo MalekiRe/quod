@@ -6,9 +6,9 @@
 //     alternating global & window=256 local attention, LayerNorm 1e-5, GELU,
 //     weight-tied lm_head) + KV cache + real GPT-2 BPE tokenizer!
 //   - Real BLAKE3-DRBG beacon-seeded multinomial sampling (`temperature > 0`)
-//     with exact real Shannon surprisal in millibits (`round(-log2(p) * 1000)`)
+//     with exact lower-bound Shannon surprisal in millibits (`floor(-log2(p) * 1000)`)
 //   - True token-by-token live SSE streaming (`"stream": true`)
-//   - Bounded 16-slot activation trace ring buffer & `POST /v1/audit-trace`
+//   - Bounded 256-slot credited-only activation trace ring buffer & `POST /v1/audit-trace`
 //   - Serves loopback-only OpenAI-compatible `POST /v1/chat/completions`,
 //     `POST /v1/audit-trace`, & `GET /health`
 // ============================================================================
@@ -17,7 +17,7 @@ use std::bytes::{ByteReader};
 use std::env::{var};
 use std::fs::{read};
 use std::host::{println, eprintln, exit, monotonic, Console, Process, ProcessEnvironment, Clock, FileRead};
-use std::intrinsics::{int_or, int_shl, int_shr};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr};
 use std::json::{Json};
 use std::net::{TcpListener, TcpStream, Net};
 use std::time::{Duration};
@@ -36,10 +36,10 @@ extern "C" {
     fn tanhf(x: f32) -> f32;
     fn exp(x: f64) -> f64;
     fn log2(x: f64) -> f64;
-    fn round(x: f64) -> f64;
+    fn floor(x: f64) -> f64;
 }
 
-pub const AUDIT_RING_CAP: usize = 16usize;
+pub const AUDIT_RING_CAP: usize = 256usize;
 pub const AUDIT_TRACE_MAX_POSITIONS: usize = 64usize;
 pub const STORIES_MAX_PROMPT_TOKENS: usize = 1024usize;
 pub const HTTP_MAX_CONTENT_LENGTH: u64 = 131072u64;
@@ -222,6 +222,16 @@ pub fn load_stories_model(path: &str) -> StoriesModel / {FileRead, Console, Proc
     let n_layers = st_read_u32(&mut r) as usize;
     let n_heads = st_read_u32(&mut r) as usize;
     let window_size = st_read_u32(&mut r) as usize;
+    if(vocab_size == 0usize
+        or { max_pos == 0usize }
+        or { hidden == 0usize }
+        or { inter == 0usize }
+        or { n_layers == 0usize }
+        or { n_heads == 0usize }
+        or { (hidden % n_heads) != 0usize }) {
+        eprintln("[serve-stories] Invalid GLTM header dimensions (zero or hidden % n_heads != 0)");
+        exit(6i32)
+    };
     let mut flags = Vec::with_capacity(n_layers);
     for(0..n_layers) { _ => Vec::push(&mut flags, st_read_u32(&mut r) == 1u32) };
     let wte = st_read_f32s(&mut r, vocab_size * hidden);
@@ -298,16 +308,47 @@ fn ss_bytes_u64_le(d: &[u8; 32], off: usize) -> u64 {
     out
 }
 
+pub fn ss_f32_is_finite(x: f32) -> Bool {
+    int_and(f32::to_bits(x), 0x7F800000u32) != 0x7F800000u32
+}
+
+pub fn ss_default_model_dir(model_subdir: &str) -> String / {ProcessEnvironment} {
+    match(var("XDG_DATA_HOME")) {
+        Ok(xdg) =>
+            if(xdg.len() > 0usize) {
+                return(xdg + "/quod/models/" + model_subdir, @ss_default_model_dir)
+            };,
+        Err(_) => ()
+    };
+    match(var("HOME")) {
+        Ok(h) =>
+            if(h.len() > 0usize) {
+                return(h + "/.local/share/quod/models/" + model_subdir, @ss_default_model_dir)
+            };,
+        Err(_) => ()
+    };
+    String::from("./models/") + model_subdir
+}
+
 pub fn sample_token_beacon_seeded(
     logits: &Vec<f32>,
     temp: f32,
     beacon_bytes: &[u8; 32],
     session_bytes: &[u8; 32],
     step: u32
-) -> (u32, u64) {
+) -> Option<(u32, u64)> {
     let n = logits.len();
     if(n == 0usize) {
-        return((0u32, 0u64), @sample_token_beacon_seeded)
+        return(None, @sample_token_beacon_seeded)
+    };
+    if(not(ss_f32_is_finite(temp)) or { temp < 0.0f32 } or { temp > 2.0f32 }) {
+        return(None, @sample_token_beacon_seeded)
+    };
+    // Fail-closed on ANY NaN, +Inf, or -Inf logit (NEVER silently emit token 0 with 0 surprisal!)
+    for(0..n) { i =>
+        if(not(ss_f32_is_finite(logits[i]))) {
+            return(None, @sample_token_beacon_seeded)
+        };
     };
 
     // Exact deterministic greedy argmax when temperature <= 0 (or below 1e-6 threshold)
@@ -320,7 +361,7 @@ pub fn sample_token_beacon_seeded(
                 best_id = vid as u32
             };
         };
-        return((best_id, 0u64), @sample_token_beacon_seeded)
+        return(Some((best_id, 0u64)), @sample_token_beacon_seeded)
     };
 
     // 1. Exact numerically stable f64 softmax(logits / temp) over full vocabulary
@@ -330,14 +371,23 @@ pub fn sample_token_beacon_seeded(
         let s = (logits[i] as f64) * inv_t;
         if(s > max_s) { max_s = s };
     };
+    if((max_s - max_s) != 0.0) {
+        return(None, @sample_token_beacon_seeded)
+    };
     let mut probs: Vec<f64> = Vec::with_capacity(n);
     let mut sum_e = 0.0;
     for(0..n) { i =>
         let e = unsafe { exp((logits[i] as f64) * inv_t - max_s) };
+        if((e - e) != 0.0) {
+            return(None, @sample_token_beacon_seeded)
+        };
         Vec::push(&mut probs, e);
         sum_e = sum_e + e
     };
-    let inv_sum = if(sum_e > 0.0) { 1.0 / sum_e } else { 0.0 };
+    if((sum_e - sum_e) != 0.0 or { sum_e <= 0.0 }) {
+        return(None, @sample_token_beacon_seeded)
+    };
+    let inv_sum = 1.0 / sum_e;
     for(0..n) { i =>
         probs[i] = probs[i] * inv_sum
     };
@@ -357,11 +407,15 @@ pub fn sample_token_beacon_seeded(
     // 3. Zero-probability-safe inverse-CDF walk
     let mut cdf = 0.0;
     let mut last_pos = 0u32;
+    let mut has_pos = false;
     let mut picked = 0u32;
     let mut found = false;
     for(0..n) { v =>
         let p = probs[v];
-        if(p > 0.0) { last_pos = v as u32 };
+        if(p > 0.0) {
+            last_pos = v as u32;
+            has_pos = true
+        };
         if(not(found)) {
             cdf = cdf + p;
             if(p > 0.0 and { cdf > u }) {
@@ -370,17 +424,24 @@ pub fn sample_token_beacon_seeded(
             };
         };
     };
+    if(not(found) and { not(has_pos) }) {
+        return(None, @sample_token_beacon_seeded)
+    };
     let tok = if(found) { picked } else { last_pos };
 
-    // 4. Exact real Shannon surprisal in millibits: round(-log2(p[tok]) * 1000)
+    // 4. Conservative lower-bound Shannon surprisal in millibits: floor(-log2(p[tok]) * 1000)
+    //    (matches Lean SpotSoundness.lean lower-bound invariant rather than rounding up!)
     let p_tok = probs[tok as usize];
-    let step_mb = if(p_tok > 0.0 and { p_tok < 1.0 }) {
+    if((p_tok - p_tok) != 0.0 or { p_tok <= 0.0 }) {
+        return(None, @sample_token_beacon_seeded)
+    };
+    let step_mb = if(p_tok < 1.0) {
         let s = (0.0 - unsafe { log2(p_tok) }) * 1000.0;
-        if(s > 0.0) { unsafe { round(s) } as u64 } else { 0u64 }
+        if(s > 0.0 and { (s - s) == 0.0 }) { unsafe { floor(s) } as u64 } else { 0u64 }
     } else {
         0u64
     };
-    (tok, step_mb)
+    Some((tok, step_mb))
 }
 
 // ============================================================================
@@ -837,6 +898,70 @@ pub fn ss_send_sse_delta_chunk(stream: &mut TcpStream, req_id: &str, model_name:
     let _ = TcpStream::write(stream, frame.as_bytes());
 }
 
+fn ss_bytes_to_lossy_utf8(bs: &Vec<u8>) -> String {
+    let n = bs.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n + 8usize);
+    let mut i = 0usize;
+    while({ i < n }) {
+        let b0 = bs[i];
+        if(b0 < 0x80u8) {
+            Vec::push(&mut out, b0);
+            i = i + 1usize
+        } else if(b0 >= 0xC2u8 and { b0 <= 0xDFu8 } and { i + 1usize < n } and { int_and(bs[i + 1usize], 0xC0u8) == 0x80u8 }) {
+            Vec::push(&mut out, b0);
+            Vec::push(&mut out, bs[i + 1usize]);
+            i = i + 2usize
+        } else if(b0 >= 0xE0u8 and { b0 <= 0xEFu8 } and { i + 2usize < n }
+            and { int_and(bs[i + 1usize], 0xC0u8) == 0x80u8 }
+            and { int_and(bs[i + 2usize], 0xC0u8) == 0x80u8 }) {
+            let mut single: Vec<u8> = Vec::with_capacity(3);
+            Vec::push(&mut single, b0);
+            Vec::push(&mut single, bs[i + 1usize]);
+            Vec::push(&mut single, bs[i + 2usize]);
+            match(String::from_utf8(single)) {
+                Ok(_) =>
+                    Vec::push(&mut out, b0);
+                    Vec::push(&mut out, bs[i + 1usize]);
+                    Vec::push(&mut out, bs[i + 2usize]);
+                    i = i + 3usize,
+                Err(_) =>
+                    Vec::push(&mut out, 0xEFu8); Vec::push(&mut out, 0xBFu8); Vec::push(&mut out, 0xBDu8);
+                    i = i + 1usize
+            }
+        } else if(b0 >= 0xF0u8 and { b0 <= 0xF4u8 } and { i + 3usize < n }
+            and { int_and(bs[i + 1usize], 0xC0u8) == 0x80u8 }
+            and { int_and(bs[i + 2usize], 0xC0u8) == 0x80u8 }
+            and { int_and(bs[i + 3usize], 0xC0u8) == 0x80u8 }) {
+            let mut single: Vec<u8> = Vec::with_capacity(4);
+            Vec::push(&mut single, b0);
+            Vec::push(&mut single, bs[i + 1usize]);
+            Vec::push(&mut single, bs[i + 2usize]);
+            Vec::push(&mut single, bs[i + 3usize]);
+            match(String::from_utf8(single)) {
+                Ok(_) =>
+                    Vec::push(&mut out, b0);
+                    Vec::push(&mut out, bs[i + 1usize]);
+                    Vec::push(&mut out, bs[i + 2usize]);
+                    Vec::push(&mut out, bs[i + 3usize]);
+                    i = i + 4usize,
+                Err(_) =>
+                    Vec::push(&mut out, 0xEFu8); Vec::push(&mut out, 0xBFu8); Vec::push(&mut out, 0xBDu8);
+                    i = i + 1usize
+            }
+        } else {
+            // Emit U+FFFD replacement character for incomplete or invalid trailing UTF-8 byte
+            Vec::push(&mut out, 0xEFu8);
+            Vec::push(&mut out, 0xBFu8);
+            Vec::push(&mut out, 0xBDu8);
+            i = i + 1usize
+        }
+    };
+    match(String::from_utf8(out)) {
+        Ok(s) => s,
+        Err(_) => String::new()
+    }
+}
+
 pub fn ss_flush_stream_token(
     stream: &mut TcpStream,
     tok: &QwenTokenizer,
@@ -856,9 +981,30 @@ pub fn ss_flush_stream_token(
             };,
         Err(_) =>
             if(pending.len() >= 8usize) {
-                *pending = Vec::new()
+                let piece = ss_bytes_to_lossy_utf8(pending);
+                *pending = Vec::new();
+                if(piece.len() > 0usize) {
+                    ss_send_sse_delta_chunk(stream, req_id, model_name, piece.as_str())
+                };
             };
     }
+}
+
+pub fn ss_flush_stream_trailing_utf8(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    req_id: &str,
+    model_name: &str
+) / {Net} {
+    if(pending.len() == 0usize) { return((), @ss_flush_stream_trailing_utf8) };
+    let piece = match(String::from_utf8(pending.clone())) {
+        Ok(s) => s,
+        Err(_) => ss_bytes_to_lossy_utf8(pending)
+    };
+    *pending = Vec::new();
+    if(piece.len() > 0usize) {
+        ss_send_sse_delta_chunk(stream, req_id, model_name, piece.as_str())
+    };
 }
 
 pub fn ss_send_sse_final_chunk(
@@ -871,10 +1017,15 @@ pub fn ss_send_sse_final_chunk(
     temp: f32,
     beacon_seeded: Bool,
     session_id_hex: &str,
-    audit_trace_id: &str
+    audit_trace_id: &str,
+    com_r_heads: &[u8; 32],
+    com_kv: &[u8; 32]
 ) / {Net} {
     let total_tokens = prompt_tokens + token_count;
-    let qs = ss_format_quod_sampling_json(surprisal_mb, token_count, temp, beacon_seeded, session_id_hex, audit_trace_id);
+    let qs = ss_format_quod_sampling_json_with_commits(
+        surprisal_mb, token_count, temp, beacon_seeded,
+        session_id_hex, audit_trace_id, com_r_heads, com_kv
+    );
     let frame = String::from("data: {\"id\":\"") + json_escape_utf8(req_id).as_str()
         + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape_utf8(model_name).as_str()
         + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]"
@@ -1052,8 +1203,8 @@ pub fn ss_extract_temperature(obj: &Json) -> f32 {
         Some(v) => match(v) {
             Json::Number(s) => match(ss_parse_f64(s.as_str())) {
                 Some(t) =>
-                    if(t <= 0.0) { 0.0f32 }
-                    else if(t > 100.0) { 100.0f32 }
+                    if(t != t or { (t - t) != 0.0 } or { t <= 0.0 }) { 0.0f32 }
+                    else if(t > 2.0) { 2.0f32 }
                     else { t as f32 },
                 None => 0.0f32
             },
@@ -1236,20 +1387,21 @@ pub fn ss_handle_audit_trace_http(stream: &mut TcpStream, body: &str, ring: &Aud
 
     let mut chosen = 0usize;
     let mut exact = false;
-    let mut layer_only_hit = false;
     for(0..ent.layer_traces.len()) { ti =>
         let lt = &ent.layer_traces[ti];
         if(lt.layer == want_layer and { lt.token_pos == want_pos }) {
             chosen = ti;
             exact = true
-        } else if(not(exact) and { not(layer_only_hit) } and { lt.layer == want_layer }) {
-            chosen = ti;
-            layer_only_hit = true
-        } else { () };
+        };
+    };
+
+    if(not(exact)) {
+        ss_send_json(stream, 404u32, "{\"ok\":false,\"exact_match\":false,\"error\":\"exact_layer_pos_not_found\"}");
+        return((), @ss_handle_audit_trace_http)
     };
 
     let lt = &ent.layer_traces[chosen];
-    let exact_s = if(exact) { "true" } else { "false" };
+    let exact_s = "true";
     let resp = String::from("{\"ok\":true")
         + ",\"session_id\":\"" + json_escape_utf8(ent.session_id_hex.as_str()).as_str() + "\""
         + ",\"audit_trace_id\":\"" + json_escape_utf8(ent.audit_trace_id.as_str()).as_str() + "\""
@@ -1306,7 +1458,7 @@ fn stories_generate_and_respond(
     let sid_hex = hex_32(&req.session_id);
     let beacon_hex = hex_32(&req.beacon);
     let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
-    let beacon_seeded = req.temperature > 0.000001f32;
+    let beacon_seeded = req.beacon_provided and { req.temperature >= 0.01f32 } and { req.temperature <= 2.0f32 };
 
     let pn = prompt_ids.len();
     if(pn == 0usize or { pn >= m.max_pos }) {
@@ -1322,11 +1474,7 @@ fn stories_generate_and_respond(
     let mut layer_traces: Vec<LayerActivationTrace> = Vec::with_capacity(layer_trace_cap);
     let mut layer_trace_next = 0usize;
     let mut pending_utf8: Vec<u8> = Vec::new();
-
-    if(req.stream) {
-        ss_send_sse_headers(stream);
-        ss_send_sse_role_chunk(stream, req_id.as_str(), "TinyStories-8M")
-    };
+    let mut sse_started = false;
 
     let mut pos = 0usize;
     let mut next_tok = 50256u32;
@@ -1339,12 +1487,23 @@ fn stories_generate_and_respond(
         );
         match(logits_opt) {
             Some(logits) =>
-                let (t_id, mb) = sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, 0u32);
-                next_tok = t_id;
-                next_step_mb = mb,
+                match(sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, 0u32)) {
+                    Some((t_id, mb)) =>
+                        next_tok = t_id;
+                        next_step_mb = mb,
+                    None =>
+                        ss_send_json(stream, 500u32, "{\"error\":\"Non-finite logit encountered during sampling\"}");
+                        return((0usize, 0u64), @stories_generate_and_respond)
+                },
             None => ()
         };
         pos = pos + 1usize
+    };
+
+    if(req.stream) {
+        ss_send_sse_headers(stream);
+        ss_send_sse_role_chunk(stream, req_id.as_str(), "TinyStories-8M");
+        sse_started = true
     };
 
     let mut generated: Vec<u32> = Vec::with_capacity(eff_max_new);
@@ -1368,9 +1527,19 @@ fn stories_generate_and_respond(
                 );
                 match(logits_opt) {
                     Some(logits) =>
-                        let (t_id, mb) = sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, step as u32);
-                        next_tok = t_id;
-                        next_step_mb = mb,
+                        match(sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, step as u32)) {
+                            Some((t_id, mb)) =>
+                                next_tok = t_id;
+                                next_step_mb = mb,
+                            None =>
+                                if(sse_started) {
+                                    let err_sse = "data: {\"error\":\"Non-finite logit encountered during sampling\"}\n\ndata: [DONE]\n\n";
+                                    let _ = TcpStream::write(stream, err_sse.as_bytes());
+                                } else {
+                                    ss_send_json(stream, 500u32, "{\"error\":\"Non-finite logit encountered during sampling\"}")
+                                };
+                                return((0usize, 0u64), @stories_generate_and_respond)
+                        },
                     None => done = true
                 };
                 pos = pos + 1usize
@@ -1384,29 +1553,32 @@ fn stories_generate_and_respond(
     );
     let target_layer = (req.beacon[0] as usize) % m.n_layers;
     let target_pos = if(pn > 0usize) { pn - 1usize } else { 0usize };
-    audit_ring_push(audit_ring, AuditTraceEntry {
-        audit_trace_id: audit_trace_id.clone(),
-        session_id_hex: sid_hex.clone(),
-        beacon_hex: beacon_hex,
-        model_name: String::from("TinyStories-8M"),
-        n_layers: m.n_layers,
-        hidden_dim: m.hidden,
-        inter_dim: m.inter,
-        prompt_tokens: pn,
-        token_count: tok_count,
-        surprisal_millibits: total_surprisal,
-        target_layer: target_layer,
-        target_token_pos: target_pos,
-        com_r_heads: com_r_heads,
-        com_kv: com_kv,
-        layer_traces: layer_traces,
-    });
+    if(beacon_seeded) {
+        audit_ring_push(audit_ring, AuditTraceEntry {
+            audit_trace_id: audit_trace_id.clone(),
+            session_id_hex: sid_hex.clone(),
+            beacon_hex: beacon_hex,
+            model_name: String::from("TinyStories-8M"),
+            n_layers: m.n_layers,
+            hidden_dim: m.hidden,
+            inter_dim: m.inter,
+            prompt_tokens: pn,
+            token_count: tok_count,
+            surprisal_millibits: total_surprisal,
+            target_layer: target_layer,
+            target_token_pos: target_pos,
+            com_r_heads: com_r_heads,
+            com_kv: com_kv,
+            layer_traces: layer_traces,
+        });
+    };
 
     if(req.stream) {
+        ss_flush_stream_trailing_utf8(stream, &mut pending_utf8, req_id.as_str(), "TinyStories-8M");
         ss_send_sse_final_chunk(
             stream, req_id.as_str(), "TinyStories-8M", pn, tok_count,
             total_surprisal, req.temperature, beacon_seeded,
-            sid_hex.as_str(), audit_trace_id.as_str()
+            sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv
         )
     } else {
         let reply = ss_trim(qwen_decode_tokens_to_string(tok, &generated).as_str());
@@ -1430,11 +1602,7 @@ fn stories_generate_and_respond(
 
 pub fn cli_serve_stories(argv: &Vec<String>) / {Console, Process, ProcessEnvironment, Clock, FileRead, Net} {
     let mut listen_addr = String::from("127.0.0.1:8088");
-    let default_dir = match(var("HOME")) {
-        Ok(h) => h + "/.local/share/quod/models/TinyStories-8M",
-        Err(_) => String::from("/home/malek/.local/share/quod/models/TinyStories-8M")
-    };
-    let mut model_dir = default_dir;
+    let mut model_dir = ss_default_model_dir("TinyStories-8M");
     let n = argv.len();
     let mut i = 2usize;
     while({ i < n }) {
