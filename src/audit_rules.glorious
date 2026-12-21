@@ -25,7 +25,8 @@ use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
 use ledger::{
     MIN_INFERENCE_BOND,
     Ledger, SlashRecord, SLASH_REASON_SPOTZK,
-    ledger_active_bond, ledger_slash_bond, ledger_slash_bond_with_bounty,
+    ledger_active_bond, ledger_total_slashable_bond, ledger_slash_bond, ledger_slash_bond_with_bounty,
+    compute_spotzk_evidence_hash,
     encode_spotzk_receipt_violation_evidence, encode_spotzk_r2_r3_conflict_evidence,
     verify_spotzk_fraud_evidence_bytes,
     push_u32_le_buf, push_u64_le_buf, push_bytes32,
@@ -528,6 +529,30 @@ pub fn bond_rules_check_solvency_v33(
     let f_day = bond_rules_rolling_day_flops(st, curr_epoch, curr_epoch_flops);
     bond_rules_check_rule1(st.w_active_flops, st.w_pending_flops + pending_new_weight, bond_units)
         and { bond_rules_check_rule2(st.current_kappa, f_day, bond_units) }
+}
+
+// Complete Lean `Core.lean` 3-Inequality Solvency + Burn-Floor Check:
+//   1) 4 * (W_act + W_pend) <= B
+//   2) 80 * kappa * F_day <= B
+//   3) kappa * F_day <= 4 * burn_day
+pub fn audit_check_solvency_with_burn(
+    w_act: f64,
+    w_pend: f64,
+    kappa: f64,
+    f_day: f64,
+    burn_day: f64,
+    bond: f64,
+) -> Bool {
+    if(not(f64_is_finite(burn_day)) or { burn_day < 0.0 }) {
+        return(false, @audit_check_solvency_with_burn)
+    };
+    let lhs_burn = kappa * f_day;
+    let rhs_burn = 4.0 * burn_day;
+    bond_rules_check_rule1(w_act, w_pend, bond)
+        and { bond_rules_check_rule2(kappa, f_day, bond) }
+        and { f64_is_finite(lhs_burn) }
+        and { f64_is_finite(rhs_burn) }
+        and { lhs_burn <= rhs_burn }
 }
 
 // ---- Abstain-Safe Active-Stake Weighted-Median `kappa` Update ----
@@ -1583,17 +1608,32 @@ fn pfx_v33_is_dup(reg: &PrefixWindowRegistryV33, key: &[u8; 32]) -> Bool {
     }
 }
 
+pub const PFX_REG_MAX_INSERTS_PER_BUCKET: usize = 32000usize;
+
+fn pfx_v33_curr_bucket_len(reg: &PrefixWindowRegistryV33) -> usize {
+    if((reg.curr_epoch % 2u32) == 0u32) {
+        Vec::len(&reg.keys_even)
+    } else {
+        Vec::len(&reg.keys_odd)
+    }
+}
+
 fn pfx_v33_insert_curr(reg: &mut PrefixWindowRegistryV33, key: [u8; 32]) {
     if((reg.curr_epoch % 2u32) == 0u32) {
-        Vec::push(&mut reg.keys_even, key)
+        if(Vec::len(&reg.keys_even) < PFX_REG_MAX_INSERTS_PER_BUCKET) {
+            Vec::push(&mut reg.keys_even, key)
+        };
     } else {
-        Vec::push(&mut reg.keys_odd, key)
+        if(Vec::len(&reg.keys_odd) < PFX_REG_MAX_INSERTS_PER_BUCKET) {
+            Vec::push(&mut reg.keys_odd, key)
+        };
     }
 }
 
 // Atomic input-only deduplication (strictly `H(model_id || provider_pk || token_seq_root || prng_seed_or_u0)`):
 //   NEVER touches `com_r_heads` or `com_kv` or `R_H^(L)`!
 //   HIGH-2: Rejects backward `curr_epoch < reg.curr_epoch` & enforces `is_epoch_in_grace_window(comm.epoch_id, reg.curr_epoch)`!
+//   Caps inserts per epoch bucket at 32,000 so 2 buckets <= 64,000 < 65,536 deserializer cap (can NEVER self-brick)!
 pub fn prefix_registry_v33_try_register(
     reg: &mut PrefixWindowRegistryV33,
     curr_epoch: u32,
@@ -1604,6 +1644,10 @@ pub fn prefix_registry_v33_try_register(
     };
     prefix_registry_v33_advance_epoch(reg, curr_epoch);
     if(not(is_epoch_in_grace_window(comm.epoch_id, reg.curr_epoch))) {
+        return(false, @prefix_registry_v33_try_register)
+    };
+    // Cap per-epoch bucket strictly <= 32,000 keys (each insert adds 2 keys -> check +2 <= 32000)
+    if(pfx_v33_curr_bucket_len(reg) + 2usize > PFX_REG_MAX_INSERTS_PER_BUCKET) {
         return(false, @prefix_registry_v33_try_register)
     };
     let zero = bytes32_zero();
@@ -2110,8 +2154,9 @@ fn verdict_slash_provider_v33(
     expected_r2_heads_root: &[u8; 32],
     proof_sub: &V33Round3ProofSubmission,
 ) -> TargetedAuditVerdictV33 {
-    Vec::push(&mut transcript_reg.slashed_sessions, receipt.session_id);
-    let bond_now = ledger_active_bond(ledger, &receipt.provider_pk);
+    // Unify slashable bond calculation with consensus (`ledger_total_slashable_bond`) so adjudicator
+    // and `ledger_apply_slash_record` ALWAYS agree on the exact slashable bond amount!
+    let bond_now = ledger_total_slashable_bond(ledger, &receipt.provider_pk);
     let z = bytes32_zero();
     let req_opt = if(ct_eq_32(requester_pk, &z)) { None } else { Some(*requester_pk) };
     let ev_opt = build_verifiable_spotzk_evidence(
@@ -2120,10 +2165,14 @@ fn verdict_slash_provider_v33(
     );
     match(ev_opt) {
         Some(ev_bytes) =>
-            let ev_hash = b3_hash(Vec::as_slice(&ev_bytes));
+            let ev_hash = compute_spotzk_evidence_hash(requester_pk, &ev_bytes);
             let (slashed_actual, bounty, burned) = ledger_slash_bond_with_bounty(
                 ledger, &receipt.provider_pk, req_opt, bond_now, SLASH_REASON_SPOTZK, &ev_bytes,
             );
+            // ONLY insert into `slashed_sessions` after evidence is built AND settlement succeeds!
+            if(slashed_actual > 0u128) {
+                Vec::push(&mut transcript_reg.slashed_sessions, receipt.session_id);
+            };
             let srec = if(slashed_actual > 0u128) {
                 Some(SlashRecord {
                     provider_pk: receipt.provider_pk,
@@ -2148,7 +2197,8 @@ fn verdict_slash_provider_v33(
                 slash_record: srec,
             },
         None =>
-            // No self-contained on-chain fraud witness attached -> refuse to fabricate an unverified SlashRecord!
+            // No self-contained on-chain fraud witness attached -> do NOT poison `slashed_sessions`
+            // and refuse to fabricate an unverified SlashRecord!
             TargetedAuditVerdictV33 {
                 receipt_valid: true,
                 request_rejected_invalid: false,
