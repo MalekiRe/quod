@@ -243,10 +243,13 @@ def main() -> None:
         assert_eq(res_a["u0_prefix_digest"], py_u0, "Cross-lang u0_prefix_digest parity")
 
         # [CRITICAL-5] Cross-invocation Mode A replay across a separate `quod-cpu` process -> 100% BLOCKED!
+        tap_a_rep = mw.begin_request("req-a-replay")
+        tap_a_rep.record_layer_step(0, layer_act_1)
         rc_a_rep, res_a_rep = mw.finalize_request(
             mode="mode_a",
             tokens=tokens_a,
             prefill_len=prefill_len,
+            request_id="req-a-replay",
             sampler=sampler_a,
             file_format="kv",
         )
@@ -301,10 +304,13 @@ def main() -> None:
         tokens_c = hdr_c.inject_into_prefill(base_prefill, sid_pos=4)
         assert_true(hdr_c.verify_tokens(tokens_c, sid_pos=4), "Local QuodModeCHeader verify")
 
+        tap_c = mw.begin_request("req-c-1")
+        tap_c.record_layer_step(0, layer_act_1)
         rc_c, res_c = mw.finalize_request(
             mode="mode_c",
             tokens=tokens_c,
             prefill_len=len(tokens_c),
+            request_id="req-c-1",
             sid_pos=4,
             client_salt=mode_c_nonce,
             file_format="kv",
@@ -316,10 +322,13 @@ def main() -> None:
         assert_eq(res_c["prng_seed"], non_mode_a_prng_seed_tag(MODE_C_PREFILL).hex(), "Mode C prng_seed tag parity")
 
         # [CRITICAL-5] Cross-invocation Mode C replay -> 100% BLOCKED!
+        tap_c_rep = mw.begin_request("req-c-replay")
+        tap_c_rep.record_layer_step(0, layer_act_1)
         rc_c_rep, res_c_rep = mw.finalize_request(
             mode="mode_c",
             tokens=tokens_c,
             prefill_len=len(tokens_c),
+            request_id="req-c-replay",
             sid_pos=4,
             client_salt=mode_c_nonce,
             file_format="json",
@@ -333,10 +342,13 @@ def main() -> None:
         # --------------------------------------------------------------------
         tampered_c = list(tokens_c)
         tampered_c[4 + 3] = (tampered_c[4 + 3] + 1) % vocab_size
+        tap_ct = mw.begin_request("req-c-tampered")
+        tap_ct.record_layer_step(0, layer_act_1)
         rc_ct, res_ct = mw.finalize_request(
             mode="mode_c",
             tokens=tampered_c,
             prefill_len=len(tampered_c),
+            request_id="req-c-tampered",
             sid_pos=4,
             client_salt=mode_c_nonce,
         )
@@ -352,10 +364,13 @@ def main() -> None:
             nonce=mode_c_nonce,
         )
         stale_tokens_c = stale_hdr.inject_into_prefill(base_prefill, sid_pos=4)
+        tap_cs = mw.begin_request("req-c-stale")
+        tap_cs.record_layer_step(0, layer_act_1)
         rc_cs, res_cs = mw.finalize_request(
             mode="mode_c",
             tokens=stale_tokens_c,
             prefill_len=len(stale_tokens_c),
+            request_id="req-c-stale",
             sid_pos=4,
             client_salt=mode_c_nonce,
         )
@@ -376,10 +391,13 @@ def main() -> None:
             assert_eq(mb, 0, "Unsubsidized surprisal == 0")
             out_tokens_u.append(tok)
         tokens_u = prompt_tokens + out_tokens_u
+        tap_u = mw.begin_request("req-unsub-1")
+        tap_u.record_layer_step(0, layer_act_1)
         rc_u, res_u = mw.finalize_request(
             mode="unsub",
             tokens=tokens_u,
             prefill_len=prefill_len,
+            request_id="req-unsub-1",
             sampler=sampler_u,
         )
         assert_eq(rc_u, 0, f"Unsubsidized +0.0 accepted exit code 0 (got {res_u})")
@@ -413,18 +431,25 @@ def main() -> None:
         # --------------------------------------------------------------------
         oov_tokens = list(tokens_a)
         oov_tokens[3] = vocab_size
-        rc_oov, res_oov = mw.finalize_request(mode="mode_a", tokens=oov_tokens, prefill_len=prefill_len, sampler=sampler_a)
+        tap_oov = mw.begin_request("req-oov")
+        tap_oov.record_layer_step(0, layer_act_1)
+        rc_oov, res_oov = mw.finalize_request(mode="mode_a", tokens=oov_tokens, prefill_len=prefill_len, request_id="req-oov", sampler=sampler_a)
         assert_eq(rc_oov, 2, "OOV prompt token rejected with exit code 2")
 
-        rc_s24, res_s24 = mw.finalize_request(mode="mode_a", tokens=tokens_a[:24], prefill_len=12, sampler=sampler_a)
+        tap_s24 = mw.begin_request("req-s24")
+        tap_s24.record_layer_step(0, layer_act_1)
+        rc_s24, res_s24 = mw.finalize_request(mode="mode_a", tokens=tokens_a[:24], prefill_len=12, request_id="req-s24", sampler=sampler_a)
         assert_eq(rc_s24, 2, "seq_len=24 rejected with exit code 2")
 
-        rc_zd, res_zd = mw.finalize_request(mode="mode_a", tokens=tokens_a, prefill_len=prefill_len, sampler=sampler_a, zero_drift_ok=False)
+        tap_zd = mw.begin_request("req-zd")
+        tap_zd.record_layer_step(0, layer_act_1)
+        rc_zd, res_zd = mw.finalize_request(mode="mode_a", tokens=tokens_a, prefill_len=prefill_len, request_id="req-zd", sampler=sampler_a, zero_drift_ok=False)
         assert_eq(rc_zd, 2, "zero_drift_ok=false rejected with exit code 2")
         print(f"  [PASS] 9. OOV ({res_oov['reason']}), seq_len=24 ({res_s24['reason']}), zero_drift=false ({res_zd['reason']}) REJECTED")
 
         # --------------------------------------------------------------------
-        # Test 12: [HIGH-8] `active_vocab_cap` masking & NaN/Inf fail-closed!
+        # Test 12: [HIGH-8 + Wave 2] `active_vocab_cap`, floor surprisal, tuple KV hook,
+        #          fail-closed finalize_request, & NaN/Inf fail-closed!
         # --------------------------------------------------------------------
         cap_sampler = mw.make_sampler(mode="mode_a", client_salt=5555, prefill_len=prefill_len, temperature=1.0, active_vocab_cap=16)
         capped_logits = [0.0] * 64
@@ -433,6 +458,63 @@ def main() -> None:
         for _ in range(16):
             tok_c, _ = cap_sampler.sample_step(capped_logits)
             assert_true(0 <= tok_c < 16, f"active_vocab_cap=16 masks tokens >= 16 (got {tok_c})")
+
+        # Wave 2: Conservative lower-bound math.floor(-math.log2(p) * 1000.0) matching Lean!
+        # 3 equal logits -> p = 1/3 -> -log2(1/3)*1000 = 1584.9625... -> floor = 1584 (NOT 1585!)
+        floor_sampler = mw.make_sampler(mode="mode_a", client_salt=5556, prefill_len=prefill_len, temperature=1.0)
+        _, floor_mb = floor_sampler.sample_step([0.0, 0.0, 0.0])
+        assert_eq(floor_mb, 1584, "p=1/3 uses conservative floor(-log2(p)*1000) == 1584")
+
+        # Wave 2: Tuple KV `(k_tensor, v_tensor)` handling inside PyTorch forward hook!
+        class _FakeLayerMod:
+            def __init__(self) -> None:
+                self._hooks = []
+
+            def register_forward_hook(self, fn):
+                self._hooks.append(fn)
+                class _Handle:
+                    def remove(_self):
+                        pass
+                return _Handle()
+
+            def fire(self, out):
+                for fn in self._hooks:
+                    fn(self, (), out)
+
+        fake_mod = _FakeLayerMod()
+        tap_kv = QuodLayerCommitmentTap(model_id.hex())
+        tap_nokv = QuodLayerCommitmentTap(model_id.hex())
+        assert_eq(tap_kv.register_torch_hooks(None, [fake_mod]), 1, "register_torch_hooks attached 1 hook")
+        k_buf = b"\x01\x02\x03\x04" * 8
+        v_buf = b"\x05\x06\x07\x08" * 8
+        fake_mod.fire((layer_act_1, (k_buf, v_buf)))
+        tap_nokv.record_layer_step(0, layer_act_1, None)
+        assert_eq(tap_kv.layers_tapped, 1, "tuple kv forward hook recorded layer")
+        assert_true(tap_kv.com_kv_hex != tap_nokv.com_kv_hex, "tuple kv commits (k, v) bytes distinctly from kv=None")
+        assert_eq(tap_kv.com_r_heads_hex, tap_nokv.com_r_heads_hex, "tuple kv preserves identical com_r_heads")
+
+        # Wave 2: finalize_request fails closed instead of substituting fresh INIT tap!
+        unknown_raised = False
+        try:
+            mw.finalize_request(mode="unsub", tokens=tokens_u, prefill_len=prefill_len, request_id="never-begun", sampler=sampler_u)
+        except KeyError:
+            unknown_raised = True
+        assert_true(unknown_raised, "finalize_request raises KeyError on unknown request_id (no INIT fallback)")
+
+        missing_raised = False
+        try:
+            mw.finalize_request(mode="unsub", tokens=tokens_u, prefill_len=prefill_len, sampler=sampler_u)
+        except ValueError:
+            missing_raised = True
+        assert_true(missing_raised, "finalize_request raises ValueError when both request_id and layer_tap omitted")
+
+        untapped_raised = False
+        try:
+            mw.begin_request("req-untapped")
+            mw.finalize_request(mode="unsub", tokens=tokens_u, prefill_len=prefill_len, request_id="req-untapped", sampler=sampler_u)
+        except ValueError:
+            untapped_raised = True
+        assert_true(untapped_raised, "finalize_request raises ValueError on untapped INIT tap (layers_tapped == 0)")
 
         # NaN / +Inf / -Inf fail closed: raise ValueError AND mark zero_drift_ok = False!
         for bad_val, label in ((float("nan"), "NaN"), (float("inf"), "+Inf"), (float("-inf"), "-Inf")):
@@ -446,7 +528,7 @@ def main() -> None:
                 raised = True
             assert_true(raised, f"Sampler raises ValueError on {label} logit")
             assert_eq(bad_sampler.zero_drift_ok, False, f"Sampler sets zero_drift_ok=False on {label} logit")
-        print("  [PASS] 10. QuodBeaconSampler active_vocab_cap masking + NaN/+Inf/-Inf fail-closed PASS")
+        print("  [PASS] 10. QuodBeaconSampler active_vocab_cap + floor surprisal + tuple KV hook + fail-closed finalize_request + NaN/Inf PASS")
 
         # --------------------------------------------------------------------
         # Test 13: [CRITICAL-6 + HIGH-9] CLI & Parser Security Regression Suite!

@@ -598,7 +598,8 @@ class QuodBeaconSampler:
                 p_tok = probs[tok]
                 if not math.isfinite(p_tok) or p_tok <= 0.0:
                     raise ValueError(f"Sampled token {tok} has non-positive probability p_tok={p_tok!r}")
-                step_mb = max(0, int(round(-math.log2(p_tok) * 1000.0)))
+                # Conservative lower-bound surprisal matching Lean `SpotSoundness.lean`
+                step_mb = max(0, int(math.floor(-math.log2(p_tok) * 1000.0)))
         except ValueError:
             self.zero_drift_ok = False
             raise
@@ -811,12 +812,27 @@ class QuodSidecarClient:
 # 4. `QuodLayerCommitmentTap`: Engine-Agnostic Forward-Hook Wrapper
 # ============================================================================
 
+def _is_pure_numeric_seq(seq: Any) -> bool:
+    for item in seq:
+        if isinstance(item, (list, tuple)):
+            if not _is_pure_numeric_seq(item):
+                return False
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            continue
+        else:
+            return False
+    return True
+
+
 def _tensor_to_canonical_bytes(x: Any) -> bytes:
     """
-    Convert a PyTorch Tensor, NumPy ndarray, bytes, or Python sequence to deterministic bytes.
+    Convert a PyTorch Tensor, NumPy ndarray, bytes, tuple/list of tensors (e.g. KV cache
+    ``(k_tensor, v_tensor)``), or Python numeric sequence to deterministic bytes.
     For PyTorch tensors (including ``bfloat16`` and ``float8_e4m3fn`` / ``float8_e5m2``),
     hashes the exact raw device/host memory bytes via ``view(torch.uint8)`` with ZERO float32 cast!
     """
+    if x is None:
+        return b"QUOD-NONE"
     if isinstance(x, (bytes, bytearray, memoryview)):
         return bytes(x)
     if hasattr(x, "detach"):  # PyTorch Tensor
@@ -826,15 +842,22 @@ def _tensor_to_canonical_bytes(x: Any) -> bytes:
     if hasattr(x, "tobytes"):  # NumPy ndarray
         return x.tobytes()
     if isinstance(x, (list, tuple)):
-        flat: List[float] = []
-        def _flatten(seq: Any) -> None:
-            for item in seq:
-                if isinstance(item, (list, tuple)):
-                    _flatten(item)
-                else:
-                    flat.append(float(item))
-        _flatten(x)
-        return struct.pack(f"<{len(flat)}f", *flat)
+        if len(x) > 0 and _is_pure_numeric_seq(x):
+            flat: List[float] = []
+            def _flatten(seq: Any) -> None:
+                for item in seq:
+                    if isinstance(item, (list, tuple)):
+                        _flatten(item)
+                    else:
+                        flat.append(float(item))
+            _flatten(x)
+            return struct.pack(f"<{len(flat)}f", *flat)
+        parts = [b"QUOD-TUPLE-V1", struct.pack("<I", len(x))]
+        for item in x:
+            ib = _tensor_to_canonical_bytes(item)
+            parts.append(struct.pack("<Q", len(ib)))
+            parts.append(ib)
+        return b"".join(parts)
     return str(x).encode("utf-8")
 
 
@@ -907,8 +930,17 @@ class QuodLayerCommitmentTap:
                 def _make_hook(layer_i: int) -> Callable[..., None]:
                     def _hook(_module: Any, _inputs: Any, output: Any) -> None:
                         if isinstance(output, tuple):
+                            if len(output) == 0:
+                                return
                             hidden = output[0]
-                            kv = output[1] if len(output) > 1 else None
+                            if len(output) == 2:
+                                kv = output[1]
+                            elif len(output) > 2:
+                                kv = output[1:]
+                            else:
+                                kv = None
+                            if isinstance(kv, tuple) and all(v is None for v in kv):
+                                kv = None
                         else:
                             hidden, kv = output, None
                         self.record_layer_step(layer_i, hidden, kv)
@@ -1060,10 +1092,21 @@ class VllmOpenAIMiddleware:
         if layer_tap is not None:
             tap = layer_tap
         elif request_id is not None:
-            tap = self._request_taps.pop(request_id, None) or QuodLayerCommitmentTap(self.model_id_hex)
+            tap = self._request_taps.pop(request_id, None)
+            if tap is None:
+                raise KeyError(
+                    f"No active request tap for request_id={request_id!r} (fail-closed; refusing fresh INIT tap)"
+                )
         else:
-            # Always use a fresh isolated tap if no request_id/tap was supplied
-            tap = QuodLayerCommitmentTap(self.model_id_hex)
+            raise ValueError(
+                "finalize_request requires an active request_id or explicit layer_tap (fail-closed)"
+            )
+
+        if tap.layers_tapped == 0:
+            tap.remove_hooks()
+            raise ValueError(
+                "Cannot finalize_request with an untapped INIT QuodLayerCommitmentTap (layers_tapped == 0)"
+            )
 
         if sampler is not None:
             temp_bits_hex = f"{sampler.temp_bits:016x}"
