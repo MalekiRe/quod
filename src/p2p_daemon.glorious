@@ -26,7 +26,7 @@ use ledger::{
     CONSENSUS_KIND_POR, GOV_OP_PROPOSE_WORKLOAD, GOV_OP_REGISTER_POR_REPLICA,
     Block, BlockHeader, Transaction, GovernanceOp, Ledger, ChainManager,
     LedgerPorModel, LedgerPorReplica, ChainSubmitResult,
-    chain_submit_block, block_header_hash, tx_id, clone_block, clone_tx, clone_gov_op,
+    chain_submit_block, cm_block_reaches_genesis, block_header_hash, tx_id, clone_block, clone_tx, clone_gov_op,
     verify_block_proposer_sig,
     ledger_from_genesis, ledger_copy_registries, ledger_apply_block,
     ledger_register_por_model, ledger_register_por_replica,
@@ -107,6 +107,7 @@ pub const P2P_MAX_PEERS_PER_LOOPBACK: usize   = 32usize;
 pub const P2P_GETDATA_MIN_INTERVAL_NS: i64    = 2000000000i64;   // 1 GETDATA per 2s per peer
 pub const P2P_GETDATA_MAX_BLOCKS: usize       = 8usize;
 pub const P2P_GETDATA_MAX_FRAGS: usize        = 1600usize; // [R2 M2] Strictly below 2048 pkt/s receiver window!
+pub const P2P_SYNC_CURSOR_MAX_RETRIES: u32    = 8u32;      // [FP4 A-H1] Bounded stall retry cap per cursor height
 pub const P2P_BLOCK_FUTURE_SKEW_SECS: u64     = 120u64;    // [R2 H9] 2-minute live gossip future-skew bound!
 pub const P2P_MAX_PENDING_POR_REGS: usize     = 64usize;
 pub const P2P_MAX_PENDING_POR_BLOCKS: usize   = 16usize;
@@ -162,6 +163,7 @@ pub struct LivePeer {
     pub win_pkts: u64,
     pub sync_backoff_steps: u64,
     pub sync_cursor_h: u64,
+    pub sync_cursor_retries: u32,
     pub orphan_pending_sync: Bool,
     pub has_synced_blocks: Bool,
     pub transient_infer: Bool,
@@ -490,6 +492,7 @@ fn p2p_upsert_peer(p2p: &mut P2pDaemonState, sa: SocketAddr, now_ns: i64, mark_v
                 win_pkts: 0u64,
                 sync_backoff_steps: 0u64,
                 sync_cursor_h: 0u64,
+                sync_cursor_retries: 0u32,
                 orphan_pending_sync: false,
                 has_synced_blocks: false,
                 transient_infer: false,
@@ -1062,6 +1065,12 @@ fn p2p_compute_sync_backoff(steps: u64, active_h: u64) -> u64 {
     if(backoff > active_h) { active_h } else { backoff }
 }
 
+// [FP4 A-H1] True root-connectivity check for fork recovery:
+// returns `true` iff `blk_hash` is in `cm.active.canonical_hashes` OR traces cleanly to genesis!
+fn p2p_block_is_connected_to_genesis(cm: &ChainManager, blk_hash: &[u8; 32]) -> Bool {
+    cm_block_reaches_genesis(cm, blk_hash)
+}
+
 fn cm_knows_block_hash(cm: &ChainManager, h: &[u8; 32]) -> Bool {
     let z = bytes32_zero();
     if(ct_eq_32(h, &z) or { ct_eq_32(h, &cm.active.tip_hash) }) {
@@ -1395,16 +1404,6 @@ fn block_parent_is_known(cm: &ChainManager, parent_hash: &[u8; 32]) -> Bool {
     false
 }
 
-fn ledger_has_por_replica_for_provider(st: &WalletRpcState, provider_pk: &[u8; 32]) -> Bool {
-    let nr = Vec::len(&st.chain.active.registered_por_replicas);
-    for(0..nr) { i =>
-        if(ct_eq_32(&st.chain.active.registered_por_replicas[i].provider_pk, provider_pk)) {
-            return(true, @ledger_has_por_replica_for_provider)
-        };
-    };
-    false
-}
-
 fn buffer_pending_por_block(p2p: &mut P2pDaemonState, blk: Block, raw_frame: &Vec<u8>, peer_addr: &str) {
     let bh = block_header_hash(&blk.header);
     let n = Vec::len(&p2p.pending_por_blocks);
@@ -1515,6 +1514,7 @@ fn drain_pending_por_blocks(
     p2p: &mut P2pDaemonState,
     st: &mut WalletRpcState
 ) / {Console, Net, FileWrite, FileChange, FileMetadata} {
+    if(st.storage_failed) { return((), @drain_pending_por_blocks) };
     let n = Vec::len(&p2p.pending_por_blocks);
     if(n == 0usize) { return((), @drain_pending_por_blocks) };
     let mut items: Vec<PendingPorBlock> = Vec::with_capacity(n);
@@ -1531,11 +1531,16 @@ fn drain_pending_por_blocks(
     p2p.pending_por_blocks = Vec::new();
     let mut still_waiting: Vec<PendingPorBlock> = Vec::new();
     for(0..Vec::len(&items)) { i =>
-        let ppk = items[i].blk.header.proposer_pk;
-        if(ledger_has_por_replica_for_provider(st, &ppk)) {
+        // [FP4 A-M1] Exact `replica_id` match (NEVER provider_pk presence!)
+        let has_exact_replica = match(extract_block_por_replica_id(&items[i].blk)) {
+            Some(rid) => ledger_find_por_replica(&st.chain.active, &rid).is_some(),
+            None => false
+        };
+        if(not(st.storage_failed) and { has_exact_replica }) {
             let blk_copy = clone_block(&items[i].blk);
             let submitted_hash = block_header_hash(&blk_copy.header);
             let prev_tip = st.chain.active.tip_hash;
+            let old_h = st.chain.active.height;
             let raw_f = items[i].raw_frame.clone();
             let p_addr = items[i].peer_addr.clone();
             match(chain_submit_block(&mut st.chain, clone_block(&blk_copy))) {
@@ -1571,7 +1576,11 @@ fn drain_pending_por_blocks(
                     let cdir = chain_dir_path(st);
                     if(not(save_chain_to_disk_force(cdir.as_str(), &st.chain.active))) {
                         eprintln("[quod] CRITICAL: storage persistence failed on pending PoR block reorg");
-                        st.storage_failed = true
+                        st.storage_failed = true;
+                        let safe_h = if(old_h > depth) { old_h - depth } else { 0u64 };
+                        if(safe_h < st.last_durable_height) {
+                            st.last_durable_height = safe_h
+                        };
                     } else {
                         st.last_durable_height = st.chain.active.height;
                         rehydrate_wallet_provider_bonds(st);
@@ -1783,33 +1792,43 @@ fn handle_authenticated_p2p_frame(
                         // H8: Gossip ONLY the newly arrived PoR registration once!
                         p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str())
                     };
-                    // [Astra H2] Retry any valid PoR blocks buffered waiting for this prerequisite registration!
-                    drain_pending_por_blocks(udp, p2p, st);
-                    // [R2 H7] ALSO promote any previously stored orphan branch that can now validate!
-                    match(p2p_try_promote_best_valid_tip(&mut st.chain)) {
-                        Some((_depth, disc_ops)) =>
-                            p2p.peers[pidx].sync_backoff_steps = 0u64;
-                            p2p.peers[pidx].sync_cursor_h = 0u64;
-                            p2p.peers[pidx].orphan_pending_sync = false;
-                            drain_pending_por_regs(st, p2p);
-                            requeue_disconnected_gov_ops(st, &disc_ops);
-                            drain_unmatched_gov_ops(udp, p2p, st);
-                            let cdir = chain_dir_path(st);
-                            if(not(save_chain_to_disk_force(cdir.as_str(), &st.chain.active))) {
-                                eprintln("[quod] CRITICAL: storage persistence failed on PoR orphan branch promotion");
-                                st.storage_failed = true
-                            } else {
-                                st.last_durable_height = st.chain.active.height;
-                                rehydrate_wallet_provider_bonds(st);
-                                reconstruct_wallet_tx_log(st);
-                                let nb_p = Vec::len(&st.chain.active.blocks);
-                                if(nb_p > 0usize) {
-                                    let tip_f = encode_p2p_block(&st.chain.active.blocks[nb_p - 1usize]);
-                                    p2p_broadcast_frame(udp, p2p, &tip_f, "")
-                                };
-                            },
-                        None => ()
-                    }
+                    // [Astra H2 & FP4 A-M2] Gate pending PoR block drain & orphan promotion on `not(st.storage_failed)`!
+                    if(not(st.storage_failed)) {
+                        drain_pending_por_blocks(udp, p2p, st);
+                    };
+                    if(not(st.storage_failed)) {
+                        // [R2 H7] ALSO promote any previously stored orphan branch that can now validate!
+                        let old_h = st.chain.active.height;
+                        match(p2p_try_promote_best_valid_tip(&mut st.chain)) {
+                            Some((depth, disc_ops)) =>
+                                p2p.peers[pidx].sync_backoff_steps = 0u64;
+                                p2p.peers[pidx].sync_cursor_h = 0u64;
+                                p2p.peers[pidx].sync_cursor_retries = 0u32;
+                                p2p.peers[pidx].orphan_pending_sync = false;
+                                drain_pending_por_regs(st, p2p);
+                                requeue_disconnected_gov_ops(st, &disc_ops);
+                                drain_unmatched_gov_ops(udp, p2p, st);
+                                let cdir = chain_dir_path(st);
+                                if(not(save_chain_to_disk_force(cdir.as_str(), &st.chain.active))) {
+                                    eprintln("[quod] CRITICAL: storage persistence failed on PoR orphan branch promotion");
+                                    st.storage_failed = true;
+                                    let safe_h = if(old_h > depth) { old_h - depth } else { 0u64 };
+                                    if(safe_h < st.last_durable_height) {
+                                        st.last_durable_height = safe_h
+                                    };
+                                } else {
+                                    st.last_durable_height = st.chain.active.height;
+                                    rehydrate_wallet_provider_bonds(st);
+                                    reconstruct_wallet_tx_log(st);
+                                    let nb_p = Vec::len(&st.chain.active.blocks);
+                                    if(nb_p > 0usize) {
+                                        let tip_f = encode_p2p_block(&st.chain.active.blocks[nb_p - 1usize]);
+                                        p2p_broadcast_frame(udp, p2p, &tip_f, "")
+                                    };
+                                },
+                            None => ()
+                        };
+                    };
                 },
             None =>
                 let _ = p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
@@ -1988,12 +2007,14 @@ fn handle_authenticated_p2p_frame(
         let blk_h = blk.header.height;
         let submitted_hash = block_header_hash(&blk.header);
         let prev_tip = st.chain.active.tip_hash;
+        let old_h = st.chain.active.height;
         let blk_copy = clone_block(&blk);
         match(chain_submit_block(&mut st.chain, blk)) {
             ChainSubmitResult::Applied =>
                 // [Astra H1 & R2 H1] Reset ancestor backoff & forward cursor once a block is cleanly applied!
                 p2p.peers[pidx].sync_backoff_steps = 0u64;
                 p2p.peers[pidx].sync_cursor_h = 0u64;
+                p2p.peers[pidx].sync_cursor_retries = 0u32;
                 p2p.peers[pidx].orphan_pending_sync = false;
                 if(blk_h > p2p.peers[pidx].last_height) {
                     p2p.peers[pidx].last_height = blk_h;
@@ -2029,6 +2050,7 @@ fn handle_authenticated_p2p_frame(
                 // [Astra H1 & R2 H1] Reset ancestor backoff & forward cursor once divergent fork reorg succeeds!
                 p2p.peers[pidx].sync_backoff_steps = 0u64;
                 p2p.peers[pidx].sync_cursor_h = 0u64;
+                p2p.peers[pidx].sync_cursor_retries = 0u32;
                 p2p.peers[pidx].orphan_pending_sync = false;
                 if(st.chain.active.height > p2p.peers[pidx].last_height) {
                     p2p.peers[pidx].last_height = st.chain.active.height;
@@ -2042,7 +2064,11 @@ fn handle_authenticated_p2p_frame(
                 let cdir = chain_dir_path(st);
                 if(not(save_chain_to_disk_force(cdir.as_str(), &st.chain.active))) {
                     eprintln(("[quod] CRITICAL: storage persistence failed on P2P Reorg to height #" + u64_to_decimal_string(st.chain.active.height).as_str()).as_str());
-                    st.storage_failed = true
+                    st.storage_failed = true;
+                    let safe_h = if(old_h > depth) { old_h - depth } else { 0u64 };
+                    if(safe_h < st.last_durable_height) {
+                        st.last_durable_height = safe_h
+                    };
                 } else {
                     st.last_durable_height = st.chain.active.height;
                     rehydrate_wallet_provider_bonds(st);
@@ -2054,28 +2080,41 @@ fn handle_authenticated_p2p_frame(
                     p2p.peers[pidx].last_height = blk_h;
                     p2p.peers[pidx].last_tip_hash = submitted_hash
                 };
-                let parent_known = block_parent_is_known(&st.chain, &blk_copy.header.parent_hash);
-                // [R2 H1] Forward Fork-Walk Cursor: once a StoredFork block with a KNOWN parent arrives
-                // during active fork recovery (`sync_backoff_steps > 0 || sync_cursor_h > 0`), advance
-                // `sync_cursor_h` forward contiguously so forks of ANY depth (> 4 blocks) always bridge!
-                if(parent_known and { p2p.peers[pidx].sync_backoff_steps > 0u64 or { p2p.peers[pidx].sync_cursor_h > 0u64 } }) {
+                let connected = p2p_block_is_connected_to_genesis(&st.chain, &submitted_hash);
+                // [R2 H1 & FP4 A-H1] Forward Fork-Walk Cursor: switch into forward walk / clear
+                // `sync_backoff_steps` ONLY when `submitted_hash` truly traces back to genesis!
+                // Disconnected orphans (including multi-hop orphan chains!) NEVER clear backoff!
+                if(connected and { p2p.peers[pidx].sync_backoff_steps > 0u64 or { p2p.peers[pidx].sync_cursor_h > 0u64 } }) {
                     let next_cur = blk_h + 1u64;
                     if(next_cur > p2p.peers[pidx].sync_cursor_h) {
-                        p2p.peers[pidx].sync_cursor_h = next_cur
+                        p2p.peers[pidx].sync_cursor_h = next_cur;
+                        p2p.peers[pidx].sync_cursor_retries = 0u32
                     };
                     p2p.peers[pidx].sync_backoff_steps = 0u64;
-                    if(p2p.peers[pidx].sync_cursor_h <= p2p.peers[pidx].last_height) {
+                    if(p2p.peers[pidx].sync_cursor_h > p2p.peers[pidx].last_height) {
+                        p2p.peers[pidx].sync_cursor_h = 0u64;
+                        p2p.peers[pidx].sync_cursor_retries = 0u32;
+                        p2p.peers[pidx].orphan_pending_sync = false
+                    } else {
                         p2p.peers[pidx].orphan_pending_sync = true
                     };
-                } else if(not(parent_known)) {
-                    // [Astra H1] Unknown parent on divergent fork -> exponentially step back to find common ancestor!
-                    if(p2p.peers[pidx].last_sync_req_ns == 0i64
+                } else if(not(connected)) {
+                    if(p2p.peers[pidx].sync_cursor_h > 0u64) {
+                        // Already walking forward from a known common ancestor; keep cursor in flight
+                        // so `p2p_daemon_tick` re-requests the exact missing gap!
+                        p2p.peers[pidx].orphan_pending_sync = true
+                    } else if(p2p.peers[pidx].last_sync_req_ns == 0i64
                         or { now_ns - p2p.peers[pidx].last_sync_req_ns >= P2P_GETDATA_MIN_INTERVAL_NS }) {
+                        // [Astra H1 & FP4 A-H1] Exponentially step back anchored at `min(peer.last_height, active_h)`!
                         let active_h = st.chain.active.height;
-                        let backoff = p2p_compute_sync_backoff(p2p.peers[pidx].sync_backoff_steps, active_h);
-                        let start_h = if(active_h > backoff) { active_h - backoff } else { 1u64 };
+                        let peer_lh = p2p.peers[pidx].last_height;
+                        let base_h = if(peer_lh > 0u64 and { peer_lh < active_h }) { peer_lh } else { active_h };
+                        let backoff = p2p_compute_sync_backoff(p2p.peers[pidx].sync_backoff_steps, base_h);
+                        let start_h = if(base_h > backoff) { base_h - backoff } else { 1u64 };
                         if(p2p.peers[pidx].sync_backoff_steps < 12u64) {
                             p2p.peers[pidx].sync_backoff_steps = p2p.peers[pidx].sync_backoff_steps + 1u64
+                        } else {
+                            p2p.peers[pidx].sync_backoff_steps = 0u64
                         };
                         p2p.peers[pidx].orphan_pending_sync = false;
                         p2p.peers[pidx].last_sync_req_ns = now_ns;
@@ -2117,23 +2156,34 @@ fn handle_authenticated_p2p_frame(
                     let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_getdata(&gd));
                 };,
             ChainSubmitResult::Duplicate =>
-                // [R2 H1] Located common ancestor during active fork recovery -> switch to forward fork-walk cursor!
-                if(p2p.peers[pidx].sync_backoff_steps > 0u64 or { p2p.peers[pidx].sync_cursor_h > 0u64 }) {
+                // [R2 H1 & FP4 A-H1] Located genesis-connected common ancestor during active fork recovery ->
+                // switch to forward fork-walk cursor! Disconnected duplicate orphans NEVER clear backoff!
+                if((p2p.peers[pidx].sync_backoff_steps > 0u64 or { p2p.peers[pidx].sync_cursor_h > 0u64 })
+                    and { p2p_block_is_connected_to_genesis(&st.chain, &submitted_hash) }) {
                     let next_cur = blk_h + 1u64;
                     if(next_cur > p2p.peers[pidx].sync_cursor_h) {
-                        p2p.peers[pidx].sync_cursor_h = next_cur
+                        p2p.peers[pidx].sync_cursor_h = next_cur;
+                        p2p.peers[pidx].sync_cursor_retries = 0u32
                     };
                     p2p.peers[pidx].sync_backoff_steps = 0u64;
-                    if(p2p.peers[pidx].sync_cursor_h <= p2p.peers[pidx].last_height) {
+                    if(p2p.peers[pidx].sync_cursor_h > p2p.peers[pidx].last_height) {
+                        p2p.peers[pidx].sync_cursor_h = 0u64;
+                        p2p.peers[pidx].sync_cursor_retries = 0u32;
+                        p2p.peers[pidx].orphan_pending_sync = false
+                    } else {
                         p2p.peers[pidx].orphan_pending_sync = true
                     };
                 };,
             ChainSubmitResult::Rejected =>
-                // [Astra H2] NEVER penalize a peer for a validly-signed PoR block whose prerequisite
-                // PoR registration arrives in the same batch — buffer and retry once the registration lands!
+                // [Astra H2 & FP4 A-M1] Buffer validly-signed PoR block ONLY when its exact `replica_id`
+                // is missing from `st.chain.active` (NEVER check mere `provider_pk` presence!).
+                let missing_por_replica = match(extract_block_por_replica_id(&blk_copy)) {
+                    Some(rid) => ledger_find_por_replica(&st.chain.active, &rid).is_none(),
+                    None => false
+                };
                 if(blk_copy.consensus_kind == CONSENSUS_KIND_POR
                     and { verify_block_proposer_sig(&blk_copy) }
-                    and { not(ledger_has_por_replica_for_provider(st, &blk_copy.header.proposer_pk)) }) {
+                    and { missing_por_replica }) {
                     buffer_pending_por_block(p2p, blk_copy, frame, peer_astr.as_str())
                 } else {
                     let _ = p2p_penalize_peer(p2p, pidx, 50u32, now_ns);
@@ -2626,15 +2676,20 @@ pub fn p2p_daemon_tick(
                 };
             } else if((p2p.peers[i].last_height > st.chain.active.height
                 or { p2p.peers[i].orphan_pending_sync }
-                or { p2p.peers[i].sync_cursor_h > 0u64 })
+                or { p2p.peers[i].sync_cursor_h > 0u64 }
+                or { p2p.peers[i].sync_backoff_steps > 0u64 and { p2p.peers[i].sync_backoff_steps <= 12u64 } })
                 and { now_ns - p2p.peers[i].last_sync_req_ns >= P2P_GETDATA_MIN_INTERVAL_NS }) {
-                // [R2 H1] Forward Fork-Walk Cursor: advance contiguously in `P2P_GETDATA_MAX_BLOCKS` strides
-                // once common ancestor is found so forks of ANY depth (> 4 blocks) always bridge cleanly!
+                // [R2 H1 & FP4 A-H1] Forward Fork-Walk Cursor + Anchored Exponential Backoff:
+                // - Keep `sync_cursor_h` in flight WITHOUT pre-advancing or clearing on send;
+                //   advance ONLY as genesis-connected blocks arrive (with bounded stall retry cap!).
+                // - Anchor backoff at `min(peer.last_height, active_h)` (when peer.last_height > 0)
+                //   and keep `sync_backoff_steps > 0` active so shorter higher-work forks NEVER stall!
                 let mut do_send = true;
                 let start_h = if(p2p.peers[i].sync_cursor_h > 0u64) {
                     let cur = p2p.peers[i].sync_cursor_h;
                     if(cur > p2p.peers[i].last_height) {
                         p2p.peers[i].sync_cursor_h = 0u64;
+                        p2p.peers[i].sync_cursor_retries = 0u32;
                         p2p.peers[i].orphan_pending_sync = false;
                         if(p2p.peers[i].last_height > st.chain.active.height) {
                             st.chain.active.height + 1u64
@@ -2642,25 +2697,29 @@ pub fn p2p_daemon_tick(
                             do_send = false;
                             1u64
                         }
+                    } else if(p2p.peers[i].sync_cursor_retries >= P2P_SYNC_CURSOR_MAX_RETRIES) {
+                        p2p.peers[i].sync_cursor_h = 0u64;
+                        p2p.peers[i].sync_cursor_retries = 0u32;
+                        p2p.peers[i].orphan_pending_sync = false;
+                        do_send = false;
+                        1u64
                     } else {
-                        let next_cur = cur + (P2P_GETDATA_MAX_BLOCKS as u64);
-                        if(next_cur <= p2p.peers[i].last_height) {
-                            p2p.peers[i].sync_cursor_h = next_cur;
-                            p2p.peers[i].orphan_pending_sync = true
-                        } else {
-                            p2p.peers[i].sync_cursor_h = 0u64;
-                            p2p.peers[i].orphan_pending_sync = false
-                        };
+                        p2p.peers[i].sync_cursor_retries = p2p.peers[i].sync_cursor_retries + 1u32;
                         cur
                     }
-                } else if(p2p.peers[i].orphan_pending_sync or { p2p.peers[i].sync_backoff_steps > 0u64 }) {
+                } else if(p2p.peers[i].orphan_pending_sync
+                    or { p2p.peers[i].sync_backoff_steps > 0u64 and { p2p.peers[i].sync_backoff_steps <= 12u64 } }) {
                     let active_h = st.chain.active.height;
-                    let backoff = p2p_compute_sync_backoff(p2p.peers[i].sync_backoff_steps, active_h);
+                    let peer_lh = p2p.peers[i].last_height;
+                    let base_h = if(peer_lh > 0u64 and { peer_lh < active_h }) { peer_lh } else { active_h };
+                    let backoff = p2p_compute_sync_backoff(p2p.peers[i].sync_backoff_steps, base_h);
                     if(p2p.peers[i].sync_backoff_steps < 12u64) {
                         p2p.peers[i].sync_backoff_steps = p2p.peers[i].sync_backoff_steps + 1u64
+                    } else {
+                        p2p.peers[i].sync_backoff_steps = 0u64
                     };
                     p2p.peers[i].orphan_pending_sync = false;
-                    if(active_h > backoff) { active_h - backoff } else { 1u64 }
+                    if(base_h > backoff) { base_h - backoff } else { 1u64 }
                 } else {
                     st.chain.active.height + 1u64
                 };
