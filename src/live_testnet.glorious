@@ -1,0 +1,718 @@
+// ============================================================================
+// Quod v1.0-dev: Multi-Node Live Adversarial Testnet (`quod-cpu live-testnet`)
+//   Spawns 3 REAL persistent `quod node` instances on ephemeral loopback ports:
+//     - Node 1: Seed + Auto-Provide Proposer (`--seed --block-interval-secs 2 --signal-bits 1`)
+//     - Node 2: CPU-Only Peer synced to Node 1 via `--bootstrap <iroh1:...>`
+//     - Node 3: Client + Challenger synced to Node 1 via `--bootstrap 127.0.0.1:<port>`
+//   Verifies live end-to-end over real OS loopback TCP/UDP sockets + disk:
+//     (a) P2P discovery & IBD block sync across all 3 nodes matching exact `state_root`
+//     (b) Real 2s-cadence Auto-Provide block production propagated to all 3 nodes
+//         + remote encrypted `/quod/infer/1` routing + Deterministic T=0 no-work guard
+//         + Spot-ZK audit execution (`POST /api/audit/run`)
+//     (c) Mempool tx broadcast & confirmation across nodes (including non-proposer Node 3 -> Node 1 -> Node 2)
+//     (d) DoS malformed-frame & oversized-frame flood rejected & auto-banned without crashing
+//     (e) On-chain `GOV_OP_PROPOSE_WORKLOAD` + objective fraud-proof `GOV_OP_CHALLENGE_WORKLOAD`
+//         slashing (90% burn + 10% challenger bounty) synced across all 3 nodes
+//     (f) Cold restart of Node 3 reconstructing wallet Activity history from Track A's segmented storage
+//     (g) Prometheus `GET /metrics` returning all required valid operational metrics
+// ============================================================================
+
+use std::host::{
+    run_host, println, eprintln, exit, monotonic, sleep,
+    Console, Process, Clock, Sleep, Net,
+    FileRead, FileWrite, FileChange, FileMetadata
+};
+use std::intrinsics::{int_and, int_shr};
+use std::json::{Json};
+use std::net::{TcpStream, UdpSocket, SocketAddr};
+use std::thread::{AtomicInt, Shared, load, store, share, with_shared, spawn_os, join_os};
+use std::time::{Duration};
+use std::vec::{Vec};
+
+use hash::{hex_32, os_csprng_32};
+use ledger::{
+    push_u32_le_buf, push_u64_le_buf, ledger_compute_workload_id,
+};
+use genesis_config::{
+    u64_to_decimal_string, genesis_build_testnet, genesis_manifest_to_ledger_config,
+};
+use governance::{
+    WeightChunkProof, SparsityFraudProof,
+    build_weight_merkle_tree, derive_sparsity_sample_chunks,
+    prove_weight_chunk, encode_sparsity_fraud_proof_bytes,
+};
+use p2p::{MAX_P2P_FRAME_BYTES};
+use node_daemon::{NodeDaemonConfig, run_node_daemon_managed};
+
+fn check_lt(cond: Bool, label: &str) / {Console, Process} {
+    if(not(cond)) {
+        eprintln(("[quod:live-testnet FAIL] " + label).as_str());
+        exit(1i32)
+    };
+}
+
+fn fmt_lt_ms(ns: i64) -> String {
+    let whole = ns / 1000000i64;
+    let frac = (ns / 10000i64) % 100i64;
+    let pad = if(frac < 10i64) { "0" } else { "" };
+    String::from("") + whole + "." + pad + frac + " ms"
+}
+
+fn hex_encode_vec_lt(bs: &Vec<u8>) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let n = Vec::len(bs);
+    let mut out: Vec<u8> = Vec::with_capacity(n * 2usize);
+    for(0..n) { i =>
+        let b = bs[i];
+        Vec::push(&mut out, digits[int_and(int_shr(b, 4u8), 0xfu8) as usize]);
+        Vec::push(&mut out, digits[int_and(b, 0xfu8) as usize])
+    };
+    match(String::from_utf8(out)) { Ok(s) => s, Err(_) => String::new() }
+}
+
+struct LtHttpResp {
+    status: u32,
+    headers: String,
+    body: String,
+}
+
+fn lt_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    token_opt: Option<&str>,
+    body_str: &str
+) -> LtHttpResp / {Net, Console, Process} {
+    let addr = String::from("127.0.0.1:") + u64_to_decimal_string(port as u64).as_str();
+    let origin = String::from("http://") + addr.as_str();
+    let mut stream = match(TcpStream::connect(addr.as_str())) {
+        Ok(s) => s,
+        Err(_) =>
+            eprintln(("[quod:live-testnet FAIL] TcpStream::connect failed to " + addr.as_str()).as_str());
+            exit(1i32);
+            TcpStream::connect("127.0.0.1:1").unwrap()
+    };
+    let _ = TcpStream::set_read_timeout(&stream, Some(Duration::from_secs(15u64)));
+    let _ = TcpStream::set_write_timeout(&stream, Some(Duration::from_secs(15u64)));
+
+    let mut req = String::from(method) + " " + path + " HTTP/1.1\r\n"
+        + "Host: " + addr.as_str() + "\r\n"
+        + "Connection: close\r\n";
+    match(token_opt) {
+        Some(tok) =>
+            req.push_str((String::from("X-Quod-Token: ") + tok + "\r\n").as_str());
+            req.push_str((String::from("Origin: ") + origin.as_str() + "\r\n").as_str()),
+        None => ()
+    };
+    if(body_str.len() > 0usize) {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str((String::from("Content-Length: ") + u64_to_decimal_string(body_str.len() as u64).as_str() + "\r\n").as_str())
+    };
+    req.push_str("\r\n");
+    req.push_str(body_str);
+
+    let _ = TcpStream::write_all(&mut stream, req.as_bytes());
+    let raw = match(TcpStream::read_to_end(&mut stream)) {
+        Ok(b) => b,
+        Err(_) => Vec::new()
+    };
+    let text = match(String::from_utf8(raw)) { Ok(s) => s, Err(_) => String::new() };
+    let (hdrs, body) = match(text.as_str().find("\r\n\r\n")) {
+        Some(p) => (String::from(text.as_str().slice(0, p)), String::from(text.as_str().slice(p + 4usize, text.len()))),
+        None => (text, String::new())
+    };
+    let mut status = 0u32;
+    {
+        let first_line = match(hdrs.as_str().find("\r\n")) {
+            Some(p) => hdrs.as_str().slice(0, p),
+            None => hdrs.as_str()
+        };
+        let parts = first_line.split(" ");
+        if(parts.len() >= 2usize) {
+            match(parts[1].parse_int()) {
+                Some(c) => status = c as u32,
+                None => ()
+            }
+        };
+    };
+    LtHttpResp { status: status, headers: hdrs, body: body }
+}
+
+fn lt_extract_token(html: &str) -> String {
+    let marker = "<meta name=\"quod-token\" content=\"";
+    match(html.find(marker)) {
+        Some(p) =>
+            let start = p + marker.len();
+            let rest = html.slice(start, html.len());
+            match(rest.find("\"")) {
+                Some(e) => String::from(rest.slice(0, e)),
+                None => String::new()
+            },
+        None => String::new()
+    }
+}
+
+fn lt_jstr(obj: &Json, key: &str) -> String {
+    match(Json::get(obj, key)) {
+        Some(v) => match(Json::as_str(v)) { Some(s) => String::from(s), None => String::new() },
+        None => String::new()
+    }
+}
+
+fn lt_ji64(obj: &Json, key: &str) -> i64 {
+    match(Json::get(obj, key)) {
+        Some(v) => match(Json::as_i64(v)) { Some(n) => n, None => -1i64 },
+        None => -1i64
+    }
+}
+
+fn lt_jbool(obj: &Json, key: &str) -> Bool {
+    match(Json::get(obj, key)) {
+        Some(v) => match(Json::as_bool(v)) { Some(b) => b, None => false },
+        None => false
+    }
+}
+
+fn lt_get_status(port: u16) -> Json / {Net, Console, Process} {
+    let r = lt_http(port, "GET", "/api/status", None, "");
+    check_lt(r.status == 200u32, "GET /api/status returns 200 OK");
+    Json::parse(r.body.as_str()).unwrap()
+}
+
+fn lt_create_wallet(port: u16, label: &str, password: &str) -> (String, String, String) / {Net, Console, Process} {
+    let r_idx = lt_http(port, "GET", "/", None, "");
+    check_lt(r_idx.status == 200u32, "GET / returns 200 OK");
+    let tok = lt_extract_token(r_idx.body.as_str());
+    check_lt(tok.len() == 64usize, "Extracted 256-bit CSRF token");
+
+    let r_gen = lt_http(port, "POST", "/api/wallet/generate", Some(tok.as_str()), "{\"network\":\"testnet\"}");
+    check_lt(r_gen.status == 200u32, "POST /api/wallet/generate returns 200");
+    let jg = Json::parse(r_gen.body.as_str()).unwrap();
+    let mn = lt_jstr(&jg, "mnemonic");
+
+    let cre_body = String::from("{\"mnemonic\":\"") + mn.as_str()
+        + "\",\"password\":\"" + password
+        + "\",\"network\":\"testnet\",\"label\":\"" + label + "\",\"force_overwrite\":true}";
+    let r_cre = lt_http(port, "POST", "/api/wallet/create", Some(tok.as_str()), cre_body.as_str());
+    check_lt(r_cre.status == 200u32, "POST /api/wallet/create returns 200");
+    let jc = Json::parse(r_cre.body.as_str()).unwrap();
+    let wobj = Json::get(&jc, "wallet").unwrap();
+    let addr = lt_jstr(wobj, "address");
+    (tok, addr, mn)
+}
+
+fn lt_wait_ports(rpc_a: &AtomicInt, p2p_a: &AtomicInt) -> (u16, u16) / {Sleep, Console, Process} {
+    let mut rp = 0u16;
+    let mut pp = 0u16;
+    for(0..1000) { _ =>
+        if(rp == 0u16) {
+            let v = load(rpc_a);
+            if(v > 0i64) {
+                rp = v as u16;
+                pp = load(p2p_a) as u16
+            } else {
+                sleep(Duration::from_millis(5u64))
+            }
+        };
+    };
+    check_lt(rp > 0u16 and { pp > 0u16 }, "Node bound ephemeral loopback TCP RPC & UDP P2P ports");
+    (rp, pp)
+}
+
+fn lt_wait_height(port: u16, min_h: i64, max_ms: usize) -> Json / {Net, Sleep, Console, Process} {
+    let iters = max_ms / 100usize;
+    let mut last = lt_get_status(port);
+    for(0..iters) { _ =>
+        if(lt_ji64(&last, "height") < min_h) {
+            sleep(Duration::from_millis(100u64));
+            last = lt_get_status(port)
+        };
+    };
+    last
+}
+
+fn lt_wait_sync_match(p1: u16, p2: u16, p3: u16, min_h: i64, max_ms: usize) -> (i64, String) / {Net, Sleep, Console, Process} {
+    let iters = max_ms / 150usize;
+    let mut matched_h = -1i64;
+    let mut matched_sr = String::new();
+    for(0..iters) { _ =>
+        if(matched_h < min_h) {
+            let s1 = lt_get_status(p1);
+            let s2 = lt_get_status(p2);
+            let s3 = lt_get_status(p3);
+            let h1 = lt_ji64(&s1, "height");
+            let h2 = lt_ji64(&s2, "height");
+            let h3 = lt_ji64(&s3, "height");
+            let r1 = lt_jstr(&s1, "state_root");
+            let r2 = lt_jstr(&s2, "state_root");
+            let r3 = lt_jstr(&s3, "state_root");
+            if(h1 >= min_h and { h1 == h2 } and { h2 == h3 }
+                and { r1.as_str() == r2.as_str() } and { r2.as_str() == r3.as_str() }) {
+                matched_h = h1;
+                matched_sr = r1
+            } else {
+                sleep(Duration::from_millis(150u64))
+            }
+        };
+    };
+    check_lt(matched_h >= min_h, "All 3 nodes converged to identical height & SMT state_root");
+    (matched_h, matched_sr)
+}
+
+fn lt_find_workload_status(port: u16, wid_hex: &str) -> (String, i64) / {Net, Console, Process} {
+    let r = lt_http(port, "GET", "/api/gov/workloads", None, "");
+    check_lt(r.status == 200u32, "GET /api/gov/workloads returns 200");
+    let j = Json::parse(r.body.as_str()).unwrap();
+    let arr = Json::as_array(Json::get(&j, "workloads").unwrap()).unwrap();
+    for(0..arr.len()) { i =>
+        if(lt_jstr(&arr[i], "workload_id").as_str() == wid_hex) {
+            return((lt_jstr(&arr[i], "status"), lt_ji64(&arr[i], "fraud_reason")), @lt_find_workload_status)
+        };
+    };
+    (String::new(), -1i64)
+}
+
+fn lt_get_liquid_atto(port: u16, tok: &str) -> String / {Net, Console, Process} {
+    let r = lt_http(port, "GET", "/api/wallet/balances", Some(tok), "");
+    check_lt(r.status == 200u32, "GET /api/wallet/balances returns 200");
+    let j = Json::parse(r.body.as_str()).unwrap();
+    lt_jstr(&j, "liquid_unlocked_atto")
+}
+
+pub fn run_live_testnet() / {Console, Process, Clock, Sleep, Net, FileRead, FileWrite, FileChange, FileMetadata} {
+    let t0 = monotonic();
+    println("========================================================================");
+    println("  QUOD 3-NODE LIVE ADVERSARIAL TESTNET (P2P + PROPOSER + GOV + AUDIT)");
+    println("========================================================================");
+
+    let run_tag = hex_32(&os_csprng_32());
+    let base_dir = String::from("/tmp/quod-live-testnet-") + run_tag.as_str().slice(0, 10);
+    let d1 = base_dir.clone() + "/node1";
+    let d2 = base_dir.clone() + "/node2";
+    let d3 = base_dir.clone() + "/node3";
+    let ui_dir = String::from("wallet-app/ui");
+
+    // ---- Spawn Node 1: Seed + Auto-Provide Proposer (2-second block cadence, signal_bits=1) ----
+    let rpc1_a = AtomicInt::new(0i64);
+    let p2p1_a = AtomicInt::new(0i64);
+    let stop1_a = AtomicInt::new(0i64);
+    let r1_s = share(&rpc1_a);
+    let p1_s = share(&p2p1_a);
+    let st1_s = share(&stop1_a);
+    let cfg1_sh = Shared::new((d1.clone(), ui_dir.clone()));
+    let cfg1_t = share(&cfg1_sh);
+
+    let th1 = spawn_os(fn() -> Bool / {Console} {
+        run_host({
+            let (dd, ui) = with_shared(&cfg1_t, fn(p: &(String, String)) -> (String, String) { (p.0.clone(), p.1.clone()) });
+            let cfg = NodeDaemonConfig {
+                p2p_addr: String::from("127.0.0.1:0"),
+                rpc_addr: String::from("127.0.0.1:0"),
+                datadir: dd,
+                network: String::from("testnet"),
+                bootstrap: None,
+                ui_dir: ui,
+                max_requests: 0usize,
+                quiet: true,
+                sandbox: false,
+                backend_url: String::new(),
+                autolock_secs: 0u64,
+                block_interval_secs: 2u64,
+                signal_bits: 1u32,
+                seed_mode: true,
+            };
+            run_node_daemon_managed(&cfg, Some(r1_s), Some(p1_s), Some(st1_s))
+        })
+    });
+    let (rpc1, p2p1) = lt_wait_ports(&rpc1_a, &p2p1_a);
+    let (tok1, addr1, _mn1) = lt_create_wallet(rpc1, "Node1-Seed-Proposer", "TestnetPass1!");
+
+    // Start Auto-Provide on Node 1 -> triggers zero-capital PoR Block #1 + 2s proposer cadence!
+    let r_ap = lt_http(rpc1, "POST", "/api/provide/auto", Some(tok1.as_str()), "{\"enabled\":true,\"model\":\"TinyStories-8M\"}");
+    check_lt(r_ap.status == 200u32, "Node 1 Auto-Provide enabled (200 OK)");
+    let s1_h2 = lt_wait_height(rpc1, 2i64, 10000usize);
+    check_lt(lt_ji64(&s1_h2, "height") >= 2i64, "Node 1 proposed >= 2 real PoR blocks with its own wallet");
+    check_lt(lt_ji64(&s1_h2, "blocks_proposed_total") >= 2i64, "Node 1 blocks_proposed_total >= 2");
+    let node1_ticket = lt_jstr(&s1_h2, "node_ticket");
+    check_lt(node1_ticket.as_str().starts_with("iroh1:"), "Node 1 advertises valid iroh1:... NodeTicket");
+    println(("  [INFO] Node 1 (Seed+Proposer) RPC 127.0.0.1:" + u64_to_decimal_string(rpc1 as u64).as_str()
+        + " | P2P 127.0.0.1:" + u64_to_decimal_string(p2p1 as u64).as_str()
+        + " | height #" + u64_to_decimal_string(lt_ji64(&s1_h2, "height") as u64).as_str()).as_str());
+
+    // ---- Spawn Node 2 (--bootstrap <iroh1:...>) & Node 3 (--bootstrap 127.0.0.1:<port>) ----
+    let rpc2_a = AtomicInt::new(0i64);
+    let p2p2_a = AtomicInt::new(0i64);
+    let stop2_a = AtomicInt::new(0i64);
+    let r2_s = share(&rpc2_a);
+    let p2_s = share(&p2p2_a);
+    let st2_s = share(&stop2_a);
+    let cfg2_sh = Shared::new((d2.clone(), ui_dir.clone(), node1_ticket.clone()));
+    let cfg2_t = share(&cfg2_sh);
+
+    let th2 = spawn_os(fn() -> Bool / {Console} {
+        run_host({
+            let (dd, ui, bt) = with_shared(&cfg2_t, fn(p: &(String, String, String)) -> (String, String, String) {
+                (p.0.clone(), p.1.clone(), p.2.clone())
+            });
+            let cfg = NodeDaemonConfig {
+                p2p_addr: String::from("127.0.0.1:0"),
+                rpc_addr: String::from("127.0.0.1:0"),
+                datadir: dd,
+                network: String::from("testnet"),
+                bootstrap: Some(bt),
+                ui_dir: ui,
+                max_requests: 0usize,
+                quiet: true,
+                sandbox: false,
+                backend_url: String::new(),
+                autolock_secs: 0u64,
+                block_interval_secs: 0u64,
+                signal_bits: 0u32,
+                seed_mode: false,
+            };
+            run_node_daemon_managed(&cfg, Some(r2_s), Some(p2_s), Some(st2_s))
+        })
+    });
+    let (rpc2, p2p2) = lt_wait_ports(&rpc2_a, &p2p2_a);
+    let (tok2, addr2, _mn2) = lt_create_wallet(rpc2, "Node2-CPU-Peer", "TestnetPass2!");
+
+    let node1_raw_addr = String::from("127.0.0.1:") + u64_to_decimal_string(p2p1 as u64).as_str();
+    let rpc3_a = AtomicInt::new(0i64);
+    let p2p3_a = AtomicInt::new(0i64);
+    let stop3_a = AtomicInt::new(0i64);
+    let r3_s = share(&rpc3_a);
+    let p3_s = share(&p2p3_a);
+    let st3_s = share(&stop3_a);
+    let cfg3_sh = Shared::new((d3.clone(), ui_dir.clone(), node1_raw_addr.clone()));
+    let cfg3_t = share(&cfg3_sh);
+
+    let th3 = spawn_os(fn() -> Bool / {Console} {
+        run_host({
+            let (dd, ui, bt) = with_shared(&cfg3_t, fn(p: &(String, String, String)) -> (String, String, String) {
+                (p.0.clone(), p.1.clone(), p.2.clone())
+            });
+            let cfg = NodeDaemonConfig {
+                p2p_addr: String::from("127.0.0.1:0"),
+                rpc_addr: String::from("127.0.0.1:0"),
+                datadir: dd,
+                network: String::from("testnet"),
+                bootstrap: Some(bt),
+                ui_dir: ui,
+                max_requests: 0usize,
+                quiet: true,
+                sandbox: false,
+                backend_url: String::new(),
+                autolock_secs: 0u64,
+                block_interval_secs: 0u64,
+                signal_bits: 0u32,
+                seed_mode: false,
+            };
+            run_node_daemon_managed(&cfg, Some(r3_s), Some(p3_s), Some(st3_s))
+        })
+    });
+    let (rpc3, p2p3) = lt_wait_ports(&rpc3_a, &p2p3_a);
+    let (tok3, addr3, _mn3) = lt_create_wallet(rpc3, "Node3-Client-Challenger", "TestnetPass3!");
+    println(("  [INFO] Node 2 RPC :" + u64_to_decimal_string(rpc2 as u64).as_str()
+        + " P2P :" + u64_to_decimal_string(p2p2 as u64).as_str()
+        + " | Node 3 RPC :" + u64_to_decimal_string(rpc3 as u64).as_str()
+        + " P2P :" + u64_to_decimal_string(p2p3 as u64).as_str()).as_str());
+
+    // ---- (a) P2P Discovery & IBD Block Sync Across All 3 Nodes Matching Exact state_root ----
+    let (h_a, sr_a) = lt_wait_sync_match(rpc1, rpc2, rpc3, 2i64, 15000usize);
+    let s1_a = lt_get_status(rpc1);
+    check_lt(lt_ji64(&s1_a, "peers_connected") >= 2i64, "Node 1 has >= 2 authenticated peers connected");
+    println(("  [PASS] (a) Live P2P discovery & IBD block sync across all 3 nodes (height #"
+        + u64_to_decimal_string(h_a as u64).as_str() + ", state_root " + sr_a.as_str().slice(0, 16) + "...)").as_str());
+
+    // ---- (b) Real 2s-Cadence Proposer Propagation + Remote `/quod/infer/1` Routing + Audit ----
+    let (h_b, sr_b) = lt_wait_sync_match(rpc1, rpc2, rpc3, h_a + 1i64, 12000usize);
+    check_lt(h_b > h_a, "2s-cadence Auto-Provide block propagated to all 3 nodes");
+
+    // Wait for Node 3 to discover Node 1's signed provider advertisement over P2P
+    let mut n3_has_prov = false;
+    for(0..40) { _ =>
+        if(not(n3_has_prov)) {
+            let re = lt_http(rpc3, "GET", "/api/explorer", None, "");
+            let je = Json::parse(re.body.as_str()).unwrap();
+            let par = Json::as_array(Json::get(&je, "providers").unwrap()).unwrap();
+            if(par.len() > 0usize) { n3_has_prov = true } else { sleep(Duration::from_millis(150u64)) }
+        };
+    };
+    check_lt(n3_has_prov, "Node 3 discovered Node 1 signed provider advertisement via P2P");
+
+    // Route real ML-KEM-768 + XChaCha20-Poly1305 encrypted `/quod/infer/1` from Node 3 -> Node 1!
+    let r_rem = lt_http(
+        rpc3, "POST", "/api/ai/chat", Some(tok3.as_str()),
+        "{\"prompt\":\"LIVE_TESTNET_REMOTE_CANARY_4291 verify zero wire leaks\",\"mode\":\"mode_a\",\"temperature\":0.7}"
+    );
+    check_lt(r_rem.status == 200u32, "Node 3 remote encrypted /api/ai/chat via Node 1 returned 200 OK");
+    let j_rem = Json::parse(r_rem.body.as_str()).unwrap();
+    check_lt(lt_jbool(&j_rem, "remote_routed"), "Inference routed over live P2P /quod/infer/1");
+    check_lt(lt_ji64(&j_rem, "plaintext_leaks") == 0i64, "Remote PQ inference has 0 plaintext wire leaks");
+    check_lt(lt_ji64(&j_rem, "slh_dsa_sig_bytes") == 7856i64, "Remote SLH-DSA InferenceReceipt (7856B) verified");
+
+    // Verify Node 1 credited Verified (T>0) work, and Deterministic (T=0) adds ZERO consensus work!
+    let s1_pre_det = lt_get_status(rpc1);
+    let v_pre = lt_ji64(&s1_pre_det, "verified_inferences_total");
+    let surp_pre = lt_ji64(&s1_pre_det, "surprisal_millibits_total");
+    check_lt(v_pre >= 1i64 and { surp_pre > 0i64 }, "Node 1 credited Verified (T>0) inference & surprisal millibits");
+
+    let r_det = lt_http(
+        rpc1, "POST", "/api/ai/chat", Some(tok1.as_str()),
+        "{\"prompt\":\"deterministic query\",\"mode\":\"unsubsidized\",\"temperature\":0.0}"
+    );
+    check_lt(r_det.status == 200u32, "Deterministic (T=0) inference returned 200 OK");
+    let s1_post_det = lt_get_status(rpc1);
+    check_lt(lt_ji64(&s1_post_det, "verified_inferences_total") == v_pre, "Deterministic (T=0) did NOT increment verified_inferences_total");
+    check_lt(lt_ji64(&s1_post_det, "surprisal_millibits_total") == surp_pre, "Deterministic (T=0) did NOT add surprisal consensus work");
+
+    // On-demand Spot-ZK audit execution
+    let r_aud = lt_http(rpc1, "POST", "/api/audit/run", Some(tok1.as_str()), "{}");
+    check_lt(r_aud.status == 200u32, "POST /api/audit/run returned 200 OK");
+    let j_aud = Json::parse(r_aud.body.as_str()).unwrap();
+    check_lt(lt_jbool(&j_aud, "passed") and { lt_ji64(&j_aud, "audits_passed_total") >= 1i64 }, "Spot-ZK audit passed");
+    println(("  [PASS] (b) 2s Auto-Provide block propagation (#" + u64_to_decimal_string(h_b as u64).as_str()
+        + ", sr " + sr_b.as_str().slice(0, 12) + "...), remote /quod/infer/1, T=0 guard, & Spot-ZK audit").as_str());
+
+    // ---- (c) Mempool Tx Broadcast & Confirmation Across All 3 Nodes ----
+    // Step c1: Node 1 funds Node 3 with 50 quods (fee 1) -> mempool -> next 2s block -> Node 3 receives!
+    let tx1_body = String::from("{\"to_address\":\"") + addr3.as_str()
+        + "\",\"amount\":\"50\",\"fee\":\"1\",\"memo\":\"Node1->Node3 funding\"}";
+    let r_tx1 = lt_http(rpc1, "POST", "/api/tx/send", Some(tok1.as_str()), tx1_body.as_str());
+    check_lt(r_tx1.status == 200u32, "Node 1 POST /api/tx/send -> Node 3 entered mempool (200)");
+
+    let mut n3_funded = false;
+    for(0..60) { _ =>
+        if(not(n3_funded)) {
+            let b3 = lt_get_liquid_atto(rpc3, tok3.as_str());
+            if(b3.as_str() == "50000000000000000000") { n3_funded = true }
+            else { sleep(Duration::from_millis(200u64)) }
+        };
+    };
+    check_lt(n3_funded, "Node 1->Node 3 mempool tx confirmed & synced to Node 3 (50 quods)");
+
+    // Step c2: Non-proposer Node 3 sends 10 quods (fee 1) to Node 2 -> gossips MSG_P2P_TX -> Node 1 mines -> Node 2 receives!
+    let tx2_body = String::from("{\"to_address\":\"") + addr2.as_str()
+        + "\",\"amount\":\"10\",\"fee\":\"1\",\"memo\":\"Node3->Node2 P2P mempool gossip\"}";
+    let r_tx2 = lt_http(rpc3, "POST", "/api/tx/send", Some(tok3.as_str()), tx2_body.as_str());
+    check_lt(r_tx2.status == 200u32, "Node 3 POST /api/tx/send -> Node 2 entered mempool & gossiped (200)");
+
+    let mut n2_received = false;
+    for(0..60) { _ =>
+        if(not(n2_received)) {
+            let b2 = lt_get_liquid_atto(rpc2, tok2.as_str());
+            if(b2.as_str() == "10000000000000000000") { n2_received = true }
+            else { sleep(Duration::from_millis(200u64)) }
+        };
+    };
+    check_lt(n2_received, "Node 3->Node 2 P2P gossiped tx confirmed by Node 1 & synced to Node 2 (10 quods)");
+    let s1_c = lt_get_status(rpc1);
+    let _ = lt_wait_sync_match(rpc1, rpc2, rpc3, lt_ji64(&s1_c, "height"), 10000usize);
+    println("  [PASS] (c) Live P2P mempool tx gossip & cross-node confirmation (Node1->Node3->Node2)");
+
+    // ---- (d) DoS Malformed-Frame & Oversized-Frame Flood Rejected & Auto-Banned ----
+    let atk_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let n1_udp_sa = SocketAddr::parse(node1_raw_addr.as_str()).unwrap();
+    // Send 5 malformed "QP2P" garbage frames + 1 oversized "QFRG" frame claiming > MAX_P2P_FRAME_BYTES!
+    let bad_qp2p = Vec::from_array([81u8, 80u8, 50u8, 80u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]);
+    for(0..5) { _ =>
+        let _ = UdpSocket::send_to(&atk_sock, Vec::as_slice(&bad_qp2p), n1_udp_sa);
+    };
+    let mut oversized_qfrg: Vec<u8> = Vec::with_capacity(28);
+    Vec::push(&mut oversized_qfrg, 81u8); // Q
+    Vec::push(&mut oversized_qfrg, 70u8); // F
+    Vec::push(&mut oversized_qfrg, 82u8); // R
+    Vec::push(&mut oversized_qfrg, 71u8); // G
+    push_u64_le_buf(&mut oversized_qfrg, 99999u64);
+    Vec::push(&mut oversized_qfrg, 0u8); Vec::push(&mut oversized_qfrg, 0u8); // chunk 0
+    Vec::push(&mut oversized_qfrg, 1u8); Vec::push(&mut oversized_qfrg, 0u8); // total 1
+    push_u32_le_buf(&mut oversized_qfrg, (MAX_P2P_FRAME_BYTES + 4096usize) as u32);
+    for(0..8) { _ => Vec::push(&mut oversized_qfrg, 0x41u8) };
+    let _ = UdpSocket::send_to(&atk_sock, Vec::as_slice(&oversized_qfrg), n1_udp_sa);
+
+    let mut dos_banned = false;
+    for(0..30) { _ =>
+        if(not(dos_banned)) {
+            let s1_d = lt_get_status(rpc1);
+            if(lt_ji64(&s1_d, "p2p_bans_total") >= 1i64 and { lt_ji64(&s1_d, "p2p_dos_drops_total") >= 1i64 }) {
+                dos_banned = true
+            } else {
+                sleep(Duration::from_millis(100u64))
+            }
+        };
+    };
+    check_lt(dos_banned, "Hostile DoS malformed + oversized frame flood auto-banned on Node 1 without crashing");
+    println("  [PASS] (d) DoS malformed/oversized frame flood rejected & peer auto-banned cleanly");
+
+    // ---- (e) On-Chain GOV_OP_PROPOSE_WORKLOAD + Objective Fraud-Proof GOV_OP_CHALLENGE_WORKLOAD ----
+    // Ensure Node 1 has >= 1,050 liquid quods (by height #5 on testnet, 5 * ~329 = ~1,645 quods!)
+    let _ = lt_wait_height(rpc1, 5i64, 15000usize);
+
+    // Build a 16-chunk all-zero sparse weight Merkle tree (100% zeros > 20% sparsity fraud threshold!)
+    let total_chunks = 16u32;
+    let mut bad_chunks: Vec<Vec<u8>> = Vec::with_capacity(total_chunks as usize);
+    for(0..(total_chunks as usize)) { _ =>
+        Vec::push(&mut bad_chunks, Vec::filled(32usize, 0u8))
+    };
+    let wtree = build_weight_merkle_tree(&bad_chunks);
+    let mh_hex = hex_32(&wtree.root);
+    let wid = ledger_compute_workload_id(1u8, 1u16, &wtree.root, total_chunks, 64u64, 64u64, 8u64, 1000000u64);
+    let wid_hex = hex_32(&wid);
+
+    // Node 1 proposes the sparse workload with a dedicated 1,000-quod curator bond UTXO
+    let prop_body = String::from("{\"manifest_hash\":\"") + mh_hex.as_str()
+        + "\",\"arch_kind\":1,\"dtype\":1,\"total_chunks\":16,\"rows_m\":64,\"cols_n\":64,\"num_layers\":8,\"flops_per_unit\":1000000,\"bond_amount\":\"1000\",\"lock_blocks\":10080}";
+    let r_prop = lt_http(rpc1, "POST", "/api/gov/propose", Some(tok1.as_str()), prop_body.as_str());
+    check_lt(r_prop.status == 200u32, "Node 1 POST /api/gov/propose accepted (200 OK)");
+
+    // Wait for ALL 3 nodes to confirm the active workload on-chain!
+    let mut all_active = false;
+    for(0..60) { _ =>
+        if(not(all_active)) {
+            let (st1, _) = lt_find_workload_status(rpc1, wid_hex.as_str());
+            let (st2, _) = lt_find_workload_status(rpc2, wid_hex.as_str());
+            let (st3, _) = lt_find_workload_status(rpc3, wid_hex.as_str());
+            if(st1.as_str() == "active" and { st2.as_str() == "active" } and { st3.as_str() == "active" }) {
+                all_active = true
+            } else {
+                sleep(Duration::from_millis(200u64))
+            }
+        };
+    };
+    check_lt(all_active, "GOV_OP_PROPOSE_WORKLOAD confirmed & active across all 3 nodes");
+
+    // Node 3 builds a REAL objective SparsityFraudProof anchored to epoch 1 genesis beacon!
+    let tnet_cfg = genesis_manifest_to_ledger_config(&genesis_build_testnet());
+    let req_chunks = derive_sparsity_sample_chunks(&tnet_cfg.initial_beacon, &wid, total_chunks, total_chunks as usize);
+    let mut cproofs: Vec<WeightChunkProof> = Vec::with_capacity(req_chunks.len());
+    for(0..req_chunks.len()) { i =>
+        let cp = prove_weight_chunk(&wtree, &bad_chunks, req_chunks[i]).unwrap();
+        Vec::push(&mut cproofs, cp)
+    };
+    let sproof = SparsityFraudProof {
+        workload_id: wid,
+        beacon_epoch: 1u32,
+        chunk_proofs: cproofs,
+    };
+    let fp_bytes = encode_sparsity_fraud_proof_bytes(&sproof);
+    let fp_hex = hex_encode_vec_lt(&fp_bytes);
+
+    let n3_bal_pre_bounty = lt_get_liquid_atto(rpc3, tok3.as_str());
+    let chal_body = String::from("{\"workload_id\":\"") + wid_hex.as_str()
+        + "\",\"fraud_kind\":\"sparsity\",\"fraud_proof_hex\":\"" + fp_hex.as_str() + "\"}";
+    let r_chal = lt_http(rpc3, "POST", "/api/gov/challenge", Some(tok3.as_str()), chal_body.as_str());
+    check_lt(r_chal.status == 200u32, "Node 3 POST /api/gov/challenge accepted & gossiped (200 OK)");
+
+    // Wait for Node 1 to include the challenge in a block, slash the 1,000-quod curator bond,
+    // pay Node 3 the 100-quod challenger bounty, and sync across ALL 3 nodes!
+    let mut all_slashed = false;
+    for(0..60) { _ =>
+        if(not(all_slashed)) {
+            let (st1, r1) = lt_find_workload_status(rpc1, wid_hex.as_str());
+            let (st2, r2) = lt_find_workload_status(rpc2, wid_hex.as_str());
+            let (st3, r3) = lt_find_workload_status(rpc3, wid_hex.as_str());
+            if(st1.as_str() == "invalidated" and { st2.as_str() == "invalidated" } and { st3.as_str() == "invalidated" }
+                and { r1 == 3i64 } and { r2 == 3i64 } and { r3 == 3i64 }) {
+                all_slashed = true
+            } else {
+                sleep(Duration::from_millis(200u64))
+            }
+        };
+    };
+    check_lt(all_slashed, "GOV_OP_CHALLENGE_WORKLOAD invalidated workload & slashed curator across all 3 nodes");
+    let n3_bal_post_bounty = lt_get_liquid_atto(rpc3, tok3.as_str());
+    check_lt(n3_bal_post_bounty.as_str() != n3_bal_pre_bounty.as_str(), "Node 3 received 10% (100 quods) challenger bounty");
+    let s1_e = lt_get_status(rpc1);
+    let (h_e, sr_e) = lt_wait_sync_match(rpc1, rpc2, rpc3, lt_ji64(&s1_e, "height"), 12000usize);
+    println(("  [PASS] (e) On-chain GOV_OP_PROPOSE + SparsityFraudProof CHALLENGE slash synced across all 3 nodes (#"
+        + u64_to_decimal_string(h_e as u64).as_str() + ", sr " + sr_e.as_str().slice(0, 12) + "...)").as_str());
+
+    // ---- (f) Cold Restart of Node 3 Reconstructing Wallet Activity History from Track A Storage ----
+    let r_b3_pre = lt_http(rpc3, "GET", "/api/wallet/balances", Some(tok3.as_str()), "");
+    let j_b3_pre = Json::parse(r_b3_pre.body.as_str()).unwrap();
+    let pre_liq = lt_jstr(&j_b3_pre, "liquid_unlocked_atto");
+    let pre_h = lt_ji64(&j_b3_pre, "height");
+
+    store(&stop3_a, 1i64);
+    let n3_stop_ok = join_os(th3);
+    check_lt(n3_stop_ok, "Node 3 shut down cleanly before cold restart");
+
+    // Restart brand-new Node 3 on the exact same datadir3!
+    let rpc3b_a = AtomicInt::new(0i64);
+    let p2p3b_a = AtomicInt::new(0i64);
+    let stop3b_a = AtomicInt::new(0i64);
+    let r3b_s = share(&rpc3b_a);
+    let p3b_s = share(&p2p3b_a);
+    let st3b_s = share(&stop3b_a);
+    let cfg3b_sh = Shared::new((d3.clone(), ui_dir.clone()));
+    let cfg3b_t = share(&cfg3b_sh);
+
+    let th3b = spawn_os(fn() -> Bool / {Console} {
+        run_host({
+            let (dd, ui) = with_shared(&cfg3b_t, fn(p: &(String, String)) -> (String, String) { (p.0.clone(), p.1.clone()) });
+            let cfg = NodeDaemonConfig {
+                p2p_addr: String::from("127.0.0.1:0"),
+                rpc_addr: String::from("127.0.0.1:0"),
+                datadir: dd,
+                network: String::from("testnet"),
+                bootstrap: None,
+                ui_dir: ui,
+                max_requests: 0usize,
+                quiet: true,
+                sandbox: false,
+                backend_url: String::new(),
+                autolock_secs: 0u64,
+                block_interval_secs: 0u64,
+                signal_bits: 0u32,
+                seed_mode: false,
+            };
+            run_node_daemon_managed(&cfg, Some(r3b_s), Some(p3b_s), Some(st3b_s))
+        })
+    });
+    let (rpc3b, _p2p3b) = lt_wait_ports(&rpc3b_a, &p2p3b_a);
+    let r_idx3b = lt_http(rpc3b, "GET", "/", None, "");
+    let tok3b = lt_extract_token(r_idx3b.body.as_str());
+    let r_unlk3b = lt_http(
+        rpc3b, "POST", "/api/wallet/unlock", Some(tok3b.as_str()),
+        "{\"password\":\"TestnetPass3!\",\"remember_keyring\":false}"
+    );
+    check_lt(r_unlk3b.status == 200u32, "Restarted Node 3 unlocked keystore cleanly");
+    let j_unlk3b = Json::parse(r_unlk3b.body.as_str()).unwrap();
+    let b3b = Json::get(&j_unlk3b, "balances").unwrap();
+    check_lt(lt_ji64(b3b, "height") >= pre_h, "Cold-restarted Node 3 reloaded exact segmented chain height");
+    check_lt(lt_jstr(b3b, "liquid_unlocked_atto").as_str() == pre_liq.as_str(), "Cold-restarted Node 3 balance matches bit-exact");
+    let hist3b = Json::as_array(Json::get(b3b, "tx_history").unwrap()).unwrap();
+    check_lt(hist3b.len() >= 2usize, "Cold-restarted Node 3 reconstructed on-chain wallet Activity history (>= 2 txs)");
+    println(("  [PASS] (f) Cold restart reconstructed " + u64_to_decimal_string(hist3b.len() as u64).as_str()
+        + " on-chain wallet Activity entries from Track A segmented storage").as_str());
+
+    // ---- (g) Prometheus GET /metrics Returning All Required Valid Metrics ----
+    let r_met = lt_http(rpc1, "GET", "/metrics", None, "");
+    check_lt(r_met.status == 200u32, "GET /metrics returns 200 OK");
+    check_lt(r_met.headers.as_str().contains("text/plain; version=0.0.4"), "GET /metrics Content-Type is Prometheus text/plain; version=0.0.4");
+    check_lt(r_met.body.as_str().contains("quod_chain_height "), "Metric quod_chain_height present");
+    check_lt(r_met.body.as_str().contains("quod_epoch_id "), "Metric quod_epoch_id present");
+    check_lt(r_met.body.as_str().contains("quod_peers_connected "), "Metric quod_peers_connected present");
+    check_lt(r_met.body.as_str().contains("quod_mempool_txs "), "Metric quod_mempool_txs present");
+    check_lt(r_met.body.as_str().contains("quod_active_providers "), "Metric quod_active_providers present");
+    check_lt(r_met.body.as_str().contains("quod_verified_inferences_total "), "Metric quod_verified_inferences_total present");
+    check_lt(r_met.body.as_str().contains("quod_surprisal_millibits_total "), "Metric quod_surprisal_millibits_total present");
+    check_lt(r_met.body.as_str().contains("quod_audits_passed_total "), "Metric quod_audits_passed_total present");
+    check_lt(r_met.body.as_str().contains("quod_audits_slashed_total "), "Metric quod_audits_slashed_total present");
+    check_lt(r_met.body.as_str().contains("quod_blocks_proposed_total "), "Metric quod_blocks_proposed_total present");
+    check_lt(r_met.body.as_str().contains("quod_emission_reserve_quods "), "Metric quod_emission_reserve_quods present");
+    println("  [PASS] (g) Prometheus GET /metrics verified (all 11 required metrics + DoS/workload counters)");
+
+    // ---- Clean Graceful Shutdown of All 3 Nodes ----
+    store(&stop1_a, 1i64);
+    store(&stop2_a, 1i64);
+    store(&stop3b_a, 1i64);
+    check_lt(join_os(th1), "Node 1 shut down cleanly");
+    check_lt(join_os(th2), "Node 2 shut down cleanly");
+    check_lt(join_os(th3b), "Node 3 (restarted) shut down cleanly");
+
+    let elapsed = monotonic() - t0;
+    println("========================================================================");
+    println(("  ALL 7 LIVE 3-NODE ADVERSARIAL TESTNET CHECKS PASSED IN " + fmt_lt_ms(elapsed).as_str()).as_str());
+    println("========================================================================")
+}

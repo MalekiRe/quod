@@ -17,6 +17,8 @@
     activeView: "wallet",
     chatMode: "mode_a",
     addrValidateTimer: null,
+    autoRefreshTimer: null,
+    autoRefreshBusy: false,
   };
 
   function $(id) { return document.getElementById(id); }
@@ -374,7 +376,7 @@
       state.generatedWords = res.words;
       state.quizIndices = pickThreeQuizIndices();
       state.seedMasked = false;
-      $("create-preview-addr").textContent = res.address;
+      $("create-preview-addr").textContent = res.preview_address || res.address || "qod1…";
       renderSeedGrid();
       renderQuizFields();
       $("seed-stage").classList.remove("hidden");
@@ -502,7 +504,49 @@
     renderOverview(balances);
     refreshExplorer();
     refreshApiKeyInfo();
+    startAutoRefresh();
     switchView("wallet");
+  }
+
+  function isAnyModalOpen() {
+    const ms = $("modal-send");
+    const mr = $("modal-receive");
+    return Boolean((ms && !ms.classList.contains("hidden")) || (mr && !mr.classList.contains("hidden")));
+  }
+
+  function stopAutoRefresh() {
+    if (state.autoRefreshTimer) {
+      clearInterval(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+    }
+    state.autoRefreshBusy = false;
+  }
+
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    state.autoRefreshTimer = setInterval(async () => {
+      if (state.autoRefreshBusy) return;
+      if (!state.balances || $("app-shell").classList.contains("hidden")) return;
+      if (isAnyModalOpen()) return;
+      state.autoRefreshBusy = true;
+      try {
+        const [status, bal] = await Promise.all([
+          api("GET", "/api/status"),
+          api("GET", "/api/wallet/balances"),
+        ]);
+        state.status = status;
+        state.balances = bal;
+        renderTopbar(status);
+        renderOverview(bal);
+        if (state.activeView === "provide" || state.activeView === "node" || state.activeView === "chat") {
+          await refreshExplorer(true);
+        }
+      } catch (_err) {
+        // Silent background poll; lock screen handles session lock cleanly
+      } finally {
+        state.autoRefreshBusy = false;
+      }
+    }, 5000);
   }
 
   function renderTopbar(status) {
@@ -578,7 +622,7 @@
     clearNode(qrBox);
     if (bal.address) qrBox.appendChild(QR_V4_L.renderSvg(bal.address));
 
-    const txs = bal.recent_transactions || [];
+    const txs = bal.tx_history || bal.recent_transactions || [];
     $("ov-tx-count").textContent = `${txs.length} ${txs.length === 1 ? "entry" : "entries"}`;
     const tbody = $("ov-tx-tbody");
     clearNode(tbody);
@@ -592,12 +636,14 @@
     }
     txs.forEach((tx) => {
       const tr = el("tr");
-      tr.appendChild(el("td", "mono-code", `#${fmtInt(tx.block_height)}`));
+      tr.appendChild(el("td", "mono-code", tx.block_height ? `#${fmtInt(tx.block_height)}` : "Mempool"));
       const kindTd = el("td");
       const labelMap = {
         devnet_grant: "Sandbox Grant",
-        por_reward: "PoR Reward",
+        por_reward: "Block Reward",
         transfer: "Sent",
+        receive: "Received",
+        self_transfer: "Self Transfer",
         provider_bond: "Provider Bond",
       };
       kindTd.appendChild(el("span", "badge badge-ink", labelMap[tx.kind] || tx.kind));
@@ -676,11 +722,12 @@
         fee: $("send-fee").value.trim(),
         memo: $("send-memo").value.trim(),
       });
-      state.status = res.status;
+      if (res.status) { state.status = res.status; renderTopbar(res.status); }
       state.balances = res.balances;
-      renderTopbar(res.status);
       renderOverview(res.balances);
-      box.textContent = `Confirmed in block #${res.tx.block_height} · Tx ${shortHex(res.tx.tx_id, 12, 8)}`;
+      box.textContent = res.pending
+        ? `Broadcast to mempool · Tx ${shortHex(res.tx.tx_id, 12, 8)} (confirming in next block)`
+        : `Confirmed in block #${res.tx.block_height} · Tx ${shortHex(res.tx.tx_id, 12, 8)}`;
       box.classList.remove("hidden");
       $("send-amount").value = "";
       $("send-memo").value = "";
@@ -833,14 +880,28 @@ curl -sS ${base_url}/chat/completions \\
   // =========================================================================
   // Explorer & Providers
   // =========================================================================
-  async function refreshExplorer() {
+  async function refreshExplorer(silent = false) {
     try {
-      const data = await api("GET", "/api/explorer");
+      const [data, gov] = await Promise.all([
+        api("GET", "/api/explorer"),
+        api("GET", "/api/gov/workloads").catch(() => ({ workloads: [] })),
+      ]);
       state.explorer = data;
       const st = data.status || {};
       renderTopbar(st);
       $("ex-height").textContent = fmtInt(st.height);
       $("ex-epoch").textContent = fmtInt(st.epoch_id);
+      if ($("ex-peers")) {
+        $("ex-peers").textContent = fmtInt(st.peers_connected || 0);
+      }
+      const surpBits = ((Number(st.surprisal_millibits_total || 0)) / 1000).toFixed(1);
+      if ($("ex-verified-work")) {
+        $("ex-verified-work").textContent = `${fmtInt(st.verified_inferences_total || 0)} inf · ${surpBits} bits`;
+      }
+      if ($("prov-verified-inf")) $("prov-verified-inf").textContent = fmtInt(st.verified_inferences_total || 0);
+      if ($("prov-surprisal-bits")) $("prov-surprisal-bits").textContent = surpBits;
+      if ($("prov-audits-passed")) $("prov-audits-passed").textContent = fmtInt(st.audits_passed_total || 0);
+      if ($("prov-blocks-proposed")) $("prov-blocks-proposed").textContent = fmtInt(st.blocks_proposed_total || 0);
       if ($("ex-backend")) {
         $("ex-backend").textContent = st.backend_connected ? "Live GPU Backend" : (st.local_sandbox ? "Sandbox Stub" : "Not Connected");
       }
@@ -898,7 +959,7 @@ curl -sS ${base_url}/chat/completions \\
       blocks.forEach((b) => {
         const tr = el("tr");
         tr.appendChild(el("td", "mono-code", `#${fmtInt(b.height)}`));
-        tr.appendChild(el("td", "mono-code", shortHex(b.hash, 12, 8)));
+        tr.appendChild(el("td", "mono-code", shortHex(b.block_hash || b.hash, 12, 8)));
         tr.appendChild(el("td", "num", fmtInt(b.tx_count)));
         bBody.appendChild(tr);
       });
@@ -909,7 +970,7 @@ curl -sS ${base_url}/chat/completions \\
       clearNode(uBody);
       utxos.forEach((u) => {
         const tr = el("tr");
-        tr.appendChild(el("td", "mono-code", `${shortHex(u.tx_id, 8, 4)}:${u.vout}`));
+        tr.appendChild(el("td", "mono-code", u.utxo_id || `${shortHex(u.tx_id, 8, 4)}:${u.vout || 0}`));
         tr.appendChild(el("td", "num", `${fmtAmount(u.amount)} quods`));
         const stTd = el("td");
         if (u.is_bond) stTd.appendChild(el("span", "badge badge-bronze", `Bond #${fmtInt(u.unlock_height)}`));
@@ -918,8 +979,35 @@ curl -sS ${base_url}/chat/completions \\
         tr.appendChild(stTd);
         uBody.appendChild(tr);
       });
+
+      const wls = (gov && gov.workloads) ? gov.workloads : [];
+      if ($("ex-workloads-count")) $("ex-workloads-count").textContent = `${wls.length} listed`;
+      const wBody = $("ex-workloads-tbody");
+      if (wBody) {
+        clearNode(wBody);
+        if (wls.length === 0) {
+          const tr = el("tr");
+          const td = el("td", "empty-cell", "No permissionless on-chain workloads listed yet.");
+          td.colSpan = 5;
+          tr.appendChild(td);
+          wBody.appendChild(tr);
+        } else {
+          wls.forEach((w) => {
+            const tr = el("tr");
+            tr.appendChild(el("td", "mono-code", shortHex(w.workload_id, 10, 8)));
+            tr.appendChild(el("td", "mono-code", shortHex(w.curator_address, 12, 8)));
+            tr.appendChild(el("td", "num", `${fmtAmount(w.bond_amount)} quods`));
+            tr.appendChild(el("td", "num mono-code", `#${fmtInt(w.listed_height)}`));
+            const sTd = el("td");
+            const badgeCls = w.status === "active" ? "badge badge-emerald" : "badge badge-ink";
+            sTd.appendChild(el("span", badgeCls, w.status || "active"));
+            tr.appendChild(sTd);
+            wBody.appendChild(tr);
+          });
+        }
+      }
     } catch (err) {
-      showToast(err.message, false);
+      if (!silent) showToast(err.message, false);
     }
   }
 
@@ -928,6 +1016,7 @@ curl -sS ${base_url}/chat/completions \\
   // =========================================================================
   async function handleLockWallet() {
     try {
+      stopAutoRefresh();
       await api("POST", "/api/wallet/lock", {});
       state.balances = null;
       closeModal("modal-send");

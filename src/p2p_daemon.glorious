@@ -1,0 +1,1123 @@
+// ============================================================================
+// Quod v1.0-dev: Live UDP P2P Block Sync, Mempool Gossip, Remote `/quod/infer/1`,
+//   Per-Peer DoS Scoring/Auto-Ban, & Public Seed/Relay Daemon
+// ============================================================================
+
+use std::host::{
+    println, eprintln, monotonic,
+    Console, Clock, Net, FileWrite, FileChange, FileMetadata
+};
+use std::intrinsics::{int_and, int_or, ptr_address, ptr_const};
+use std::net::{UdpSocket, SocketAddr};
+use std::reactor::{Epoll, EPOLLIN, EPOLLERR, EPOLLHUP, set_nonblocking};
+use std::vec::{Vec};
+
+use hash::{b3_hash, bytes32_zero, ct_eq_32, hex_32, os_csprng_32};
+use ml_kem::{validate_ek};
+use slh_dsa::{NETWORK_MAINNET, NETWORK_TESTNET, verify_node_binding, verify_binding_kem_ek};
+use bech32m::{encode_quod_address};
+use genesis_config::{
+    GENESIS_MAINNET_NETWORK_ID, GENESIS_TESTNET_NETWORK_ID, u64_to_decimal_string,
+    canonical_qwen25_7b_fp8_manifest_hash, tinystories_8m_manifest_hash,
+};
+use ledger::{
+    Block, BlockHeader, Transaction, GovernanceOp,
+    LedgerPorModel, LedgerPorReplica, ChainSubmitResult,
+    chain_submit_block, block_header_hash, tx_id, clone_block,
+    ledger_register_por_model, ledger_register_por_replica, ledger_find_por_replica,
+    ledger_archive_epoch_beacon, ledger_balance, verify_governance_op_sig,
+    encode_governance_op,
+};
+use storage::{append_block_to_disk, save_chain_to_disk};
+use wallet::{Wallet, wallet_generate, wallet_sign_node_binding, wallet_zeroize};
+use iroh_endpoint::{decode_node_ticket};
+use p2p::{
+    DAEMON_MAX_PEERS, MAX_P2P_FRAME_BYTES,
+    MSG_P2P_INV, MSG_P2P_GETDATA, MSG_P2P_HEADERS, MSG_P2P_BLOCK, MSG_P2P_TX,
+    MSG_P2P_HELLO, MSG_P2P_POR_REG, MSG_P2P_GOV_OP, MSG_P2P_PROV_ADV,
+    MSG_P2P_INFER_REQ, MSG_P2P_INFER_RESP, MSG_P2P_PEERS,
+    INV_KIND_BLOCK,
+    P2pHelloMsg, P2pInvMsg, P2pGetDataMsg, P2pPorRegMsg, P2pProvAdvMsg,
+    P2pPeersMsg, TopicTracker, UdpFragSlot, UdpReasmResult,
+    p2p_topic_mainnet, p2p_topic_infer, make_node_ticket,
+    topic_tracker_new, topic_tracker_announce,
+    encode_p2p_hello, decode_p2p_hello,
+    encode_p2p_inv, decode_p2p_inv,
+    encode_p2p_getdata, decode_p2p_getdata,
+    encode_p2p_headers, decode_p2p_headers,
+    encode_p2p_block, decode_p2p_block,
+    encode_p2p_tx, decode_p2p_tx,
+    encode_p2p_por_reg, decode_p2p_por_reg,
+    encode_p2p_gov_op, decode_p2p_gov_op,
+    encode_p2p_prov_adv, decode_p2p_prov_adv,
+    decode_p2p_infer_req, encode_p2p_infer_resp,
+    encode_p2p_peers, decode_p2p_peers,
+    is_qp2p_packet, is_qfrg_packet, p2p_udp_send_frame, udp_frag_ingest,
+    chain_mempool_add_tx_bounded,
+};
+use wallet_rpc::{
+    WalletRpcState, RpcProviderEntry, chain_dir_path,
+    rehydrate_wallet_provider_bonds, reconstruct_wallet_tx_log,
+    wallet_rpc_queue_gov_op, handle_p2p_inbound_infer_req,
+};
+
+extern "C" {
+    fn sigemptyset(set: usize) -> i32;
+    fn sigaddset(set: usize, signum: i32) -> i32;
+    fn sigprocmask(how: i32, set: usize, oldset: usize) -> i32;
+    fn signalfd(fd: i32, mask: usize, flags: i32) -> i32;
+    fn read(fd: i32, buf: usize, count: usize) -> i64;
+    fn close(fd: i32) -> i32;
+}
+
+pub const P2P_MIN_QUODPING_BYTES: usize     = 256usize;
+pub const P2P_PING_WINDOW_NS: i64           = 1000000000i64;
+pub const P2P_PING_MAX_PER_WINDOW: u64      = 64u64;
+pub const P2P_PEER_MAX_PKTS_PER_SEC: u64    = 512u64;
+pub const P2P_UDP_MAX_DRAIN_PER_TICK: usize = 128usize;
+pub const P2P_DOS_BAN_THRESHOLD: u32        = 100u32;
+pub const P2P_DOS_BAN_DURATION_NS: i64      = 600000000000i64; // 600 seconds
+
+pub struct LivePeer {
+    pub addr_str: String,
+    pub sock_addr: SocketAddr,
+    pub iroh_node_id: [u8; 32],
+    pub pq_pk: [u8; 32],
+    pub node_ticket: String,
+    pub authenticated: Bool,
+    pub last_height: u64,
+    pub last_tip_hash: [u8; 32],
+    pub last_seen_ns: i64,
+    pub last_sync_req_ns: i64,
+    pub misbehavior_score: u32,
+    pub banned_until_ns: i64,
+    pub win_start_ns: i64,
+    pub win_pkts: u64,
+}
+
+pub struct P2pDaemonState {
+    pub local_addr: String,
+    pub local_ticket: String,
+    pub network_id: u64,
+    pub seed_mode: Bool,
+    pub peers: Vec<LivePeer>,
+    pub frag_slots: Vec<UdpFragSlot>,
+    pub tracker: TopicTracker,
+    pub ping_win_start_ns: i64,
+    pub ping_win_count: u64,
+    pub last_hello_tick_ns: i64,
+    pub last_prov_adv_ns: i64,
+    pub last_peers_gossip_ns: i64,
+    pub seen_tx_hashes: Vec<[u8; 32]>,
+    pub seen_gov_hashes: Vec<[u8; 32]>,
+    pub bans_total: u64,
+    pub dos_drops_total: u64,
+}
+
+pub fn p2p_daemon_new(
+    local_addr: &str,
+    local_ticket: &str,
+    network_id: u64,
+    seed_mode: Bool
+) -> P2pDaemonState / {Clock} {
+    let now_ns = monotonic();
+    P2pDaemonState {
+        local_addr: String::from(local_addr),
+        local_ticket: String::from(local_ticket),
+        network_id: network_id,
+        seed_mode: seed_mode,
+        peers: Vec::new(),
+        frag_slots: Vec::new(),
+        tracker: topic_tracker_new(network_id),
+        ping_win_start_ns: now_ns,
+        ping_win_count: 0u64,
+        last_hello_tick_ns: 0i64,
+        last_prov_adv_ns: 0i64,
+        last_peers_gossip_ns: 0i64,
+        seen_tx_hashes: Vec::new(),
+        seen_gov_hashes: Vec::new(),
+        bans_total: 0u64,
+        dos_drops_total: 0u64,
+    }
+}
+
+fn p2p_find_peer_by_addr(p2p: &P2pDaemonState, addr_str: &str) -> Option<usize> {
+    for(0..Vec::len(&p2p.peers)) { i =>
+        if(p2p.peers[i].addr_str.as_str() == addr_str) {
+            return(Some(i), @p2p_find_peer_by_addr)
+        };
+    };
+    None
+}
+
+fn p2p_upsert_peer(p2p: &mut P2pDaemonState, sa: SocketAddr, now_ns: i64) -> Option<usize> {
+    let astr = SocketAddr::to_string(sa);
+    if(astr.as_str() == p2p.local_addr.as_str()) {
+        return(None, @p2p_upsert_peer)
+    };
+    match(p2p_find_peer_by_addr(p2p, astr.as_str())) {
+        Some(idx) =>
+            p2p.peers[idx].last_seen_ns = now_ns;
+            Some(idx),
+        None =>
+            if(Vec::len(&p2p.peers) >= DAEMON_MAX_PEERS) {
+                // Evict oldest unauthenticated or expired-ban peer if table is full
+                let mut evict_opt: Option<usize> = None;
+                for(0..Vec::len(&p2p.peers)) { i =>
+                    if(not(p2p.peers[i].authenticated) and { p2p.peers[i].banned_until_ns <= now_ns }) {
+                        evict_opt = Some(i)
+                    };
+                };
+                match(evict_opt) {
+                    Some(ei) =>
+                        Vec::swap_remove(&mut p2p.peers, ei);
+                        (),
+                    None => return(None, @p2p_upsert_peer)
+                }
+            };
+            Vec::push(&mut p2p.peers, LivePeer {
+                addr_str: astr,
+                sock_addr: sa,
+                iroh_node_id: bytes32_zero(),
+                pq_pk: bytes32_zero(),
+                node_ticket: String::new(),
+                authenticated: false,
+                last_height: 0u64,
+                last_tip_hash: bytes32_zero(),
+                last_seen_ns: now_ns,
+                last_sync_req_ns: 0i64,
+                misbehavior_score: 0u32,
+                banned_until_ns: 0i64,
+                win_start_ns: now_ns,
+                win_pkts: 0u64,
+            });
+            Some(Vec::len(&p2p.peers) - 1usize)
+    }
+}
+
+fn p2p_penalize_peer(p2p: &mut P2pDaemonState, pidx: usize, delta: u32, now_ns: i64) {
+    if(pidx >= Vec::len(&p2p.peers)) { return((), @p2p_penalize_peer) };
+    let was_banned = p2p.peers[pidx].banned_until_ns > now_ns;
+    p2p.peers[pidx].misbehavior_score = p2p.peers[pidx].misbehavior_score + delta;
+    p2p.dos_drops_total = p2p.dos_drops_total + 1u64;
+    if(p2p.peers[pidx].misbehavior_score >= P2P_DOS_BAN_THRESHOLD and { not(was_banned) }) {
+        p2p.peers[pidx].banned_until_ns = now_ns + P2P_DOS_BAN_DURATION_NS;
+        p2p.peers[pidx].authenticated = false;
+        p2p.bans_total = p2p.bans_total + 1u64
+    };
+}
+
+fn p2p_count_authenticated_peers(p2p: &P2pDaemonState, now_ns: i64) -> u64 {
+    let mut c = 0u64;
+    for(0..Vec::len(&p2p.peers)) { i =>
+        if(p2p.peers[i].authenticated and { p2p.peers[i].banned_until_ns <= now_ns }) {
+            c = c + 1u64
+        };
+    };
+    c
+}
+
+fn p2p_mark_seen_hash(ring: &mut Vec<[u8; 32]>, h: &[u8; 32], cap: usize) -> Bool {
+    for(0..Vec::len(ring)) { i =>
+        if(ct_eq_32(&ring[i], h)) {
+            return(false, @p2p_mark_seen_hash)
+        };
+    };
+    if(Vec::len(ring) >= cap) {
+        Vec::swap_remove(ring, 0usize);
+    };
+    Vec::push(ring, *h);
+    true
+}
+
+fn make_padded_quodping_p2p() -> Vec<u8> {
+    let mut ping = Vec::filled(P2P_MIN_QUODPING_BYTES, 0u8);
+    let magic = "QUODPING".as_bytes();
+    for(0..8) { i => ping[i] = magic[i] };
+    ping
+}
+
+fn build_local_hello_frame(st: &mut WalletRpcState, p2p: &P2pDaemonState) -> Vec<u8> {
+    let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
+    let binding = wallet_sign_node_binding(&mut st.proposer_wallet, cur_epoch + 256u64);
+    let hmsg = P2pHelloMsg {
+        binding: binding,
+        chain_height: st.chain.active.height,
+        tip_hash: st.chain.active.tip_hash,
+        node_ticket: p2p.local_ticket.clone(),
+    };
+    encode_p2p_hello(&hmsg)
+}
+
+fn build_local_por_reg_frame(st: &WalletRpcState) -> Option<Vec<u8>> {
+    let nm = Vec::len(&st.chain.active.registered_por_models);
+    let nr = Vec::len(&st.chain.active.registered_por_replicas);
+    if(nm == 0usize and { nr == 0usize }) {
+        return(None, @build_local_por_reg_frame)
+    };
+    let mut models: Vec<LedgerPorModel> = Vec::with_capacity(nm);
+    for(0..nm) { i =>
+        let m = &st.chain.active.registered_por_models[i];
+        Vec::push(&mut models, LedgerPorModel {
+            model_id: m.model_id,
+            total_bytes: m.total_bytes,
+            total_chunks: m.total_chunks,
+            reg_height: m.reg_height,
+        })
+    };
+    let mut replicas: Vec<LedgerPorReplica> = Vec::with_capacity(nr);
+    for(0..nr) { i =>
+        let r = &st.chain.active.registered_por_replicas[i];
+        let mut krs: Vec<[u8; 32]> = Vec::with_capacity(Vec::len(&r.key_roots));
+        for(0..Vec::len(&r.key_roots)) { k => Vec::push(&mut krs, r.key_roots[k]) };
+        Vec::push(&mut replicas, LedgerPorReplica {
+            provider_pk: r.provider_pk,
+            model_id: r.model_id,
+            shard_idx: r.shard_idx,
+            replica_id: r.replica_id,
+            replica_root: r.replica_root,
+            key_roots: krs,
+            reg_height: r.reg_height,
+        })
+    };
+    let msg = P2pPorRegMsg { models: models, replicas: replicas };
+    Some(encode_p2p_por_reg(&msg))
+}
+
+fn build_local_prov_adv_frame(st: &mut WalletRpcState, p2p: &P2pDaemonState) -> Option<Vec<u8>> {
+    let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
+    let (binding, kem_ek, pk32) = match(&mut st.unlocked_wallet) {
+        Some(uw) =>
+            let b = wallet_sign_node_binding(uw, cur_epoch + 256u64);
+            (b, uw.kem.ek.clone(), uw.slh.pk),
+        None => return(None, @build_local_prov_adv_frame)
+    };
+    // Only advertise when our own wallet is an active bonded provider!
+    let mut found_idx: Option<usize> = None;
+    for(0..st.providers.len()) { i =>
+        if(ct_eq_32(&st.providers[i].slh_pk, &pk32)
+            and { st.providers[i].remote_addr.len() == 0usize }
+            and { st.providers[i].status.as_str() == "active" }
+            and { st.providers[i].bond_amount > 0u128 }) {
+            found_idx = Some(i)
+        };
+    };
+    let idx = match(found_idx) {
+        Some(i) => i,
+        None => return(None, @build_local_prov_adv_frame)
+    };
+    let p = &st.providers[idx];
+    let adv = P2pProvAdvMsg {
+        binding: binding,
+        kem_ek: kem_ek,
+        model_id: p.model_id,
+        model_name: p.model.clone(),
+        provider_name: p.name.clone(),
+        bond_amount: p.bond_amount,
+        unlock_height: p.unlock_height,
+        direct_addr: p2p.local_addr.clone(),
+        node_ticket: p2p.local_ticket.clone(),
+    };
+    Some(encode_p2p_prov_adv(&adv))
+}
+
+fn build_peers_list_frame(p2p: &P2pDaemonState, exclude_addr: &str, now_ns: i64) -> Option<Vec<u8>> {
+    let mut addrs: Vec<String> = Vec::new();
+    let mut tickets: Vec<String> = Vec::new();
+    for(0..Vec::len(&p2p.peers)) { i =>
+        let pr = &p2p.peers[i];
+        if(pr.authenticated
+            and { pr.banned_until_ns <= now_ns }
+            and { pr.addr_str.as_str() != exclude_addr }) {
+            Vec::push(&mut addrs, pr.addr_str.clone());
+            Vec::push(&mut tickets, pr.node_ticket.clone())
+        };
+    };
+    if(Vec::len(&addrs) == 0usize) {
+        return(None, @build_peers_list_frame)
+    };
+    let msg = P2pPeersMsg { peer_addrs: addrs, peer_tickets: tickets };
+    Some(encode_p2p_peers(&msg))
+}
+
+fn p2p_broadcast_frame(
+    udp: &UdpSocket,
+    p2p: &P2pDaemonState,
+    frame: &Vec<u8>,
+    exclude_addr: &str,
+    now_ns: i64
+) / {Net} {
+    for(0..Vec::len(&p2p.peers)) { i =>
+        let pr = &p2p.peers[i];
+        if(pr.authenticated
+            and { pr.banned_until_ns <= now_ns }
+            and { pr.addr_str.as_str() != exclude_addr }) {
+            let _ = p2p_udp_send_frame(udp, pr.sock_addr, frame);
+        };
+    }
+}
+
+// Parse `--bootstrap` target: accepts BOTH `iroh1:...` NodeTicket AND direct `ip:port`!
+pub fn p2p_add_bootstrap_peer(
+    udp: &UdpSocket,
+    p2p: &mut P2pDaemonState,
+    st: &mut WalletRpcState,
+    target: &str
+) -> Bool / {Net, Clock} {
+    let addr_opt = if(target.starts_with("iroh1:")) {
+        match(decode_node_ticket(target)) {
+            Some(na) =>
+                if(na.direct_addrs.len() > 0usize) {
+                    match(SocketAddr::parse(na.direct_addrs[0].as_str())) {
+                        Ok(sa) => Some(sa),
+                        Err(_) => None
+                    }
+                } else { None },
+            None => None
+        }
+    } else {
+        match(SocketAddr::parse(target)) {
+            Ok(sa) => Some(sa),
+            Err(_) => None
+        }
+    };
+    let sa = match(addr_opt) {
+        Some(s) => s,
+        None => return(false, @p2p_add_bootstrap_peer)
+    };
+    let now_ns = monotonic();
+    let _ = p2p_upsert_peer(p2p, sa, now_ns);
+    // Send 256-byte padded QUODPING + authenticated MSG_P2P_HELLO!
+    let ping = make_padded_quodping_p2p();
+    let _ = UdpSocket::send_to(udp, Vec::as_slice(&ping), sa);
+    let hello_f = build_local_hello_frame(st, p2p);
+    let _ = p2p_udp_send_frame(udp, sa, &hello_f);
+    true
+}
+
+fn apply_por_reg_to_ledger(st: &mut WalletRpcState, reg: &P2pPorRegMsg) {
+    for(0..Vec::len(&reg.models)) { i =>
+        let m = &reg.models[i];
+        let _ = ledger_register_por_model(&mut st.chain.active, &m.model_id, m.total_bytes, m.total_chunks);
+    };
+    for(0..Vec::len(&reg.replicas)) { i =>
+        let r = &reg.replicas[i];
+        // Register with `reg_height = 0` when syncing from genesis/IBD so genesis-to-tip validation & reorgs succeed!
+        let exists = ledger_find_por_replica(&st.chain.active, &r.replica_id).is_some();
+        if(not(exists)) {
+            match(ledger_register_por_replica(&mut st.chain.active, &r.provider_pk, &r.model_id, r.shard_idx, &r.replica_root, &r.key_roots)) {
+                Some(_) =>
+                    let n = Vec::len(&st.chain.active.registered_por_replicas);
+                    if(n > 0usize and { r.reg_height < st.chain.active.registered_por_replicas[n - 1usize].reg_height }) {
+                        st.chain.active.registered_por_replicas[n - 1usize].reg_height = r.reg_height
+                    };,
+                None => ()
+            }
+        };
+    }
+}
+
+fn handle_authenticated_p2p_frame(
+    udp: &UdpSocket,
+    p2p: &mut P2pDaemonState,
+    st: &mut WalletRpcState,
+    pidx: usize,
+    frame: &Vec<u8>,
+    now_ns: i64
+) / {Net, Clock, FileWrite, FileChange, FileMetadata} {
+    if(Vec::len(frame) < 18usize) {
+        p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+        return((), @handle_authenticated_p2p_frame)
+    };
+    let mtype = frame[5];
+    let peer_sa = p2p.peers[pidx].sock_addr;
+    let peer_astr = p2p.peers[pidx].addr_str.clone();
+    let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
+
+    if(mtype == MSG_P2P_HELLO) {
+        let hello = match(decode_p2p_hello(frame)) {
+            Some(h) => h,
+            None =>
+                p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+                return((), @handle_authenticated_p2p_frame)
+        };
+        // Strictly verify SLH-DSA + Ed25519 NodeIdBinding v3!
+        let net_ok = verify_node_binding(&hello.binding, p2p.network_id, cur_epoch)
+            or { verify_node_binding(&hello.binding, NETWORK_MAINNET, cur_epoch) and { st.is_mainnet } }
+            or { verify_node_binding(&hello.binding, NETWORK_TESTNET, cur_epoch) and { not(st.is_mainnet) } };
+        if(not(net_ok)) {
+            p2p_penalize_peer(p2p, pidx, 50u32, now_ns);
+            return((), @handle_authenticated_p2p_frame)
+        };
+        let was_authed = p2p.peers[pidx].authenticated;
+        p2p.peers[pidx].authenticated = true;
+        p2p.peers[pidx].iroh_node_id = hello.binding.iroh_node_id;
+        p2p.peers[pidx].pq_pk = hello.binding.pq_pk;
+        p2p.peers[pidx].node_ticket = hello.node_ticket.clone();
+        p2p.peers[pidx].last_height = hello.chain_height;
+        p2p.peers[pidx].last_tip_hash = hello.tip_hash;
+
+        let mut tops: Vec<[u8; 32]> = Vec::with_capacity(1);
+        Vec::push(&mut tops, p2p_topic_mainnet());
+        let _ = topic_tracker_announce(&mut p2p.tracker, &hello.binding, hello.node_ticket.as_str(), &tops, cur_epoch);
+
+        if(not(was_authed)) {
+            // Reply with our HELLO, PoR registry, provider advertisement (if active), and peer list (if seed)!
+            let my_hello = build_local_hello_frame(st, p2p);
+            let _ = p2p_udp_send_frame(udp, peer_sa, &my_hello);
+            match(build_local_por_reg_frame(st)) {
+                Some(pf) => let _ = p2p_udp_send_frame(udp, peer_sa, &pf);,
+                None => ()
+            };
+            match(build_local_prov_adv_frame(st, p2p)) {
+                Some(af) => let _ = p2p_udp_send_frame(udp, peer_sa, &af);,
+                None => ()
+            };
+            if(p2p.seed_mode) {
+                match(build_peers_list_frame(p2p, peer_astr.as_str(), now_ns)) {
+                    Some(plf) => let _ = p2p_udp_send_frame(udp, peer_sa, &plf);,
+                    None => ()
+                }
+            };
+        };
+        // Trigger immediate IBD GETDATA if peer is ahead of us!
+        if(hello.chain_height > st.chain.active.height) {
+            let gd = P2pGetDataMsg {
+                requester_iroh_id: st.proposer_wallet.iroh_node_id,
+                kind: INV_KIND_BLOCK,
+                start_height: st.chain.active.height + 1u64,
+                max_count: 16u32,
+            };
+            let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_getdata(&gd));
+            p2p.peers[pidx].last_sync_req_ns = now_ns
+        };
+        return((), @handle_authenticated_p2p_frame)
+    };
+
+    // Allow encrypted `/quod/infer/1` requests even from direct client sockets (authenticated cryptographically by ML-KEM-768 + SLH-DSA!)
+    if(mtype == MSG_P2P_INFER_REQ) {
+        let ireq = match(decode_p2p_infer_req(frame)) {
+            Some(r) => r,
+            None =>
+                p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+                return((), @handle_authenticated_p2p_frame)
+        };
+        let resp = handle_p2p_inbound_infer_req(st, &ireq);
+        let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_infer_resp(&resp));
+        return((), @handle_authenticated_p2p_frame)
+    };
+
+    // All consensus/gossip messages below require an authenticated peer (NodeIdBinding v3 verified)!
+    if(not(p2p.peers[pidx].authenticated)) {
+        p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+        return((), @handle_authenticated_p2p_frame)
+    };
+
+    if(mtype == MSG_P2P_POR_REG) {
+        match(decode_p2p_por_reg(frame)) {
+            Some(reg) => apply_por_reg_to_ledger(st, &reg),
+            None => p2p_penalize_peer(p2p, pidx, 25u32, now_ns)
+        }
+    } else if(mtype == MSG_P2P_GETDATA) {
+        let gd = match(decode_p2p_getdata(frame)) {
+            Some(g) => g,
+            None =>
+                p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+                return((), @handle_authenticated_p2p_frame)
+        };
+        // Send PoR registry prelude first so peer can validate every PoR consensus proof!
+        match(build_local_por_reg_frame(st)) {
+            Some(pf) => let _ = p2p_udp_send_frame(udp, peer_sa, &pf);,
+            None => ()
+        };
+        let cap = if(gd.max_count == 0u32 or { gd.max_count > 16u32 }) { 16usize } else { gd.max_count as usize };
+        let nb = Vec::len(&st.chain.active.blocks);
+        let mut hdrs: Vec<BlockHeader> = Vec::new();
+        for(0..nb) { bi =>
+            let blk_ref = &st.chain.active.blocks[bi];
+            let h = blk_ref.header.height;
+            if(h >= gd.start_height and { Vec::len(&hdrs) < cap }) {
+                let ch = ledger::clone_header(&blk_ref.header);
+                Vec::push(&mut hdrs, ch)
+            };
+        };
+        if(Vec::len(&hdrs) > 0usize) {
+            let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_headers(&hdrs));
+        };
+        let mut sent = 0usize;
+        for(0..nb) { bi =>
+            let h = st.chain.active.blocks[bi].header.height;
+            if(h >= gd.start_height and { sent < cap }) {
+                let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_block(&st.chain.active.blocks[bi]));
+                sent = sent + 1usize
+            };
+        };
+        // Also share any active mempool txs & pending governance ops
+        for(0..st.chain.mempool.txs.len()) { ti =>
+            let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_tx(&st.chain.mempool.txs[ti]));
+        };
+        for(0..st.pending_gov_ops.len()) { gi =>
+            let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_gov_op(&st.pending_gov_ops[gi]));
+        };
+    } else if(mtype == MSG_P2P_HEADERS) {
+        match(decode_p2p_headers(frame)) {
+            Some(hdrs) =>
+                if(Vec::len(&hdrs) > 0usize) {
+                    let top_h = hdrs[Vec::len(&hdrs) - 1usize].height;
+                    if(top_h > p2p.peers[pidx].last_height) {
+                        p2p.peers[pidx].last_height = top_h
+                    };
+                };,
+            None => p2p_penalize_peer(p2p, pidx, 25u32, now_ns)
+        }
+    } else if(mtype == MSG_P2P_INV) {
+        match(decode_p2p_inv(frame)) {
+            Some(inv) =>
+                let top_h = inv.from_height + (Vec::len(&inv.hashes) as u64);
+                if(top_h > st.chain.active.height) {
+                    let gd = P2pGetDataMsg {
+                        requester_iroh_id: st.proposer_wallet.iroh_node_id,
+                        kind: INV_KIND_BLOCK,
+                        start_height: st.chain.active.height + 1u64,
+                        max_count: 16u32,
+                    };
+                    let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_getdata(&gd));
+                };,
+            None => p2p_penalize_peer(p2p, pidx, 25u32, now_ns)
+        }
+    } else if(mtype == MSG_P2P_BLOCK) {
+        let blk = match(decode_p2p_block(frame)) {
+            Some(b) => b,
+            None =>
+                p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+                return((), @handle_authenticated_p2p_frame)
+        };
+        let blk_h = blk.header.height;
+        let blk_eta = blk.header.beacon_eta;
+        let blk_copy = clone_block(&blk);
+        match(chain_submit_block(&mut st.chain, blk)) {
+            ChainSubmitResult::Applied =>
+                if(blk_h > p2p.peers[pidx].last_height) {
+                    p2p.peers[pidx].last_height = blk_h;
+                    p2p.peers[pidx].last_tip_hash = block_header_hash(&blk_copy.header)
+                };
+                if(blk_h > 0u64 and { (blk_h % 64u64) == 0u64 }) {
+                    let _ = ledger_archive_epoch_beacon(&mut st.chain.active, ((blk_h / 64u64) + 1u64) as u32, blk_eta);
+                };
+                let cdir = chain_dir_path(st);
+                if(not(append_block_to_disk(cdir.as_str(), &blk_copy, &st.chain.active))) {
+                    let _ = save_chain_to_disk(cdir.as_str(), &st.chain.active);
+                };
+                rehydrate_wallet_provider_bonds(st);
+                reconstruct_wallet_tx_log(st);
+                // Gossip newly applied block (+ PoR registry prelude) to all other authenticated peers!
+                match(build_local_por_reg_frame(st)) {
+                    Some(pf) => p2p_broadcast_frame(udp, p2p, &pf, peer_astr.as_str(), now_ns),
+                    None => ()
+                };
+                p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str(), now_ns),
+            ChainSubmitResult::Reorged(_depth) =>
+                let cdir = chain_dir_path(st);
+                let _ = save_chain_to_disk(cdir.as_str(), &st.chain.active);
+                rehydrate_wallet_provider_bonds(st);
+                reconstruct_wallet_tx_log(st);
+                p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str(), now_ns),
+            ChainSubmitResult::StoredFork =>
+                if(blk_h > st.chain.active.height + 1u64) {
+                    let gd = P2pGetDataMsg {
+                        requester_iroh_id: st.proposer_wallet.iroh_node_id,
+                        kind: INV_KIND_BLOCK,
+                        start_height: st.chain.active.height + 1u64,
+                        max_count: 16u32,
+                    };
+                    let _ = p2p_udp_send_frame(udp, peer_sa, &encode_p2p_getdata(&gd));
+                };,
+            ChainSubmitResult::Duplicate => (),
+            ChainSubmitResult::Rejected =>
+                p2p_penalize_peer(p2p, pidx, 50u32, now_ns)
+        }
+    } else if(mtype == MSG_P2P_TX) {
+        let tx = match(decode_p2p_tx(frame)) {
+            Some(t) => t,
+            None =>
+                p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+                return((), @handle_authenticated_p2p_frame)
+        };
+        let tid = tx_id(&tx);
+        if(p2p_mark_seen_hash(&mut p2p.seen_tx_hashes, &tid, 256usize)) {
+            if(chain_mempool_add_tx_bounded(&mut st.chain, &tx)) {
+                p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str(), now_ns)
+            };
+        };
+    } else if(mtype == MSG_P2P_GOV_OP) {
+        let op = match(decode_p2p_gov_op(frame)) {
+            Some(o) => o,
+            None =>
+                p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+                return((), @handle_authenticated_p2p_frame)
+        };
+        if(not(verify_governance_op_sig(&op))) {
+            p2p_penalize_peer(p2p, pidx, 50u32, now_ns);
+            return((), @handle_authenticated_p2p_frame)
+        };
+        let op_bytes = encode_governance_op(&op);
+        let op_h = b3_hash(Vec::as_slice(&op_bytes));
+        if(p2p_mark_seen_hash(&mut p2p.seen_gov_hashes, &op_h, 128usize)) {
+            if(wallet_rpc_queue_gov_op(st, &op)) {
+                p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str(), now_ns)
+            };
+        };
+    } else if(mtype == MSG_P2P_PROV_ADV) {
+        let adv = match(decode_p2p_prov_adv(frame)) {
+            Some(a) => a,
+            None =>
+                p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
+                return((), @handle_authenticated_p2p_frame)
+        };
+        let bind_ok = (verify_node_binding(&adv.binding, p2p.network_id, cur_epoch)
+            or { verify_node_binding(&adv.binding, NETWORK_MAINNET, cur_epoch) and { st.is_mainnet } }
+            or { verify_node_binding(&adv.binding, NETWORK_TESTNET, cur_epoch) and { not(st.is_mainnet) } })
+            and { validate_ek(Vec::as_slice(&adv.kem_ek)) }
+            and { verify_binding_kem_ek(&adv.binding, Vec::as_slice(&adv.kem_ek)) };
+        if(not(bind_ok)) {
+            p2p_penalize_peer(p2p, pidx, 50u32, now_ns);
+            return((), @handle_authenticated_p2p_frame)
+        };
+        let mut tops: Vec<[u8; 32]> = Vec::with_capacity(2);
+        Vec::push(&mut tops, p2p_topic_mainnet());
+        Vec::push(&mut tops, p2p_topic_infer(&adv.model_id));
+        let _ = topic_tracker_announce(&mut p2p.tracker, &adv.binding, adv.node_ticket.as_str(), &tops, cur_epoch);
+
+        // Do not overwrite our own local unlocked provider entry
+        let is_self = match(&st.unlocked_wallet) {
+            Some(uw) => ct_eq_32(&uw.slh.pk, &adv.binding.pq_pk),
+            None => false
+        };
+        if(not(is_self)) {
+            let prov_addr = encode_quod_address(&adv.binding.pq_pk, st.is_mainnet);
+            let r_addr = if(adv.direct_addr.len() > 0usize) { adv.direct_addr.clone() } else { peer_astr.clone() };
+            let mut found_idx: Option<usize> = None;
+            for(0..st.providers.len()) { i =>
+                if(ct_eq_32(&st.providers[i].slh_pk, &adv.binding.pq_pk)) {
+                    found_idx = Some(i)
+                };
+            };
+            match(found_idx) {
+                Some(idx) =>
+                    st.providers[idx].name = adv.provider_name.clone();
+                    st.providers[idx].model = adv.model_name.clone();
+                    st.providers[idx].model_id = adv.model_id;
+                    st.providers[idx].kem_ek = adv.kem_ek.clone();
+                    st.providers[idx].remote_addr = r_addr;
+                    st.providers[idx].bond_amount = adv.bond_amount;
+                    st.providers[idx].unlock_height = adv.unlock_height;
+                    st.providers[idx].status = String::from("active"),
+                None =>
+                    if(st.providers.len() < DAEMON_MAX_PEERS) {
+                        Vec::push(&mut st.providers, RpcProviderEntry {
+                            name: adv.provider_name.clone(),
+                            model: adv.model_name.clone(),
+                            model_id: adv.model_id,
+                            slh_pk: adv.binding.pq_pk,
+                            iroh_node_id: adv.binding.iroh_node_id,
+                            kem_ek: adv.kem_ek.clone(),
+                            sim_wallet: None,
+                            address: prov_addr,
+                            remote_addr: r_addr,
+                            bond_amount: adv.bond_amount,
+                            unlock_height: adv.unlock_height,
+                            audits_passed: 0u64,
+                            status: String::from("active"),
+                        })
+                    };
+            };
+        };
+        if(p2p.seed_mode) {
+            p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str(), now_ns)
+        };
+    } else if(mtype == MSG_P2P_PEERS) {
+        match(decode_p2p_peers(frame)) {
+            Some(pl) =>
+                for(0..Vec::len(&pl.peer_addrs)) { i =>
+                    let cand_a = pl.peer_addrs[i].as_str();
+                    if(cand_a != p2p.local_addr.as_str() and { p2p_find_peer_by_addr(p2p, cand_a).is_none() }) {
+                        let _ = p2p_add_bootstrap_peer(udp, p2p, st, cand_a);
+                    };
+                };,
+            None => p2p_penalize_peer(p2p, pidx, 25u32, now_ns)
+        }
+    } else {
+        p2p_penalize_peer(p2p, pidx, 25u32, now_ns)
+    }
+}
+
+// Main non-blocking UDP receive & dispatch loop for `node_daemon`!
+// Preserves `QUODPING` (>= 256B anti-amplification) -> `QUODPONG` identically AND handles live
+// framed P2P messages ("QP2P" / "QFRG") with per-peer DoS misbehavior scoring & auto-ban!
+pub fn p2p_daemon_handle_udp(
+    udp: &UdpSocket,
+    p2p: &mut P2pDaemonState,
+    st: &mut WalletRpcState
+) / {Net, Clock, FileWrite, FileChange, FileMetadata} {
+    let mut drained = 0usize;
+    let mut more = true;
+    while({ more and { drained < P2P_UDP_MAX_DRAIN_PER_TICK } }) {
+        match(UdpSocket::recv_from(udp, 2048usize)) {
+            Ok((pkt, peer)) =>
+                drained = drained + 1usize;
+                st.p2p_datagrams_rx = st.p2p_datagrams_rx + 1u64;
+                let now_ns = monotonic();
+
+                // 1. Legacy anti-amplification QUODPING (>= 256B) -> QUODPONG (<= request size!)
+                if(Vec::len(&pkt) >= 8usize
+                    and { pkt[0] == 81u8 } and { pkt[1] == 85u8 }
+                    and { pkt[2] == 79u8 } and { pkt[3] == 68u8 }
+                    and { pkt[4] == 80u8 } and { pkt[5] == 73u8 }
+                    and { pkt[6] == 78u8 } and { pkt[7] == 71u8 }) {
+                    if(now_ns - p2p.ping_win_start_ns >= P2P_PING_WINDOW_NS) {
+                        p2p.ping_win_start_ns = now_ns;
+                        p2p.ping_win_count = 0u64
+                    };
+                    if(p2p.ping_win_count < P2P_PING_MAX_PER_WINDOW and { Vec::len(&pkt) >= P2P_MIN_QUODPING_BYTES }) {
+                        p2p.ping_win_count = p2p.ping_win_count + 1u64;
+                        let pong = String::from("QUODPONG|")
+                            + u64_to_decimal_string(st.chain.active.height).as_str()
+                            + "|" + hex_32(&st.chain.active.tip_hash).as_str()
+                            + "|" + p2p.local_ticket.as_str();
+                        if(pong.len() <= Vec::len(&pkt)) {
+                            let _ = UdpSocket::send_to(udp, pong.as_bytes(), peer);
+                        };
+                    };
+                } else if(Vec::len(&pkt) >= 8usize
+                    and { pkt[0] == 81u8 } and { pkt[1] == 85u8 }
+                    and { pkt[2] == 79u8 } and { pkt[3] == 68u8 }
+                    and { pkt[4] == 80u8 } and { pkt[5] == 79u8 }
+                    and { pkt[6] == 78u8 } and { pkt[7] == 71u8 }) {
+                    // Received QUODPONG from peer -> register peer & initiate HELLO if needed
+                    let _ = p2p_upsert_peer(p2p, peer, now_ns);
+                } else {
+                    // 2. Framed live P2P ("QP2P" / "QFRG") or malformed/hostile datagram
+                    match(p2p_upsert_peer(p2p, peer, now_ns)) {
+                        None =>
+                            p2p.dos_drops_total = p2p.dos_drops_total + 1u64,
+                        Some(pidx) =>
+                            // Drop immediately if peer is currently auto-banned!
+                            if(p2p.peers[pidx].banned_until_ns > now_ns) {
+                                p2p.dos_drops_total = p2p.dos_drops_total + 1u64
+                            } else {
+                                // Per-peer flood burst rate limiter
+                                if(now_ns - p2p.peers[pidx].win_start_ns >= P2P_PING_WINDOW_NS) {
+                                    p2p.peers[pidx].win_start_ns = now_ns;
+                                    p2p.peers[pidx].win_pkts = 0u64
+                                };
+                                p2p.peers[pidx].win_pkts = p2p.peers[pidx].win_pkts + 1u64;
+                                if(p2p.peers[pidx].win_pkts > P2P_PEER_MAX_PKTS_PER_SEC) {
+                                    p2p_penalize_peer(p2p, pidx, 25u32, now_ns)
+                                } else if(is_qp2p_packet(&pkt) or { is_qfrg_packet(&pkt) }) {
+                                    let pkey = p2p.peers[pidx].addr_str.clone();
+                                    match(udp_frag_ingest(&mut p2p.frag_slots, pkey.as_str(), &pkt, now_ns)) {
+                                        UdpReasmResult::Incomplete => (),
+                                        UdpReasmResult::Complete(frame) =>
+                                            handle_authenticated_p2p_frame(udp, p2p, st, pidx, &frame, now_ns),
+                                        UdpReasmResult::Malformed =>
+                                            p2p_penalize_peer(p2p, pidx, 25u32, now_ns),
+                                        UdpReasmResult::Oversized =>
+                                            // Instant auto-ban on oversized frame DoS attempt!
+                                            p2p_penalize_peer(p2p, pidx, P2P_DOS_BAN_THRESHOLD, now_ns)
+                                    }
+                                } else {
+                                    // Unrecognized garbage datagram -> penalize!
+                                    p2p_penalize_peer(p2p, pidx, 25u32, now_ns)
+                                }
+                            }
+                    }
+                };,
+            Err(_) => more = false
+        }
+    };
+    let now_end = monotonic();
+    st.p2p_peers_connected = p2p_count_authenticated_peers(p2p, now_end);
+    st.p2p_bans_total = p2p.bans_total;
+    st.p2p_dos_drops_total = p2p.dos_drops_total
+}
+
+// Periodic outbox flush, block/tx/gov gossip, provider advertisement, and self-healing IBD sync!
+pub fn p2p_daemon_tick(
+    udp: &UdpSocket,
+    p2p: &mut P2pDaemonState,
+    st: &mut WalletRpcState
+) / {Net, Clock} {
+    let now_ns = monotonic();
+
+    // 1. Flush PoR registry prelude if newly sealed
+    if(st.p2p_announce_por_needed) {
+        match(build_local_por_reg_frame(st)) {
+            Some(pf) => p2p_broadcast_frame(udp, p2p, &pf, "", now_ns),
+            None => ()
+        };
+        st.p2p_announce_por_needed = false
+    };
+
+    // 2. Flush outbox blocks (always precede with PoR reg so peers verify PoR consensus proof!)
+    if(Vec::len(&st.p2p_outbox_blocks) > 0usize) {
+        match(build_local_por_reg_frame(st)) {
+            Some(pf) => p2p_broadcast_frame(udp, p2p, &pf, "", now_ns),
+            None => ()
+        };
+        for(0..Vec::len(&st.p2p_outbox_blocks)) { i =>
+            let bf = encode_p2p_block(&st.p2p_outbox_blocks[i]);
+            p2p_broadcast_frame(udp, p2p, &bf, "", now_ns)
+        };
+        st.p2p_outbox_blocks = Vec::new()
+    };
+
+    // 3. Flush outbox mempool transactions
+    if(Vec::len(&st.p2p_outbox_txs) > 0usize) {
+        for(0..Vec::len(&st.p2p_outbox_txs)) { i =>
+            let tid = tx_id(&st.p2p_outbox_txs[i]);
+            let _ = p2p_mark_seen_hash(&mut p2p.seen_tx_hashes, &tid, 256usize);
+            let tf = encode_p2p_tx(&st.p2p_outbox_txs[i]);
+            p2p_broadcast_frame(udp, p2p, &tf, "", now_ns)
+        };
+        st.p2p_outbox_txs = Vec::new()
+    };
+
+    // 4. Flush outbox GovernanceOps
+    if(Vec::len(&st.p2p_outbox_gov_ops) > 0usize) {
+        for(0..Vec::len(&st.p2p_outbox_gov_ops)) { i =>
+            let op_b = encode_governance_op(&st.p2p_outbox_gov_ops[i]);
+            let op_h = b3_hash(Vec::as_slice(&op_b));
+            let _ = p2p_mark_seen_hash(&mut p2p.seen_gov_hashes, &op_h, 128usize);
+            let gf = encode_p2p_gov_op(&st.p2p_outbox_gov_ops[i]);
+            p2p_broadcast_frame(udp, p2p, &gf, "", now_ns)
+        };
+        st.p2p_outbox_gov_ops = Vec::new()
+    };
+
+    // 5. Every 1s: retry unauthenticated peers with HELLO, and pull missing blocks from peers ahead of us!
+    if(now_ns - p2p.last_hello_tick_ns >= 1000000000i64) {
+        p2p.last_hello_tick_ns = now_ns;
+        let hello_f = build_local_hello_frame(st, p2p);
+        for(0..Vec::len(&p2p.peers)) { i =>
+            if(p2p.peers[i].banned_until_ns <= now_ns) {
+                if(not(p2p.peers[i].authenticated)) {
+                    let _ = p2p_udp_send_frame(udp, p2p.peers[i].sock_addr, &hello_f);
+                } else if(p2p.peers[i].last_height > st.chain.active.height
+                    and { now_ns - p2p.peers[i].last_sync_req_ns >= 1000000000i64 }) {
+                    let gd = P2pGetDataMsg {
+                        requester_iroh_id: st.proposer_wallet.iroh_node_id,
+                        kind: INV_KIND_BLOCK,
+                        start_height: st.chain.active.height + 1u64,
+                        max_count: 16u32,
+                    };
+                    let _ = p2p_udp_send_frame(udp, p2p.peers[i].sock_addr, &encode_p2p_getdata(&gd));
+                    p2p.peers[i].last_sync_req_ns = now_ns
+                } else { () };
+            };
+        };
+    };
+
+    // 6. Every 3s: advertise our active bonded local provider endpoint via signed MSG_P2P_PROV_ADV
+    if(now_ns - p2p.last_prov_adv_ns >= 3000000000i64) {
+        p2p.last_prov_adv_ns = now_ns;
+        match(build_local_prov_adv_frame(st, p2p)) {
+            Some(af) => p2p_broadcast_frame(udp, p2p, &af, "", now_ns),
+            None => ()
+        }
+    };
+
+    // 7. In seed mode: every 5s share peer directory (`MSG_P2P_PEERS`) with authenticated peers
+    if(p2p.seed_mode and { now_ns - p2p.last_peers_gossip_ns >= 5000000000i64 }) {
+        p2p.last_peers_gossip_ns = now_ns;
+        for(0..Vec::len(&p2p.peers)) { i =>
+            if(p2p.peers[i].authenticated and { p2p.peers[i].banned_until_ns <= now_ns }) {
+                let pa = p2p.peers[i].addr_str.clone();
+                match(build_peers_list_frame(p2p, pa.as_str(), now_ns)) {
+                    Some(plf) => let _ = p2p_udp_send_frame(udp, p2p.peers[i].sock_addr, &plf);,
+                    None => ()
+                }
+            };
+        };
+    };
+
+    st.p2p_peers_connected = p2p_count_authenticated_peers(p2p, now_ns);
+    st.p2p_bans_total = p2p.bans_total;
+    st.p2p_dos_drops_total = p2p.dos_drops_total
+}
+
+// ============================================================================
+// Headless Public Bootstrap / Relay Seed Daemon (`quod-cpu relay --listen ...`)
+// ============================================================================
+
+fn relay_setup_signalfd() -> (i32, Vec<u8>) {
+    let mut mask: Vec<u8> = Vec::filled(128usize, 0u8);
+    let mut old_mask: Vec<u8> = Vec::filled(128usize, 0u8);
+    let mptr = ptr_address(ptr_const(Vec::as_mut_ptr(&mask)));
+    let optr = ptr_address(ptr_const(Vec::as_mut_ptr(&old_mask)));
+    let _ = unsafe { sigemptyset(mptr) };
+    let _ = unsafe { sigaddset(mptr, 2i32) };
+    let _ = unsafe { sigaddset(mptr, 15i32) };
+    if(unsafe { sigprocmask(0i32, mptr, optr) } != 0i32) {
+        return((-1i32, old_mask), @relay_setup_signalfd)
+    };
+    let sfd = unsafe { signalfd(-1i32, mptr, 526336i32) };
+    if(sfd < 0i32) {
+        let _ = unsafe { sigprocmask(2i32, optr, 0usize) };
+        return((-1i32, old_mask), @relay_setup_signalfd)
+    };
+    (sfd, old_mask)
+}
+
+fn relay_teardown_signalfd(sfd: i32, old_mask: &mut Vec<u8>) {
+    if(sfd >= 0i32) {
+        let _ = unsafe { close(sfd) };
+        if(Vec::len(old_mask) == 128usize) {
+            let optr = ptr_address(ptr_const(Vec::as_mut_ptr(old_mask)));
+            let _ = unsafe { sigprocmask(2i32, optr, 0usize) };
+        };
+    };
+}
+
+pub fn run_relay_daemon(listen_addr: &str, network: &str, quiet: Bool) -> Bool / {Console, Clock, Net} {
+    let is_mainnet = network != "testnet";
+    let net_id = if(is_mainnet) { GENESIS_MAINNET_NETWORK_ID } else { GENESIS_TESTNET_NETWORK_ID };
+    let udp = match(UdpSocket::bind(listen_addr)) {
+        Ok(u) => u,
+        Err(_) =>
+            eprintln(("[quod relay] Failed to bind UDP socket on " + listen_addr).as_str());
+            return(false, @run_relay_daemon)
+    };
+    let udp_local = match(UdpSocket::local_addr(&udp)) {
+        Ok(sa) => SocketAddr::to_string(sa),
+        Err(_) => String::from(listen_addr)
+    };
+    let mut seed = os_csprng_32();
+    let mut relay_wallet = wallet_generate("quod-relay-seed", net_id, &seed);
+    for(0..32) { i => seed[i] = 0u8 };
+    let mut addrs: Vec<String> = Vec::with_capacity(1);
+    Vec::push(&mut addrs, udp_local.clone());
+    let local_ticket = make_node_ticket(&relay_wallet.iroh_node_id, "", &addrs);
+
+    let mut p2p = p2p_daemon_new(udp_local.as_str(), local_ticket.as_str(), net_id, true);
+    let udp_fd = UdpSocket::as_raw_fd(&udp);
+    let _ = set_nonblocking(udp_fd, true);
+
+    let ep = match(Epoll::new()) {
+        Ok(e) => e,
+        Err(_) =>
+            wallet_zeroize(&mut relay_wallet);
+            return(false, @run_relay_daemon)
+    };
+    let ev_mask = int_or(EPOLLIN, int_or(EPOLLERR, EPOLLHUP));
+    let _ = Epoll::add(&ep, udp_fd, ev_mask, 1u64);
+    let (sig_fd, mut old_mask) = relay_setup_signalfd();
+    if(sig_fd >= 0i32) {
+        let _ = Epoll::add(&ep, sig_fd, EPOLLIN, 2u64);
+    };
+
+    if(not(quiet)) {
+        println("========================================================================");
+        println("  QUOD PURE-GLORIOUS PUBLIC BOOTSTRAP & RELAY SEED NODE");
+        println("========================================================================");
+        println(("  UDP Listen Address : udp://" + udp_local.as_str()).as_str());
+        println(("  Network            : " + network).as_str());
+        println(("  Bootstrap Ticket   : " + local_ticket.as_str()).as_str());
+        println("  Max Peers          : 64 (DoS scoring & auto-ban enabled)");
+        println("  Press Ctrl+C (SIGINT/SIGTERM) to shut down cleanly.");
+        println("========================================================================")
+    };
+
+    let mut running = true;
+    while({ running }) {
+        match(Epoll::wait(&ep, 16usize, 250i32)) {
+            Ok(events) =>
+                for(0..events.len()) { ei =>
+                    let ev = events[ei];
+                    let is_err = int_and(ev.events, int_or(EPOLLERR, EPOLLHUP)) != 0u32;
+                    if(is_err) {
+                        running = false
+                    } else if(ev.token == 2u64 and { sig_fd >= 0i32 }) {
+                        let mut sbuf = Vec::filled(128usize, 0u8);
+                        let _ = unsafe { read(sig_fd, ptr_address(ptr_const(Vec::as_mut_ptr(&sbuf))), 128usize) };
+                        running = false
+                    } else if(ev.token == 1u64) {
+                        let mut drained = 0usize;
+                        let mut more = true;
+                        while({ more and { drained < P2P_UDP_MAX_DRAIN_PER_TICK } }) {
+                            match(UdpSocket::recv_from(&udp, 2048usize)) {
+                                Ok((pkt, peer)) =>
+                                    drained = drained + 1usize;
+                                    let now_ns = monotonic();
+                                    if(Vec::len(&pkt) >= P2P_MIN_QUODPING_BYTES
+                                        and { pkt[0] == 81u8 } and { pkt[1] == 85u8 }
+                                        and { pkt[2] == 79u8 } and { pkt[3] == 68u8 }
+                                        and { pkt[4] == 80u8 } and { pkt[5] == 73u8 }
+                                        and { pkt[6] == 78u8 } and { pkt[7] == 71u8 }) {
+                                        let pong = String::from("QUODPONG|0|0000000000000000000000000000000000000000000000000000000000000000|") + local_ticket.as_str();
+                                        if(pong.len() <= Vec::len(&pkt)) {
+                                            let _ = UdpSocket::send_to(&udp, pong.as_bytes(), peer);
+                                        };
+                                    } else if(is_qp2p_packet(&pkt) or { is_qfrg_packet(&pkt) }) {
+                                        match(p2p_upsert_peer(&mut p2p, peer, now_ns)) {
+                                            Some(pidx) =>
+                                                if(p2p.peers[pidx].banned_until_ns <= now_ns) {
+                                                    let pkey = p2p.peers[pidx].addr_str.clone();
+                                                    match(udp_frag_ingest(&mut p2p.frag_slots, pkey.as_str(), &pkt, now_ns)) {
+                                                        UdpReasmResult::Complete(frame) =>
+                                                            if(Vec::len(&frame) >= 18usize) {
+                                                                let mtype = frame[5];
+                                                                if(mtype == MSG_P2P_HELLO) {
+                                                                    match(decode_p2p_hello(&frame)) {
+                                                                        Some(h) =>
+                                                                            let ok_b = verify_node_binding(&h.binding, net_id, 1u64)
+                                                                                or { verify_node_binding(&h.binding, if(is_mainnet) { NETWORK_MAINNET } else { NETWORK_TESTNET }, 1u64) };
+                                                                            if(ok_b) {
+                                                                                p2p.peers[pidx].authenticated = true;
+                                                                                p2p.peers[pidx].iroh_node_id = h.binding.iroh_node_id;
+                                                                                p2p.peers[pidx].pq_pk = h.binding.pq_pk;
+                                                                                p2p.peers[pidx].node_ticket = h.node_ticket.clone();
+                                                                                let rb = wallet_sign_node_binding(&mut relay_wallet, 256u64);
+                                                                                let rh = P2pHelloMsg {
+                                                                                    binding: rb,
+                                                                                    chain_height: 0u64,
+                                                                                    tip_hash: bytes32_zero(),
+                                                                                    node_ticket: local_ticket.clone(),
+                                                                                };
+                                                                                let _ = p2p_udp_send_frame(&udp, peer, &encode_p2p_hello(&rh));
+                                                                                match(build_peers_list_frame(&p2p, pkey.as_str(), now_ns)) {
+                                                                                    Some(plf) => let _ = p2p_udp_send_frame(&udp, peer, &plf);,
+                                                                                    None => ()
+                                                                                }
+                                                                            } else {
+                                                                                p2p_penalize_peer(&mut p2p, pidx, 50u32, now_ns)
+                                                                            },
+                                                                        None => p2p_penalize_peer(&mut p2p, pidx, 25u32, now_ns)
+                                                                    }
+                                                                } else if(p2p.peers[pidx].authenticated
+                                                                    and { mtype == MSG_P2P_BLOCK or { mtype == MSG_P2P_TX } or { mtype == MSG_P2P_GOV_OP } or { mtype == MSG_P2P_PROV_ADV } or { mtype == MSG_P2P_POR_REG } }) {
+                                                                    // Relay authenticated gossip frames to all other connected peers!
+                                                                    p2p_broadcast_frame(&udp, &p2p, &frame, pkey.as_str(), now_ns)
+                                                                } else { () }
+                                                            };,
+                                                        UdpReasmResult::Oversized => p2p_penalize_peer(&mut p2p, pidx, P2P_DOS_BAN_THRESHOLD, now_ns),
+                                                        UdpReasmResult::Malformed => p2p_penalize_peer(&mut p2p, pidx, 25u32, now_ns),
+                                                        UdpReasmResult::Incomplete => ()
+                                                    }
+                                                };,
+                                            None => ()
+                                        }
+                                    } else { () };,
+                                Err(_) => more = false
+                            }
+                        }
+                    } else { () }
+                },
+            Err(e) =>
+                if(e.code != 4) { running = false };
+        }
+    };
+
+    wallet_zeroize(&mut relay_wallet);
+    relay_teardown_signalfd(sig_fd, &mut old_mask);
+    true
+}
