@@ -71,7 +71,7 @@ use ledger::{
     verify_slash_record_evidence, compute_spotzk_evidence_hash,
     encode_spotzk_receipt_violation_evidence, encode_spotzk_r2_r3_conflict_evidence,
     ledger_clone_state, validate_spend_tx, mempool_drain, mempool_spent_outpoints,
-    ledger_compute_workload_id, MAX_SLASH_EVIDENCE_BYTES,
+    ledger_lookup_epoch_beacon, ledger_compute_workload_id, MAX_SLASH_EVIDENCE_BYTES,
     chain_manager_new, chain_submit_block, cm_store_block_bounded, clone_genesis_config, clone_block,
     clone_tx, clone_gov_op, clone_slash_record,
     block_header_hash, tx_id, encode_por_consensus_proof,
@@ -385,6 +385,8 @@ pub const RPC_MAX_LABEL_BYTES: usize    = 64usize;
 pub const DEVNET_STARTER_LIQUID: u128   = 25000u128 * ONE_QOD;
 pub const DEVNET_STARTER_LOCKED: u128   = 5000u128 * ONE_QOD;
 pub const DEVNET_STARTER_LOCK_BLKS: u64 = 4096u64;
+// [Astra H3] Pinned canonical mainnet genesis hash (rejects tampered/misplaced working-dir mainnet.json!)
+pub const CANONICAL_MAINNET_GENESIS_HASH_HEX: &str = "3f01113b8ff6bbe3f3e2471fc5381ca267387ae9d4f974655e5e3426921d9b7e";
 
 // ---- Local RPC Node State ----
 
@@ -455,6 +457,7 @@ pub struct RpcTxRecord {
 pub struct WalletPublicMeta {
     pub exists: Bool,
     pub address: String,
+    pub slh_pk_hex: String,
     pub label: String,
     pub network: String,
     pub account: u32,
@@ -480,6 +483,7 @@ pub struct WalletRpcState {
     pub por_tree: MerkleTree,
     pub por_replica: SealedReplica,
     pub providers: Vec<RpcProviderEntry>,
+    pub audit_unverified_pks: Vec<[u8; 32]>,
     pub sidecar_state: SidecarState,
     pub tx_log: Vec<RpcTxRecord>,
     pub tx_log_known_outs: Vec<OutpointOwner>,
@@ -1180,6 +1184,20 @@ fn load_real_genesis_config(datadir: &str, is_mainnet: Bool) -> Option<GenesisCo
                         + "): " + reason.as_str()).as_str());
                     return(None, @load_real_genesis_config)
                 };
+                // [Astra H3] Pin canonical mainnet genesis_hash on live non-sandbox load so tampered
+                // or misplaced working-directory `genesis/mainnet.json` files are rejected!
+                if(is_mainnet) {
+                    let pinned_gh = match(hex_decode_32(CANONICAL_MAINNET_GENESIS_HASH_HEX)) {
+                        Some(h) => h,
+                        None => return(None, @load_real_genesis_config)
+                    };
+                    if(not(ct_eq_32(&m.genesis_hash, &pinned_gh))) {
+                        eprintln(("[quod] FATAL: mainnet genesis_hash mismatch in " + cands[i].as_str()
+                            + " (expected " + CANONICAL_MAINNET_GENESIS_HASH_HEX
+                            + ", got " + hex_32(&m.genesis_hash).as_str() + ")").as_str());
+                        return(None, @load_real_genesis_config)
+                    };
+                };
                 return(Some(genesis_manifest_to_ledger_config(&m)), @load_real_genesis_config),
             PosixReadResult::NotFound => (),
             PosixReadResult::IoError =>
@@ -1202,12 +1220,94 @@ fn load_real_genesis_config(datadir: &str, is_mainnet: Bool) -> Option<GenesisCo
         eprintln(("[quod] FATAL: built-in genesis manifest failed verification: " + reason.as_str()).as_str());
         return(None, @load_real_genesis_config)
     };
+    if(is_mainnet) {
+        let pinned_gh = match(hex_decode_32(CANONICAL_MAINNET_GENESIS_HASH_HEX)) {
+            Some(h) => h,
+            None => return(None, @load_real_genesis_config)
+        };
+        if(not(ct_eq_32(&m.genesis_hash, &pinned_gh))) {
+            eprintln("[quod] FATAL: built-in mainnet genesis_hash does not match pinned canonical mainnet genesis hash");
+            return(None, @load_real_genesis_config)
+        };
+    };
     Some(genesis_manifest_to_ledger_config(&m))
+}
+
+// [Astra M10] Resolve the local wallet's SLH-DSA public key even when locked (via wallet_meta.json
+// `slh_pk_hex` or Bech32m `address`), so remote P2P advertisements never misclassify our own key!
+pub fn wallet_rpc_local_wallet_pk(st: &WalletRpcState) -> Option<[u8; 32]> {
+    match(&st.unlocked_wallet) {
+        Some(w) => return(Some(w.slh.pk), @wallet_rpc_local_wallet_pk),
+        None => ()
+    };
+    if(st.wallet_meta.exists and { st.wallet_meta.network.as_str() == st.network.as_str() }) {
+        match(hex_decode_32_strict(st.wallet_meta.slh_pk_hex.as_str())) {
+            Some(pk) => return(Some(pk), @wallet_rpc_local_wallet_pk),
+            None => ()
+        };
+        if(st.wallet_meta.address.len() > 0usize) {
+            match(decode_quod_address(st.wallet_meta.address.as_str())) {
+                Some((_, _, pk)) => return(Some(pk), @wallet_rpc_local_wallet_pk),
+                None => ()
+            }
+        };
+    };
+    None
+}
+
+// [Astra M12] Durable per-provider audit failure state: set ONLY on real audit failure and cleared
+// ONLY on successful audit verification — routine bond rehydration or new PROV_ADV refreshes
+// NEVER silently erase a failed audit status!
+pub fn is_provider_audit_unverified(st: &WalletRpcState, pk: &[u8; 32]) -> Bool {
+    for(0..st.audit_unverified_pks.len()) { i =>
+        if(ct_eq_32(&st.audit_unverified_pks[i], pk)) {
+            return(true, @is_provider_audit_unverified)
+        };
+    };
+    false
+}
+
+pub fn mark_provider_audit_unverified(st: &mut WalletRpcState, pk: &[u8; 32]) {
+    let z32 = bytes32_zero();
+    if(ct_eq_32(pk, &z32)) {
+        return((), @mark_provider_audit_unverified)
+    };
+    if(not(is_provider_audit_unverified(st, pk)) and { st.audit_unverified_pks.len() < 256usize }) {
+        Vec::push(&mut st.audit_unverified_pks, *pk)
+    };
+    for(0..st.providers.len()) { i =>
+        if(ct_eq_32(&st.providers[i].slh_pk, pk)) {
+            st.providers[i].status = String::from("unverified")
+        };
+    };
+}
+
+pub fn clear_provider_audit_unverified(st: &mut WalletRpcState, pk: &[u8; 32]) {
+    let mut i = 0usize;
+    let mut cleared = false;
+    while({ i < st.audit_unverified_pks.len() }) {
+        if(ct_eq_32(&st.audit_unverified_pks[i], pk)) {
+            let _ = Vec::swap_remove(&mut st.audit_unverified_pks, i);
+            cleared = true
+        } else {
+            i = i + 1usize
+        }
+    };
+    if(cleared) {
+        for(0..st.providers.len()) { pi =>
+            if(ct_eq_32(&st.providers[pi].slh_pk, pk)
+                and { st.providers[pi].status.as_str() == "unverified" }
+                and { st.providers[pi].bond_amount > 0u128 }) {
+                st.providers[pi].status = String::from("active")
+            };
+        };
+    };
 }
 
 fn save_wallet_public_meta(st: &WalletRpcState) -> Bool / {FileWrite} {
     let body = String::from("{")
         + "\"address\":" + jstr(st.wallet_meta.address.as_str()).as_str()
+        + ",\"slh_pk_hex\":" + jstr(st.wallet_meta.slh_pk_hex.as_str()).as_str()
         + ",\"label\":" + jstr(st.wallet_meta.label.as_str()).as_str()
         + ",\"network\":" + jstr(st.wallet_meta.network.as_str()).as_str()
         + ",\"account\":" + u64_to_decimal_string(st.wallet_meta.account as u64).as_str()
@@ -1238,9 +1338,18 @@ fn load_wallet_public_meta(datadir: &str, default_net: &str) -> (WalletPublicMet
             match(Json::parse(txt.as_str())) {
                 Ok(obj) =>
                     let acc = match(json_get_account_strict(&obj)) { Some(a) => a, None => 0u32 };
+                    let addr_s = json_get_str(&obj, "address", "");
+                    let mut pk_hex_s = json_get_str(&obj, "slh_pk_hex", "");
+                    if(pk_hex_s.len() != 64usize and { addr_s.len() > 0usize }) {
+                        match(decode_quod_address(addr_s.as_str())) {
+                            Some((_, _, pk_dec)) => pk_hex_s = hex_32(&pk_dec),
+                            None => ()
+                        }
+                    };
                     WalletPublicMeta {
                         exists: exists,
-                        address: json_get_str(&obj, "address", ""),
+                        address: addr_s,
+                        slh_pk_hex: pk_hex_s,
                         label: json_get_str(&obj, "label", default_lbl),
                         network: json_get_str(&obj, "network", default_net),
                         account: acc,
@@ -1248,6 +1357,7 @@ fn load_wallet_public_meta(datadir: &str, default_net: &str) -> (WalletPublicMet
                 Err(_) => WalletPublicMeta {
                     exists: exists,
                     address: String::new(),
+                    slh_pk_hex: String::new(),
                     label: String::from(default_lbl),
                     network: String::from(default_net),
                     account: 0u32,
@@ -1256,6 +1366,7 @@ fn load_wallet_public_meta(datadir: &str, default_net: &str) -> (WalletPublicMet
         Err(_) => WalletPublicMeta {
             exists: exists,
             address: String::new(),
+            slh_pk_hex: String::new(),
             label: String::from(default_lbl),
             network: String::from(default_net),
             account: 0u32,
@@ -1745,6 +1856,7 @@ pub fn wallet_rpc_state_init(
         por_tree: por_tree,
         por_replica: por_replica,
         providers: providers,
+        audit_unverified_pks: Vec::new(),
         sidecar_state: sidecar_state_new(),
         tx_log: Vec::new(),
         tx_log_known_outs: Vec::new(),
@@ -1830,6 +1942,7 @@ fn try_keyring_autounlock(st: &mut WalletRpcState) / {Console, FileRead, FileWri
                     };
                     let addr = wallet_address_bech32m(&w, is_m);
                     st.wallet_meta.address = addr;
+                    st.wallet_meta.slh_pk_hex = hex_32(&w.slh.pk);
                     st.wallet_meta.label = w.label.clone();
                     let _ = save_wallet_public_meta(st);
                     st.unlocked_wallet = Some(w);
@@ -1905,13 +2018,16 @@ pub fn rehydrate_wallet_provider_bonds(st: &mut WalletRpcState) {
         };
     };
     if(bonded_sum == 0u128) {
-        // [Astra #15] Deactivate any existing local non-sim provider entry when active bond drops to 0!
+        // [Astra #15 & M10] Normalize local wallet remote_addr and deactivate any existing non-sim
+        // provider entry for `pk32` when active bond drops to 0!
         let mut deactivated = false;
         for(0..st.providers.len()) { i =>
             if(ct_eq_32(&st.providers[i].slh_pk, &pk32)
-                and { st.providers[i].remote_addr.len() == 0usize }
                 and { st.providers[i].sim_wallet.is_none() }) {
-                if(st.providers[i].status.as_str() != "inactive" or { st.providers[i].bond_amount != 0u128 }) {
+                if(st.providers[i].remote_addr.len() > 0usize
+                    or { st.providers[i].status.as_str() != "inactive" }
+                    or { st.providers[i].bond_amount != 0u128 }) {
+                    st.providers[i].remote_addr = String::new();
                     st.providers[i].status = String::from("inactive");
                     st.providers[i].bond_amount = 0u128;
                     st.providers[i].unlock_height = 0u64;
@@ -1934,6 +2050,12 @@ pub fn rehydrate_wallet_provider_bonds(st: &mut WalletRpcState) {
     } else {
         canonical_qwen25_7b_fp8_manifest_hash()
     };
+    // [Astra M12] Preserve `"unverified"` status across routine bond rehydration until a real audit passes!
+    let target_status = if(is_provider_audit_unverified(st, &pk32)) {
+        String::from("unverified")
+    } else {
+        String::from("active")
+    };
     let mut updated = false;
     for(0..st.providers.len()) { i =>
         if(ct_eq_32(&st.providers[i].slh_pk, &pk32)) {
@@ -1943,17 +2065,23 @@ pub fn rehydrate_wallet_provider_bonds(st: &mut WalletRpcState) {
             } else {
                 (st.providers[i].model.clone(), st.providers[i].model_id)
             };
-            // [Astra M10] Update model + model_id on existing provider entry AND bump prov_adv_version!
-            let changed = st.providers[i].model.as_str() != eff_model.as_str()
+            // [Astra M10 & M12] Always normalize `remote_addr = ""` for local unlocked wallet,
+            // preserve audit_unverified status, update model + model_id, AND bump prov_adv_version!
+            let changed = st.providers[i].remote_addr.len() > 0usize
+                or { st.providers[i].model.as_str() != eff_model.as_str() }
                 or { not(ct_eq_32(&st.providers[i].model_id, &eff_model_id)) }
                 or { st.providers[i].bond_amount != bonded_sum }
                 or { st.providers[i].unlock_height != max_unlock }
-                or { st.providers[i].status.as_str() != "active" };
+                or { st.providers[i].status.as_str() != target_status.as_str() };
+            st.providers[i].remote_addr = String::new();
+            st.providers[i].address = addr.clone();
+            st.providers[i].iroh_node_id = iroh_id;
+            st.providers[i].kem_ek = kem_ek.clone();
             st.providers[i].model = eff_model;
             st.providers[i].model_id = eff_model_id;
             st.providers[i].bond_amount = bonded_sum;
             st.providers[i].unlock_height = max_unlock;
-            st.providers[i].status = String::from("active");
+            st.providers[i].status = target_status.clone();
             if(changed) {
                 st.prov_adv_version = st.prov_adv_version + 1u64
             };
@@ -1976,7 +2104,7 @@ pub fn rehydrate_wallet_provider_bonds(st: &mut WalletRpcState) {
             audits_passed: 0u64,
             last_adv_epoch: 0u64,
             last_adv_seen_ns: 0i64,
-            status: String::from("active"),
+            status: target_status,
         });
         st.prov_adv_version = st.prov_adv_version + 1u64
     };
@@ -2129,10 +2257,11 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
     // Case B: Automatically size refundable bond from live peer providers serving this model
     // (median peer bond, safely capped <= 5% of liquid balance). If no peers are serving yet,
     // start with a tiny 0.01% (1/10,000) starter bond so 99.99% of your wallet stays liquid!
-    // [Astra #5] Check mempool for ANY pending self-bond output owned by `pk32` first so
-    // Auto-Provide NEVER submits duplicate self-bond txs before the pending bond confirms!
+    // [Astra #5 & M8] Check mempool for ANY pending self-bond output owned by `pk32`, scale
+    // renewal horizon to `min(lock_blocks / 3, 24)`, and subtract non-expiring active + pending
+    // bond from target so 16-24 block locks don't rebond immediately after confirmation!
     let z32_bond = bytes32_zero();
-    let mut has_pending_self_bond = false;
+    let mut pending_self_bond = 0u128;
     for(0..Vec::len(&st.chain.mempool.txs)) { ti =>
         let mtx = &st.chain.mempool.txs[ti];
         for(0..Vec::len(&mtx.outputs)) { oi =>
@@ -2140,16 +2269,37 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
             if(out.is_bond
                 and { ct_eq_32(&out.bond_workload_id, &z32_bond) }
                 and { ct_eq_32(&out.owner_pk, &pk32) }) {
-                has_pending_self_bond = true
+                pending_self_bond = match(checked_add_u128(pending_self_bond, out.amount)) {
+                    Some(v) => v,
+                    None => pending_self_bond
+                }
             };
         };
     };
-    let needs_bond = bonded == 0u128 or { max_unlock <= (st.chain.active.height + 24u64) };
+    let has_pending_self_bond = pending_self_bond > 0u128;
+    let lock_blks = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
+    let renew_window = if(lock_blks / 3u64 < 24u64) { lock_blks / 3u64 } else { 24u64 };
+    let cur_h_b = st.chain.active.height;
+    let remaining_lock = if(max_unlock > cur_h_b) { max_unlock - cur_h_b } else { 0u64 };
+    let mut unexpired_bonded = 0u128;
+    for(0..st.chain.active.utxos.len()) { i =>
+        let u = &st.chain.active.utxos[i];
+        if(ct_eq_32(&u.out.owner_pk, &pk32)
+            and { is_active_bond_utxo(&u.out, cur_h_b) }
+            and { u.out.unlock_height >= cur_h_b + renew_window }) {
+            unexpired_bonded = match(checked_add_u128(unexpired_bonded, u.out.amount)) {
+                Some(v) => v,
+                None => unexpired_bonded
+            }
+        };
+    };
+    let needs_bond = bonded == 0u128 or { remaining_lock < renew_window };
     if(needs_bond and { liquid > 0u128 } and { not(has_pending_self_bond) }) {
         let mut peer_bonds: Vec<u128> = Vec::new();
         for(0..st.providers.len()) { i =>
             let p = &st.providers[i];
             if(p.status.as_str() == "active"
+                and { not(is_provider_audit_unverified(st, &p.slh_pk)) }
                 and { not(ct_eq_32(&p.slh_pk, &pk32)) }
                 and { p.model.as_str() == st.auto_provide_model.as_str() }
                 and { p.bond_amount > 0u128 }) {
@@ -2161,6 +2311,7 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
             for(0..st.providers.len()) { i =>
                 let p = &st.providers[i];
                 if(p.status.as_str() == "active"
+                    and { not(is_provider_audit_unverified(st, &p.slh_pk)) }
                     and { not(ct_eq_32(&p.slh_pk, &pk32)) }
                     and { p.bond_amount > 0u128 }) {
                     Vec::push(&mut peer_bonds, p.bond_amount)
@@ -2209,10 +2360,19 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
             let tiny = liquid / 10000u128; // 0.01%
             if(tiny > 0u128) { tiny } else { 1u128 }
         };
+        // [Astra M8] Subtract non-expiring active + pending self-bond from target bond amount!
+        let covered_bond = match(checked_add_u128(unexpired_bonded, pending_self_bond)) {
+            Some(v) => v,
+            None => u128_max()
+        };
+        if(bond_amt > covered_bond) {
+            bond_amt = bond_amt - covered_bond
+        } else {
+            bond_amt = 0u128
+        };
         if(bond_amt >= liquid) {
             bond_amt = liquid / 2u128
         };
-        let lock_blks = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
 
         if(bond_amt > 0u128) {
             // [R2 M7] Exclude already-queued mempool outpoints so back-to-back txs never double-spend!
@@ -2529,9 +2689,11 @@ pub fn wallet_rpc_queue_gov_op(st: &mut WalletRpcState, op: &GovernanceOp) -> Bo
     true
 }
 
-// [R2 M5 & Astra #7] Reconcile `st.pending_gov_ops` on every canonical block apply & reorg,
-// removing ops already confirmed or no longer valid against the new tip, AND pruning any pending
-// mempool losing-curator bond txs whose `owner_pk != wl.curator_pk` for an active on-chain workload!
+// [R2 M5, Astra #7, Fable MEDIUM-2, Astra M6 & M7] Reconcile `st.pending_gov_ops` on every canonical
+// block apply & reorg, skipping scratch-ledger replay when `pending_gov_ops` is empty (`n == 0`),
+// pruning losing curator bond txs for BOTH `workload_id` AND same-`manifest_hash` collisions, AND
+// atomically rebuilding `st.chain.mempool` via `mempool_drain` + `mempool_add_tx` so `spent_txids`/`spent_vouts`
+// are NEVER stale!
 pub fn wallet_rpc_reconcile_pending_gov_ops(st: &mut WalletRpcState) {
     let n = st.pending_gov_ops.len();
     let n_mp = Vec::len(&st.chain.mempool.txs);
@@ -2540,40 +2702,51 @@ pub fn wallet_rpc_reconcile_pending_gov_ops(st: &mut WalletRpcState) {
     };
     let z32 = bytes32_zero();
     let next_h = st.chain.active.height + 1u64;
-    let mut scratch = ledger_clone_state(&st.chain.active);
-    for(0..n_mp) { ti =>
-        let mtx = &st.chain.mempool.txs[ti];
-        if(validate_spend_tx(&scratch, mtx, next_h)) {
-            let mut tmp = ledger_clone_state(&scratch);
-            if(apply_validated_tx(&mut tmp, mtx)) {
-                scratch = tmp
-            };
-        };
-    };
-    let mut lost_wids: Vec<([u8; 32], [u8; 32])> = Vec::new();
-    let mut kept: Vec<GovernanceOp> = Vec::with_capacity(n);
-    for(0..n) { i =>
-        let op = &st.pending_gov_ops[i];
-        let mut test_s = ledger_clone_state(&scratch);
-        if(ledger_apply_gov_op(&mut test_s, op, next_h)) {
-            scratch = test_s;
-            Vec::push(&mut kept, clone_gov_op(op))
-        } else if(op.op_kind == GOV_OP_PROPOSE_WORKLOAD) {
-            for(0..Vec::len(&st.chain.active.onchain_workloads)) { wi =>
-                let wl = &st.chain.active.onchain_workloads[wi];
-                if(ct_eq_32(&wl.workload_id, &op.workload_id)
-                    and { not(ct_eq_32(&wl.curator_pk, &op.signer_pk)) }) {
-                    Vec::push(&mut lost_wids, (wl.workload_id, wl.curator_pk))
+    // Tuple: (losing_workload_id, winning_curator_pk, drop_all_owners_for_same_manifest_collision)
+    let mut lost_wids: Vec<([u8; 32], [u8; 32], Bool)> = Vec::new();
+    // [Fable MEDIUM-2] Guard scratch-ledger clone & mempool replay with `if(n > 0usize)` so empty
+    // `pending_gov_ops` does ZERO O(mempool) ledger cloning per block!
+    if(n > 0usize) {
+        let mut scratch = ledger_clone_state(&st.chain.active);
+        for(0..n_mp) { ti =>
+            let mtx = &st.chain.mempool.txs[ti];
+            if(validate_spend_tx(&scratch, mtx, next_h)) {
+                let mut tmp = ledger_clone_state(&scratch);
+                if(apply_validated_tx(&mut tmp, mtx)) {
+                    scratch = tmp
                 };
             };
-        } else { () }
+        };
+        let mut kept: Vec<GovernanceOp> = Vec::with_capacity(n);
+        for(0..n) { i =>
+            let op = &st.pending_gov_ops[i];
+            let mut test_s = ledger_clone_state(&scratch);
+            if(ledger_apply_gov_op(&mut test_s, op, next_h)) {
+                scratch = test_s;
+                Vec::push(&mut kept, clone_gov_op(op))
+            } else if(op.op_kind == GOV_OP_PROPOSE_WORKLOAD) {
+                for(0..Vec::len(&st.chain.active.onchain_workloads)) { wi =>
+                    let wl = &st.chain.active.onchain_workloads[wi];
+                    if(ct_eq_32(&wl.workload_id, &op.workload_id)
+                        and { not(ct_eq_32(&wl.curator_pk, &op.signer_pk)) }) {
+                        Vec::push(&mut lost_wids, (wl.workload_id, wl.curator_pk, false))
+                    } else if(wl.status == ONCHAIN_WL_STATUS_ACTIVE
+                        and { ct_eq_32(&wl.manifest_hash, &op.manifest_hash) }
+                        and { not(ct_eq_32(&wl.workload_id, &op.workload_id)) }) {
+                        // [Astra M6] Same-manifest collision with distinct workload_id!
+                        Vec::push(&mut lost_wids, (op.workload_id, wl.curator_pk, true))
+                    } else { () }
+                };
+            } else { () }
+        };
+        st.pending_gov_ops = kept
     };
-    st.pending_gov_ops = kept;
 
     // Prune any mempool tx carrying a curator bond output targeting an already-active workload
-    // (or a workload won by another curator) whose `owner_pk != wl.curator_pk`!
+    // (or a workload/manifest won by another curator) and rebuild mempool atomically ([Astra M7])!
     if(n_mp > 0usize and { Vec::len(&st.chain.active.onchain_workloads) > 0usize or { Vec::len(&lost_wids) > 0usize } }) {
         let mut kept_txs: Vec<Transaction> = Vec::with_capacity(n_mp);
+        let mut dropped_any = false;
         for(0..n_mp) { ti =>
             let mtx = &st.chain.mempool.txs[ti];
             let mut drop_losing_bond = false;
@@ -2590,17 +2763,24 @@ pub fn wallet_rpc_reconcile_pending_gov_ops(st: &mut WalletRpcState) {
                     };
                     for(0..Vec::len(&lost_wids)) { li =>
                         if(ct_eq_32(&lost_wids[li].0, &o.bond_workload_id)
-                            and { not(ct_eq_32(&o.owner_pk, &lost_wids[li].1)) }) {
+                            and { lost_wids[li].2 or { not(ct_eq_32(&o.owner_pk, &lost_wids[li].1)) } }) {
                             drop_losing_bond = true
                         };
                     };
                 };
             };
-            if(not(drop_losing_bond)) {
+            if(drop_losing_bond) {
+                dropped_any = true
+            } else {
                 Vec::push(&mut kept_txs, clone_tx(mtx))
             };
         };
-        st.chain.mempool.txs = kept_txs
+        if(dropped_any) {
+            let _ = mempool_drain(&mut st.chain.mempool);
+            for(0..Vec::len(&kept_txs)) { ki =>
+                let _ = chain_mempool_add_tx_bounded(&mut st.chain, &kept_txs[ki]);
+            };
+        };
     };
 }
 
@@ -2675,51 +2855,6 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
     let sub = ledger_block_max_subsidy(&st.chain.active);
     let has_active_bond = ledger_balance(&st.chain.active, &pk32).bonded_active > 0u128;
 
-    let coinbase_opt = if(sub > 0u128) {
-        let mut cb_outs: Vec<TxOut> = Vec::with_capacity(2);
-        if(not(has_active_bond)) {
-            let lock_blks = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
-            let mut cb_bond = sub / 10000u128;
-            if(cb_bond == 0u128) { cb_bond = 1u128 };
-            let cb_liq = sub - cb_bond;
-            Vec::push(&mut cb_outs, TxOut {
-                amount: cb_bond,
-                owner_pk: pk32,
-                unlock_height: next_h + lock_blks,
-                is_bond: true,
-                bond_workload_id: bytes32_zero(),
-            });
-            if(cb_liq > 0u128) {
-                Vec::push(&mut cb_outs, TxOut {
-                    amount: cb_liq,
-                    owner_pk: pk32,
-                    unlock_height: next_h + COINBASE_MATURITY_BLOCKS,
-                    is_bond: false,
-                    bond_workload_id: bytes32_zero(),
-                })
-            };
-        } else {
-            Vec::push(&mut cb_outs, TxOut {
-                amount: sub,
-                owner_pk: pk32,
-                unlock_height: next_h + COINBASE_MATURITY_BLOCKS,
-                is_bond: false,
-                bond_workload_id: bytes32_zero(),
-            })
-        };
-        Some(Transaction {
-            version: TX_VERSION,
-            network_id: st.chain.active.network_id,
-            is_coinbase: true,
-            inputs: Vec::new(),
-            outputs: cb_outs,
-            burn: 0u128,
-            nonce: next_h,
-        })
-    } else {
-        None
-    };
-
     // Pre-compute PoR proof size so exact consensus byte budget (`MAX_CONSENSUS_BLOCK_BYTES = 900 KiB`)
     // is enforced BEFORE finalizing the block!
     let ts = next_valid_block_ts(&st.chain.active);
@@ -2731,9 +2866,9 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
         None => None
     };
     let cp_len = match(&cp_opt) { Some(c) => Vec::len(c), None => 0usize };
-    // Base block overhead: 229B fixed + SLH_SIG_BYTES (7856B) + consensus_proof + optional coinbase tx
-    let cb_bytes = match(&coinbase_opt) { Some(cb) => estimate_tx_serialized_bytes(cb), None => 0usize };
-    let mut est_block_bytes = 229usize + SLH_SIG_BYTES + cp_len + cb_bytes;
+    // Base block overhead: 229B fixed + SLH_SIG_BYTES (7856B) + consensus_proof + worst-case 2-output coinbase tx
+    let max_cb_bytes = if(sub > 0u128) { 45usize + 2usize * TXOUT_SERIALIZED_BYTES } else { 0usize };
+    let mut est_block_bytes = 229usize + SLH_SIG_BYTES + cp_len + max_cb_bytes;
 
     // Drain pending GovernanceOps up-front so paired `(curator_bond_tx, GOV_OP_PROPOSE_WORKLOAD)`
     // entries are selected or deferred ATOMICALLY together ([Astra H6])!
@@ -2749,19 +2884,17 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
     let mut reserved_gov_idxs: Vec<usize> = Vec::new();
     let mut reserved_tx_idxs: Vec<usize> = Vec::new();
 
-    // Maintain ONE exact consensus-mirroring scratch state (`g_scratch`) across coinbase -> txs -> slashes -> gov_ops!
+    // Maintain ONE exact consensus-mirroring scratch state (`g_scratch`) across txs -> coinbase -> slashes -> gov_ops!
+    // (Spend txs can never spend same-block coinbase outputs, so selecting `valid_txs` first lets us check
+    // whether a self-bond for `pk32` is already being confirmed in this block before emitting a coinbase starter bond!)
     let mut g_scratch = ledger_clone_state(&st.chain.active);
-    match(&coinbase_opt) {
-        Some(cb) => let _ = apply_validated_tx(&mut g_scratch, cb);,
-        None => ()
-    };
 
     // Drain mempool transactions enforcing BOTH `MAX_CONSENSUS_TXS_PER_BLOCK` (100, incl. coinbase)
     // AND `MAX_CONSENSUS_BLOCK_BYTES` (900 KiB), keeping curator bond + proposal pairs INDIVISIBLE!
     let drained_txs = mempool_drain(&mut st.chain.mempool);
     let mut valid_txs: Vec<Transaction> = Vec::new();
     let mut overflow_txs: Vec<Transaction> = Vec::new();
-    let max_spend_txs = if(coinbase_opt.is_some()) {
+    let max_spend_txs = if(sub > 0u128) {
         MAX_CONSENSUS_TXS_PER_BLOCK - 1usize
     } else {
         MAX_CONSENSUS_TXS_PER_BLOCK
@@ -2821,6 +2954,71 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
                     };
                 } else { () }
         };
+    };
+
+    // [Astra M9] Check whether `valid_txs` already includes a self-bond output for `pk32`
+    // BEFORE deciding to split the coinbase into a starter bond!
+    let z32_sb = bytes32_zero();
+    let mut has_self_bond_in_valid_txs = false;
+    for(0..Vec::len(&valid_txs)) { ti =>
+        let vtx = &valid_txs[ti];
+        for(0..Vec::len(&vtx.outputs)) { oi =>
+            let o = &vtx.outputs[oi];
+            if(o.is_bond
+                and { ct_eq_32(&o.bond_workload_id, &z32_sb) }
+                and { ct_eq_32(&o.owner_pk, &pk32) }) {
+                has_self_bond_in_valid_txs = true
+            };
+        };
+    };
+    let need_cb_starter_bond = not(has_active_bond) and { not(has_self_bond_in_valid_txs) };
+    let coinbase_opt = if(sub > 0u128) {
+        let mut cb_outs: Vec<TxOut> = Vec::with_capacity(2);
+        if(need_cb_starter_bond) {
+            let lock_blks = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
+            let mut cb_bond = sub / 10000u128;
+            if(cb_bond == 0u128) { cb_bond = 1u128 };
+            let cb_liq = sub - cb_bond;
+            Vec::push(&mut cb_outs, TxOut {
+                amount: cb_bond,
+                owner_pk: pk32,
+                unlock_height: next_h + lock_blks,
+                is_bond: true,
+                bond_workload_id: bytes32_zero(),
+            });
+            if(cb_liq > 0u128) {
+                Vec::push(&mut cb_outs, TxOut {
+                    amount: cb_liq,
+                    owner_pk: pk32,
+                    unlock_height: next_h + COINBASE_MATURITY_BLOCKS,
+                    is_bond: false,
+                    bond_workload_id: bytes32_zero(),
+                })
+            };
+        } else {
+            Vec::push(&mut cb_outs, TxOut {
+                amount: sub,
+                owner_pk: pk32,
+                unlock_height: next_h + COINBASE_MATURITY_BLOCKS,
+                is_bond: false,
+                bond_workload_id: bytes32_zero(),
+            })
+        };
+        Some(Transaction {
+            version: TX_VERSION,
+            network_id: st.chain.active.network_id,
+            is_coinbase: true,
+            inputs: Vec::new(),
+            outputs: cb_outs,
+            burn: 0u128,
+            nonce: next_h,
+        })
+    } else {
+        None
+    };
+    match(&coinbase_opt) {
+        Some(cb) => let _ = apply_validated_tx(&mut g_scratch, cb);,
+        None => ()
     };
 
     // Pre-validate each SlashRecord individually on `g_scratch` + enforce block byte cap!
@@ -3248,7 +3446,11 @@ fn build_status_json(st: &WalletRpcState) -> String {
     let epoch_id = 1u64 + (l.height / 64u64);
     let mut active_provs = 0usize;
     for(0..st.providers.len()) { i =>
-        if(st.providers[i].status.as_str() == "active") { active_provs = active_provs + 1usize };
+        let ppk = st.providers[i].slh_pk;
+        if(st.providers[i].status.as_str() == "active"
+            and { not(is_provider_audit_unverified(st, &ppk)) }) {
+            active_provs = active_provs + 1usize
+        };
     };
     let unlocked = st.unlocked_wallet.is_some();
     // [R2 M13] Suppress incompatible locked wallet metadata address when `meta.network != st.network`!
@@ -3396,8 +3598,10 @@ fn build_utxo_json(u: &UtxoEntry, is_mainnet: Bool) -> String {
         + "}"
 }
 
-fn build_provider_json(p: &RpcProviderEntry) -> String {
+fn build_provider_json(st: &WalletRpcState, p: &RpcProviderEntry) -> String {
     let kem_fp = b3_hash(Vec::as_slice(&p.kem_ek));
+    let unv = is_provider_audit_unverified(st, &p.slh_pk);
+    let eff_status = if(unv) { "unverified" } else { p.status.as_str() };
     String::from("{")
         + "\"address\":" + jstr(p.address.as_str()).as_str()
         + ",\"name\":" + jstr(p.name.as_str()).as_str()
@@ -3406,7 +3610,8 @@ fn build_provider_json(p: &RpcProviderEntry) -> String {
         + ",\"bond_amount\":" + jstr(format_quod_decimal(p.bond_amount).as_str()).as_str()
         + ",\"bond_amount_atto\":" + jstr(u128_to_decimal_string(p.bond_amount).as_str()).as_str()
         + ",\"unlock_height\":" + u64_to_decimal_string(p.unlock_height).as_str()
-        + ",\"status\":" + jstr(p.status.as_str()).as_str()
+        + ",\"status\":" + jstr(eff_status).as_str()
+        + ",\"audit_unverified\":" + jbool(unv)
         + ",\"spot_zk_audits_passed\":" + u64_to_decimal_string(p.audits_passed).as_str()
         + ",\"slh_dsa_pk_hex\":" + jstr(hex_32(&p.slh_pk).as_str()).as_str()
         + ",\"ml_kem_pk_fp_hex\":" + jstr(hex_32(&kem_fp).as_str()).as_str()
@@ -3668,7 +3873,7 @@ fn build_explorer_json(st: &WalletRpcState) -> String {
     let mut provs_s = String::from("[");
     for(0..st.providers.len()) { i =>
         if(i > 0usize) { provs_s.push_str(",") };
-        provs_s.push_str(build_provider_json(&st.providers[i]).as_str())
+        provs_s.push_str(build_provider_json(st, &st.providers[i]).as_str())
     };
     provs_s.push_str("]");
 
@@ -4442,6 +4647,7 @@ fn handle_wallet_create_or_restore(
     st.wallet_meta = WalletPublicMeta {
         exists: true,
         address: addr.clone(),
+        slh_pk_hex: hex_32(&pk32),
         label: label.clone(),
         network: String::from(net_s),
         account: account,
@@ -4497,6 +4703,7 @@ fn finish_wallet_unlock(
     let pk32 = w.slh.pk;
     st.wallet_meta.exists = true;
     st.wallet_meta.address = addr.clone();
+    st.wallet_meta.slh_pk_hex = hex_32(&pk32);
     st.wallet_meta.label = w.label.clone();
     st.wallet_meta.network = String::from(net_s);
     let _ = save_wallet_public_meta(st);
@@ -4919,21 +5126,23 @@ fn handle_tx_bond(
         };
     };
     let onchain_bond_now = ledger_active_bond(&st.chain.active, &pk32);
+    let is_unv_local = is_provider_audit_unverified(st, &pk32);
     let bond_json = match(found_idx) {
         Some(idx) =>
+            st.providers[idx].remote_addr = String::new();
             if(not(is_pending)) {
                 st.providers[idx].bond_amount = st.providers[idx].bond_amount + amount;
                 if(unlock_h > st.providers[idx].unlock_height) {
                     st.providers[idx].unlock_height = unlock_h
                 };
-                st.providers[idx].status = String::from("active")
+                st.providers[idx].status = if(is_unv_local) { String::from("unverified") } else { String::from("active") }
             } else if(onchain_bond_now == 0u128) {
-                st.providers[idx].status = String::from("pending_bond")
+                st.providers[idx].status = if(is_unv_local) { String::from("unverified") } else { String::from("pending_bond") }
             } else { () };
             st.providers[idx].model = model_name.clone();
             st.providers[idx].model_id = model_id;
             st.providers[idx].name = pname.clone();
-            build_provider_json(&st.providers[idx]),
+            build_provider_json(st, &st.providers[idx]),
         None =>
             let entry = RpcProviderEntry {
                 name: pname.clone(),
@@ -4950,13 +5159,15 @@ fn handle_tx_bond(
                 audits_passed: 0u64,
                 last_adv_epoch: 0u64,
                 last_adv_seen_ns: 0i64,
-                status: if(is_pending and { onchain_bond_now == 0u128 }) {
+                status: if(is_unv_local) {
+                    String::from("unverified")
+                } else if(is_pending and { onchain_bond_now == 0u128 }) {
                     String::from("pending_bond")
                 } else {
                     String::from("active")
                 },
             };
-            let js = build_provider_json(&entry);
+            let js = build_provider_json(st, &entry);
             Vec::push(&mut st.providers, entry);
             js
     };
@@ -5537,13 +5748,22 @@ fn is_provider_selectable(st: &WalletRpcState, idx: usize) -> Bool {
     if(p.status.as_str() != "active") {
         return(false, @is_provider_selectable)
     };
+    // [Astra M12] Failed audit status persists across PROV_ADV refreshes & bond rehydration until a real audit passes!
+    if(is_provider_audit_unverified(st, &p.slh_pk)) {
+        return(false, @is_provider_selectable)
+    };
     // [R2 M11] Local non-sim providers MUST match the currently unlocked wallet's SLH-DSA pk!
+    // [Astra M11] On non-sandbox live nodes, local non-sim providers MUST also have a configured
+    // inference backend (`st.backend_url`) so PoR-only bonded nodes aren't routed chat traffic that returns 502!
     if(p.remote_addr.len() == 0usize and { p.sim_wallet.is_none() }) {
         let owns_local = match(&st.unlocked_wallet) {
             Some(uw) => ct_eq_32(&uw.slh.pk, &p.slh_pk),
             None => false
         };
         if(not(owns_local)) {
+            return(false, @is_provider_selectable)
+        };
+        if(not(st.local_sandbox) and { st.backend_url.len() == 0usize }) {
             return(false, @is_provider_selectable)
         };
     };
@@ -5908,6 +6128,23 @@ fn extract_openai_messages_prompt(body: &Json) -> Option<String> {
     }
 }
 
+// [Astra H8-rpc] Resolve canonical model names (and 64-hex model IDs) to their exact 32-byte `model_id`
+// BEFORE routing so unknown/spoofed model IDs NEVER match a canonical request via string/substring matching!
+fn resolve_canonical_requested_model_id(req_model: &str) -> Option<[u8; 32]> {
+    let req_low = ascii_lower_string(req_model);
+    if(req_low.as_str() == "tinystories-8m" or { req_low.as_str() == "tinystories" }) {
+        return(Some(tinystories_8m_manifest_hash()), @resolve_canonical_requested_model_id)
+    };
+    if(req_low.as_str() == "qwen2.5-7b-instruct-fp8-dynamic"
+        or { req_low.as_str() == "qwen2.5-7b-instruct-fp8" }
+        or { req_low.as_str() == "qwen/qwen2.5-7b-instruct-fp8-dynamic" }
+        or { req_low.as_str() == "qwen/qwen2.5-7b-instruct-fp8" }
+        or { req_low.as_str() == "qwen2.5-7b" }) {
+        return(Some(canonical_qwen25_7b_fp8_manifest_hash()), @resolve_canonical_requested_model_id)
+    };
+    hex_decode_32_strict(req_model)
+}
+
 fn handle_openai_chat_completions(
     body: &Json,
     st: &mut WalletRpcState,
@@ -5937,21 +6174,25 @@ fn handle_openai_chat_completions(
     let req_model = trim_ascii(json_get_str(body, "model", "").as_str());
     let mut pidx_opt: Option<usize> = None;
     if(req_model.len() > 0usize) {
-        let req_low = ascii_lower_string(req_model.as_str());
-        for(0..st.providers.len()) { i =>
-            if(pidx_opt.is_none() and { is_provider_selectable(st, i) }
-                and { ascii_lower_string(st.providers[i].model.as_str()).as_str() == req_low.as_str() }) {
-                pidx_opt = Some(i)
-            };
-        };
-        if(pidx_opt.is_none()) {
-            for(0..st.providers.len()) { i =>
-                if(pidx_opt.is_none() and { is_provider_selectable(st, i) }
-                    and { ascii_lower_string(st.providers[i].model.as_str()).as_str().contains(req_low.as_str()) }) {
-                    pidx_opt = Some(i)
-                };
-            };
-        };
+        // [Astra H8-rpc] Resolve canonical model names to their canonical `model_id` FIRST and match
+        // strictly by `model_id` (NEVER letting an unknown model_id match via substring matching)!
+        match(resolve_canonical_requested_model_id(req_model.as_str())) {
+            Some(want_mid) =>
+                for(0..st.providers.len()) { i =>
+                    if(pidx_opt.is_none() and { is_provider_selectable(st, i) }
+                        and { ct_eq_32(&st.providers[i].model_id, &want_mid) }) {
+                        pidx_opt = Some(i)
+                    };
+                },
+            None =>
+                let req_low = ascii_lower_string(req_model.as_str());
+                for(0..st.providers.len()) { i =>
+                    if(pidx_opt.is_none() and { is_provider_selectable(st, i) }
+                        and { ascii_lower_string(st.providers[i].model.as_str()).as_str() == req_low.as_str() }) {
+                        pidx_opt = Some(i)
+                    };
+                }
+        }
     } else {
         for(0..st.providers.len()) { i =>
             if(pidx_opt.is_none() and { is_provider_selectable(st, i) }) {
@@ -6289,8 +6530,24 @@ fn run_spot_zk_audit_inner(
     proof_hex: &str,
     audit_body_opt: Option<&Json>
 ) -> (u32, String) / {Net, Clock} {
-    // 1. Deterministically derive `(receipt_idx, layer l*, token t*)` from epoch beacon `η`
-    let beacon = st.chain.active.beacon_eta;
+    // 1. [Astra M15] Deterministically derive `(receipt_idx, layer l*, token t*)` from the canonical
+    //    archived epoch beacon `ledger_lookup_epoch_beacon(&st.chain.active, target_epoch as u32)`,
+    //    falling back to `st.chain.active.beacon_eta` ONLY for epoch 0 / current in-progress epoch / sandbox!
+    let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
+    let archived_beacon_opt = if(target_epoch <= 4294967295u64) {
+        ledger_lookup_epoch_beacon(&st.chain.active, target_epoch as u32)
+    } else {
+        None
+    };
+    let mut missing_archived_beacon = false;
+    let beacon = match(archived_beacon_opt) {
+        Some(ab) => ab,
+        None =>
+            if(target_epoch > 0u64 and { target_epoch < cur_epoch } and { not(st.local_sandbox) }) {
+                missing_archived_beacon = true
+            };
+            st.chain.active.beacon_eta
+    };
     let beacon_hex = hex_32(&beacon);
     let mut sbuf: Vec<u8> = Vec::with_capacity(64);
     let tag = "QUOD-SPOTZK-EPOCH-SELECT-V1".as_bytes();
@@ -6303,17 +6560,47 @@ fn run_spot_zk_audit_inner(
     let r1 = read_u32_le_buf(&sel_v, 4) as usize;
     let r2 = read_u32_le_buf(&sel_v, 8) as usize;
 
-    // 2. Locate target receipt STRICTLY matching `target_epoch` (NEVER fall back to another epoch!)
+    // 2. [Astra M14] Locate target receipt STRICTLY matching `target_epoch` on BOTH automatic selection
+    //    AND explicit `session_id`/`audit_trace_id` lookup (NEVER fall back to another epoch!).
     let mut rec_idx_opt: Option<usize> = None;
     let mut no_receipt_for_epoch = false;
+    let mut explicit_epoch_mismatch = false;
     if(explicit_sid.len() > 0usize) {
         for(0..st.epoch_audit_receipts.len()) { i =>
             if(st.epoch_audit_receipts[i].session_id_hex.as_str() == explicit_sid
                 or { st.epoch_audit_receipts[i].audit_trace_id.as_str() == explicit_sid }) {
-                rec_idx_opt = Some(i)
+                if(st.epoch_audit_receipts[i].epoch_id == target_epoch) {
+                    rec_idx_opt = Some(i)
+                } else {
+                    explicit_epoch_mismatch = true
+                }
             };
         };
+        if(rec_idx_opt.is_none() and { explicit_epoch_mismatch }) {
+            return((200u32, String::from("{")
+                + "\"ok\":false"
+                + ",\"not_auditable\":true"
+                + ",\"error\":\"no_receipt_for_epoch\""
+                + ",\"passed\":false"
+                + ",\"epoch_id\":" + u64_to_decimal_string(target_epoch).as_str()
+                + ",\"audits_passed_total\":" + u64_to_decimal_string(st.audits_passed_total).as_str()
+                + ",\"audits_failed_total\":" + u64_to_decimal_string(st.audits_failed_total).as_str()
+                + ",\"audits_slashed_total\":" + u64_to_decimal_string(st.audits_slashed_total).as_str()
+                + "}"), @run_spot_zk_audit_inner)
+        };
     } else if(st.epoch_audit_receipts.len() > 0usize) {
+        if(missing_archived_beacon) {
+            return((200u32, String::from("{")
+                + "\"ok\":false"
+                + ",\"not_auditable\":true"
+                + ",\"error\":\"archived_epoch_beacon_unavailable\""
+                + ",\"passed\":false"
+                + ",\"epoch_id\":" + u64_to_decimal_string(target_epoch).as_str()
+                + ",\"audits_passed_total\":" + u64_to_decimal_string(st.audits_passed_total).as_str()
+                + ",\"audits_failed_total\":" + u64_to_decimal_string(st.audits_failed_total).as_str()
+                + ",\"audits_slashed_total\":" + u64_to_decimal_string(st.audits_slashed_total).as_str()
+                + "}"), @run_spot_zk_audit_inner)
+        };
         let mut cands: Vec<usize> = Vec::new();
         for(0..st.epoch_audit_receipts.len()) { i =>
             if(st.epoch_audit_receipts[i].epoch_id == target_epoch) {
@@ -6451,15 +6738,15 @@ fn run_spot_zk_audit_inner(
         }
     };
 
-    // 4. If a live Track B backend is attached & we have a session_id, query `POST /v1/audit-trace`
-    //    and cryptographically verify `exact_match == true`, `resp.layer == target_layer`,
-    //    `resp.token_pos == target_pos`, `layer_commit`, `com_r_heads` (against signed InferenceReceipt), & `audit_trace_id`!
+    // 4. [Astra M16] If a live Track B backend is attached & we have a session_id, derive `/v1/audit-trace`
+    //    and set `trace_checked = true` ONLY AFTER `derive_audit_trace_url` succeeds! If URL derivation
+    //    returns `None`, leave `trace_checked = false` so it falls through to `not_auditable` cleanly!
     let mut trace_checked = false;
     let mut layer_commit_hex = String::new();
     if(binius_ok and { st.backend_url.len() > 0usize } and { sid_to_audit.len() > 0usize }) {
-        trace_checked = true;
         match(derive_audit_trace_url(st.backend_url.as_str())) {
             Some(aurl) =>
+                trace_checked = true;
                 match(http_post_audit_trace(aurl.as_str(), sid_to_audit.as_str(), target_layer, target_pos)) {
                     Some(j) =>
                         let ok_t = json_get_bool(&j, "ok", false);
@@ -6610,6 +6897,28 @@ fn run_spot_zk_audit_inner(
                         if(bond_amt == 0u128 or { not(verify_slash_record_evidence(&st.chain.active, &slash_rec)) }) {
                             return((400u32, String::from("{\"ok\":false,\"error\":\"QSZK evidence failed consensus verification\"}")), @run_spot_zk_audit_inner)
                         };
+                        // [Astra M17] Check `st.pending_slashes` for duplicate evidence hash AND validate
+                        // `ledger_apply_slash_record` against a scratch ledger (with existing `st.pending_slashes`
+                        // applied first) BEFORE mutating any audit counters or provider state!
+                        for(0..st.pending_slashes.len()) { psi =>
+                            if(ct_eq_32(&st.pending_slashes[psi].evidence_hash, &ev_hash)) {
+                                return((400u32, String::from("{\"ok\":false,\"error\":\"Duplicate QSZK evidence already queued\"}")), @run_spot_zk_audit_inner)
+                            };
+                        };
+                        if(st.pending_slashes.len() >= 32usize) {
+                            return((400u32, String::from("{\"ok\":false,\"error\":\"Pending QSZK slash queue is full\"}")), @run_spot_zk_audit_inner)
+                        };
+                        let mut slash_scratch = ledger_clone_state(&st.chain.active);
+                        let slash_next_h = st.chain.active.height + 1u64;
+                        for(0..st.pending_slashes.len()) { psi =>
+                            let _ = ledger_apply_slash_record(&mut slash_scratch, &st.pending_slashes[psi], slash_next_h, psi as u32);
+                        };
+                        let (slash_ok_now, _, _, _) = ledger_apply_slash_record(
+                            &mut slash_scratch, &slash_rec, slash_next_h, st.pending_slashes.len() as u32
+                        );
+                        if(not(slash_ok_now)) {
+                            return((400u32, String::from("{\"ok\":false,\"error\":\"QSZK evidence already slashed, replayed, or not applicable\"}")), @run_spot_zk_audit_inner)
+                        };
                         validated_slash_opt = Some(slash_rec);
                         binius_ok = false;
                         reason = String::from("verifiable QSZK fraud evidence submitted")
@@ -6645,6 +6954,8 @@ fn run_spot_zk_audit_inner(
             Some(ri) => st.epoch_audit_receipts[ri].audited = true,
             None => ()
         };
+        // [Astra M12] Clear audit_unverified ONLY on successful audit verification!
+        clear_provider_audit_unverified(st, &prov_pk);
         for(0..st.providers.len()) { i =>
             if(ct_eq_32(&st.providers[i].slh_pk, &prov_pk)) {
                 st.providers[i].audits_passed = st.providers[i].audits_passed + 1u64
@@ -6658,11 +6969,7 @@ fn run_spot_zk_audit_inner(
             None => prov_pk
         };
         if(not(ct_eq_32(&fail_pk, &z32))) {
-            for(0..st.providers.len()) { i =>
-                if(ct_eq_32(&st.providers[i].slh_pk, &fail_pk)) {
-                    st.providers[i].status = String::from("unverified")
-                };
-            };
+            mark_provider_audit_unverified(st, &fail_pk);
             match(validated_slash_opt) {
                 Some(slash_rec) =>
                     if(st.pending_slashes.len() < 32usize) {
@@ -6751,7 +7058,12 @@ fn handle_audit_run(
     st.last_activity_ns = monotonic();
     let cur_epoch = 1u64 + (st.chain.active.height / 64u64);
     let epoch_in = json_get_u64(body, "epoch_id", cur_epoch);
-    let sid_in = trim_ascii(json_get_str(body, "session_id", "").as_str());
+    let sid_raw = trim_ascii(json_get_str(body, "session_id", "").as_str());
+    let sid_in = if(sid_raw.len() > 0usize) {
+        sid_raw
+    } else {
+        trim_ascii(json_get_str(body, "audit_trace_id", "").as_str())
+    };
     // [Fable B M1] Range-check all RPC integer fields BEFORE casting to prevent checked-cast aborts!
     let layer_opt = match(Json::get(body, "layer")) {
         None => None,
@@ -7510,7 +7822,11 @@ fn build_prometheus_metrics(st: &WalletRpcState) -> String {
     let epoch_id = 1u64 + (l.height / 64u64);
     let mut active_provs = 0u64;
     for(0..st.providers.len()) { i =>
-        if(st.providers[i].status.as_str() == "active") { active_provs = active_provs + 1u64 };
+        let ppk = st.providers[i].slh_pk;
+        if(st.providers[i].status.as_str() == "active"
+            and { not(is_provider_audit_unverified(st, &ppk)) }) {
+            active_provs = active_provs + 1u64
+        };
     };
     let mut active_wls = 0u64;
     for(0..l.onchain_workloads.len()) { i =>

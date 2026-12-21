@@ -219,6 +219,56 @@ def _make_mock_vllm_server():
                 self.wfile.flush()
                 return
 
+            if body.get("user") == "trigger-short-sub64k":
+                # 4 tokens * 2000 mbit = 8,000 mbit (< 64,000 mbit Mode-A threshold!)
+                short_toks = tokens[:4]
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for tok in short_toks:
+                        chunk_s: Dict[str, Any] = {
+                            "id": "cmpl-short-sse",
+                            "object": "chat.completion.chunk",
+                            "model": "Qwen2.5-7B-Instruct-FP8",
+                            "choices": [{"index": 0, "delta": {"content": tok}, "finish_reason": None}],
+                        }
+                        if want_lp:
+                            chunk_s["choices"][0]["logprobs"] = {
+                                "content": [{"token": tok, "logprob": lp_quarter}]
+                            }
+                        self.wfile.write(f"data: {json.dumps(chunk_s)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                resp_s: Dict[str, Any] = {
+                    "id": "cmpl-short-json",
+                    "object": "chat.completion",
+                    "model": "Qwen2.5-7B-Instruct-FP8",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "".join(short_toks).strip()},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": len(short_toks), "total_tokens": 8 + len(short_toks)},
+                }
+                if want_lp:
+                    resp_s["choices"][0]["logprobs"] = {
+                        "content": [{"token": t, "logprob": lp_quarter} for t in short_toks]
+                    }
+                raw_s = json.dumps(resp_s).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw_s)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw_s)
+                return
+
             if stream:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1271,8 +1321,173 @@ def main() -> None:
         assert_eq(st18_lk_bad, 404, "POST /v1/audit-trace with mismatched audit_trace_id returns 404")
         print("  [PASS] 18. Finalized-session immutability in AuditTraceStore.record() + optional audit_trace_id exact lookup (Astra #23)")
 
+        # 19. [Astra M18 & M19] Sub-64k Mode-A sessions (JSON & SSE) MUST NOT evict credited ring traces,
+        #     AND identical retries after staged worker-hook merge return 200 idempotently with merged trace!
+        cfg19 = QuodVllmProxyConfig(
+            upstream=f"http://127.0.0.1:{mock_port}",
+            n_layers=28,
+            hidden_dim=3584,
+            inter_dim=18944,
+            ring_size=2,
+            ingest_token=ingest_token,
+        )
+        srv19 = create_proxy_server("127.0.0.1:0", cfg19)
+        port19 = srv19.server_address[1]
+        t19 = threading.Thread(target=srv19.serve_forever, daemon=True)
+        t19.start()
+        base19 = f"http://127.0.0.1:{port19}"
+        try:
+            # Fill the 2-slot credited ring with 1 qualifying JSON (>=64k) + 1 qualifying SSE (>=64k) session
+            sid19_q1 = blake3_hex(b"ASTRA-M18-QUAL-JSON")
+            sid19_q2 = blake3_hex(b"ASTRA-M18-QUAL-SSE")
+            res19_q1 = _post_json(
+                f"{base19}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Qualifying Mode-A JSON"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid19_q1,
+                },
+            )
+            assert_eq(res19_q1["quod_sampling"]["meets_mode_a_64bit"], True, "M18 qualifying JSON meets 64k")
+            req19_q2 = urllib.request.Request(
+                f"{base19}/v1/chat/completions",
+                data=json.dumps(
+                    {
+                        "messages": [{"role": "user", "content": "Qualifying Mode-A SSE"}],
+                        "temperature": 0.8,
+                        "beacon_hex": beacon_hex,
+                        "session_id_hex": sid19_q2,
+                        "stream": True,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req19_q2, timeout=10) as r_q2:
+                r_q2.read()
+            assert_eq(cfg19.traces.count(), 2, "M18 ring filled with 2 qualifying traces")
+
+            # Flood 4 sub-64k Mode-A sessions (2 JSON + 2 SSE, 8000 mbit each < 64000 mbit):
+            # MUST NOT evict either qualifying trace from the 2-slot ring!
+            for idx_sub in range(2):
+                sid_sub_j = blake3_hex(f"ASTRA-M18-SUB-JSON-{idx_sub}".encode("utf-8"))
+                res_sub_j = _post_json(
+                    f"{base19}/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": f"Short sub-64k JSON {idx_sub}"}],
+                        "temperature": 0.8,
+                        "beacon_hex": beacon_hex,
+                        "session_id_hex": sid_sub_j,
+                        "user": "trigger-short-sub64k",
+                    },
+                )
+                assert_eq(res_sub_j["quod_sampling"]["beacon_seeded"], True, "M18 sub-64k JSON beacon_seeded=True")
+                assert_eq(res_sub_j["quod_sampling"]["surprisal_millibits"], 8000, "M18 sub-64k JSON surprisal=8000")
+                assert_eq(res_sub_j["quod_sampling"]["meets_mode_a_64bit"], False, "M18 sub-64k JSON meets_mode_a_64bit=False")
+
+                # Sub-64k session is NOT in credited ring, yet still enforces finalized immutability!
+                st_sub_lk, _ = _post_json_status(f"{base19}/v1/audit-trace", {"session_id": sid_sub_j})
+                assert_eq(st_sub_lk, 404, "M18 sub-64k JSON session not stored in credited ring")
+                st_sub_conf, _ = _post_json_status(
+                    f"{base19}/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": "Conflicting overwrite on sub-64k session"}],
+                        "temperature": 0.8,
+                        "beacon_hex": beacon_hex,
+                        "session_id_hex": sid_sub_j,
+                        "user": "trigger-short-sub64k",
+                    },
+                )
+                assert_eq(st_sub_conf, 409, "M18 sub-64k finalized session still rejects conflicting overwrite (409)")
+
+                sid_sub_s = blake3_hex(f"ASTRA-M18-SUB-SSE-{idx_sub}".encode("utf-8"))
+                req_sub_s = urllib.request.Request(
+                    f"{base19}/v1/chat/completions",
+                    data=json.dumps(
+                        {
+                            "messages": [{"role": "user", "content": f"Short sub-64k SSE {idx_sub}"}],
+                            "temperature": 0.8,
+                            "beacon_hex": beacon_hex,
+                            "session_id_hex": sid_sub_s,
+                            "stream": True,
+                            "user": "trigger-short-sub64k",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_sub_s, timeout=10) as r_ss:
+                    raw_ss = r_ss.read().decode("utf-8")
+                assert_true("data: [DONE]" in raw_ss, "M18 sub-64k SSE completes cleanly")
+                st_subs_lk, _ = _post_json_status(f"{base19}/v1/audit-trace", {"session_id": sid_sub_s})
+                assert_eq(st_subs_lk, 404, "M18 sub-64k SSE session not stored in credited ring")
+
+            # Verify BOTH qualifying 64k traces survived in the 2-slot ring!
+            assert_eq(cfg19.traces.count(), 2, "M18 credited ring size remained 2 after sub-64k flood")
+            st_q1_still, _ = _post_json_status(f"{base19}/v1/audit-trace", {"session_id": sid19_q1})
+            st_q2_still, _ = _post_json_status(f"{base19}/v1/audit-trace", {"session_id": sid19_q2})
+            assert_eq(st_q1_still, 200, "M18 qualifying JSON trace NOT evicted by sub-64k Mode-A flood")
+            assert_eq(st_q2_still, 200, "M18 qualifying SSE trace NOT evicted by sub-64k Mode-A flood")
+
+            # [Astra M19] Identical retry of a session finalized with staged worker-hook commitments
+            # MUST return HTTP 200 idempotently with the finalized merged trace (NOT 409 TraceImmutableError)!
+            sid19_hook = blake3_hex(b"ASTRA-M19-STAGED-HOOK-RETRY")
+            m19_com_r = blake3_hex(b"M19-HOOK-COM-R")
+            m19_com_kv = blake3_hex(b"M19-HOOK-COM-KV")
+            ing19 = _post_json(
+                f"{base19}/v1/audit-trace/ingest",
+                {
+                    "session_id": sid19_hook,
+                    "layer": 7,
+                    "token_pos": 3,
+                    "com_r_heads": m19_com_r,
+                    "com_kv": m19_com_kv,
+                    "hidden_in_hash": blake3_hex(b"M19-HIN"),
+                    "hidden_out_hash": blake3_hex(b"M19-HOUT"),
+                    "layer_commit": blake3_hex(b"M19-LC"),
+                },
+                headers=auth_hdr,
+            )
+            assert_true(ing19["ok"], "M19 pre-staged worker hook ingest ok")
+            hook_req_payload = {
+                "messages": [{"role": "user", "content": "M19 idempotent retry after hook merge"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid19_hook,
+            }
+            st19_1, res19_1 = _post_json_status(f"{base19}/v1/chat/completions", hook_req_payload)
+            assert_eq(st19_1, 200, "M19 initial request with staged hook returns 200")
+            qs19_1 = res19_1["quod_sampling"]
+            assert_eq(qs19_1["com_r_heads"], m19_com_r, "M19 initial response has merged hook com_r_heads")
+            assert_eq(qs19_1["com_kv"], m19_com_kv, "M19 initial response has merged hook com_kv")
+
+            # Identical retry AFTER staged payload was popped MUST return HTTP 200 idempotently!
+            st19_2, res19_2 = _post_json_status(f"{base19}/v1/chat/completions", hook_req_payload)
+            assert_eq(st19_2, 200, "M19 identical retry after staged hook merge returns HTTP 200 (not 409!)")
+            qs19_2 = res19_2["quod_sampling"]
+            assert_eq(qs19_2["audit_trace_id"], qs19_1["audit_trace_id"], "M19 retry returns exact finalized merged audit_trace_id")
+            assert_eq(qs19_2["com_r_heads"], m19_com_r, "M19 retry returns exact finalized merged com_r_heads")
+            assert_eq(qs19_2["com_kv"], m19_com_kv, "M19 retry returns exact finalized merged com_kv")
+
+            # Conflicting prompt on the same hook-merged session MUST still be rejected with 409!
+            st19_conf, _ = _post_json_status(
+                f"{base19}/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "M19 DIFFERENT conflicting prompt"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid19_hook,
+                },
+            )
+            assert_eq(st19_conf, 409, "M19 conflicting prompt on hook-merged session still rejected with 409")
+        finally:
+            srv19.shutdown()
+            srv19.server_close()
+        print("  [PASS] 19. Sub-64k Mode-A does not evict credited ring + identical retry after staged hook merge returns 200 idempotently (Astra M18 & M19)")
+
         print("============================================================================")
-        print("  ALL 18 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 19 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()
