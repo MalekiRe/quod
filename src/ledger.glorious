@@ -1135,9 +1135,26 @@ fn remove_utxo_at(ledger: &mut Ledger, idx: usize) {
 
 // ---- On-Chain Epoch Beacon, Approved Model, PoR Replica, VRF Key & Nullifier Registries ----
 
+// [FP7 Astra M3] Pin epoch beacons `(listed_ep, listed_ep + 1)` required by currently ACTIVE on-chain workloads!
+fn is_active_workload_required_beacon(workloads: &Vec<OnChainWorkload>, epoch_id: u32) -> Bool {
+    for(0..Vec::len(workloads)) { i =>
+        let w = &workloads[i];
+        if(w.status == ONCHAIN_WL_STATUS_ACTIVE) {
+            let lep_u64 = if(w.listed_height < 64u64) { 0u64 } else { w.listed_height / 64u64 };
+            if(lep_u64 <= 4294967294u64) {
+                let lep = lep_u64 as u32;
+                if(epoch_id == lep or { epoch_id == lep + 1u32 }) {
+                    return(true, @is_active_workload_required_beacon)
+                };
+            };
+        };
+    };
+    false
+}
+
 // Overwrite-safe canonical epoch beacon archiving (used inside block application so reorgs NEVER keep stale beacons!)
-// [Astra #10] When `epoch_beacons.len() >= MAX_EPOCH_BEACONS` (65,536), evicts the oldest non-bootstrap
-// beacon in FIFO order (preserving genesis epoch 0!) instead of silently refusing new epoch beacons!
+// [Astra #10 & FP7 Astra M3] When `epoch_beacons.len() >= MAX_EPOCH_BEACONS` (65,536), evicts the oldest
+// non-bootstrap beacon NOT required by any currently ACTIVE on-chain workload (preserving genesis epoch 0!).
 fn ledger_upsert_epoch_beacon(ledger: &mut Ledger, epoch_id: u32, beacon: [u8; 32]) {
     let z = bytes32_zero();
     if(ct_eq_32(&beacon, &z)) {
@@ -1155,7 +1172,8 @@ fn ledger_upsert_epoch_beacon(ledger: &mut Ledger, epoch_id: u32, beacon: [u8; 3
         for(0..n) { i =>
             if(evict_opt.is_none()
                 and { ledger.epoch_beacons[i].epoch_id != 0u32 }
-                and { not(is_bootstrap_epoch_beacon_id(&ledger.bootstrap_epoch_beacon_ids, ledger.epoch_beacons[i].epoch_id)) }) {
+                and { not(is_bootstrap_epoch_beacon_id(&ledger.bootstrap_epoch_beacon_ids, ledger.epoch_beacons[i].epoch_id)) }
+                and { not(is_active_workload_required_beacon(&ledger.onchain_workloads, ledger.epoch_beacons[i].epoch_id)) }) {
                 evict_opt = Some(i)
             };
         };
@@ -3984,8 +4002,11 @@ fn cm_attach_canonical_prefix_blocks(active: &Ledger, candidate: &mut Ledger) ->
     true
 }
 
-// [Fable HIGH-4 + Astra #2] Drop duplicate `(proposer_pk, height, consensus_proof_hash)` blocks
-// BEFORE lineage tracing or branch replay!
+// [Fable HIGH-4, Astra #2, & FP7 C1] Detect duplicate `(proposer_pk, height, consensus_proof_hash)` blocks
+// BEFORE lineage tracing or branch replay:
+//   - Immediate match against canonical `cm.active.blocks[h]` (prevents canonical-height proof grinding!)
+//   - Bounded cap of 2 non-canonical siblings per `(proposer_pk, height, consensus_proof_hash)` in `cm.all_blocks`
+//     (allows legitimate competing non-canonical branches while capping non-canonical proof-grinding DoS at O(1)!)
 fn cm_has_duplicate_consensus_proof(cm: &ChainManager, blk: &Block) -> Bool {
     let h = blk.header.height;
     let ppk = &blk.header.proposer_pk;
@@ -4000,13 +4021,17 @@ fn cm_has_duplicate_consensus_proof(cm: &ChainManager, blk: &Block) -> Bool {
             return(true, @cm_has_duplicate_consensus_proof)
         };
     };
-    // Bounded check across `cm.all_blocks`
+    // Bounded check across non-canonical `cm.all_blocks` (allow up to 2 competing non-canonical siblings)
+    let mut non_canon_matches = 0usize;
     for(1..Vec::len(&cm.all_blocks)) { i =>
         let b = &cm.all_blocks[i];
         if(b.header.height == h
             and { ct_eq_32(&b.header.proposer_pk, ppk) }
             and { ct_eq_32(&b.header.consensus_proof_hash, cph) }) {
-            return(true, @cm_has_duplicate_consensus_proof)
+            non_canon_matches = non_canon_matches + 1usize;
+            if(non_canon_matches >= 2usize) {
+                return(true, @cm_has_duplicate_consensus_proof)
+            };
         };
     };
     false
@@ -4356,109 +4381,82 @@ fn cm_total_non_canonical_bytes(cm: &ChainManager) -> usize {
     tot
 }
 
-// [Fable HIGH-4 + Astra #2] Total serialized bytes currently held by DISCONNECTED orphans ONLY
-// (non-canonical blocks whose lineage does NOT reach genesis — validated genesis-connected competing
-// branches are NEVER penalized by the disconnected orphan byte budget!).
-fn cm_disconnected_orphan_bytes(cm: &ChainManager) -> usize {
-    let mut tot = 0usize;
-    for(1..Vec::len(&cm.all_blocks)) { i =>
-        let ih = cm.all_hashes[i];
-        let bh = cm.all_blocks[i].header.height;
-        if(not(cm_is_canonical_block_fast(cm, &ih, bh))) {
-            let cand_blk = clone_block(&cm.all_blocks[i]);
-            match(trace_lineage_to_genesis(cm, &cand_blk)) {
-                LineageTrace::ReachedGenesis(_) => (),
-                _ => tot = tot + estimate_block_serialized_bytes(&cm.all_blocks[i])
-            }
-        };
-    };
-    tot
-}
-
-// [Fable HIGH-4 + Astra #2] Evict a single DISCONNECTED orphan leaf, strictly protecting
-// `incoming_parent`, all parents of other non-canonical blocks, and all genesis-connected forks.
-fn cm_evict_one_disconnected_orphan_leaf(cm: &mut ChainManager, incoming_parent: &[u8; 32]) -> Bool {
+// [FP7 Fable HIGH-2] Single memoized non-cloning O(n) connectivity pass across `cm.all_blocks`:
+//   state[i]: 0 = unknown, 1 = visiting (cycle guard), 2 = connected_to_genesis, 3 = disconnected
+// Walks parent hash indices (`cm_find_block_idx`) with ZERO `clone_block` calls and stops at any
+// already-classified ancestor or canonical hash!
+fn cm_classify_genesis_connectivity(cm: &ChainManager) -> Vec<u8> {
     let n = Vec::len(&cm.all_blocks);
-    if(n <= 1usize) { return(false, @cm_evict_one_disconnected_orphan_leaf) };
-    let mut non_canon_parents: Vec<[u8; 32]> = Vec::new();
-    for(1..n) { j =>
-        let jh = cm.all_hashes[j];
-        let jht = cm.all_blocks[j].header.height;
-        if(not(cm_is_canonical_block_fast(cm, &jh, jht))) {
-            Vec::push(&mut non_canon_parents, cm.all_blocks[j].header.parent_hash)
-        };
-    };
-    let mut evict_idx = 0usize;
-    let mut found = false;
-    for(1..n) { i =>
-        if(not(found)) {
-            let ih = cm.all_hashes[i];
-            let bh = cm.all_blocks[i].header.height;
-            if(not(cm_is_canonical_block_fast(cm, &ih, bh))
-                and { not(ct_eq_32(&ih, incoming_parent)) }
-                and { not(hash_vec_contains_32(&non_canon_parents, &ih)) }
-                and {
-                    let cand_blk = clone_block(&cm.all_blocks[i]);
-                    match(trace_lineage_to_genesis(cm, &cand_blk)) {
-                        LineageTrace::ReachedGenesis(_) => false,
-                        _ => true
-                    }
-                }) {
-                evict_idx = i;
-                found = true
-            };
-        };
-    };
-    if(not(found)) {
-        return(false, @cm_evict_one_disconnected_orphan_leaf)
-    };
-    let last = n - 1usize;
-    if(evict_idx != last) {
-        cm.all_blocks[evict_idx] = clone_block(&cm.all_blocks[last]);
-        cm.all_hashes[evict_idx] = cm.all_hashes[last]
-    };
-    let _ = Vec::pop(&mut cm.all_blocks);
-    let _ = Vec::pop(&mut cm.all_hashes);
-    true
-}
+    let mut state: Vec<u8> = Vec::filled(n, 0u8);
+    if(n == 0usize) { return(state, @cm_classify_genesis_connectivity) };
+    state[0] = 2u8;
+    let has_cutoff = cm.active.height > FINALITY_PRUNE_DEPTH;
+    let finality_cutoff = if(has_cutoff) { cm.active.height - FINALITY_PRUNE_DEPTH } else { 0u64 };
 
-// [FP5-A H2 & FP6-A] Reject competing branches that forked deeper than `FINALITY_PRUNE_DEPTH` below `cm.active.height`
-fn cm_branch_exceeds_finality_depth(cm: &ChainManager, branch: &Vec<Block>) -> Bool {
-    if(cm.active.height <= FINALITY_PRUNE_DEPTH) {
-        return(false, @cm_branch_exceeds_finality_depth)
-    };
-    let finality_cutoff = cm.active.height - FINALITY_PRUNE_DEPTH;
-    // If branch starts above height 1 (from canonical `finality_ckpt`), its parent `branch[0].height - 1` is canonical!
-    let mut fork_h = if(Vec::len(branch) > 0usize and { branch[0].header.height > 1u64 }) {
-        branch[0].header.height - 1u64
-    } else {
-        0u64
-    };
-    let mut still_common = true;
-    for(0..Vec::len(branch)) { bi =>
-        if(still_common) {
-            let bh = branch[bi].header.height;
-            let hh = block_header_hash(&branch[bi].header);
-            if(cm_is_canonical_block_fast(cm, &hh, bh)) {
-                fork_h = bh
+    let mut path: Vec<usize> = Vec::new();
+    for(1..n) { i =>
+        if(state[i] == 0u8) {
+            let ih = cm.all_hashes[i];
+            let ibh = cm.all_blocks[i].header.height;
+            if(cm_is_canonical_block_fast(cm, &ih, ibh)) {
+                state[i] = 2u8
             } else {
-                still_common = false
+                path = Vec::new();
+                let mut cur_idx = i;
+                state[cur_idx] = 1u8;
+                Vec::push(&mut path, cur_idx);
+                let mut res: u8 = 0u8;
+                while({ res == 0u8 }) {
+                    let cur_h = cm.all_blocks[cur_idx].header.height;
+                    let cur_parent = cm.all_blocks[cur_idx].header.parent_hash;
+                    if(cur_h == 0u64) {
+                        res = if(ct_eq_32(&cm.all_hashes[cur_idx], &cm.all_hashes[0])) { 2u8 } else { 3u8 }
+                    } else if(has_cutoff and { cur_h <= finality_cutoff }
+                        and { not(cm_is_canonical_block_fast(cm, &cur_parent, cur_h - 1u64)) }) {
+                        res = 3u8
+                    } else if(cm_is_canonical_block_fast(cm, &cur_parent, cur_h - 1u64)) {
+                        res = 2u8
+                    } else {
+                        match(cm_find_block_idx(cm, &cur_parent)) {
+                            None => res = 3u8,
+                            Some(pidx) =>
+                                let ph = cm.all_blocks[pidx].header.height;
+                                if(ph >= cur_h or { (cur_h - ph) != 1u64 }) {
+                                    res = 3u8
+                                } else {
+                                    let pst = state[pidx];
+                                    if(pst == 2u8) {
+                                        res = 2u8
+                                    } else if(pst == 3u8 or { pst == 1u8 }) {
+                                        res = 3u8
+                                    } else {
+                                        state[pidx] = 1u8;
+                                        Vec::push(&mut path, pidx);
+                                        cur_idx = pidx
+                                    }
+                                }
+                        }
+                    }
+                };
+                for(0..Vec::len(&path)) { k =>
+                    state[path[k]] = res
+                };
             }
         };
     };
-    fork_h < finality_cutoff
+    state
 }
 
-// [Astra R2 H3, FP5-A H2, & Fable HIGH-4] Bounded ChainManager block store protecting live fork ancestry:
+// [Astra R2 H3, FP5-A H2, Fable HIGH-4, & FP7 Fable HIGH-2] Bounded ChainManager block store:
 //   - Rejects any block exceeding `MAX_CONSENSUS_BLOCK_BYTES` BEFORE storing!
-//   - Caps ONLY disconnected orphan memory at `MAX_ORPHAN_STORE_BYTES` (64 MiB), NEVER rejecting
-//     validated genesis-connected competing branches due to disconnected orphan bytes!
+//   - Uses ONE memoized non-cloning O(n) connectivity pass (`cm_classify_genesis_connectivity`) to
+//     cap ONLY disconnected orphan memory at `MAX_ORPHAN_STORE_BYTES` (64 MiB), subtracting each
+//     evicted leaf's estimated bytes without cloning blocks or re-tracing lineage!
 //   Tier 1: Oldest redundant canonical block already in `cm.active.blocks` beyond finality depth,
 //           whose hash is NOT needed as an active fork anchor (no non-canonical children).
 //   Tier 2: Oldest redundant canonical block already in `cm.active.blocks` (excluding tip & fork anchors).
-//   Tier 3a: Oldest disconnected orphan leaf (non-canonical, parent unknown, NO non-canonical children).
-//   Tier 3b: Oldest non-canonical leaf (NEVER evict any block that is the parent of another stored
-//            non-canonical block or of the incoming block `blk`!).
+//   Tier 3a: Oldest disconnected orphan leaf (from memoized O(n) connectivity state == 3).
+//   Tier 3b: Oldest non-canonical leaf (STRICTLY no non-canonical children, NEVER evicts fork parents!).
 pub fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 32]) -> Bool {
     if(cm_find_block_idx(cm, &blk_hash).is_some()) {
         return(true, @cm_store_block_bounded)
@@ -4469,18 +4467,77 @@ pub fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 
     };
     let incoming_is_canon = cm_is_canonical_block_fast(cm, &blk_hash, blk.header.height);
     // Fast O(n) pre-check: since disconnected_orphan_bytes <= total_non_canonical_bytes,
-    // skip lineage tracing completely whenever total non-canonical bytes + incoming <= MAX_ORPHAN_STORE_BYTES!
+    // skip connectivity classification completely whenever total non-canonical bytes + incoming <= MAX_ORPHAN_STORE_BYTES!
     if(not(incoming_is_canon) and { cm_total_non_canonical_bytes(cm) + incoming_bytes > MAX_ORPHAN_STORE_BYTES }) {
-        let incoming_reaches_genesis = match(trace_lineage_to_genesis(cm, &blk)) {
-            LineageTrace::ReachedGenesis(_) => true,
-            _ => false
+        let mut conn = cm_classify_genesis_connectivity(cm);
+        let has_cutoff = cm.active.height > FINALITY_PRUNE_DEPTH;
+        let finality_cutoff = if(has_cutoff) { cm.active.height - FINALITY_PRUNE_DEPTH } else { 0u64 };
+        let incoming_parent = blk.header.parent_hash;
+        let incoming_reaches_genesis = if(blk.header.height == 0u64) {
+            false
+        } else if(cm_is_canonical_block_fast(cm, &incoming_parent, blk.header.height - 1u64)) {
+            true
+        } else if(has_cutoff and { blk.header.height <= finality_cutoff }) {
+            false
+        } else {
+            match(cm_find_block_idx(cm, &incoming_parent)) {
+                Some(pidx) =>
+                    cm.all_blocks[pidx].header.height + 1u64 == blk.header.height and { conn[pidx] == 2u8 },
+                None => false
+            }
         };
         if(not(incoming_reaches_genesis)) {
-            let incoming_parent = blk.header.parent_hash;
-            while({ cm_disconnected_orphan_bytes(cm) + incoming_bytes > MAX_ORPHAN_STORE_BYTES }) {
-                if(not(cm_evict_one_disconnected_orphan_leaf(cm, &incoming_parent))) {
+            let n0 = Vec::len(&cm.all_blocks);
+            let mut block_bytes: Vec<usize> = Vec::filled(n0, 0usize);
+            let mut child_count: Vec<usize> = Vec::filled(n0, 0usize);
+            let mut disc_bytes = 0usize;
+            for(1..n0) { i =>
+                let eb = estimate_block_serialized_bytes(&cm.all_blocks[i]);
+                block_bytes[i] = eb;
+                if(conn[i] == 3u8) {
+                    disc_bytes = disc_bytes + eb
+                };
+                let ih = cm.all_hashes[i];
+                let bh = cm.all_blocks[i].header.height;
+                if(not(cm_is_canonical_block_fast(cm, &ih, bh))) {
+                    let ph = cm.all_blocks[i].header.parent_hash;
+                    match(cm_find_block_idx(cm, &ph)) {
+                        Some(pidx) => child_count[pidx] = child_count[pidx] + 1usize,
+                        None => ()
+                    }
+                };
+            };
+            while({ disc_bytes + incoming_bytes > MAX_ORPHAN_STORE_BYTES }) {
+                let cur_n = Vec::len(&cm.all_blocks);
+                let mut evict_idx = 0usize;
+                let mut found_leaf = false;
+                for(1..cur_n) { i =>
+                    if(not(found_leaf)
+                        and { conn[i] == 3u8 }
+                        and { child_count[i] == 0usize }
+                        and { not(ct_eq_32(&cm.all_hashes[i], &incoming_parent)) }) {
+                        evict_idx = i;
+                        found_leaf = true
+                    };
+                };
+                if(not(found_leaf)) {
                     return(false, @cm_store_block_bounded)
                 };
+                let evicted_b = block_bytes[evict_idx];
+                let evicted_parent = cm.all_blocks[evict_idx].header.parent_hash;
+                disc_bytes = if(disc_bytes >= evicted_b) { disc_bytes - evicted_b } else { 0usize };
+                match(cm_find_block_idx(cm, &evicted_parent)) {
+                    Some(pidx) =>
+                        if(child_count[pidx] > 0usize) {
+                            child_count[pidx] = child_count[pidx] - 1usize
+                        };,
+                    None => ()
+                };
+                let _ = Vec::swap_remove(&mut cm.all_blocks, evict_idx);
+                let _ = Vec::swap_remove(&mut cm.all_hashes, evict_idx);
+                let _ = Vec::swap_remove(&mut conn, evict_idx);
+                let _ = Vec::swap_remove(&mut block_bytes, evict_idx);
+                let _ = Vec::swap_remove(&mut child_count, evict_idx);
             };
         };
     };
@@ -4538,24 +4595,15 @@ pub fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 
             };
         };
 
-        // Tier 3a: Oldest disconnected orphan leaf (non-canonical, NO non-canonical children,
-        // does NOT trace back to genesis — evicts leaves of ANY disconnected orphan chain
-        // of length >= 1 BEFORE any genesis-connected competing fork leaf in Tier 3b!)
+        // Tier 3a: Oldest disconnected orphan leaf (via single memoized O(n) non-cloning pass!)
         if(not(found)) {
+            let conn3 = cm_classify_genesis_connectivity(cm);
             for(1..n) { i =>
                 if(not(found)) {
                     let ih = cm.all_hashes[i];
-                    let bh = cm.all_blocks[i].header.height;
-                    if(not(cm_is_canonical_block_fast(cm, &ih, bh))
+                    if(conn3[i] == 3u8
                         and { not(ct_eq_32(&ih, &incoming_parent)) }
-                        and { not(hash_vec_contains_32(&non_canon_parents, &ih)) }
-                        and {
-                            let cand_blk = clone_block(&cm.all_blocks[i]);
-                            match(trace_lineage_to_genesis(cm, &cand_blk)) {
-                                LineageTrace::ReachedGenesis(_) => false,
-                                _ => true
-                            }
-                        }) {
+                        and { not(hash_vec_contains_32(&non_canon_parents, &ih)) }) {
                         evict_idx = i;
                         found = true
                     };
@@ -4582,13 +4630,8 @@ pub fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 
         if(not(found)) {
             return(false, @cm_store_block_bounded)
         };
-        let last = n - 1usize;
-        if(evict_idx != last) {
-            cm.all_blocks[evict_idx] = clone_block(&cm.all_blocks[last]);
-            cm.all_hashes[evict_idx] = cm.all_hashes[last]
-        };
-        let _ = Vec::pop(&mut cm.all_blocks);
-        let _ = Vec::pop(&mut cm.all_hashes);
+        let _ = Vec::swap_remove(&mut cm.all_blocks, evict_idx);
+        let _ = Vec::swap_remove(&mut cm.all_hashes, evict_idx);
     };
     Vec::push(&mut cm.all_blocks, blk);
     Vec::push(&mut cm.all_hashes, blk_hash);
@@ -4647,8 +4690,35 @@ fn validate_branch_longest_valid_prefix(
     }
 }
 
+// [FP5-A H2 & FP6-A] Reject competing branches that forked deeper than `FINALITY_PRUNE_DEPTH` below `cm.active.height`
+fn cm_branch_exceeds_finality_depth(cm: &ChainManager, branch: &Vec<Block>) -> Bool {
+    if(cm.active.height <= FINALITY_PRUNE_DEPTH) {
+        return(false, @cm_branch_exceeds_finality_depth)
+    };
+    let finality_cutoff = cm.active.height - FINALITY_PRUNE_DEPTH;
+    // If branch starts above height 1 (from canonical `finality_ckpt`), its parent `branch[0].height - 1` is canonical!
+    let mut fork_h = if(Vec::len(branch) > 0usize and { branch[0].header.height > 1u64 }) {
+        branch[0].header.height - 1u64
+    } else {
+        0u64
+    };
+    let mut still_common = true;
+    for(0..Vec::len(branch)) { bi =>
+        if(still_common) {
+            let bh = branch[bi].header.height;
+            let hh = block_header_hash(&branch[bi].header);
+            if(cm_is_canonical_block_fast(cm, &hh, bh)) {
+                fork_h = bh
+            } else {
+                still_common = false
+            }
+        };
+    };
+    fork_h < finality_cutoff
+}
+
 // Re-evaluate stored maximal leaf tips after a new valid block connects to genesis
-fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
+pub fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
     let mut best_ledger_opt: Option<Ledger> = None;
     let mut best_work = cm.active.cumulative_work;
     let mut best_height = cm.active.height;
@@ -4702,6 +4772,13 @@ fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
     }
 }
 
+// [FP7 Astra H4 + M1-ledger] Shared post-commit hook: advance rolling `finality_ckpt` AND run
+// bounded `cm_try_promote_best_valid_tip` (with rolling finality snapshot + MAX_REORG_MEMPOOL_TXS cap!)
+pub fn cm_advance_finality_ckpt_and_promote(cm: &mut ChainManager) -> Option<u64> {
+    cm_maybe_update_finality_ckpt(cm);
+    cm_try_promote_best_valid_tip(cm)
+}
+
 pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResult {
     let blk_hash = block_header_hash(&blk.header);
 
@@ -4710,7 +4787,7 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
         return(ChainSubmitResult::Duplicate, @chain_submit_block)
     };
 
-    // 2. Basic structural sanity, size cap, finality bound, duplicate-proof drop, tx_root, consensus proof hash, & SLH-DSA sig!
+    // 2. Basic structural sanity, size cap, finality bound, non-blacklisting duplicate-proof dedupe, tx_root, proof hash, & SLH-DSA sig!
     if(blk.header.height == 0u64 or { blk.header.height == 18446744073709551615u64 }) {
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
@@ -4724,34 +4801,33 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
         cm_mark_rejected_hash(cm, &blk_hash);
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
-    // Reject immediately if parent was already permanently rejected (prevents orphan spam off invalid parents!)
-    if(cm_is_rejected_hash(cm, &blk.header.parent_hash)) {
+    // [FP7 Fable CRITICAL-1 + Astra H1] NEVER reject a child if its parent is ALREADY canonical!
+    if(not(cm_is_canonical_hash(cm, &blk.header.parent_hash))
+        and { cm_is_rejected_hash(cm, &blk.header.parent_hash) }) {
         cm_mark_rejected_hash(cm, &blk_hash);
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
-    // [Fable HIGH-4 + Astra #2] Drop duplicate `(proposer_pk, height, consensus_proof_hash)` BEFORE lineage/replay!
-    if(cm_has_duplicate_consensus_proof(cm, &blk)) {
-        cm_mark_rejected_hash(cm, &blk_hash);
-        return(ChainSubmitResult::Rejected, @chain_submit_block)
+    // [FP7 Fable CRITICAL-2 + Astra C1] Safe non-blacklisting dedupe of duplicate `(proposer_pk, height, consensus_proof_hash)`:
+    // NEVER blacklist in `rejected_hashes`; once any child references the sibling, let it enter normal lineage & fork choice!
+    if(cm_has_duplicate_consensus_proof(cm, &blk) and { not(cm_has_children(cm, &blk_hash)) }) {
+        return(ChainSubmitResult::Duplicate, @chain_submit_block)
     };
+    // [FP7 Fable CRITICAL-1 + Astra H1] NEVER call `cm_mark_rejected_hash` on header-external payload/sig failures!
+    // (An attacker reusing an honest block's header with bad txs/proof/sig MUST NOT poison the honest `blk_hash`!)
     let expected_tx_root = compute_block_tx_root(&blk.txs, &blk.slashes);
     if(not(ct_eq_32(&blk.header.tx_root, &expected_tx_root))) {
-        cm_mark_rejected_hash(cm, &blk_hash);
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
     if((blk.consensus_kind != CONSENSUS_KIND_POR and { blk.consensus_kind != CONSENSUS_KIND_BONDED_VRF })
         or { Vec::len(&blk.consensus_proof_bytes) == 0usize }
         or { Vec::len(&blk.consensus_proof_bytes) > MAX_CONSENSUS_PROOF_BYTES }) {
-        cm_mark_rejected_hash(cm, &blk_hash);
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
     let expected_cph = b3_hash(Vec::as_slice(&blk.consensus_proof_bytes));
     if(not(ct_eq_32(&blk.header.consensus_proof_hash, &expected_cph))) {
-        cm_mark_rejected_hash(cm, &blk_hash);
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
     if(not(verify_block_proposer_sig(&blk))) {
-        cm_mark_rejected_hash(cm, &blk_hash);
         return(ChainSubmitResult::Rejected, @chain_submit_block)
     };
     // Authenticated block far ahead of local tip -> return `TooFarAhead` so IBD sync triggers without banning peer!
@@ -4769,12 +4845,13 @@ pub fn chain_submit_block(cm: &mut ChainManager, blk: Block) -> ChainSubmitResul
         };
         let _ = cm_store_block_bounded(cm, blk, blk_hash);
         prune_mempool_for_active(cm);
-        cm_maybe_update_finality_ckpt(cm);
         if(cm_has_children(cm, &blk_hash)) {
-            match(cm_try_promote_best_valid_tip(cm)) {
+            match(cm_advance_finality_ckpt_and_promote(cm)) {
                 Some(depth) => return(ChainSubmitResult::Reorged(depth), @chain_submit_block),
                 None => ()
             }
+        } else {
+            cm_maybe_update_finality_ckpt(cm)
         };
         return(ChainSubmitResult::Applied, @chain_submit_block)
     };
@@ -5883,6 +5960,41 @@ pub fn ledger_slash_curator_bond_with_bounty_at_height(
     (true, slashed, bounty, burned)
 }
 
+fn merkle_tree_max_depth_u32(total_chunks: u32) -> u64 {
+    let mut d = 0u64;
+    let mut n = total_chunks as u64;
+    while({ n > 1u64 }) {
+        d = d + 1u64;
+        n = (n + 1u64) / 2u64
+    };
+    d
+}
+
+// [FP7 Astra H7] Dtype-aware on-chain workload representability & fraud-proof challengeability bound:
+//   - BF16 (`dtype == 2u16`) = 2 bytes/elem (max 512 cols); FP8/INT8 = 1 byte/elem (max 1024 cols)
+//   - `cols_n * bytes_per_elem <= MAX_WORKLOAD_CHUNK_BYTES` (1024)
+//   - `1 <= rows_m <= 65536` and `total_chunks >= rows_m`
+//   - Worst-case rank-1 low-rank fraud proof GovOp wire size fits inside `MAX_GOV_OP_BYTES` (131,072)!
+fn onchain_workload_is_representable(dtype: u16, total_chunks: u32, rows_m: u64, cols_n: u64) -> Bool {
+    if(total_chunks == 0u32 or { total_chunks > MAX_ONCHAIN_WORKLOAD_CHUNKS }
+        or { rows_m == 0u64 } or { rows_m > 65536u64 }
+        or { (total_chunks as u64) < rows_m }
+        or { cols_n == 0u64 } or { cols_n > MAX_ONCHAIN_WORKLOAD_COLS }) {
+        return(false, @onchain_workload_is_representable)
+    };
+    let bytes_per_elem = if(dtype == 2u16) { 2u64 } else { 1u64 };
+    let row_bytes = cols_n * bytes_per_elem;
+    if(row_bytes > (MAX_WORKLOAD_CHUNK_BYTES as u64)) {
+        return(false, @onchain_workload_is_representable)
+    };
+    let depth = merkle_tree_max_depth_u32(total_chunks);
+    let n_samp = if(rows_m < 64u64) { rows_m } else { 64u64 };
+    let gov_overhead = 174u64 + (SLH_SIG_BYTES as u64);
+    let per_sample_bytes = 12u64 + row_bytes + (depth * 32u64) + 8u64;
+    let worst_lr_gov_bytes = gov_overhead + 65u64 + (n_samp * per_sample_bytes) + (cols_n * 8u64);
+    worst_lr_gov_bytes <= (MAX_GOV_OP_BYTES as u64)
+}
+
 pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height: u64) -> Bool {
     // [H-5] Enforce cross-network replay protection
     if(op.network_id != ledger.network_id or { not(verify_governance_op_sig(op)) }) {
@@ -5893,8 +6005,7 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         if(ct_eq_32(&op.manifest_hash, &z)
             or { op.arch_kind < 1u8 } or { op.arch_kind > 3u8 }
             or { not(ledger_supports_circuit(ledger, op.dtype)) }
-            or { op.total_chunks == 0u32 } or { op.total_chunks > MAX_ONCHAIN_WORKLOAD_CHUNKS }
-            or { op.rows_m == 0u64 } or { op.cols_n == 0u64 } or { op.cols_n > MAX_ONCHAIN_WORKLOAD_COLS }
+            or { not(onchain_workload_is_representable(op.dtype, op.total_chunks, op.rows_m, op.cols_n)) }
             or { op.num_layers == 0u64 } or { op.flops_per_unit == 0u64 }
             or { op.bond_amount < ONCHAIN_MIN_CURATOR_BOND }
             or { ledger_active_onchain_workload_count(ledger) >= MAX_ONCHAIN_WORKLOADS }) {
