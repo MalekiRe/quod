@@ -23,9 +23,11 @@ use genesis_config::{
     canonical_qwen25_7b_fp8_manifest_hash, tinystories_8m_manifest_hash,
 };
 use ledger::{
-    Block, BlockHeader, Transaction, GovernanceOp,
+    CONSENSUS_KIND_POR, GOV_OP_REGISTER_POR_REPLICA,
+    Block, BlockHeader, Transaction, GovernanceOp, ChainManager,
     LedgerPorModel, LedgerPorReplica, ChainSubmitResult,
     chain_submit_block, block_header_hash, tx_id, clone_block,
+    verify_block_proposer_sig,
     ledger_register_por_model, ledger_register_por_replica,
     ledger_find_por_model, ledger_find_por_replica,
     ledger_lookup_approved_model,
@@ -33,7 +35,7 @@ use ledger::{
     is_active_bond_utxo, checked_add_u128,
     verify_governance_op_sig, encode_governance_op,
 };
-use storage::{append_block_to_disk, save_chain_to_disk};
+use storage::{append_block_to_disk, save_chain_to_disk, save_por_regs_to_disk};
 use wallet::{Wallet, wallet_generate, wallet_sign_node_binding, wallet_zeroize};
 use iroh_endpoint::{decode_node_ticket};
 use dht_tracker::{dtt_parse_ipv4_port_str, dtt_is_disallowed_ip};
@@ -83,9 +85,10 @@ extern "C" {
 pub const P2P_MIN_QUODPING_BYTES: usize       = 256usize;
 pub const P2P_PING_WINDOW_NS: i64             = 1000000000i64;
 pub const P2P_PING_MAX_PER_WINDOW: u64        = 64u64;
-pub const P2P_PEER_MAX_PKTS_PER_SEC: u64      = 512u64;
-pub const RELAY_PEER_MAX_PKTS_PER_SEC: u64    = 64u64;
-pub const P2P_UDP_MAX_DRAIN_PER_TICK: usize   = 128usize;
+// [Astra H5] Comfortably above ~820-fragment 900 KiB max consensus block + framing overhead!
+pub const P2P_PEER_MAX_PKTS_PER_SEC: u64      = 2048u64;
+pub const RELAY_PEER_MAX_PKTS_PER_SEC: u64    = 2048u64;
+pub const P2P_UDP_MAX_DRAIN_PER_TICK: usize   = 1024usize;
 pub const P2P_DOS_BAN_THRESHOLD: u32          = 100u32;
 pub const P2P_DOS_BAN_DURATION_NS: i64        = 600000000000i64; // 600 seconds
 pub const P2P_MAX_BANNED_ADDRS: usize         = 256usize;
@@ -97,7 +100,8 @@ pub const P2P_MAX_PEERS_PER_LOOPBACK: usize   = 32usize;
 pub const P2P_GETDATA_MIN_INTERVAL_NS: i64    = 2000000000i64;   // 1 GETDATA per 2s per peer
 pub const P2P_GETDATA_MAX_BLOCKS: usize       = 8usize;
 pub const P2P_MAX_PENDING_POR_REGS: usize     = 64usize;
-pub const P2P_MAX_POR_REGS_PER_GETDATA: usize = 8usize;
+pub const P2P_MAX_PENDING_POR_BLOCKS: usize   = 16usize;
+pub const P2P_MAX_POR_REGS_PER_GETDATA: usize = 16usize;
 pub const P2P_PROVIDER_STALE_NS: i64          = 180000000000i64; // 180s stale provider prune
 
 pub struct BanEntry {
@@ -109,6 +113,12 @@ pub struct BanEntry {
 pub struct PendingPorReg {
     pub reg: P2pPorRegMsg,
     pub raw_frame: Vec<u8>,
+}
+
+pub struct PendingPorBlock {
+    pub blk: Block,
+    pub raw_frame: Vec<u8>,
+    pub peer_addr: String,
 }
 
 pub struct LivePeer {
@@ -133,6 +143,10 @@ pub struct LivePeer {
     pub misbehavior_score: u32,
     pub win_start_ns: i64,
     pub win_pkts: u64,
+    pub sync_backoff_steps: u64,
+    pub orphan_pending_sync: Bool,
+    pub has_synced_blocks: Bool,
+    pub transient_infer: Bool,
 }
 
 pub struct P2pDaemonState {
@@ -161,9 +175,12 @@ pub struct P2pDaemonState {
     pub cached_por_reg_pk: [u8; 32],
     pub cached_por_reg_frame: Option<Vec<u8>>,
     pub relayed_por_reg_ids: Vec<[u8; 32]>,
+    pub relayed_por_reg_pks: Vec<[u8; 32]>,
     pub relayed_por_reg_frames: Vec<Vec<u8>>,
     pub pending_por_regs: Vec<PendingPorReg>,
+    pub pending_por_blocks: Vec<PendingPorBlock>,
     pub cached_prov_adv_epoch: u64,
+    pub cached_prov_adv_version: u64,
     pub cached_prov_adv_pk: [u8; 32],
     pub cached_prov_adv_frame: Option<Vec<u8>>,
     pub bans_total: u64,
@@ -235,9 +252,12 @@ pub fn p2p_daemon_new(
         cached_por_reg_pk: bytes32_zero(),
         cached_por_reg_frame: None,
         relayed_por_reg_ids: Vec::new(),
+        relayed_por_reg_pks: Vec::new(),
         relayed_por_reg_frames: Vec::new(),
         pending_por_regs: Vec::new(),
+        pending_por_blocks: Vec::new(),
         cached_prov_adv_epoch: 0u64,
+        cached_prov_adv_version: 0u64,
         cached_prov_adv_pk: bytes32_zero(),
         cached_prov_adv_frame: None,
         bans_total: 0u64,
@@ -448,6 +468,10 @@ fn p2p_upsert_peer(p2p: &mut P2pDaemonState, sa: SocketAddr, now_ns: i64, mark_v
                 misbehavior_score: 0u32,
                 win_start_ns: now_ns,
                 win_pkts: 0u64,
+                sync_backoff_steps: 0u64,
+                orphan_pending_sync: false,
+                has_synced_blocks: false,
+                transient_infer: false,
             });
             Some(Vec::len(&p2p.peers) - 1usize)
     }
@@ -568,18 +592,37 @@ fn ensure_local_signed_por_reg(st: &WalletRpcState, p2p: &mut P2pDaemonState) {
                     let r = &st.chain.active.registered_por_replicas[i];
                     if(ct_eq_32(&r.provider_pk, &pk)) {
                         let signed = sign_p2p_por_reg(&uw.slh.sk, st.chain.active.network_id, r);
+                        let enc = encode_p2p_por_reg(&signed);
                         p2p.cached_por_reg_pk = pk;
-                        p2p.cached_por_reg_frame = Some(encode_p2p_por_reg(&signed))
+                        p2p.cached_por_reg_frame = Some(enc.clone());
+                        let _ = cache_relayed_por_reg_frame(p2p, &r.replica_id, &r.provider_pk, &enc);
                     };
                 };
             };,
         None => ()
+    };
+    // Also synthesize signed MSG_P2P_POR_REG if local proposer_wallet owns a registered replica (e.g. sandbox)
+    let prop_pk = st.proposer_wallet.slh.pk;
+    let nr2 = Vec::len(&st.chain.active.registered_por_replicas);
+    for(0..nr2) { i =>
+        let r = &st.chain.active.registered_por_replicas[i];
+        if(ct_eq_32(&r.provider_pk, &prop_pk)) {
+            let mut already = false;
+            for(0..Vec::len(&p2p.relayed_por_reg_ids)) { k =>
+                if(ct_eq_32(&p2p.relayed_por_reg_ids[k], &r.replica_id)) { already = true };
+            };
+            if(not(already)) {
+                let signed = sign_p2p_por_reg(&st.proposer_wallet.slh.sk, st.chain.active.network_id, r);
+                let enc = encode_p2p_por_reg(&signed);
+                let _ = cache_relayed_por_reg_frame(p2p, &r.replica_id, &r.provider_pk, &enc);
+            };
+        };
     }
 }
 
 // M1: True FIFO PoR reg cache (cap 64) — ALWAYS evicts oldest entry at index 0!
 // Returns `true` if this `rid` is newly cached (not seen before).
-fn cache_relayed_por_reg_frame(p2p: &mut P2pDaemonState, rid: &[u8; 32], frame: &Vec<u8>) -> Bool {
+fn cache_relayed_por_reg_frame(p2p: &mut P2pDaemonState, rid: &[u8; 32], provider_pk: &[u8; 32], frame: &Vec<u8>) -> Bool {
     let n = Vec::len(&p2p.relayed_por_reg_ids);
     for(0..n) { i =>
         if(ct_eq_32(&p2p.relayed_por_reg_ids[i], rid)) {
@@ -589,12 +632,15 @@ fn cache_relayed_por_reg_frame(p2p: &mut P2pDaemonState, rid: &[u8; 32], frame: 
     if(n >= 64usize) {
         for(0..(n - 1usize)) { i =>
             p2p.relayed_por_reg_ids[i] = p2p.relayed_por_reg_ids[i + 1usize];
+            p2p.relayed_por_reg_pks[i] = p2p.relayed_por_reg_pks[i + 1usize];
             p2p.relayed_por_reg_frames[i] = p2p.relayed_por_reg_frames[i + 1usize].clone()
         };
         p2p.relayed_por_reg_ids[n - 1usize] = *rid;
+        p2p.relayed_por_reg_pks[n - 1usize] = *provider_pk;
         p2p.relayed_por_reg_frames[n - 1usize] = frame.clone()
     } else {
         Vec::push(&mut p2p.relayed_por_reg_ids, *rid);
+        Vec::push(&mut p2p.relayed_por_reg_pks, *provider_pk);
         Vec::push(&mut p2p.relayed_por_reg_frames, frame.clone())
     };
     true
@@ -631,36 +677,96 @@ fn p2p_broadcast_frame(
     }
 }
 
-// H8: Bounded PoR registration burst on explicit GETDATA only (<= P2P_MAX_POR_REGS_PER_GETDATA)!
+// H8 + [Astra H2]: Bounded PoR registration prelude on explicit GETDATA (<= P2P_MAX_POR_REGS_PER_GETDATA),
+// prioritizing PoR registrations required by the proposers of the blocks in `[start_h, start_h + cap)` FIRST!
 fn send_bounded_por_reg_frames_to_peer(
     udp: &UdpSocket,
     st: &WalletRpcState,
     p2p: &mut P2pDaemonState,
-    pidx: usize
+    pidx: usize,
+    start_h: u64,
+    cap: usize
 ) / {Net} {
     ensure_local_signed_por_reg(st, p2p);
-    let mut sent = 0usize;
+    let mut sent_ids: Vec<[u8; 32]> = Vec::new();
+
+    // Collect distinct proposer PKs for the blocks about to be served in this GETDATA batch
+    let mut batch_pks: Vec<[u8; 32]> = Vec::new();
+    let nb = Vec::len(&st.chain.active.blocks);
+    let mut seen_b = 0usize;
+    for(0..nb) { bi =>
+        let blk_ref = &st.chain.active.blocks[bi];
+        if(blk_ref.header.height >= start_h and { seen_b < cap }) {
+            seen_b = seen_b + 1usize;
+            if(blk_ref.consensus_kind == CONSENSUS_KIND_POR) {
+                let ppk = blk_ref.header.proposer_pk;
+                let mut dup = false;
+                for(0..Vec::len(&batch_pks)) { k =>
+                    if(ct_eq_32(&batch_pks[k], &ppk)) { dup = true };
+                };
+                if(not(dup)) { Vec::push(&mut batch_pks, ppk) };
+            };
+        };
+    };
+
+    // Pass 1: Send prerequisite PoR registrations matching proposers in this GETDATA block batch first!
+    let nr = Vec::len(&p2p.relayed_por_reg_frames);
+    for(0..nr) { i =>
+        if(Vec::len(&sent_ids) < P2P_MAX_POR_REGS_PER_GETDATA) {
+            let mut needed = false;
+            for(0..Vec::len(&batch_pks)) { k =>
+                if(ct_eq_32(&p2p.relayed_por_reg_pks[i], &batch_pks[k])) { needed = true };
+            };
+            if(needed) {
+                let rid = p2p.relayed_por_reg_ids[i];
+                let pf = p2p.relayed_por_reg_frames[i].clone();
+                let _ = p2p_send_session_frame(udp, p2p, pidx, &pf);
+                Vec::push(&mut sent_ids, rid)
+            };
+        };
+    };
+
+    // Pass 2: Send our local signed PoR registration if not already sent
     let local_opt = match(&p2p.cached_por_reg_frame) {
         Some(pf) => Some(pf.clone()),
         None => None
     };
     match(&local_opt) {
         Some(pf) =>
-            let _ = p2p_send_session_frame(udp, p2p, pidx, pf);
-            sent = sent + 1usize,
+            if(Vec::len(&sent_ids) < P2P_MAX_POR_REGS_PER_GETDATA) {
+                let mut already = false;
+                for(0..nr) { i =>
+                    if(ct_eq_32(&p2p.relayed_por_reg_pks[i], &p2p.cached_por_reg_pk)) {
+                        for(0..Vec::len(&sent_ids)) { s =>
+                            if(ct_eq_32(&sent_ids[s], &p2p.relayed_por_reg_ids[i])) { already = true };
+                        };
+                    };
+                };
+                if(not(already)) {
+                    let _ = p2p_send_session_frame(udp, p2p, pidx, pf);
+                    Vec::push(&mut sent_ids, p2p.cached_por_reg_pk)
+                };
+            };,
         None => ()
     };
-    let nr = Vec::len(&p2p.relayed_por_reg_frames);
-    // Send most-recent relayed PoR regs up to bounded burst cap
-    let start_idx = if(nr > P2P_MAX_POR_REGS_PER_GETDATA - sent) {
-        nr - (P2P_MAX_POR_REGS_PER_GETDATA - sent)
-    } else {
-        0usize
+
+    // Pass 3: Fill remaining budget with most-recent relayed PoR registrations
+    if(Vec::len(&sent_ids) < P2P_MAX_POR_REGS_PER_GETDATA and { nr > 0usize }) {
+        let mut idx = nr;
+        while({ idx > 0usize and { Vec::len(&sent_ids) < P2P_MAX_POR_REGS_PER_GETDATA } }) {
+            idx = idx - 1usize;
+            let rid = p2p.relayed_por_reg_ids[idx];
+            let mut dup = false;
+            for(0..Vec::len(&sent_ids)) { s =>
+                if(ct_eq_32(&sent_ids[s], &rid)) { dup = true };
+            };
+            if(not(dup)) {
+                let pf = p2p.relayed_por_reg_frames[idx].clone();
+                let _ = p2p_send_session_frame(udp, p2p, pidx, &pf);
+                Vec::push(&mut sent_ids, rid)
+            };
+        };
     };
-    for(start_idx..nr) { i =>
-        let pf = p2p.relayed_por_reg_frames[i].clone();
-        let _ = p2p_send_session_frame(udp, p2p, pidx, &pf);
-    }
 }
 
 fn build_local_prov_adv_frame(st: &mut WalletRpcState, p2p: &mut P2pDaemonState) -> Option<Vec<u8>> / {Clock} {
@@ -683,7 +789,10 @@ fn build_local_prov_adv_frame(st: &mut WalletRpcState, p2p: &mut P2pDaemonState)
         Some(i) => i,
         None => return(None, @build_local_prov_adv_frame)
     };
-    if(p2p.cached_prov_adv_epoch == now_hr and { ct_eq_32(&p2p.cached_prov_adv_pk, &pk32) }) {
+    // [Astra M10] Invalidate cached PROV_ADV immediately whenever `st.prov_adv_version` bumped!
+    if(p2p.cached_prov_adv_epoch == now_hr
+        and { p2p.cached_prov_adv_version == st.prov_adv_version }
+        and { ct_eq_32(&p2p.cached_prov_adv_pk, &pk32) }) {
         match(&p2p.cached_prov_adv_frame) {
             Some(cf) => return(Some(cf.clone()), @build_local_prov_adv_frame),
             None => ()
@@ -712,6 +821,7 @@ fn build_local_prov_adv_frame(st: &mut WalletRpcState, p2p: &mut P2pDaemonState)
     sign_p2p_prov_adv(&sk64, &mut adv);
     let enc = encode_p2p_prov_adv(&adv);
     p2p.cached_prov_adv_epoch = now_hr;
+    p2p.cached_prov_adv_version = st.prov_adv_version;
     p2p.cached_prov_adv_pk = pk32;
     p2p.cached_prov_adv_frame = Some(enc.clone());
     Some(enc)
@@ -760,8 +870,11 @@ pub fn p2p_add_bootstrap_peer(
         Err(_) => return(false, @p2p_add_bootstrap_peer)
     };
     let now_ns = monotonic();
-    // Outbound dialed peer -> we chose its IP:port so mark `addr_verified = true`!
-    let _ = p2p_upsert_peer(p2p, sa, now_ns, true);
+    // Outbound dialed peer -> we chose its IP:port so mark `addr_verified = true` and `has_synced_blocks = true`!
+    match(p2p_upsert_peer(p2p, sa, now_ns, true)) {
+        Some(idx) => p2p.peers[idx].has_synced_blocks = true,
+        None => ()
+    };
     // Send 256-byte padded QUODPING + cached authenticated MSG_P2P_HELLO!
     let ping = make_padded_quodping_p2p();
     let _ = UdpSocket::send_to(udp, Vec::as_slice(&ping), sa);
@@ -811,12 +924,90 @@ fn buffer_pending_por_reg(p2p: &mut P2pDaemonState, reg: &P2pPorRegMsg, raw_fram
     }
 }
 
-// C5: Strictly authenticate & apply `MSG_P2P_POR_REG` without breaking IBD!
+// [Astra H1] Exponential ancestor backoff (`1 -> 4 -> 16 -> 64 -> ...`, capped at `active_h`)
+fn p2p_compute_sync_backoff(steps: u64, active_h: u64) -> u64 {
+    if(active_h == 0u64) { return(0u64, @p2p_compute_sync_backoff) };
+    let cap_steps = if(steps > 12u64) { 12u64 } else { steps };
+    let mut backoff = 1u64;
+    for(0u64..cap_steps) { _ =>
+        if(backoff < active_h) {
+            backoff = backoff * 4u64
+        };
+    };
+    if(backoff > active_h) { active_h } else { backoff }
+}
+
+fn block_parent_is_known(cm: &ChainManager, parent_hash: &[u8; 32]) -> Bool {
+    if(ct_eq_32(parent_hash, &cm.active.tip_hash)) {
+        return(true, @block_parent_is_known)
+    };
+    for(0..Vec::len(&cm.all_hashes)) { i =>
+        if(ct_eq_32(&cm.all_hashes[i], parent_hash)) {
+            return(true, @block_parent_is_known)
+        };
+    };
+    for(0..Vec::len(&cm.active.canonical_hashes)) { i =>
+        if(ct_eq_32(&cm.active.canonical_hashes[i].0, parent_hash)) {
+            return(true, @block_parent_is_known)
+        };
+    };
+    false
+}
+
+fn ledger_has_por_replica_for_provider(st: &WalletRpcState, provider_pk: &[u8; 32]) -> Bool {
+    let nr = Vec::len(&st.chain.active.registered_por_replicas);
+    for(0..nr) { i =>
+        if(ct_eq_32(&st.chain.active.registered_por_replicas[i].provider_pk, provider_pk)) {
+            return(true, @ledger_has_por_replica_for_provider)
+        };
+    };
+    false
+}
+
+fn buffer_pending_por_block(p2p: &mut P2pDaemonState, blk: Block, raw_frame: &Vec<u8>, peer_addr: &str) {
+    let bh = block_header_hash(&blk.header);
+    let n = Vec::len(&p2p.pending_por_blocks);
+    for(0..n) { i =>
+        let eh = block_header_hash(&p2p.pending_por_blocks[i].blk.header);
+        if(ct_eq_32(&eh, &bh)) {
+            return((), @buffer_pending_por_block)
+        };
+    };
+    let item = PendingPorBlock {
+        blk: blk,
+        raw_frame: raw_frame.clone(),
+        peer_addr: String::from(peer_addr),
+    };
+    if(n >= P2P_MAX_PENDING_POR_BLOCKS) {
+        let mut next: Vec<PendingPorBlock> = Vec::with_capacity(P2P_MAX_PENDING_POR_BLOCKS);
+        for(1..n) { i =>
+            let bc = clone_block(&p2p.pending_por_blocks[i].blk);
+            let fc = p2p.pending_por_blocks[i].raw_frame.clone();
+            let pc = p2p.pending_por_blocks[i].peer_addr.clone();
+            Vec::push(&mut next, PendingPorBlock {
+                blk: bc,
+                raw_frame: fc,
+                peer_addr: pc,
+            })
+        };
+        Vec::push(&mut next, item);
+        p2p.pending_por_blocks = next
+    } else {
+        Vec::push(&mut p2p.pending_por_blocks, item)
+    }
+}
+
+// C5 + [Astra H2 & H7]: Strictly authenticate, apply, and durably persist `MSG_P2P_POR_REG`!
 // Returns:
-//   2 = newly applied (caller may gossip this single new PoR reg)
-//   1 = already known OR buffered as pending (future reg_height during IBD) -> ZERO DoS penalty!
+//   2 = newly applied & persisted (caller may gossip this single new PoR reg)
+//   1 = already known OR buffered as pending (future reg_height during IBD) OR storage failure -> ZERO DoS penalty!
 //   0 = invalid signature or unknown model -> caller may penalize!
-fn apply_por_reg_to_ledger(st: &mut WalletRpcState, p2p: &mut P2pDaemonState, reg: &P2pPorRegMsg, raw_frame: &Vec<u8>) -> i32 {
+fn apply_por_reg_to_ledger(
+    st: &mut WalletRpcState,
+    p2p: &mut P2pDaemonState,
+    reg: &P2pPorRegMsg,
+    raw_frame: &Vec<u8>
+) -> i32 / {Console, FileWrite, FileChange, FileMetadata} {
     if(not(verify_p2p_por_reg(reg, st.chain.active.network_id))) {
         return(0i32, @apply_por_reg_to_ledger)
     };
@@ -826,7 +1017,7 @@ fn apply_por_reg_to_ledger(st: &mut WalletRpcState, p2p: &mut P2pDaemonState, re
     };
     // Already registered -> keep existing reg_height untouched (no overwrite!)
     if(ledger_find_por_replica(&st.chain.active, &r.replica_id).is_some()) {
-        let _ = cache_relayed_por_reg_frame(p2p, &r.replica_id, raw_frame);
+        let _ = cache_relayed_por_reg_frame(p2p, &r.replica_id, &r.provider_pk, raw_frame);
         return(1i32, @apply_por_reg_to_ledger)
     };
     let cur_h = st.chain.active.height;
@@ -842,13 +1033,24 @@ fn apply_por_reg_to_ledger(st: &mut WalletRpcState, p2p: &mut P2pDaemonState, re
             if(n > 0usize) {
                 st.chain.active.registered_por_replicas[n - 1usize].reg_height = r.reg_height
             };
-            let is_new = cache_relayed_por_reg_frame(p2p, &r.replica_id, raw_frame);
+            // [Astra H2 & H7] Durably persist updated PoR registrations to `<chain_dir>/por_regs.bin`!
+            let cdir = chain_dir_path(st);
+            if(not(save_por_regs_to_disk(
+                cdir.as_str(),
+                &st.chain.active.registered_por_models,
+                &st.chain.active.registered_por_replicas
+            ))) {
+                eprintln(("[quod] CRITICAL: storage persistence failed (por_regs.bin) on inbound MSG_P2P_POR_REG: " + cdir.as_str()).as_str());
+                st.storage_failed = true;
+                return(1i32, @apply_por_reg_to_ledger)
+            };
+            let is_new = cache_relayed_por_reg_frame(p2p, &r.replica_id, &r.provider_pk, raw_frame);
             if(is_new) { 2i32 } else { 1i32 },
         None => 0i32
     }
 }
 
-fn drain_pending_por_regs(st: &mut WalletRpcState, p2p: &mut P2pDaemonState) {
+fn drain_pending_por_regs(st: &mut WalletRpcState, p2p: &mut P2pDaemonState) / {Console, FileWrite, FileChange, FileMetadata} {
     let n = Vec::len(&p2p.pending_por_regs);
     if(n == 0usize) { return((), @drain_pending_por_regs) };
     let cur_h = st.chain.active.height;
@@ -866,6 +1068,83 @@ fn drain_pending_por_regs(st: &mut WalletRpcState, p2p: &mut P2pDaemonState) {
         }
     };
     p2p.pending_por_regs = still_pending
+}
+
+// [Astra H2] Retry any valid PoR blocks buffered while their prerequisite PoR registration arrived in the same batch!
+fn drain_pending_por_blocks(
+    udp: &UdpSocket,
+    p2p: &mut P2pDaemonState,
+    st: &mut WalletRpcState
+) / {Console, Net, FileWrite, FileChange, FileMetadata} {
+    let n = Vec::len(&p2p.pending_por_blocks);
+    if(n == 0usize) { return((), @drain_pending_por_blocks) };
+    let mut items: Vec<PendingPorBlock> = Vec::with_capacity(n);
+    for(0..n) { i =>
+        let bc = clone_block(&p2p.pending_por_blocks[i].blk);
+        let fc = p2p.pending_por_blocks[i].raw_frame.clone();
+        let pc = p2p.pending_por_blocks[i].peer_addr.clone();
+        Vec::push(&mut items, PendingPorBlock {
+            blk: bc,
+            raw_frame: fc,
+            peer_addr: pc,
+        })
+    };
+    p2p.pending_por_blocks = Vec::new();
+    let mut still_waiting: Vec<PendingPorBlock> = Vec::new();
+    for(0..Vec::len(&items)) { i =>
+        let ppk = items[i].blk.header.proposer_pk;
+        if(ledger_has_por_replica_for_provider(st, &ppk)) {
+            let blk_copy = clone_block(&items[i].blk);
+            let submitted_hash = block_header_hash(&blk_copy.header);
+            let raw_f = items[i].raw_frame.clone();
+            let p_addr = items[i].peer_addr.clone();
+            match(chain_submit_block(&mut st.chain, clone_block(&blk_copy))) {
+                ChainSubmitResult::Applied =>
+                    drain_pending_por_regs(st, p2p);
+                    let cdir = chain_dir_path(st);
+                    let persist_ok = if(not(ct_eq_32(&st.chain.active.tip_hash, &submitted_hash))) {
+                        save_chain_to_disk(cdir.as_str(), &st.chain.active)
+                    } else {
+                        append_block_to_disk(cdir.as_str(), &blk_copy, &st.chain.active)
+                            or { save_chain_to_disk(cdir.as_str(), &st.chain.active) }
+                    };
+                    if(not(persist_ok)) {
+                        eprintln(("[quod] CRITICAL: storage persistence failed on pending PoR block #" + u64_to_decimal_string(st.chain.active.height).as_str()).as_str());
+                        st.storage_failed = true
+                    } else {
+                        rehydrate_wallet_provider_bonds(st);
+                        if(not(ct_eq_32(&st.chain.active.tip_hash, &submitted_hash))) {
+                            reconstruct_wallet_tx_log(st)
+                        } else {
+                            append_block_to_wallet_tx_log(st, &blk_copy)
+                        };
+                        p2p_broadcast_frame(udp, p2p, &raw_f, p_addr.as_str())
+                    },
+                ChainSubmitResult::Reorged(_d) =>
+                    drain_pending_por_regs(st, p2p);
+                    let cdir = chain_dir_path(st);
+                    if(not(save_chain_to_disk(cdir.as_str(), &st.chain.active))) {
+                        eprintln("[quod] CRITICAL: storage persistence failed on pending PoR block reorg");
+                        st.storage_failed = true
+                    } else {
+                        rehydrate_wallet_provider_bonds(st);
+                        reconstruct_wallet_tx_log(st);
+                        p2p_broadcast_frame(udp, p2p, &raw_f, p_addr.as_str())
+                    },
+                _ => ()
+            }
+        } else {
+            let bc = clone_block(&items[i].blk);
+            let fc = items[i].raw_frame.clone();
+            let pc = items[i].peer_addr.clone();
+            Vec::push(&mut still_waiting, PendingPorBlock {
+                blk: bc,
+                raw_frame: fc,
+                peer_addr: pc,
+            })
+        }
+    };
+    p2p.pending_por_blocks = still_waiting
 }
 
 fn compute_onchain_provider_bond(st: &WalletRpcState, pk: &[u8; 32]) -> (u128, u64) {
@@ -913,7 +1192,7 @@ fn handle_authenticated_p2p_frame(
     pidx: usize,
     frame: &Vec<u8>,
     now_ns: i64
-) / {Net, Clock, FileWrite, FileChange, FileMetadata} {
+) / {Console, Net, Clock, FileWrite, FileChange, FileMetadata} {
     if(pidx >= Vec::len(&p2p.peers)) { return((), @handle_authenticated_p2p_frame) };
     if(Vec::len(frame) < 18usize) {
         let _ = p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
@@ -1017,10 +1296,19 @@ fn handle_authenticated_p2p_frame(
         };
         let resp = handle_p2p_inbound_infer_req(st, &ireq);
         let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_infer_resp(&resp));
+        // [Astra M1] Immediately retire transient remote inference peers (never synced blocks / never dialed)
+        // after serving `MSG_P2P_INFER_RESP` so repeated inference calls from one client IP NEVER exhaust
+        // the 4-peer-per-IP cap!
+        if(pidx < Vec::len(&p2p.peers) and { not(p2p.peers[pidx].has_synced_blocks) }) {
+            p2p.peers[pidx].transient_infer = true;
+            zeroize_32(&mut p2p.peers[pidx].session_mac_key);
+            Vec::swap_remove(&mut p2p.peers, pidx);
+        };
         return((), @handle_authenticated_p2p_frame)
     };
 
     if(mtype == MSG_P2P_POR_REG) {
+        p2p.peers[pidx].has_synced_blocks = true;
         match(decode_p2p_por_reg(frame)) {
             Some(reg) =>
                 let rc = apply_por_reg_to_ledger(st, p2p, &reg, frame);
@@ -1028,12 +1316,17 @@ fn handle_authenticated_p2p_frame(
                     let _ = p2p_penalize_peer(p2p, pidx, 50u32, now_ns);
                 } else if(rc == 2i32) {
                     // H8: Gossip ONLY the newly arrived PoR registration once!
-                    p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str())
-                } else { () },
+                    p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str());
+                    // [Astra H2] Retry any valid PoR blocks buffered waiting for this prerequisite registration!
+                    drain_pending_por_blocks(udp, p2p, st)
+                } else {
+                    drain_pending_por_blocks(udp, p2p, st)
+                },
             None =>
                 let _ = p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
         }
     } else if(mtype == MSG_P2P_GETDATA) {
+        p2p.peers[pidx].has_synced_blocks = true;
         let gd = match(decode_p2p_getdata(frame)) {
             Some(g) => g,
             None =>
@@ -1047,10 +1340,16 @@ fn handle_authenticated_p2p_frame(
         };
         p2p.peers[pidx].last_getdata_served_ns = now_ns;
 
-        // H8: Send bounded signed PoR registry prelude on explicit GETDATA so peer validates PoR blocks!
-        send_bounded_por_reg_frames_to_peer(udp, st, p2p, pidx);
         let req_c = if(gd.max_count == 0u32) { P2P_GETDATA_MAX_BLOCKS } else { gd.max_count as usize };
         let cap = if(req_c > P2P_GETDATA_MAX_BLOCKS) { P2P_GETDATA_MAX_BLOCKS } else { req_c };
+        // H8 + [Astra H2]: Send prerequisite PoR registrations BEFORE headers & blocks so a cold syncing peer
+        // always has required replicas ready before validating the batch!
+        send_bounded_por_reg_frames_to_peer(udp, st, p2p, pidx, gd.start_height, cap);
+        for(0..st.pending_gov_ops.len()) { gi =>
+            if(st.pending_gov_ops[gi].op_kind == GOV_OP_REGISTER_POR_REPLICA) {
+                let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_gov_op(&st.pending_gov_ops[gi]));
+            };
+        };
         let nb = Vec::len(&st.chain.active.blocks);
         let mut hdrs: Vec<BlockHeader> = Vec::new();
         for(0..nb) { bi =>
@@ -1072,14 +1371,17 @@ fn handle_authenticated_p2p_frame(
                 sent = sent + 1usize
             };
         };
-        // Also share any active mempool txs & pending governance ops
+        // Also share any active mempool txs & remaining pending governance ops
         for(0..st.chain.mempool.txs.len()) { ti =>
             let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_tx(&st.chain.mempool.txs[ti]));
         };
         for(0..st.pending_gov_ops.len()) { gi =>
-            let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_gov_op(&st.pending_gov_ops[gi]));
+            if(st.pending_gov_ops[gi].op_kind != GOV_OP_REGISTER_POR_REPLICA) {
+                let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_gov_op(&st.pending_gov_ops[gi]));
+            };
         };
     } else if(mtype == MSG_P2P_HEADERS) {
+        p2p.peers[pidx].has_synced_blocks = true;
         match(decode_p2p_headers(frame)) {
             Some(hdrs) =>
                 if(Vec::len(&hdrs) > 0usize) {
@@ -1092,6 +1394,7 @@ fn handle_authenticated_p2p_frame(
                 let _ = p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
         }
     } else if(mtype == MSG_P2P_INV) {
+        p2p.peers[pidx].has_synced_blocks = true;
         match(decode_p2p_inv(frame)) {
             Some(inv) =>
                 let top_h = inv.from_height + (Vec::len(&inv.hashes) as u64);
@@ -1108,6 +1411,7 @@ fn handle_authenticated_p2p_frame(
                 let _ = p2p_penalize_peer(p2p, pidx, 25u32, now_ns);
         }
     } else if(mtype == MSG_P2P_BLOCK) {
+        p2p.peers[pidx].has_synced_blocks = true;
         let blk = match(decode_p2p_block(frame)) {
             Some(b) => b,
             None =>
@@ -1119,40 +1423,100 @@ fn handle_authenticated_p2p_frame(
         let blk_copy = clone_block(&blk);
         match(chain_submit_block(&mut st.chain, blk)) {
             ChainSubmitResult::Applied =>
+                // [Astra H1] Reset ancestor backoff once a block is cleanly applied!
+                p2p.peers[pidx].sync_backoff_steps = 0u64;
+                p2p.peers[pidx].orphan_pending_sync = false;
                 if(blk_h > p2p.peers[pidx].last_height) {
                     p2p.peers[pidx].last_height = blk_h;
                     p2p.peers[pidx].last_tip_hash = submitted_hash
                 };
                 drain_pending_por_regs(st, p2p);
                 let cdir = chain_dir_path(st);
-                // [Astra H5] If active tip moved past `submitted_hash` (e.g., promoted orphan descendants),
-                // persist the full canonical chain & rebuild wallet history rather than single-block append!
-                if(not(ct_eq_32(&st.chain.active.tip_hash, &submitted_hash))) {
-                    let _ = save_chain_to_disk(cdir.as_str(), &st.chain.active);
-                    rehydrate_wallet_provider_bonds(st);
-                    reconstruct_wallet_tx_log(st);
+                // [Astra H5 & H7] Check persistence result; never broadcast unpersisted block!
+                let tip_moved_past = not(ct_eq_32(&st.chain.active.tip_hash, &submitted_hash));
+                let persist_ok = if(tip_moved_past) {
+                    save_chain_to_disk(cdir.as_str(), &st.chain.active)
                 } else {
-                    if(not(append_block_to_disk(cdir.as_str(), &blk_copy, &st.chain.active))) {
-                        let _ = save_chain_to_disk(cdir.as_str(), &st.chain.active);
-                    };
-                    rehydrate_wallet_provider_bonds(st);
-                    append_block_to_wallet_tx_log(st, &blk_copy);
+                    append_block_to_disk(cdir.as_str(), &blk_copy, &st.chain.active)
+                        or { save_chain_to_disk(cdir.as_str(), &st.chain.active) }
                 };
-                // H8: Gossip ONLY the block (do NOT spam 65 PoR reg frames on every block!)
-                p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str()),
+                if(not(persist_ok)) {
+                    eprintln(("[quod] CRITICAL: storage persistence failed on P2P Applied block #" + u64_to_decimal_string(st.chain.active.height).as_str()).as_str());
+                    st.storage_failed = true
+                } else {
+                    rehydrate_wallet_provider_bonds(st);
+                    if(tip_moved_past) {
+                        reconstruct_wallet_tx_log(st)
+                    } else {
+                        append_block_to_wallet_tx_log(st, &blk_copy)
+                    };
+                    p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str())
+                },
             ChainSubmitResult::Reorged(_depth) =>
+                // [Astra H1] Reset ancestor backoff once divergent fork reorg succeeds!
+                p2p.peers[pidx].sync_backoff_steps = 0u64;
+                p2p.peers[pidx].orphan_pending_sync = false;
                 if(st.chain.active.height > p2p.peers[pidx].last_height) {
                     p2p.peers[pidx].last_height = st.chain.active.height;
                     p2p.peers[pidx].last_tip_hash = st.chain.active.tip_hash
                 };
                 drain_pending_por_regs(st, p2p);
                 let cdir = chain_dir_path(st);
-                let _ = save_chain_to_disk(cdir.as_str(), &st.chain.active);
-                rehydrate_wallet_provider_bonds(st);
-                reconstruct_wallet_tx_log(st);
-                p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str()),
+                if(not(save_chain_to_disk(cdir.as_str(), &st.chain.active))) {
+                    eprintln(("[quod] CRITICAL: storage persistence failed on P2P Reorg to height #" + u64_to_decimal_string(st.chain.active.height).as_str()).as_str());
+                    st.storage_failed = true
+                } else {
+                    rehydrate_wallet_provider_bonds(st);
+                    reconstruct_wallet_tx_log(st);
+                    p2p_broadcast_frame(udp, p2p, frame, peer_astr.as_str())
+                },
             ChainSubmitResult::StoredFork =>
-                if(blk_h > st.chain.active.height + 1u64) {
+                if(blk_h > p2p.peers[pidx].last_height) {
+                    p2p.peers[pidx].last_height = blk_h;
+                    p2p.peers[pidx].last_tip_hash = submitted_hash
+                };
+                // [Astra H1] When stored as orphan (missing parent on divergent fork), exponentially step back
+                // `1 -> 4 -> 16 -> 64` (capped at `active.height`) to locate the common ancestor and converge!
+                if(not(block_parent_is_known(&st.chain, &blk_copy.header.parent_hash))) {
+                    if(p2p.peers[pidx].last_sync_req_ns == 0i64
+                        or { now_ns - p2p.peers[pidx].last_sync_req_ns >= P2P_GETDATA_MIN_INTERVAL_NS }) {
+                        let active_h = st.chain.active.height;
+                        let backoff = p2p_compute_sync_backoff(p2p.peers[pidx].sync_backoff_steps, active_h);
+                        let start_h = if(active_h > backoff) { active_h - backoff } else { 1u64 };
+                        if(p2p.peers[pidx].sync_backoff_steps < 12u64) {
+                            p2p.peers[pidx].sync_backoff_steps = p2p.peers[pidx].sync_backoff_steps + 1u64
+                        };
+                        p2p.peers[pidx].orphan_pending_sync = false;
+                        p2p.peers[pidx].last_sync_req_ns = now_ns;
+                        let gd = P2pGetDataMsg {
+                            requester_iroh_id: st.proposer_wallet.iroh_node_id,
+                            kind: INV_KIND_BLOCK,
+                            start_height: start_h,
+                            max_count: P2P_GETDATA_MAX_BLOCKS as u32,
+                        };
+                        let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_getdata(&gd));
+                    } else {
+                        p2p.peers[pidx].orphan_pending_sync = true
+                    }
+                } else if(blk_h > st.chain.active.height + 1u64
+                    and { p2p.peers[pidx].last_sync_req_ns == 0i64 or { now_ns - p2p.peers[pidx].last_sync_req_ns >= P2P_GETDATA_MIN_INTERVAL_NS } }) {
+                    p2p.peers[pidx].last_sync_req_ns = now_ns;
+                    let gd = P2pGetDataMsg {
+                        requester_iroh_id: st.proposer_wallet.iroh_node_id,
+                        kind: INV_KIND_BLOCK,
+                        start_height: st.chain.active.height + 1u64,
+                        max_count: P2P_GETDATA_MAX_BLOCKS as u32,
+                    };
+                    let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_getdata(&gd));
+                } else { () },
+            ChainSubmitResult::TooFarAhead =>
+                if(blk_h > p2p.peers[pidx].last_height) {
+                    p2p.peers[pidx].last_height = blk_h;
+                    p2p.peers[pidx].last_tip_hash = submitted_hash
+                };
+                if(p2p.peers[pidx].last_sync_req_ns == 0i64
+                    or { now_ns - p2p.peers[pidx].last_sync_req_ns >= P2P_GETDATA_MIN_INTERVAL_NS }) {
+                    p2p.peers[pidx].last_sync_req_ns = now_ns;
                     let gd = P2pGetDataMsg {
                         requester_iroh_id: st.proposer_wallet.iroh_node_id,
                         kind: INV_KIND_BLOCK,
@@ -1161,19 +1525,20 @@ fn handle_authenticated_p2p_frame(
                     };
                     let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_getdata(&gd));
                 };,
-            ChainSubmitResult::TooFarAhead =>
-                let gd = P2pGetDataMsg {
-                    requester_iroh_id: st.proposer_wallet.iroh_node_id,
-                    kind: INV_KIND_BLOCK,
-                    start_height: st.chain.active.height + 1u64,
-                    max_count: P2P_GETDATA_MAX_BLOCKS as u32,
-                };
-                let _ = p2p_send_session_frame(udp, p2p, pidx, &encode_p2p_getdata(&gd));,
             ChainSubmitResult::Duplicate => (),
             ChainSubmitResult::Rejected =>
-                let _ = p2p_penalize_peer(p2p, pidx, 50u32, now_ns);
+                // [Astra H2] NEVER penalize a peer for a validly-signed PoR block whose prerequisite
+                // PoR registration arrives in the same batch — buffer and retry once the registration lands!
+                if(blk_copy.consensus_kind == CONSENSUS_KIND_POR
+                    and { verify_block_proposer_sig(&blk_copy) }
+                    and { not(ledger_has_por_replica_for_provider(st, &blk_copy.header.proposer_pk)) }) {
+                    buffer_pending_por_block(p2p, blk_copy, frame, peer_astr.as_str())
+                } else {
+                    let _ = p2p_penalize_peer(p2p, pidx, 50u32, now_ns);
+                }
         }
     } else if(mtype == MSG_P2P_TX) {
+        p2p.peers[pidx].has_synced_blocks = true;
         let tx = match(decode_p2p_tx(frame)) {
             Some(t) => t,
             None =>
@@ -1187,6 +1552,7 @@ fn handle_authenticated_p2p_frame(
             };
         };
     } else if(mtype == MSG_P2P_GOV_OP) {
+        p2p.peers[pidx].has_synced_blocks = true;
         let op = match(decode_p2p_gov_op(frame)) {
             Some(o) => o,
             None =>
@@ -1205,6 +1571,7 @@ fn handle_authenticated_p2p_frame(
             };
         };
     } else if(mtype == MSG_P2P_PROV_ADV) {
+        p2p.peers[pidx].has_synced_blocks = true;
         let adv = match(decode_p2p_prov_adv(frame)) {
             Some(a) => a,
             None =>
@@ -1309,6 +1676,7 @@ fn handle_authenticated_p2p_frame(
             };
         };
     } else if(mtype == MSG_P2P_PEERS) {
+        p2p.peers[pidx].has_synced_blocks = true;
         match(decode_p2p_peers(frame)) {
             Some(pl) =>
                 for(0..Vec::len(&pl.peer_addrs)) { i =>
@@ -1358,7 +1726,7 @@ pub fn p2p_daemon_handle_udp(
     udp: &UdpSocket,
     p2p: &mut P2pDaemonState,
     st: &mut WalletRpcState
-) / {Net, Clock, FileWrite, FileChange, FileMetadata} {
+) / {Console, Net, Clock, FileWrite, FileChange, FileMetadata} {
     let mut drained = 0usize;
     let mut more = true;
     while({ more and { drained < P2P_UDP_MAX_DRAIN_PER_TICK } }) {
@@ -1533,11 +1901,12 @@ pub fn p2p_daemon_tick(
     udp: &UdpSocket,
     p2p: &mut P2pDaemonState,
     st: &mut WalletRpcState
-) / {Net, Clock} {
+) / {Console, Net, Clock, FileWrite, FileChange, FileMetadata} {
     let now_ns = monotonic();
 
-    // 0. Drain any pending PoR registrations that have now reached active chain height
+    // 0. Drain any pending PoR registrations & buffered PoR blocks that can now validate cleanly
     drain_pending_por_regs(st, p2p);
+    drain_pending_por_blocks(udp, p2p, st);
 
     // 1. Flush ONLY our newly sealed local PoR reg frame if newly sealed (H8: no 65-frame spam!)
     if(st.p2p_announce_por_needed) {
@@ -1642,12 +2011,23 @@ pub fn p2p_daemon_tick(
                     if(att < 10u32) { p2p.peers[i].dial_attempts = att + 1u32 };
                     p2p.peers[i].next_dial_ns = now_ns + backoff_secs * 1000000000i64
                 };
-            } else if(p2p.peers[i].last_height > st.chain.active.height
+            } else if((p2p.peers[i].last_height > st.chain.active.height or { p2p.peers[i].orphan_pending_sync })
                 and { now_ns - p2p.peers[i].last_sync_req_ns >= P2P_GETDATA_MIN_INTERVAL_NS }) {
+                let start_h = if(p2p.peers[i].orphan_pending_sync or { p2p.peers[i].sync_backoff_steps > 0u64 }) {
+                    let active_h = st.chain.active.height;
+                    let backoff = p2p_compute_sync_backoff(p2p.peers[i].sync_backoff_steps, active_h);
+                    if(p2p.peers[i].sync_backoff_steps < 12u64) {
+                        p2p.peers[i].sync_backoff_steps = p2p.peers[i].sync_backoff_steps + 1u64
+                    };
+                    p2p.peers[i].orphan_pending_sync = false;
+                    if(active_h > backoff) { active_h - backoff } else { 1u64 }
+                } else {
+                    st.chain.active.height + 1u64
+                };
                 let gd = P2pGetDataMsg {
                     requester_iroh_id: st.proposer_wallet.iroh_node_id,
                     kind: INV_KIND_BLOCK,
-                    start_height: st.chain.active.height + 1u64,
+                    start_height: start_h,
                     max_count: P2P_GETDATA_MAX_BLOCKS as u32,
                 };
                 let _ = p2p_send_session_frame(udp, p2p, i, &encode_p2p_getdata(&gd));
@@ -1656,12 +2036,16 @@ pub fn p2p_daemon_tick(
         };
     };
 
-    // 6. Every 2.5s: advertise our active bonded local provider endpoint via signed MSG_P2P_PROV_ADV
-    if(now_ns - p2p.last_prov_adv_ns >= 2500000000i64) {
+    // 6. Every 2.5s (or immediately when `st.prov_adv_version` changed — [Astra M10]):
+    //    advertise our active bonded local provider endpoint via signed MSG_P2P_PROV_ADV
+    let prov_adv_stale = p2p.cached_prov_adv_version != st.prov_adv_version;
+    if(prov_adv_stale or { now_ns - p2p.last_prov_adv_ns >= 2500000000i64 }) {
         p2p.last_prov_adv_ns = now_ns;
         match(build_local_prov_adv_frame(st, p2p)) {
             Some(af) => p2p_broadcast_frame(udp, p2p, &af, ""),
-            None => ()
+            None =>
+                // Still sync cached_prov_adv_version so we don't busy-loop when unbonded!
+                p2p.cached_prov_adv_version = st.prov_adv_version
         }
     };
 

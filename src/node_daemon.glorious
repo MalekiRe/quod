@@ -43,7 +43,7 @@ use p2p_daemon::{
     p2p_daemon_tick, run_relay_daemon,
 };
 use dht_tracker::{
-    DttState, dtt_state_new, dtt_state_zeroize, dtt_tick,
+    DttState, dtt_state_new, dtt_state_zeroize, dtt_tick, dtt_drain_bep5_peers,
     dtt_parse_ipv4_port_str, dtt_format_ipv4_port, dtt_is_disallowed_ip,
 };
 use wallet_rpc::{
@@ -69,9 +69,11 @@ pub const UDP_MAX_DRAIN_PER_TICK: usize = 32usize;
 
 pub struct NodeDaemonConfig {
     pub p2p_addr: String,
+    pub advertise_addr: String,
     pub rpc_addr: String,
     pub datadir: String,
     pub network: String,
+    pub network_explicit: Bool,
     pub bootstrap: Option<String>,
     pub ui_dir: String,
     pub max_requests: usize,
@@ -145,9 +147,11 @@ pub fn default_node_config() -> NodeDaemonConfig / {ProcessEnvironment, FileMeta
     };
     NodeDaemonConfig {
         p2p_addr: String::from("127.0.0.1:4001"),
+        advertise_addr: String::new(),
         rpc_addr: String::from("127.0.0.1:8545"),
         datadir: default_dir,
         network: String::from("mainnet"),
+        network_explicit: false,
         bootstrap: None,
         ui_dir: resolve_ui_dir(),
         max_requests: 0usize,
@@ -175,6 +179,20 @@ pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Consol
         if(flag == "--p2p" and { i + 1usize < n }) {
             cfg.p2p_addr = argv[i + 1usize].clone();
             i = i + 2usize
+        } else if(flag == "--advertise" and { i + 1usize < n }) {
+            let av = argv[i + 1usize].as_str();
+            match(dtt_parse_ipv4_port_str(av)) {
+                Some((_, port)) =>
+                    if(port == 0u16) {
+                        eprintln(("[quod node] Invalid --advertise port (must be > 0): " + av).as_str());
+                        return(None, @parse_node_args)
+                    };
+                    cfg.advertise_addr = String::from(av),
+                None =>
+                    eprintln(("[quod node] Invalid --advertise address (expected ipv4:port): " + av).as_str());
+                    return(None, @parse_node_args)
+            };
+            i = i + 2usize
         } else if(flag == "--rpc" and { i + 1usize < n }) {
             cfg.rpc_addr = argv[i + 1usize].clone();
             i = i + 2usize
@@ -185,7 +203,8 @@ pub fn parse_node_args(argv: &Vec<String>) -> Option<NodeDaemonConfig> / {Consol
         } else if(flag == "--network" and { i + 1usize < n }) {
             let nv = argv[i + 1usize].as_str();
             if(nv == "mainnet" or { nv == "testnet" }) {
-                cfg.network = String::from(nv)
+                cfg.network = String::from(nv);
+                cfg.network_explicit = true
             } else {
                 eprintln(("[quod node] Invalid --network (expected mainnet or testnet): " + nv).as_str());
                 return(None, @parse_node_args)
@@ -452,6 +471,8 @@ fn run_dht_worker_loop(
             let secs_since_tip = if(now_ns > tip_ns) { ((now_ns - tip_ns) / 1000000000i64) as u64 } else { 0u64 };
 
             let discovered = dtt_tick(&mut dht, now_unix, peers_cnt, secs_since_tip);
+            // [Astra M2] Also drain filtered BEP-5 get_peers discoveries alongside BEP-44 records!
+            let bep5_peers = dtt_drain_bep5_peers(&mut dht);
             match(&notify_tx_opt) {
                 Some(tx) =>
                     match(&notify_sa_opt) {
@@ -468,6 +489,21 @@ fn run_dht_worker_loop(
                                     for(0..4) { bi => Vec::push(&mut msg, rec.direct_ip[bi]) };
                                     Vec::push(&mut msg, int_and(int_shr(rec.direct_port, 8u16), 0xffu16) as u8);
                                     Vec::push(&mut msg, int_and(rec.direct_port, 0xffu16) as u8);
+                                    let _ = UdpSocket::send_to(tx, Vec::as_slice(&msg), *nsa);
+                                };
+                            };
+                            for(0..bep5_peers.len()) { bi_idx =>
+                                let bp = &bep5_peers[bi_idx];
+                                if(bp.port > 0u16 and { not(dtt_is_disallowed_ip(&bp.ip, allow_lo)) }) {
+                                    let mut msg = Vec::with_capacity(18usize);
+                                    Vec::push(&mut msg, 81u8); // Q
+                                    Vec::push(&mut msg, 68u8); // D
+                                    Vec::push(&mut msg, 72u8); // H
+                                    Vec::push(&mut msg, 84u8); // T
+                                    for(0..8) { ti => Vec::push(&mut msg, notify_tag[ti]) };
+                                    for(0..4) { bi => Vec::push(&mut msg, bp.ip[bi]) };
+                                    Vec::push(&mut msg, int_and(int_shr(bp.port, 8u16), 0xffu16) as u8);
+                                    Vec::push(&mut msg, int_and(bp.port, 0xffu16) as u8);
                                     let _ = UdpSocket::send_to(tx, Vec::as_slice(&msg), *nsa);
                                 };
                             },
@@ -515,7 +551,7 @@ pub fn run_node_daemon_managed(
 
     let mut st = match(wallet_rpc_state_init(
         cfg.datadir.as_str(), cfg.ui_dir.as_str(), cfg.network.as_str(),
-        cfg.sandbox, cfg.backend_url.as_str(), cfg.autolock_secs
+        cfg.network_explicit, cfg.sandbox, cfg.backend_url.as_str(), cfg.autolock_secs
     )) {
         Some(s) => s,
         None =>
@@ -564,13 +600,22 @@ pub fn run_node_daemon_managed(
     st.bound_port = tcp_port;
 
     // Build real Iroh NodeIdBinding v3 (wall-clock 1h epoch!) + NodeTicket & initialize live P2P daemon state
+    // [Astra M2] Honor explicit `--advertise <ip:port>`; if omitted and bound to wildcard 0.0.0.0,
+    // leave DHT listen_ip = [0,0,0,0] so unusable 0.0.0.0 is NEVER advertised on Mainline DHT!
+    let adv_p2p_addr = if(cfg.advertise_addr.len() > 0usize) {
+        cfg.advertise_addr.clone()
+    } else {
+        udp_local.clone()
+    };
     let mut direct_addrs: Vec<String> = Vec::with_capacity(1);
-    Vec::push(&mut direct_addrs, udp_local.clone());
+    if(not(adv_p2p_addr.as_str().starts_with("0.0.0.0:"))) {
+        Vec::push(&mut direct_addrs, adv_p2p_addr.clone())
+    };
     let local_ticket = make_node_ticket(&st.proposer_wallet.iroh_node_id, "", &direct_addrs);
     st.p2p_local_ticket = local_ticket.clone();
-    st.p2p_local_addr = udp_local.clone();
+    st.p2p_local_addr = adv_p2p_addr.clone();
 
-    let mut p2p = p2p_daemon_new(udp_local.as_str(), local_ticket.as_str(), st.network_id, cfg.seed_mode);
+    let mut p2p = p2p_daemon_new(adv_p2p_addr.as_str(), local_ticket.as_str(), st.network_id, cfg.seed_mode);
     let now_hr = p2p_wall_clock_hour();
     let local_binding = wallet_sign_node_binding(&mut st.proposer_wallet, now_hr + 24u64);
     let mut topics: Vec<[u8; 32]> = Vec::with_capacity(1);
@@ -661,9 +706,18 @@ pub fn run_node_daemon_managed(
                 Ok(sa) => SocketAddr::to_string(sa),
                 Err(_) => String::new()
             };
-            let (lip, lport) = match(dtt_parse_ipv4_port_str(udp_local.as_str())) {
-                Some(pair) => pair,
-                None => ([0u8; 4], udp_port)
+            let (lip, lport) = if(cfg.advertise_addr.len() > 0usize) {
+                match(dtt_parse_ipv4_port_str(cfg.advertise_addr.as_str())) {
+                    Some(pair) => pair,
+                    None => ([0u8; 4], udp_port)
+                }
+            } else if(cfg.p2p_addr.as_str().starts_with("0.0.0.0:") or { udp_local.as_str().starts_with("0.0.0.0:") }) {
+                ([0u8; 4], udp_port)
+            } else {
+                match(dtt_parse_ipv4_port_str(udp_local.as_str())) {
+                    Some(pair) => pair,
+                    None => ([0u8; 4], udp_port)
+                }
             };
             let mut dht_topics: Vec<[u8; 32]> = Vec::with_capacity(4);
             Vec::push(&mut dht_topics, p2p_topic_mainnet());
@@ -896,7 +950,7 @@ pub fn cli_node_dispatch(
     let cfg = match(parse_node_args(argv)) {
         Some(c) => c,
         None =>
-            println("Usage: quod node [--p2p 127.0.0.1:4001] [--rpc 127.0.0.1:8545] [--datadir <dir>] [--network mainnet|testnet] [--bootstrap <iroh1:...|ip:port>] [--dht|--no-dht] [--dht-bootstrap <host:port>] [--seed] [--block-interval-secs <N>] [--signal-bits <u32>] [--backend-url <url>] [--ui-dir <dir>] [--max-requests <N>]");
+            println("Usage: quod node [--p2p 127.0.0.1:4001] [--advertise <ip:port>] [--rpc 127.0.0.1:8545] [--datadir <dir>] [--network mainnet|testnet] [--bootstrap <iroh1:...|ip:port>] [--dht|--no-dht] [--dht-bootstrap <host:port>] [--seed] [--block-interval-secs <N>] [--signal-bits <u32>] [--backend-url <url>] [--ui-dir <dir>] [--max-requests <N>]");
             exit(1i32);
             default_node_config()
     };
