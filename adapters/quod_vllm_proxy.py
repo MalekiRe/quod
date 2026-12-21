@@ -992,6 +992,12 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
+            raw_mode = body.get("inference_mode")
+            if raw_mode is not None and not isinstance(raw_mode, str):
+                self._send_json(400, {"ok": False, "error": "Invalid 'inference_mode': must be a string"})
+                return
+            inference_mode = str(raw_mode or "mode_a").strip().lower() or "mode_a"
+
             # Force n = 1 (reject n != 1 with HTTP 400 to prevent multi-choice surprisal inflation!)
             if "n" in body and body["n"] is not None:
                 try:
@@ -1100,6 +1106,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         seed_val=seed_val,
                         beacon_bytes=beacon_bytes,
                         session_bytes=session_bytes,
+                        inference_mode=inference_mode,
                     )
                 else:
                     raw = _read_bounded(up_resp, MAX_UPSTREAM_JSON_BYTES)
@@ -1112,6 +1119,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         seed_val=seed_val,
                         beacon_bytes=beacon_bytes,
                         session_bytes=session_bytes,
+                        inference_mode=inference_mode,
                     )
             except TraceImmutableError as exc:
                 if not self._response_started:
@@ -1133,6 +1141,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             seed_val: int,
             beacon_bytes: bytes,
             session_bytes: bytes,
+            inference_mode: str = "mode_a",
         ) -> None:
             data = json.loads(raw.decode("utf-8"))
             choices = data.get("choices") or []
@@ -1166,15 +1175,21 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 raw_logprobs=raw_lps,
                 logprobs_source=lp_source,
             )
-            # [Astra M18] Gate credited ring retention on BOTH beacon_seeded AND >= 64,000 mbit surprisal
-            # so sub-threshold Mode-A sessions cannot evict qualifying traces (finalized immutability still tracked)!
-            is_credited = beacon_seeded and (surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS)
+            # [Astra #15 & M18] Gate credited ring retention strictly on Mode A + beacon_seeded
+            # AND >= 64,000 mbit surprisal so Mode-C / unsubsidized / sub-threshold sessions NEVER
+            # evict qualifying Mode-A traces (finalized immutability still tracked)!
+            is_credited = (
+                (inference_mode == "mode_a")
+                and beacon_seeded
+                and (surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS)
+            )
             trace_entry = cfg.traces.record(trace_entry, credited=is_credited)
 
             data["quod_sampling"] = {
                 "surprisal_millibits": surprisal_mb,
                 "token_count": token_count,
                 "temperature": temperature,
+                "inference_mode": inference_mode,
                 "beacon_seeded": beacon_seeded,
                 "session_id": session_bytes.hex(),
                 "audit_trace_id": trace_entry["audit_trace_id"],
@@ -1184,7 +1199,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 "target_token_pos": trace_entry["target_token_pos"],
                 "beacon_hex": beacon_bytes.hex(),
                 "seed": seed_val,
-                "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
+                "meets_mode_a_64bit": is_credited,
                 "logprobs_source": lp_source,
             }
             self._send_json(200, data)
@@ -1200,6 +1215,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             seed_val: int,
             beacon_bytes: bytes,
             session_bytes: bytes,
+            inference_mode: str = "mode_a",
         ) -> None:
             self._response_started = True
             self.send_response(200)
@@ -1302,9 +1318,14 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         raw_logprobs=raw_lps,
                         logprobs_source=lp_source,
                     )
-                    # [Astra M18] Gate credited ring retention on BOTH beacon_seeded AND >= 64,000 mbit surprisal
-                    # so sub-threshold Mode-A SSE sessions cannot evict qualifying traces!
-                    is_credited = beacon_seeded and (surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS)
+                    # [Astra #15 & M18] Gate credited ring retention strictly on Mode A + beacon_seeded
+                    # AND >= 64,000 mbit surprisal so Mode-C / unsubsidized / sub-threshold SSE sessions
+                    # NEVER evict qualifying Mode-A traces!
+                    is_credited = (
+                        (inference_mode == "mode_a")
+                        and beacon_seeded
+                        and (surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS)
+                    )
                     trace_entry = cfg.traces.record(trace_entry, credited=is_credited)
 
                     final_chunk = {
@@ -1321,6 +1342,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                             "surprisal_millibits": surprisal_mb,
                             "token_count": token_count,
                             "temperature": temperature,
+                            "inference_mode": inference_mode,
                             "beacon_seeded": beacon_seeded,
                             "session_id": session_bytes.hex(),
                             "audit_trace_id": trace_entry["audit_trace_id"],
@@ -1330,7 +1352,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                             "target_token_pos": trace_entry["target_token_pos"],
                             "beacon_hex": beacon_bytes.hex(),
                             "seed": seed_val,
-                            "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
+                            "meets_mode_a_64bit": is_credited,
                             "logprobs_source": lp_source,
                         },
                     }
