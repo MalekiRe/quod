@@ -1,0 +1,513 @@
+// ============================================================================
+// Quod v1.0-dev: Pure-Glorious Dynamic On-Demand GPU `TinyStories-8M` Server
+//   - Subcommand:
+//       quod serve-stories-gpu [--listen 127.0.0.1:8088]
+//                              [--model-dir ~/.local/share/quod/models/TinyStories-8M]
+//                              [--idle-unload-secs 60]
+//   - Keeps 0 MB GPU VRAM at rest (destroys CUDA context completely when idle!)
+//   - Lazily loads TinyStories-8M (76 MB) onto RTX GPU on the first request
+//     in ~150 ms, runs warp-per-output sm_86 CUDA GEMV across all 8 layers +
+//     50,257-vocab lm_head (~50-200 ms for a full story!), and automatically
+//     evicts all GPU buffers + CUDA context after `idle_unload_secs` of idle!
+// ============================================================================
+
+use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
+use std::env::{var};
+use std::gpu::{
+    gpu_tid_x, gpu_bid_x,
+    gpu_ld_global_f32, gpu_st_global_f32,
+    gpu_shfl_down_f32, gpu_f32_add, gpu_f32_fma,
+};
+use std::host::{println, eprintln, exit, monotonic, Console, Process, ProcessEnvironment, Clock, FileRead};
+use std::intrinsics::{int_and, int_or, ptr_address, ptr_const};
+use std::json::{Json};
+use std::net::{TcpListener, TcpStream, Net};
+use std::reactor::{Epoll, EPOLLIN, EPOLLERR, EPOLLHUP, set_nonblocking};
+use std::vec::{Vec};
+
+use qwen_tok::{qwen_tokenizer_load, qwen_encode_text, qwen_decode_tokens_to_string};
+use sidecar::{json_escape_utf8};
+use genesis_config::{parse_u64_strict};
+use stories_server::{
+    StoriesModel, load_stories_model, st_ln_1, st_gelu,
+    ss_trim, ss_send_json, ss_read_http, ss_extract_prompt, ss_extract_max_tokens,
+};
+
+#[link(name = "m")]
+extern "C" {
+    fn expf(x: f32) -> f32;
+}
+
+// ============================================================================
+// 1. Warp-Per-Output RTX sm_86 F32 GEMV Kernel (8 warps = 256 threads/block)
+//    y[o] = (has_bias ? b[o] : 0) + dot(x[0..in_dim], W[o, 0..in_dim])
+// ============================================================================
+
+#[gpu_kernel]
+pub fn stories_gemv_f32_kernel(
+    w_ptr: u64,
+    x_ptr: u64,
+    b_ptr: u64,
+    y_ptr: u64,
+    in_dim: u32,
+    out_dim: u32,
+    has_bias: u32,
+) {
+    let tid = gpu_tid_x();
+    let warp_id = tid / 32u32;
+    let lane = tid % 32u32;
+    let o = gpu_bid_x() * 8u32 + warp_id;
+    if(o < out_dim) {
+        let row_base = (o as u64) * (in_dim as u64);
+        let mut acc = 0.0f32;
+        let mut k = lane;
+        while({ k < in_dim }) {
+            let xv = unsafe { gpu_ld_global_f32(x_ptr, k as u64) };
+            let wv = unsafe { gpu_ld_global_f32(w_ptr, row_base + (k as u64)) };
+            acc = gpu_f32_fma(xv, wv, acc);
+            k = k + 32u32
+        };
+        // Warp shuffle tree reduction across 32 lanes
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 16u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 8u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 4u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 2u32));
+        acc = gpu_f32_add(acc, gpu_shfl_down_f32(acc, 1u32));
+        if(lane == 0u32) {
+            if(has_bias == 1u32) {
+                let bv = unsafe { gpu_ld_global_f32(b_ptr, o as u64) };
+                acc = gpu_f32_add(acc, bv)
+            };
+            unsafe { gpu_st_global_f32(y_ptr, o as u64, acc) }
+        };
+    };
+}
+
+// ============================================================================
+// 2. Dynamic On-Demand GPU Weight Resident State (Load on Demand / Free on Idle)
+// ============================================================================
+
+struct StoriesGpuLayer {
+    d_q_w: DeviceBuf,
+    d_k_w: DeviceBuf,
+    d_v_w: DeviceBuf,
+    d_out_w: DeviceBuf,
+    d_out_b: DeviceBuf,
+    d_fc_w: DeviceBuf,
+    d_fc_b: DeviceBuf,
+    d_proj_w: DeviceBuf,
+    d_proj_b: DeviceBuf,
+}
+
+struct StoriesGpuResident {
+    ctx: CudaCtx,
+    module: CudaModule,
+    gemv_fn: CudaFunc,
+    d_wte: DeviceBuf,
+    d_x: DeviceBuf,
+    d_y: DeviceBuf,
+    d_dummy_b: DeviceBuf,
+    layers: Vec<StoriesGpuLayer>,
+}
+
+fn gpu_upload_f32_buf(v: &Vec<f32>) -> Result<DeviceBuf, i32> {
+    let b = match(DeviceBuf::alloc(v.len() * 4usize)) {
+        Ok(buf) => buf,
+        Err(rc) => return(Err(rc), @gpu_upload_f32_buf)
+    };
+    match(b.upload_f32(v)) {
+        Ok(_) => Ok(b),
+        Err(rc) =>
+            let _ = b.free();
+            Err(rc)
+    }
+}
+
+fn stories_gpu_load(m: &StoriesModel) -> Option<StoriesGpuResident> / {Console} {
+    let ctx = match(CudaCtx::new(0i32)) {
+        Ok(c) => c,
+        Err(rc) =>
+            eprintln(("[serve-stories-gpu] CudaCtx::new failed: " + (rc as i64)).as_str());
+            return(None, @stories_gpu_load)
+    };
+    let module = match(ctx.load_embedded()) {
+        Ok(md) => md,
+        Err((rc, log)) =>
+            eprintln(("[serve-stories-gpu] PTX load failed: " + (rc as i64) + " " + log.as_str()).as_str());
+            let _ = ctx.destroy();
+            return(None, @stories_gpu_load)
+    };
+    let gemv_fn = match(module.get_func("stories_gemv_f32_kernel")) {
+        Ok(f) => f,
+        Err(rc) =>
+            eprintln(("[serve-stories-gpu] get_func failed: " + (rc as i64)).as_str());
+            let _ = module.unload();
+            let _ = ctx.destroy();
+            return(None, @stories_gpu_load)
+    };
+
+    let d_wte = match(gpu_upload_f32_buf(&m.wte)) { Ok(b) => b, Err(_) => { let _ = module.unload(); let _ = ctx.destroy(); return(None, @stories_gpu_load) } };
+    let d_x = match(DeviceBuf::alloc(m.inter * 4usize)) { Ok(b) => b, Err(_) => { let _ = d_wte.free(); let _ = module.unload(); let _ = ctx.destroy(); return(None, @stories_gpu_load) } };
+    let d_y = match(DeviceBuf::alloc(m.vocab_size * 4usize)) { Ok(b) => b, Err(_) => { let _ = d_x.free(); let _ = d_wte.free(); let _ = module.unload(); let _ = ctx.destroy(); return(None, @stories_gpu_load) } };
+    let d_dummy_b = match(DeviceBuf::alloc(4usize)) { Ok(b) => b, Err(_) => { let _ = d_y.free(); let _ = d_x.free(); let _ = d_wte.free(); let _ = module.unload(); let _ = ctx.destroy(); return(None, @stories_gpu_load) } };
+
+    let mut glayers: Vec<StoriesGpuLayer> = Vec::with_capacity(m.n_layers);
+    for(0..m.n_layers) { l =>
+        let ly = &m.layers[l];
+        let d_q_w = match(gpu_upload_f32_buf(&ly.q_w)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_k_w = match(gpu_upload_f32_buf(&ly.k_w)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_v_w = match(gpu_upload_f32_buf(&ly.v_w)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_out_w = match(gpu_upload_f32_buf(&ly.out_w)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_out_b = match(gpu_upload_f32_buf(&ly.out_b)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_fc_w = match(gpu_upload_f32_buf(&ly.fc_w)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_fc_b = match(gpu_upload_f32_buf(&ly.fc_b)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_proj_w = match(gpu_upload_f32_buf(&ly.proj_w)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        let d_proj_b = match(gpu_upload_f32_buf(&ly.proj_b)) { Ok(b) => b, Err(_) => return(None, @stories_gpu_load) };
+        Vec::push(&mut glayers, StoriesGpuLayer {
+            d_q_w: d_q_w, d_k_w: d_k_w, d_v_w: d_v_w,
+            d_out_w: d_out_w, d_out_b: d_out_b,
+            d_fc_w: d_fc_w, d_fc_b: d_fc_b,
+            d_proj_w: d_proj_w, d_proj_b: d_proj_b,
+        })
+    };
+
+    Some(StoriesGpuResident {
+        ctx: ctx,
+        module: module,
+        gemv_fn: gemv_fn,
+        d_wte: d_wte,
+        d_x: d_x,
+        d_y: d_y,
+        d_dummy_b: d_dummy_b,
+        layers: glayers,
+    })
+}
+
+fn stories_gpu_unload(res: StoriesGpuResident) {
+    let n = res.layers.len();
+    for(0..n) { l =>
+        let _ = res.layers[l].d_q_w.free();
+        let _ = res.layers[l].d_k_w.free();
+        let _ = res.layers[l].d_v_w.free();
+        let _ = res.layers[l].d_out_w.free();
+        let _ = res.layers[l].d_out_b.free();
+        let _ = res.layers[l].d_fc_w.free();
+        let _ = res.layers[l].d_fc_b.free();
+        let _ = res.layers[l].d_proj_w.free();
+        let _ = res.layers[l].d_proj_b.free();
+    };
+    let _ = res.d_dummy_b.free();
+    let _ = res.d_y.free();
+    let _ = res.d_x.free();
+    let _ = res.d_wte.free();
+    let _ = res.module.unload();
+    let _ = res.ctx.destroy();
+}
+
+fn gpu_gemv_run(
+    g: &StoriesGpuResident,
+    d_w: &DeviceBuf,
+    x: &Vec<f32>,
+    d_b: &DeviceBuf,
+    has_bias: u32,
+    in_dim: usize,
+    out_dim: usize
+) -> Vec<f32> {
+    let _ = g.d_x.upload_f32(x);
+    let mut params = Vec::from_array([
+        d_w.dptr(),
+        g.d_x.dptr(),
+        d_b.dptr(),
+        g.d_y.dptr(),
+        in_dim as u64,
+        out_dim as u64,
+        has_bias as u64,
+    ]);
+    let grid = ((out_dim as u32) + 7u32) / 8u32;
+    let _ = unsafe { g.gemv_fn.launch_1d(grid, 256u32, 0u32, &mut params) };
+    let _ = g.ctx.sync();
+    let mut out = Vec::filled(out_dim, 0.0f32);
+    let _ = g.d_y.download_f32(&mut out);
+    out
+}
+
+fn stories_gpu_forward_step(
+    m: &StoriesModel,
+    g: &StoriesGpuResident,
+    tok_id: u32,
+    pos: usize,
+    k_cache: &mut Vec<Vec<f32>>,
+    v_cache: &mut Vec<Vec<f32>>,
+    compute_logits: Bool
+) -> u32 {
+    let h = m.hidden;
+    let nh = m.n_heads;
+    let hd = h / nh;
+    let tid = (tok_id as usize) % m.vocab_size;
+    let p = pos % m.max_pos;
+
+    let mut x = Vec::with_capacity(h);
+    let te_off = tid * h;
+    let pe_off = p * h;
+    for(0..h) { i => Vec::push(&mut x, m.wte[te_off + i] + m.wpe[pe_off + i]) };
+
+    let ctx_len = pos + 1usize;
+    for(0..m.n_layers) { l =>
+        let ly = &m.layers[l];
+        let gly = &g.layers[l];
+        let h1 = st_ln_1(&x, &ly.ln1_w, &ly.ln1_b, h);
+        let q = gpu_gemv_run(g, &gly.d_q_w, &h1, &g.d_dummy_b, 0u32, h, h);
+        let k = gpu_gemv_run(g, &gly.d_k_w, &h1, &g.d_dummy_b, 0u32, h, h);
+        let v = gpu_gemv_run(g, &gly.d_v_w, &h1, &g.d_dummy_b, 0u32, h, h);
+
+        for(0..h) { i => Vec::push(&mut k_cache[l], k[i]) };
+        for(0..h) { i => Vec::push(&mut v_cache[l], v[i]) };
+
+        let win_start = if(ly.is_local and { ctx_len > m.window_size }) {
+            ctx_len - m.window_size
+        } else { 0usize };
+        let span = ctx_len - win_start;
+
+        let mut attn = Vec::filled(h, 0.0f32);
+        let mut scores = Vec::filled(span, 0.0f32);
+        for(0..nh) { head =>
+            let hoff = head * hd;
+            let mut max_s = -1000000000.0f32;
+            for(0..span) { si =>
+                let s = win_start + si;
+                let kbase = s * h + hoff;
+                let mut dot = 0.0f32;
+                for(0..hd) { d => dot = dot + q[hoff + d] * k_cache[l][kbase + d] };
+                scores[si] = dot;
+                if(dot > max_s) { max_s = dot };
+            };
+            let mut sum_e = 0.0f32;
+            for(0..span) { si =>
+                let e = unsafe { expf(scores[si] - max_s) };
+                scores[si] = e;
+                sum_e = sum_e + e
+            };
+            let inv_s = 1.0f32 / sum_e;
+            for(0..hd) { d =>
+                let mut acc = 0.0f32;
+                for(0..span) { si =>
+                    let s = win_start + si;
+                    acc = acc + (scores[si] * inv_s) * v_cache[l][s * h + hoff + d]
+                };
+                attn[hoff + d] = acc
+            }
+        };
+
+        let attn_out = gpu_gemv_run(g, &gly.d_out_w, &attn, &gly.d_out_b, 1u32, h, h);
+        for(0..h) { i => x[i] = x[i] + attn_out[i] };
+
+        let h2 = st_ln_1(&x, &ly.ln2_w, &ly.ln2_b, h);
+        let mut ff = gpu_gemv_run(g, &gly.d_fc_w, &h2, &gly.d_fc_b, 1u32, h, m.inter);
+        for(0..m.inter) { i => ff[i] = st_gelu(ff[i]) };
+        let ff_out = gpu_gemv_run(g, &gly.d_proj_w, &ff, &gly.d_proj_b, 1u32, m.inter, h);
+        for(0..h) { i => x[i] = x[i] + ff_out[i] }
+    };
+
+    if(not(compute_logits)) {
+        return(0u32, @stories_gpu_forward_step)
+    };
+
+    let xn = st_ln_1(&x, &m.ln_f_w, &m.ln_f_b, h);
+    let logits = gpu_gemv_run(g, &g.d_wte, &xn, &g.d_dummy_b, 0u32, h, m.vocab_size);
+    let mut best_id = 0u32;
+    let mut best_v = -1000000000.0f32;
+    for(0..m.vocab_size) { vid =>
+        if(logits[vid] > best_v) {
+            best_v = logits[vid];
+            best_id = vid as u32
+        };
+    };
+    best_id
+}
+
+fn stories_gpu_generate(
+    m: &StoriesModel,
+    g: &StoriesGpuResident,
+    prompt_ids: &Vec<u32>,
+    max_new: usize
+) -> Vec<u32> {
+    let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(m.n_layers);
+    let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(m.n_layers);
+    for(0..m.n_layers) { _ =>
+        Vec::push(&mut k_cache, Vec::new());
+        Vec::push(&mut v_cache, Vec::new())
+    };
+    let mut pos = 0usize;
+    let mut next_tok = 50256u32;
+    let pn = prompt_ids.len();
+    for(0..pn) { i =>
+        let is_last = (i + 1usize) == pn;
+        next_tok = stories_gpu_forward_step(m, g, prompt_ids[i], pos, &mut k_cache, &mut v_cache, is_last);
+        pos = pos + 1usize
+    };
+    let mut generated: Vec<u32> = Vec::with_capacity(max_new);
+    let mut step = 0usize;
+    let mut done = false;
+    while({ step < max_new and { not(done) } and { pos < m.max_pos } }) {
+        if(next_tok == 50256u32) {
+            done = true
+        } else {
+            Vec::push(&mut generated, next_tok);
+            step = step + 1usize;
+            if(step < max_new) {
+                next_tok = stories_gpu_forward_step(m, g, next_tok, pos, &mut k_cache, &mut v_cache, true);
+                pos = pos + 1usize
+            };
+        }
+    };
+    generated
+}
+
+// ============================================================================
+// 3. Epoll Loop with Lazy GPU Load on Request & Automatic Idle VRAM Eviction
+// ============================================================================
+
+pub fn cli_serve_stories_gpu(argv: &Vec<String>) / {Console, Process, ProcessEnvironment, Clock, FileRead, Net} {
+    let mut listen_addr = String::from("127.0.0.1:8088");
+    let default_dir = match(var("HOME")) {
+        Ok(h) => h + "/.local/share/quod/models/TinyStories-8M",
+        Err(_) => String::from("/home/malek/.local/share/quod/models/TinyStories-8M")
+    };
+    let mut model_dir = default_dir;
+    let mut idle_unload_secs = 60u64;
+
+    let n = argv.len();
+    let mut i = 2usize;
+    while({ i < n }) {
+        if(argv[i].as_str() == "--listen" and { i + 1usize < n }) {
+            listen_addr = argv[i + 1usize].clone();
+            i = i + 2usize
+        } else if(argv[i].as_str() == "--model-dir" and { i + 1usize < n }) {
+            model_dir = argv[i + 1usize].clone();
+            i = i + 2usize
+        } else if(argv[i].as_str() == "--idle-unload-secs" and { i + 1usize < n }) {
+            match(parse_u64_strict(argv[i + 1usize].as_str())) {
+                Some(v) => idle_unload_secs = v,
+                None => ()
+            };
+            i = i + 2usize
+        } else {
+            i = i + 1usize
+        }
+    };
+
+    if(not(listen_addr.as_str().starts_with("127.0.0.1:"))) {
+        eprintln("[serve-stories-gpu] Refusing non-loopback --listen address (must start with 127.0.0.1:)");
+        exit(1i32)
+    };
+
+    println("========================================================================");
+    println("  QUOD PURE-GLORIOUS ON-DEMAND GPU `TinyStories-8M` SERVER");
+    println("========================================================================");
+    let t0 = monotonic();
+    let wpath = model_dir.clone() + "/tinystories_8m.bin";
+    let model = load_stories_model(wpath.as_str());
+    let tok = qwen_tokenizer_load(model_dir.as_str());
+    let load_ms = (monotonic() - t0) / 1000000i64;
+
+    let tcp = match(TcpListener::bind(listen_addr.as_str())) {
+        Ok(l) => l,
+        Err(_) =>
+            eprintln(("[serve-stories-gpu] Failed to bind " + listen_addr.as_str()).as_str());
+            exit(1i32)
+    };
+    let tcp_fd = TcpListener::as_raw_fd(&tcp);
+    let _ = set_nonblocking(tcp_fd, true);
+    let ep = match(Epoll::new()) {
+        Ok(e) => e,
+        Err(_) => eprintln("[serve-stories-gpu] Epoll::new failed"); exit(1i32)
+    };
+    let ev_mask = int_or(EPOLLIN, int_or(EPOLLERR, EPOLLHUP));
+    let _ = Epoll::add(&ep, tcp_fd, ev_mask, 1u64);
+
+    println(("  Model Dir        : " + model_dir.as_str() + " (host RAM loaded in " + load_ms + " ms)").as_str());
+    println(("  GPU Policy       : Lazy load on inference -> auto-evict to 0 MB VRAM after " + (idle_unload_secs as i64) + "s idle").as_str());
+    println(("  Endpoint         : http://" + listen_addr.as_str() + "/v1/chat/completions").as_str());
+    println("========================================================================");
+
+    let mut gpu_opt: Option<StoriesGpuResident> = None;
+    let mut last_req_ns = monotonic();
+    let idle_limit_ns = (idle_unload_secs as i64) * 1000000000i64;
+
+    while({ true }) {
+        match(Epoll::wait(&ep, 8usize, 250i32)) {
+            Ok(events) =>
+                for(0..events.len()) { ei =>
+                    if(events[ei].token == 1u64) {
+                        let mut accepting = true;
+                        while({ accepting }) {
+                            match(TcpListener::accept(&tcp)) {
+                                Ok((mut stream, _peer)) =>
+                                    let _ = set_nonblocking(TcpStream::as_raw_fd(&stream), false);
+                                    match(ss_read_http(&mut stream)) {
+                                        Some((method, path, body)) =>
+                                            if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
+                                                let loaded_s = if(gpu_opt.is_some()) { "true" } else { "false" };
+                                                let hresp = String::from("{\"ok\":true,\"model\":\"TinyStories-8M\",\"gpu_loaded\":") + loaded_s + "}";
+                                                ss_send_json(&mut stream, 200u32, hresp.as_str())
+                                            } else if(method.as_str() == "POST" and { path.as_str() == "/v1/chat/completions" }) {
+                                                match(Json::parse(body.as_str())) {
+                                                    Ok(obj) =>
+                                                        let prompt = ss_trim(ss_extract_prompt(&obj).as_str());
+                                                        if(prompt.len() == 0usize) {
+                                                            ss_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
+                                                        } else {
+                                                            let max_toks = ss_extract_max_tokens(&obj);
+                                                            if(gpu_opt.is_none()) {
+                                                                let tg0 = monotonic();
+                                                                gpu_opt = stories_gpu_load(&model);
+                                                                if(gpu_opt.is_some()) {
+                                                                    println(("[serve-stories-gpu] Loaded TinyStories-8M onto RTX GPU in " + ((monotonic() - tg0) / 1000000i64) + " ms").as_str())
+                                                                };
+                                                            };
+                                                            match(&gpu_opt) {
+                                                                Some(g) =>
+                                                                    let t_inf = monotonic();
+                                                                    let mut pids = qwen_encode_text(&tok, prompt.as_bytes());
+                                                                    if(pids.len() == 0usize) { Vec::push(&mut pids, 50256u32) };
+                                                                    let gen_ids = stories_gpu_generate(&model, g, &pids, max_toks);
+                                                                    let reply = ss_trim(qwen_decode_tokens_to_string(&tok, &gen_ids).as_str());
+                                                                    let inf_ms = (monotonic() - t_inf) / 1000000i64;
+                                                                    last_req_ns = monotonic();
+                                                                    println(("[serve-stories-gpu] " + (gen_ids.len() as i64) + " tok in " + inf_ms + " ms on RTX GPU").as_str());
+                                                                    let resp = String::from("{\"object\":\"chat.completion\",\"model\":\"TinyStories-8M\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
+                                                                        + json_escape_utf8(reply.as_str()).as_str()
+                                                                        + "\"},\"finish_reason\":\"stop\"}]}";
+                                                                    ss_send_json(&mut stream, 200u32, resp.as_str()),
+                                                                None =>
+                                                                    ss_send_json(&mut stream, 500u32, "{\"error\":\"Failed to load TinyStories-8M onto GPU\"}")
+                                                            }
+                                                        },
+                                                    Err(_) => ss_send_json(&mut stream, 400u32, "{\"error\":\"Invalid JSON\"}")
+                                                }
+                                            } else {
+                                                ss_send_json(&mut stream, 404u32, "{\"error\":\"Not found\"}")
+                                            },
+                                        None => ()
+                                    },
+                                Err(_) => accepting = false
+                            }
+                        }
+                    };
+                },
+            Err(_) => ()
+        };
+
+        // Automatic idle VRAM eviction: destroy CUDA context completely when nobody is inferring!
+        if(gpu_opt.is_some() and { idle_unload_secs > 0u64 } and { (monotonic() - last_req_ns) >= idle_limit_ns }) {
+            let old = gpu_opt;
+            gpu_opt = None;
+            match(old) {
+                Some(g) =>
+                    stories_gpu_unload(g);
+                    println(("[serve-stories-gpu] Idle " + (idle_unload_secs as i64) + "s -> evicted from GPU VRAM (0 MB used)").as_str()),
+                None => ()
+            }
+        };
+    }
+}
