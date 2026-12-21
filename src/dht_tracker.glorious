@@ -82,6 +82,8 @@ pub const DTT_ALPHA: usize                 = 3usize;
 pub const DTT_ROUTING_TABLE_MAX: usize     = 128usize;
 pub const DTT_RT_MAX_FAILURES: u8          = 2u8;
 pub const DTT_BOOTSTRAP_CACHE_TTL_NS: i64  = 600000000000i64;
+pub const DTT_DNS_NEG_CACHE_SECS: u64      = 60u64;
+pub const DTT_DNS_NEG_CACHE_TTL_NS: i64    = 60000000000i64;
 pub const DTT_LOOKUP_TOTAL_DEADLINE_NS: i64 = 1500000000i64;
 pub const DTT_LOOKUP_PHASE_DEADLINE_NS: i64 = 500000000i64;
 pub const DTT_MAX_SEQ_SANE: i64            = 9000000000000000000i64;
@@ -2566,16 +2568,33 @@ fn dtt_compute_allow_loopback(addrs: &Vec<String>) -> Bool {
     true
 }
 
-// Refresh cached bootstrap SocketAddrs at most once every 600s (never calling getaddrinfo per tick!)
-fn dtt_ensure_cached_bootstrap(state: &mut DttState, now_mono_ns: i64) {
-    let expired = state.cached_bootstrap.len() == 0usize
-        or { state.cached_bootstrap_mono_ns == 0i64 }
-        or { now_mono_ns < state.cached_bootstrap_mono_ns }
-        or { (now_mono_ns - state.cached_bootstrap_mono_ns) >= DTT_BOOTSTRAP_CACHE_TTL_NS };
+// Refresh cached bootstrap SocketAddrs with bounded positive (600s) & negative (60s) DNS cache TTLs:
+//   - Records `cached_bootstrap_mono_ns = now_ts` EVEN WHEN DNS returns 0 addresses so offline
+//     DNS failures do NOT call `getaddrinfo` on every shortlist seed!
+// Returns `true` if DNS resolution was executed, `false` if served from positive/negative cache.
+pub fn dtt_resolve_bootstrap_cached(state: &mut DttState, now_mono_ns: i64) -> Bool {
+    let now_ts = if(now_mono_ns <= 0i64) { 1i64 } else { now_mono_ns };
+    let expired = if(state.cached_bootstrap_mono_ns == 0i64 or { now_ts < state.cached_bootstrap_mono_ns }) {
+        true
+    } else {
+        let age_ns = now_ts - state.cached_bootstrap_mono_ns;
+        if(state.cached_bootstrap.len() > 0usize) {
+            age_ns >= DTT_BOOTSTRAP_CACHE_TTL_NS
+        } else {
+            age_ns >= DTT_DNS_NEG_CACHE_TTL_NS
+        }
+    };
     if(expired) {
         state.cached_bootstrap = dtt_resolve_bootstrap_addrs(&state.bootstrap_addrs);
-        state.cached_bootstrap_mono_ns = now_mono_ns
-    };
+        state.cached_bootstrap_mono_ns = now_ts;
+        true
+    } else {
+        false
+    }
+}
+
+fn dtt_ensure_cached_bootstrap(state: &mut DttState, now_mono_ns: i64) {
+    let _ = dtt_resolve_bootstrap_cached(state, now_mono_ns);
 }
 
 // Seed Kademlia shortlist from the 32 XOR-closest entries in `state.routing_table`:
@@ -2654,8 +2673,11 @@ struct InflightAlpha {
 
 struct PendingBep44Query {
     tid: Vec<u8>,
+    spec_idx: usize,
     cand_idx: usize,
     addr_str: String,
+    ip: [u8; 4],
+    port: u16,
     slot: u64,
     sub_slot: u64,
     slot_pk: [u8; 32],
@@ -2917,7 +2939,10 @@ pub fn dtt_udp_lookup_and_announce(
     };
 
     // --- Part B: BEP-44 Iterative Kademlia Announce (publish signed + AEAD-encrypted record) ---
-    if(do_announce and { monotonic() < total_deadline_ns }) {
+    // Skip publishing an unusable wildcard `0.0.0.0` BEP-44 DttPeerRecord when no `--advertise` IP
+    // is configured, while still running BEP-5 `get_peers` (Part A) and BEP-44 lookup (Part C)!
+    let has_routable_advertise_ip = not(dtt_eq_arr4(&state.listen_ip, &[0u8, 0u8, 0u8, 0u8]));
+    if(do_announce and { has_routable_advertise_ip } and { monotonic() < total_deadline_ns }) {
         let phase_b_deadline = dtt_min_i64(total_deadline_ns, monotonic() + DTT_LOOKUP_PHASE_DEADLINE_NS);
         let sub_slot = dtt_choose_sub_slot(&state.my_iroh_node_id, cur_slot, state.config.sub_slots);
         let (mut slot_seed, slot_pk) = dtt_slot_keypair(topic_id, cur_slot, sub_slot);
@@ -3139,16 +3164,23 @@ pub fn dtt_udp_lookup_and_announce(
         zeroize_32(&mut slot_seed)
     };
 
-    // --- Part C: Iterative Kademlia Pipelined BEP-44 Lookup across `[slot - 1, slot, slot + 1]` x `K` sub-slots ---
+    // --- Part C: Per-Target Independent Iterative Kademlia BEP-44 Lookup across `[slot, slot-1, slot+1]` x `K` ---
+    // Each target maintains its own 32-entry XOR-sorted shortlist & convergence state so unrelated
+    // sub-slot targets cannot crowd each other out or halt convergence prematurely, while all
+    // targets advance in lock-step pipelined UDP rounds within the strict 1500ms total deadline!
     if(do_lookup and { monotonic() < total_deadline_ns }) {
         let phase_c_deadline = dtt_min_i64(total_deadline_ns, monotonic() + DTT_LOOKUP_PHASE_DEADLINE_NS);
-        let slots = dtt_lookup_slots(now_secs, state.config.slot_secs);
         let k_slots = if(state.config.sub_slots == 0u64) { DTT_SUB_SLOTS } else { state.config.sub_slots };
 
-        let mut specs: Vec<Bep44TargetSpec> = Vec::with_capacity(slots.len() * (k_slots as usize));
-        let mut target_ids: Vec<[u8; 20]> = Vec::with_capacity(slots.len() * (k_slots as usize));
-        for(0..slots.len()) { si =>
-            let sl = slots[si];
+        // Prioritize `cur_slot` first, then `cur_slot - 1` (if > 0), then `cur_slot + 1`
+        let mut ordered_slots: Vec<u64> = Vec::with_capacity(3);
+        Vec::push(&mut ordered_slots, cur_slot);
+        if(cur_slot > 0u64) { Vec::push(&mut ordered_slots, cur_slot - 1u64) };
+        Vec::push(&mut ordered_slots, cur_slot + 1u64);
+
+        let mut specs: Vec<Bep44TargetSpec> = Vec::with_capacity(ordered_slots.len() * (k_slots as usize));
+        for(0..ordered_slots.len()) { si =>
+            let sl = ordered_slots[si];
             for(0u64..k_slots) { sub =>
                 let (mut s_seed, slot_pk) = dtt_slot_keypair(topic_id, sl, sub);
                 zeroize_32(&mut s_seed);
@@ -3158,11 +3190,11 @@ pub fn dtt_udp_lookup_and_announce(
                     sub_slot: sub,
                     slot_pk: slot_pk,
                     target: tgt,
-                });
-                Vec::push(&mut target_ids, tgt)
+                })
             }
         };
 
+        let num_specs = specs.len();
         let mut force_boot_c = false;
         let mut done_c = false;
         while({ not(done_c) and { monotonic() < total_deadline_ns } }) {
@@ -3171,50 +3203,71 @@ pub fn dtt_udp_lookup_and_announce(
             } else {
                 phase_c_deadline
             };
-            let (mut shortlist, allow_loopback, used_bootstrap) = dtt_seed_shortlist(state, &target_ids, monotonic(), force_boot_c);
-            dtt_kad_sort_multi(&mut shortlist, &target_ids);
+            let allow_loopback = dtt_compute_allow_loopback(&state.bootstrap_addrs);
+            let mut used_bootstrap = false;
+            let mut shortlists: Vec<Vec<KadCand>> = Vec::with_capacity(num_specs);
+            let mut tgt_converged: Vec<Bool> = Vec::filled(num_specs, false);
+            let seed_now_ns = monotonic();
+            for(0..num_specs) { spi =>
+                let tgt_arr = specs[spi].target;
+                let tgt_vec = dtt_single_target(&tgt_arr);
+                let (mut sl_i, _, ub_i) = dtt_seed_shortlist(state, &tgt_vec, seed_now_ns, force_boot_c);
+                if(ub_i) { used_bootstrap = true };
+                dtt_kad_sort(&mut sl_i, &tgt_arr);
+                Vec::push(&mut shortlists, sl_i)
+            };
 
             let mut round = 0usize;
-            let mut converged = false;
+            let mut all_converged = false;
             let mut phase_responses = 0usize;
-            while({ round < 6usize and { not(converged) } and { monotonic() < cur_c_deadline } }) {
+            while({ round < 6usize and { not(all_converged) } and { monotonic() < cur_c_deadline } }) {
                 round = round + 1usize;
-                let batch = dtt_kad_pick_alpha(&shortlist, DTT_K_BUCKET_SIZE, DTT_ALPHA);
-                if(batch.len() == 0usize) {
-                    converged = true
-                } else {
-                    let mut pending: Vec<PendingBep44Query> = Vec::with_capacity(batch.len() * specs.len());
-                    let mut batch_replied: Vec<Bool> = Vec::filled(batch.len(), false);
+                let mut pending: Vec<PendingBep44Query> = Vec::with_capacity(num_specs * DTT_ALPHA);
 
-                    for(0..batch.len()) { bi =>
-                        let cidx = batch[bi];
-                        shortlist[cidx].queried = true;
-                        let raddr = shortlist[cidx].addr;
-                        let raddr_str = SocketAddr::to_string(raddr);
-                        for(0..specs.len()) { spi =>
-                            let gtid = os_csprng_bytes(4usize);
+                for(0..num_specs) { spi =>
+                    if(not(tgt_converged[spi])) {
+                        let batch = dtt_kad_pick_alpha(&shortlists[spi], DTT_K_BUCKET_SIZE, DTT_ALPHA);
+                        if(batch.len() == 0usize) {
+                            tgt_converged[spi] = true
+                        } else {
                             let tgt_ref = &specs[spi].target;
-                            let get_q = krpc_encode_bep44_get_q(&gtid, &my_dht_id, tgt_ref);
-                            let _ = UdpSocket::send_to(&sock, Vec::as_slice(&get_q), raddr);
-                            Vec::push(&mut pending, PendingBep44Query {
-                                tid: gtid,
-                                cand_idx: cidx,
-                                addr_str: raddr_str.clone(),
-                                slot: specs[spi].slot,
-                                sub_slot: specs[spi].sub_slot,
-                                slot_pk: specs[spi].slot_pk,
-                                target: specs[spi].target,
-                                replied: false,
-                            })
+                            for(0..batch.len()) { bi =>
+                                let cidx = batch[bi];
+                                shortlists[spi][cidx].queried = true;
+                                let raddr = shortlists[spi][cidx].addr;
+                                let rip = shortlists[spi][cidx].ip;
+                                let rport = shortlists[spi][cidx].port;
+                                let raddr_str = SocketAddr::to_string(raddr);
+                                let gtid = os_csprng_bytes(4usize);
+                                let get_q = krpc_encode_bep44_get_q(&gtid, &my_dht_id, tgt_ref);
+                                let _ = UdpSocket::send_to(&sock, Vec::as_slice(&get_q), raddr);
+                                Vec::push(&mut pending, PendingBep44Query {
+                                    tid: gtid,
+                                    spec_idx: spi,
+                                    cand_idx: cidx,
+                                    addr_str: raddr_str,
+                                    ip: rip,
+                                    port: rport,
+                                    slot: specs[spi].slot,
+                                    sub_slot: specs[spi].sub_slot,
+                                    slot_pk: specs[spi].slot_pk,
+                                    target: specs[spi].target,
+                                    replied: false,
+                                })
+                            }
                         }
                     };
+                };
 
+                if(pending.len() == 0usize) {
+                    all_converged = true
+                } else {
                     let round_deadline = dtt_min_i64(cur_c_deadline, monotonic() + ((udp_timeout_ms as i64) * 1000000i64));
                     let mut received = 0usize;
                     let expected = pending.len();
                     let mut rx_pkts = 0usize;
                     let max_rx_pkts = expected * 4usize + 16usize;
-                    let mut keep_reading = expected > 0usize;
+                    let mut keep_reading = true;
                     while({ keep_reading and { received < expected } and { rx_pkts < max_rx_pkts } and { monotonic() < round_deadline } }) {
                         if(not(dtt_set_sock_timeout_bounded(&sock, udp_timeout_ms, round_deadline))) {
                             keep_reading = false
@@ -3243,30 +3296,32 @@ pub fn dtt_udp_lookup_and_announce(
                                                 Some(pi) => {
                                                     pending[pi].replied = true;
                                                     received = received + 1usize;
+                                                    let spi = pending[pi].spec_idx;
                                                     let cidx = pending[pi].cand_idx;
                                                     let p_slot = pending[pi].slot;
                                                     let p_sub = pending[pi].sub_slot;
                                                     let p_pk = pending[pi].slot_pk;
+                                                    let p_tgt = pending[pi].target;
                                                     match(krpc_decode_bep44_get_r(&raw_gr, &rtid, &p_pk, &Vec::new())) {
                                                         Some(gr) => {
-                                                            shortlist[cidx].responded = true;
-                                                            shortlist[cidx].node_id = gr.responder_id;
-                                                            shortlist[cidx].has_id = true;
+                                                            shortlists[spi][cidx].responded = true;
+                                                            shortlists[spi][cidx].node_id = gr.responder_id;
+                                                            shortlists[spi][cidx].has_id = true;
                                                             phase_responses = phase_responses + 1usize;
-                                                            for(0..batch.len()) { bi =>
-                                                                if(batch[bi] == cidx) { batch_replied[bi] = true };
-                                                            };
+                                                            let r_ip = shortlists[spi][cidx].ip;
+                                                            let r_port = shortlists[spi][cidx].port;
                                                             dtt_rt_upsert_state(state, DhtCompactNode {
                                                                 node_id: gr.responder_id,
-                                                                ip: shortlist[cidx].ip,
-                                                                port: shortlist[cidx].port,
+                                                                ip: r_ip,
+                                                                port: r_port,
                                                             }, allow_loopback);
 
+                                                            let tgt_single = dtt_single_target(&p_tgt);
                                                             for(0..gr.nodes.len()) { ni =>
                                                                 let rn = &gr.nodes[ni];
                                                                 if(rn.port > 0u16 and { not(dtt_is_disallowed_ip(&rn.ip, allow_loopback)) }) {
                                                                     match(dtt_socket_addr_from_ip_port(&rn.ip, rn.port)) {
-                                                                        Some(nsa) => dtt_kad_insert(&mut shortlist, KadCand {
+                                                                        Some(nsa) => dtt_kad_insert(&mut shortlists[spi], KadCand {
                                                                             node_id: rn.node_id,
                                                                             has_id: true,
                                                                             addr: nsa,
@@ -3278,7 +3333,7 @@ pub fn dtt_udp_lookup_and_announce(
                                                                             token: Vec::new(),
                                                                             has_existing_seq: false,
                                                                             existing_seq: 0i64,
-                                                                        }, &target_ids, allow_loopback),
+                                                                        }, &tgt_single, allow_loopback),
                                                                         None => ()
                                                                     }
                                                                 };
@@ -3324,29 +3379,66 @@ pub fn dtt_udp_lookup_and_announce(
                         }
                     };
 
-                    for(0..batch.len()) { bi =>
-                        if(not(batch_replied[bi])) {
-                            let fidx = batch[bi];
-                            shortlist[fidx].failed = true;
-                            let fip = shortlist[fidx].ip;
-                            let fport = shortlist[fidx].port;
-                            dtt_rt_record_failure(state, &fip, fport)
+                    // Mark un-replied queries failed in their target shortlist; record at most 1 RT
+                    // failure per completely non-responsive (ip, port) in this round!
+                    let mut failed_addrs: Vec<DhtCompactPeer> = Vec::new();
+                    for(0..pending.len()) { pi =>
+                        if(not(pending[pi].replied)) {
+                            let spi = pending[pi].spec_idx;
+                            let cidx = pending[pi].cand_idx;
+                            shortlists[spi][cidx].failed = true;
+                            let fip = pending[pi].ip;
+                            let fport = pending[pi].port;
+                            // Only charge an RT failure if this addr didn't reply to ANY query this round
+                            let mut replied_any = false;
+                            for(0..pending.len()) { pj =>
+                                if(pending[pj].replied
+                                    and { dtt_eq_arr4(&pending[pj].ip, &fip) }
+                                    and { pending[pj].port == fport }) {
+                                    replied_any = true
+                                };
+                            };
+                            if(not(replied_any)) {
+                                let mut already_seen = false;
+                                for(0..failed_addrs.len()) { fi =>
+                                    if(dtt_eq_arr4(&failed_addrs[fi].ip, &fip) and { failed_addrs[fi].port == fport }) {
+                                        already_seen = true
+                                    };
+                                };
+                                if(not(already_seen)) {
+                                    Vec::push(&mut failed_addrs, DhtCompactPeer { ip: fip, port: fport })
+                                };
+                            };
                         };
                     };
-                    if(not(used_bootstrap) and { phase_responses == 0usize } and { round >= 2usize }) {
-                        converged = true
+                    for(0..failed_addrs.len()) { fi =>
+                        let fip = failed_addrs[fi].ip;
+                        let fport = failed_addrs[fi].port;
+                        dtt_rt_record_failure(state, &fip, fport)
                     };
-                    dtt_kad_sort_multi(&mut shortlist, &target_ids)
+
+                    if(not(used_bootstrap) and { phase_responses == 0usize } and { round >= 2usize }) {
+                        all_converged = true
+                    } else {
+                        for(0..num_specs) { spi =>
+                            if(not(tgt_converged[spi])) {
+                                let tgt_arr = specs[spi].target;
+                                dtt_kad_sort(&mut shortlists[spi], &tgt_arr)
+                            };
+                        }
+                    }
                 }
             };
 
             if(phase_responses == 0usize and { not(used_bootstrap) } and { not(force_boot_c) }) {
-                for(0..shortlist.len()) { ci =>
-                    if(shortlist[ci].failed) {
-                        let fip = shortlist[ci].ip;
-                        let fport = shortlist[ci].port;
-                        dtt_rt_evict_addr(state, &fip, fport)
-                    };
+                for(0..num_specs) { spi =>
+                    for(0..shortlists[spi].len()) { ci =>
+                        if(shortlists[spi][ci].failed) {
+                            let fip = shortlists[spi][ci].ip;
+                            let fport = shortlists[spi][ci].port;
+                            dtt_rt_evict_addr(state, &fip, fport)
+                        };
+                    }
                 };
                 force_boot_c = true
             } else {
@@ -3476,6 +3568,25 @@ pub fn dtt_state_add_known_peer(state: &mut DttState, peer_iroh_id: &[u8; 32]) {
         };
     };
     Vec::push(&mut state.known_peer_ids, *peer_iroh_id)
+}
+
+// Drain & return filtered BEP-5 compact `ip:port` peer discoveries so `node_daemon` can dial
+// BEP-5 discovered peers alongside verified BEP-44 `DttPeerRecord`s.
+pub fn dtt_drain_bep5_peers(state: &mut DttState) -> Vec<DhtCompactPeer> {
+    let allow_loopback = dtt_compute_allow_loopback(&state.bootstrap_addrs);
+    let my_ip = state.listen_ip;
+    let my_port = state.listen_port;
+    let has_my_ip = not(dtt_eq_arr4(&my_ip, &[0u8, 0u8, 0u8, 0u8]));
+    let mut out: Vec<DhtCompactPeer> = Vec::with_capacity(state.discovered_bep5_peers.len());
+    for(0..state.discovered_bep5_peers.len()) { i =>
+        let p = &state.discovered_bep5_peers[i];
+        let is_self = has_my_ip and { dtt_eq_arr4(&p.ip, &my_ip) } and { p.port == my_port };
+        if(not(is_self) and { p.port > 0u16 } and { not(dtt_is_disallowed_ip(&p.ip, allow_loopback)) }) {
+            dtt_push_dedup_bep5_peer(&mut out, DhtCompactPeer { ip: p.ip, port: p.port })
+        };
+    };
+    Vec::clear(&mut state.discovered_bep5_peers);
+    out
 }
 
 // Non-blocking-safe periodic tick for `node_daemon`'s epoll loop:
@@ -4840,6 +4951,336 @@ fn test_kademlia_shortlist_eviction_and_dns_poisoning(ok: &mut Bool) / {Console,
     println("  [PASS] Test 10: Kademlia shortlist replacement past 32 + dead-node eviction/fallback + DNS-poisoning rejection")
 }
 
+fn test_fp2b_neg_dns_wildcard_and_per_target_kad(ok: &mut Bool) / {Console, Clock, Sleep, Net} {
+    let topic_main = p2p_topic_mainnet();
+    let now_s: u64 = 1770001200u64;
+
+    // 11a. [Astra M4] Negative DNS cache TTL (60s) avoids redundant getaddrinfo when offline
+    let seed_dns = b3_derive_key("quod-fp2b-neg-dns", "iroh-seed".as_bytes());
+    let pq_dns   = b3_derive_key("quod-fp2b-neg-dns", "slh-pk".as_bytes());
+    let mut bad_boot: Vec<String> = Vec::new();
+    Vec::push(&mut bad_boot, String::from("nonexistent-quod-fp2b.invalid:6881"));
+    let mut st_dns = dtt_state_new(
+        1u64, &seed_dns, &pq_dns,
+        [203u8, 0u8, 113u8, 55u8], 4100u16,
+        "", Vec::new(), bad_boot
+    );
+    let t0: i64 = 1000000000000i64; // 1000s monotonic
+    let ran_first = dtt_resolve_bootstrap_cached(&mut st_dns, t0);
+    dht_check(ran_first, "Test 11a: Initial cold DNS lookup runs once", ok);
+    dht_check(st_dns.cached_bootstrap.len() == 0usize, "Test 11a: Invalid hostname resolves to 0 addrs", ok);
+    dht_check(st_dns.cached_bootstrap_mono_ns == t0, "Test 11a: Negative DNS result still records cached_bootstrap_mono_ns", ok);
+
+    let ran_10s = dtt_resolve_bootstrap_cached(&mut st_dns, t0 + 10000000000i64);
+    let ran_59s = dtt_resolve_bootstrap_cached(&mut st_dns, t0 + 59000000000i64);
+    dht_check(not(ran_10s) and { not(ran_59s) }, "Test 11a: Negative DNS cache suppresses redundant lookups for 60s", ok);
+
+    let ran_60s = dtt_resolve_bootstrap_cached(&mut st_dns, t0 + DTT_DNS_NEG_CACHE_TTL_NS);
+    dht_check(ran_60s, "Test 11a: Negative DNS cache expires and retries after 60s TTL", ok);
+    dht_check(st_dns.cached_bootstrap_mono_ns == t0 + DTT_DNS_NEG_CACHE_TTL_NS, "Test 11a: Negative DNS cache updates timestamp after retry", ok);
+
+    // 11b. [Astra M2] Wildcard 0.0.0.0 skips invalid BEP-44 record announce + dtt_drain_bep5_peers returns filtered peers
+    let port_w = AtomicInt::new(0i64);
+    let stop_w = AtomicInt::new(0i64);
+    let bep44_cnt_w = AtomicInt::new(0i64);
+    let port_w_s = share(&port_w);
+    let stop_w_s = share(&stop_w);
+    let bep44_cnt_w_s = share(&bep44_cnt_w);
+
+    let thread_w = spawn_os(fn() -> Bool / {Console} {
+        std::host::run_host({
+            match(dtt_mini_node_bind("127.0.0.1:0")) {
+                Some(mut mini) => {
+                    store(&port_w_s, SocketAddr::port(mini.local_addr) as i64);
+                    while({ load(&stop_w_s) == 0i64 }) {
+                        let _ = dtt_mini_node_poll(&mut mini, 1usize);
+                        store(&bep44_cnt_w_s, mini.bep44_store.len() as i64)
+                    };
+                    mini.rx_count > 0u64
+                },
+                None => {
+                    store(&port_w_s, -1i64);
+                    false
+                }
+            }
+        })
+    });
+
+    let mut p_w = 0u16;
+    for(0..600) { _ =>
+        if(p_w == 0u16) {
+            let v = load(&port_w);
+            if(v > 0i64) { p_w = v as u16 } else { std::host::sleep(Duration::from_millis(5u64)) }
+        };
+    };
+    dht_check(p_w > 0u16, "Test 11b: Wildcard-test DttMiniNode bound", ok);
+    let addr_w = String::from("127.0.0.1:") + u64_to_decimal_string(p_w as u64).as_str();
+
+    // Node V (valid advertise IP 127.0.0.1:4101) publishes BEP-5 + BEP-44 onto DttMiniNode
+    let seed_v = b3_derive_key("quod-fp2b-valid-peer", "iroh-seed".as_bytes());
+    let pq_v   = b3_derive_key("quod-fp2b-valid-peer", "slh-pk".as_bytes());
+    let mut boot_v: Vec<String> = Vec::new();
+    Vec::push(&mut boot_v, addr_w.clone());
+    let mut topics_v: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_v, topic_main);
+    let mut st_v = dtt_state_new(
+        1u64, &seed_v, &pq_v,
+        [127u8, 0u8, 0u8, 1u8], 4101u16,
+        "", topics_v, boot_v
+    );
+    st_v.config.udp_timeout_ms = 120u64;
+    let lr_v = dtt_udp_lookup_and_announce(&mut st_v, &topic_main, now_s, true, false, &Vec::new());
+    dht_check(lr_v.announced_ok >= 3usize, "Test 11b: Valid peer announced BEP-5 + BEP-44", ok);
+    let mut bep44_after_v = load(&bep44_cnt_w);
+    for(0..40) { _ =>
+        if(bep44_after_v < 1i64) {
+            std::host::sleep(Duration::from_millis(5u64));
+            bep44_after_v = load(&bep44_cnt_w)
+        };
+    };
+    dht_check(bep44_after_v == 1i64, "Test 11b: DttMiniNode holds exactly 1 BEP-44 record from valid peer", ok);
+
+    // Node W has wildcard listen_ip 0.0.0.0:4102 (no --advertise IP) on a distinct sub-slot from Node V
+    let cur_slot_w = dtt_time_slot(now_s, DTT_DEFAULT_SLOT_SECS);
+    let sub_v = dtt_choose_sub_slot(&st_v.my_iroh_node_id, cur_slot_w, DTT_SUB_SLOTS);
+    let mut seed_w = b3_derive_key("quod-fp2b-wildcard-peer", "iroh-seed".as_bytes());
+    let pq_w       = b3_derive_key("quod-fp2b-wildcard-peer", "slh-pk".as_bytes());
+    let mut w_try = 0u64;
+    let mut sub_w = sub_v;
+    while({ sub_w == sub_v and { w_try < 32u64 } }) {
+        w_try = w_try + 1u64;
+        let lbl = String::from("iroh-seed-w-") + u64_to_decimal_string(w_try).as_str();
+        seed_w = b3_derive_key("quod-fp2b-wildcard-peer", lbl.as_bytes());
+        let mut svw = dtt_arr32_to_vec(&seed_w);
+        let nid_w = dtt_vec_to_arr32(&ed25519_public(&svw)).unwrap();
+        zeroize_vec(&mut svw);
+        sub_w = dtt_choose_sub_slot(&nid_w, cur_slot_w, DTT_SUB_SLOTS)
+    };
+    let mut boot_w: Vec<String> = Vec::new();
+    Vec::push(&mut boot_w, addr_w);
+    let mut topics_w: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_w, topic_main);
+    let mut st_w = dtt_state_new(
+        1u64, &seed_w, &pq_w,
+        [0u8, 0u8, 0u8, 0u8], 4102u16,
+        "", topics_w, boot_w
+    );
+    st_w.config.udp_timeout_ms = 120u64;
+    let discovered_w = dtt_tick(&mut st_w, now_s, 0usize, 240u64);
+    std::host::sleep(Duration::from_millis(20u64));
+    dht_check(load(&bep44_cnt_w) == 1i64, "Test 11b: Wildcard 0.0.0.0 node skipped publishing invalid BEP-44 DttPeerRecord", ok);
+    dht_check(discovered_w.len() == 1usize, "Test 11b: Wildcard 0.0.0.0 node still discovered valid peer via BEP-44 lookup", ok);
+    // Inject a disallowed RFC1918 IP into discovered_bep5_peers to verify dtt_drain_bep5_peers filters it out
+    dtt_push_dedup_bep5_peer(&mut st_w.discovered_bep5_peers, DhtCompactPeer { ip: [10u8, 0u8, 0u8, 9u8], port: 9999u16 });
+    let drained_bep5 = dtt_drain_bep5_peers(&mut st_w);
+    dht_check(st_w.discovered_bep5_peers.len() == 0usize, "Test 11b: dtt_drain_bep5_peers drained buffer to empty", ok);
+    let mut saw_4101 = false;
+    let mut saw_rfc1918 = false;
+    for(0..drained_bep5.len()) { i =>
+        if(drained_bep5[i].port == 4101u16) { saw_4101 = true };
+        if(drained_bep5[i].ip[0] == 10u8) { saw_rfc1918 = true };
+    };
+    dht_check(saw_4101 and { not(saw_rfc1918) }, "Test 11b: dtt_drain_bep5_peers returned valid BEP-5 peer 4101 & filtered RFC1918", ok);
+
+    store(&stop_w, 1i64);
+    let _ = join_os(thread_w);
+
+    // 11c. [Astra M3] Per-target independent Kademlia convergence across distinct targets despite decoys
+    let cur_slot = dtt_time_slot(now_s, DTT_DEFAULT_SLOT_SECS);
+    let seed_p1 = b3_derive_key("quod-fp2b-mt-peer-1", "iroh-seed".as_bytes());
+    let pq_p1   = b3_derive_key("quod-fp2b-mt-peer-1", "slh-pk".as_bytes());
+    let mut sv1 = dtt_arr32_to_vec(&seed_p1);
+    let nid_p1 = dtt_vec_to_arr32(&ed25519_public(&sv1)).unwrap();
+    zeroize_vec(&mut sv1);
+    let sub1 = dtt_choose_sub_slot(&nid_p1, cur_slot, DTT_SUB_SLOTS);
+
+    // Find a second peer seed whose sub_slot != sub1 on cur_slot
+    let mut seed_p2 = b3_derive_key("quod-fp2b-mt-peer-2", "iroh-seed".as_bytes());
+    let pq_p2       = b3_derive_key("quod-fp2b-mt-peer-2", "slh-pk".as_bytes());
+    let mut nid_p2 = [0u8; 32];
+    let mut sub2 = sub1;
+    let mut salt_idx = 0u64;
+    while({ sub2 == sub1 and { salt_idx < 32u64 } }) {
+        salt_idx = salt_idx + 1u64;
+        let lbl = String::from("iroh-seed-") + u64_to_decimal_string(salt_idx).as_str();
+        seed_p2 = b3_derive_key("quod-fp2b-mt-peer-2", lbl.as_bytes());
+        let mut sv2 = dtt_arr32_to_vec(&seed_p2);
+        nid_p2 = dtt_vec_to_arr32(&ed25519_public(&sv2)).unwrap();
+        zeroize_vec(&mut sv2);
+        sub2 = dtt_choose_sub_slot(&nid_p2, cur_slot, DTT_SUB_SLOTS)
+    };
+    dht_check(sub1 != sub2, "Test 11c: Two publishers map to distinct sub-slot targets", ok);
+
+    let tgt1 = dtt_slot_bep44_target(&topic_main, cur_slot, sub1);
+    let tgt2 = dtt_slot_bep44_target(&topic_main, cur_slot, sub2);
+
+    // MiniNode X is XOR-distance [0..0, 1] from tgt1; MiniNode Y is XOR-distance [0, 1, 0..0] from tgt2.
+    // 35 decoy nodes have XOR-distance [0..0, 2..36] from tgt1, so a single merged 32-entry shortlist
+    // ranked by min distance to any target would fill 100% with X + 31 decoys and EVICT MiniNode Y!
+    let mut id_x_mut = tgt1;
+    id_x_mut[19] = int_xor(tgt1[19], 1u8);
+    let id_x = id_x_mut;
+    let mut id_y_mut = tgt2;
+    id_y_mut[1] = int_xor(tgt2[1], 1u8);
+    let id_y = id_y_mut;
+
+    let port_x = AtomicInt::new(0i64);
+    let stop_x = AtomicInt::new(0i64);
+    let port_x_s = share(&port_x);
+    let stop_x_s = share(&stop_x);
+    let thread_x = spawn_os(fn() -> Bool / {Console} {
+        std::host::run_host({
+            match(dtt_mini_node_bind("127.0.0.1:0")) {
+                Some(mut mx) => {
+                    mx.node_id = id_x;
+                    store(&port_x_s, SocketAddr::port(mx.local_addr) as i64);
+                    while({ load(&stop_x_s) == 0i64 }) {
+                        let _ = dtt_mini_node_poll(&mut mx, 16usize);
+                    };
+                    mx.rx_count > 0u64
+                },
+                None => { store(&port_x_s, -1i64); false }
+            }
+        })
+    });
+
+    let port_y = AtomicInt::new(0i64);
+    let stop_y = AtomicInt::new(0i64);
+    let port_y_s = share(&port_y);
+    let stop_y_s = share(&stop_y);
+    let thread_y = spawn_os(fn() -> Bool / {Console} {
+        std::host::run_host({
+            match(dtt_mini_node_bind("127.0.0.1:0")) {
+                Some(mut my) => {
+                    my.node_id = id_y;
+                    store(&port_y_s, SocketAddr::port(my.local_addr) as i64);
+                    while({ load(&stop_y_s) == 0i64 }) {
+                        let _ = dtt_mini_node_poll(&mut my, 16usize);
+                    };
+                    my.rx_count > 0u64
+                },
+                None => { store(&port_y_s, -1i64); false }
+            }
+        })
+    });
+
+    let mut px = 0u16;
+    let mut py = 0u16;
+    for(0..600) { _ =>
+        if(px == 0u16) {
+            let v = load(&port_x);
+            if(v > 0i64) { px = v as u16 }
+        };
+        if(py == 0u16) {
+            let v = load(&port_y);
+            if(v > 0i64) { py = v as u16 }
+        };
+        if(px == 0u16 or { py == 0u16 }) {
+            std::host::sleep(Duration::from_millis(5u64))
+        };
+    };
+    dht_check(px > 0u16 and { py > 0u16 }, "Test 11c: Leaf MiniNodes X and Y bound", ok);
+
+    // Seed P1 onto X and P2 onto Y
+    let mut boot_p1: Vec<String> = Vec::new();
+    Vec::push(&mut boot_p1, String::from("127.0.0.1:") + u64_to_decimal_string(px as u64).as_str());
+    let mut top_p1: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut top_p1, topic_main);
+    let mut st_p1 = dtt_state_new(1u64, &seed_p1, &pq_p1, [127u8, 0u8, 0u8, 1u8], 4111u16, "", top_p1, boot_p1);
+    st_p1.config.udp_timeout_ms = 120u64;
+    let lr_p1 = dtt_udp_lookup_and_announce(&mut st_p1, &topic_main, now_s, true, false, &Vec::new());
+    dht_check(lr_p1.announced_ok >= 3usize, "Test 11c: Peer 1 announced onto MiniNode X", ok);
+
+    let mut boot_p2: Vec<String> = Vec::new();
+    Vec::push(&mut boot_p2, String::from("127.0.0.1:") + u64_to_decimal_string(py as u64).as_str());
+    let mut top_p2: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut top_p2, topic_main);
+    let mut st_p2 = dtt_state_new(1u64, &seed_p2, &pq_p2, [127u8, 0u8, 0u8, 1u8], 4112u16, "", top_p2, boot_p2);
+    st_p2.config.udp_timeout_ms = 120u64;
+    let lr_p2 = dtt_udp_lookup_and_announce(&mut st_p2, &topic_main, now_s, true, false, &Vec::new());
+    dht_check(lr_p2.announced_ok >= 3usize, "Test 11c: Peer 2 announced onto MiniNode Y", ok);
+
+    // Spawn Bootstrap MiniNode referring client to X, 35 decoys close to tgt1, AND Y!
+    let port_bt = AtomicInt::new(0i64);
+    let stop_bt = AtomicInt::new(0i64);
+    let port_bt_s = share(&port_bt);
+    let stop_bt_s = share(&stop_bt);
+    let px_imm = px;
+    let py_imm = py;
+    let thread_bt = spawn_os(fn() -> Bool / {Console} {
+        std::host::run_host({
+            match(dtt_mini_node_bind("127.0.0.1:0")) {
+                Some(mut mbt) => {
+                    Vec::push(&mut mbt.routing_nodes, DhtCompactNode {
+                        node_id: id_x,
+                        ip: [127u8, 0u8, 0u8, 1u8],
+                        port: px_imm,
+                    });
+                    for(0usize..35usize) { di =>
+                        let mut did = tgt1;
+                        did[19] = int_xor(tgt1[19], (di as u8) + 2u8);
+                        Vec::push(&mut mbt.routing_nodes, DhtCompactNode {
+                            node_id: did,
+                            ip: [127u8, 0u8, 0u8, 2u8],
+                            port: (58000usize + di) as u16,
+                        })
+                    };
+                    Vec::push(&mut mbt.routing_nodes, DhtCompactNode {
+                        node_id: id_y,
+                        ip: [127u8, 0u8, 0u8, 1u8],
+                        port: py_imm,
+                    });
+                    store(&port_bt_s, SocketAddr::port(mbt.local_addr) as i64);
+                    while({ load(&stop_bt_s) == 0i64 }) {
+                        let _ = dtt_mini_node_poll(&mut mbt, 32usize);
+                    };
+                    mbt.rx_count > 0u64
+                },
+                None => { store(&port_bt_s, -1i64); false }
+            }
+        })
+    });
+
+    let mut pbt = 0u16;
+    for(0..600) { _ =>
+        if(pbt == 0u16) {
+            let v = load(&port_bt);
+            if(v > 0i64) { pbt = v as u16 } else { std::host::sleep(Duration::from_millis(5u64)) }
+        };
+    };
+    dht_check(pbt > 0u16, "Test 11c: Bootstrap MiniNode bound", ok);
+
+    let seed_rdr = b3_derive_key("quod-fp2b-mt-reader", "iroh-seed".as_bytes());
+    let pq_rdr   = b3_derive_key("quod-fp2b-mt-reader", "slh-pk".as_bytes());
+    let mut boot_r: Vec<String> = Vec::new();
+    Vec::push(&mut boot_r, String::from("127.0.0.1:") + u64_to_decimal_string(pbt as u64).as_str());
+    let mut top_r: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut top_r, topic_main);
+    let mut st_r = dtt_state_new(1u64, &seed_rdr, &pq_rdr, [127u8, 0u8, 0u8, 1u8], 4113u16, "", top_r, boot_r);
+    st_r.config.udp_timeout_ms = 100u64;
+
+    let t_mt0 = monotonic();
+    let lr_mt = dtt_udp_lookup_and_announce(&mut st_r, &topic_main, now_s, false, true, &Vec::new());
+    let mt_elapsed = monotonic() - t_mt0;
+
+    dht_check(mt_elapsed <= DTT_LOOKUP_TOTAL_DEADLINE_NS, "Test 11c: Per-target Kademlia convergence stayed within 1500ms deadline", ok);
+    let mut found_p1 = false;
+    let mut found_p2 = false;
+    for(0..lr_mt.records.len()) { i =>
+        if(ct_eq_32(&lr_mt.records[i].iroh_node_id, &nid_p1)) { found_p1 = true };
+        if(ct_eq_32(&lr_mt.records[i].iroh_node_id, &nid_p2)) { found_p2 = true };
+    };
+    dht_check(found_p1 and { found_p2 }, "Test 11c: Per-target convergence discovered BOTH Peer 1 (tgt1) AND Peer 2 (tgt2) despite 35 decoys!", ok);
+
+    store(&stop_bt, 1i64);
+    store(&stop_x, 1i64);
+    store(&stop_y, 1i64);
+    let _ = join_os(thread_bt);
+    let _ = join_os(thread_x);
+    let _ = join_os(thread_y);
+    println("  [PASS] Test 11: Negative DNS cache (60s), wildcard 0.0.0.0 skip + BEP-5 drain, & per-target Kademlia convergence")
+}
+
 pub fn run_dht_tracker_tests() -> Bool / {Console, Clock, Sleep, Net} {
     let t0 = monotonic();
     println("========================================================================");
@@ -4856,11 +5297,12 @@ pub fn run_dht_tracker_tests() -> Bool / {Console, Clock, Sleep, Net} {
     test_hardening_seq_cgnat_lru_ro_zeroize(&mut ok);
     test_kademlia_2hop_convergence_and_hour_overlap(&mut ok);
     test_kademlia_shortlist_eviction_and_dns_poisoning(&mut ok);
+    test_fp2b_neg_dns_wildcard_and_per_target_kad(&mut ok);
 
     let elapsed = monotonic() - t0;
     if(ok) {
         println("========================================================================");
-        println(("  ALL 10 DHT TRACKER TESTS PASSED (" + fmt_dht_ms(elapsed).as_str() + ")").as_str());
+        println(("  ALL 11 DHT TRACKER TESTS PASSED (" + fmt_dht_ms(elapsed).as_str() + ")").as_str());
         println("========================================================================")
     } else {
         eprintln("  [FAIL] One or more DHT Tracker tests failed!")

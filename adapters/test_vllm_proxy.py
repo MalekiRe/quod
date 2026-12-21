@@ -43,6 +43,8 @@ if str(REPO_ROOT) not in sys.path:
 from adapters.quod_vllm_hook import blake3_hex  # noqa: E402
 from adapters.quod_vllm_proxy import (  # noqa: E402
     QuodVllmProxyConfig,
+    _decode_hex_32,
+    _fetch_node_beacon,
     create_proxy_server,
     derive_beacon_seed_int,
     logprob_to_surprisal_millibits,
@@ -111,6 +113,41 @@ def _make_mock_vllm_server():
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw_b)
+                return
+
+            if stream and body.get("user") == "trigger-truncated-sse":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for tok in tokens[:8]:
+                    chunk = {
+                        "id": "cmpl-trunc",
+                        "object": "chat.completion.chunk",
+                        "model": "Qwen2.5-7B-Instruct-FP8",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": tok},
+                                "finish_reason": None,
+                                "logprobs": {"content": [{"token": tok, "logprob": lp_quarter}]},
+                            }
+                        ],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                # Premature EOF: close stream WITHOUT sending `data: [DONE]`!
+                return
+
+            if stream and body.get("user") == "trigger-upstream-sse-error":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                err_chunk = {"error": {"message": "vLLM engine OOM", "type": "server_error"}}
+                self.wfile.write(f"data: {json.dumps(err_chunk)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
                 return
 
             if stream and body.get("user") == "trigger-oversized-sse":
@@ -791,8 +828,162 @@ def main() -> None:
         assert_eq(tr_ov["audit_trace_id"], qs_ov["audit_trace_id"], "recomputed audit_trace_id matches quod_sampling")
         print("  [PASS] 12. Real worker_forward_hook overrides synthetic (target_layer, target_pos) trace + hex32 validation PASS")
 
+        # 13. [FP2B] Whitespace-padded 64-char hex rejected with 400 (Cross-Mod MEDIUM-1)
+        ws_hex = "aa" + (" " * 60) + "bb"
+        assert_eq(len(ws_hex), 64, "whitespace-padded hex test vector has length 64")
+        assert_eq(_decode_hex_32(ws_hex), None, "_decode_hex_32 rejects whitespace-padded 64-char hex")
+
+        st_ws_cr, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": blake3_hex(b"WS-HEX-INGEST"), "layer": 0, "token_pos": 0, "com_r_heads": ws_hex},
+            headers=auth_hdr,
+        )
+        assert_eq(st_ws_cr, 400, "whitespace-padded 64-char com_r_heads rejected with HTTP 400")
+
+        st_ws_ck, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": blake3_hex(b"WS-HEX-INGEST-2"), "layer": 0, "token_pos": 0, "com_kv": ws_hex},
+            headers=auth_hdr,
+        )
+        assert_eq(st_ws_ck, 400, "whitespace-padded 64-char com_kv rejected with HTTP 400")
+
+        st_ws_beacon, _ = _post_json_status(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Whitespace beacon"}],
+                "temperature": 0.8,
+                "beacon_hex": ws_hex,
+            },
+        )
+        assert_eq(st_ws_beacon, 400, "whitespace-padded 64-char beacon_hex rejected with HTTP 400")
+        print("  [PASS] 13. Whitespace-padded 64-char hex rejected with HTTP 400 (Cross-Mod M1)")
+
+        # 14. [FP2B] _fetch_node_beacon queries GET /api/status & extracts top-level epoch_beacon (Astra M15)
+        mock_beacon = blake3_hex(b"QUOD-DAEMON-LIVE-EPOCH-BEACON-42")
+        status_paths_seen: List[str] = []
+
+        class MockQuodStatusHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                status_paths_seen.append(self.path)
+                if self.path == "/api/status":
+                    raw_s = json.dumps(
+                        {
+                            "network": "mainnet",
+                            "height": 42,
+                            "tip_hash": blake3_hex(b"TIP-NOT-BEACON"),
+                            "epoch_beacon": mock_beacon,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw_s)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(raw_s)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+        node_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockQuodStatusHandler)
+        node_srv.daemon_threads = True
+        node_port = node_srv.server_address[1]
+        t_node = threading.Thread(target=node_srv.serve_forever, daemon=True)
+        t_node.start()
+        try:
+            got_beacon = _fetch_node_beacon(f"http://127.0.0.1:{node_port}")
+            assert_eq(got_beacon, mock_beacon, "_fetch_node_beacon extracts top-level epoch_beacon from GET /api/status")
+            assert_eq(status_paths_seen[-1], "/api/status", "_fetch_node_beacon called GET /api/status")
+            assert_eq(_fetch_node_beacon("http://evil.example.com:8545"), None, "_fetch_node_beacon rejects non-loopback URL")
+
+            # End-to-end check: proxy without client beacon_hex fetches live epoch_beacon from mock daemon
+            cfg_live_b = QuodVllmProxyConfig(
+                upstream=f"http://127.0.0.1:{mock_port}",
+                quod_node=f"http://127.0.0.1:{node_port}",
+                ingest_token=ingest_token,
+            )
+            srv_live_b = create_proxy_server("127.0.0.1:0", cfg_live_b)
+            port_live_b = srv_live_b.server_address[1]
+            t_live_b = threading.Thread(target=srv_live_b.serve_forever, daemon=True)
+            t_live_b.start()
+            try:
+                res_lb = _post_json(
+                    f"http://127.0.0.1:{port_live_b}/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": "Fetch live daemon beacon"}],
+                        "temperature": 0.8,
+                    },
+                )
+                qs_lb = res_lb["quod_sampling"]
+                assert_eq(qs_lb["beacon_seeded"], True, "daemon GET /api/status beacon enables beacon_seeded=True")
+                assert_eq(qs_lb["beacon_hex"], mock_beacon, "daemon GET /api/status epoch_beacon propagated")
+                assert_eq(qs_lb["meets_mode_a_64bit"], True, "daemon beacon request meets Mode A 64-bit threshold")
+            finally:
+                srv_live_b.shutdown()
+                srv_live_b.server_close()
+        finally:
+            node_srv.shutdown()
+            node_srv.server_close()
+        print("  [PASS] 14. _fetch_node_beacon queries loopback GET /api/status & extracts epoch_beacon (Astra M15)")
+
+        # 15. [FP2B] Truncated SSE stream (missing [DONE]) & upstream SSE error NEVER finalize [DONE] or record trace (Astra M16)
+        sid_trunc = blake3_hex(b"QUOD-PROXY-SESSION-TRUNCATED-SSE")
+        req_trunc = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "messages": [{"role": "user", "content": "Truncated stream"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid_trunc,
+                    "stream": True,
+                    "user": "trigger-truncated-sse",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_trunc, timeout=10) as resp_trunc:
+            assert_eq(resp_trunc.status, 200, "truncated SSE starts with 200")
+            raw_trunc = resp_trunc.read().decode("utf-8", errors="replace")
+        assert_true("data: [DONE]" not in raw_trunc, "truncated SSE MUST NOT emit synthetic data: [DONE]")
+        assert_true('"quod_sampling"' not in raw_trunc, "truncated SSE MUST NOT emit verified quod_sampling chunk")
+        assert_true('"proxy_stream_error"' in raw_trunc, "truncated SSE emits proxy_stream_error event")
+        st_trunc_tr, _ = _post_json_status(f"{base}/v1/audit-trace", {"session_id": sid_trunc})
+        assert_eq(st_trunc_tr, 404, "truncated SSE session MUST NOT be recorded in AuditTraceStore")
+
+        sid_up_err = blake3_hex(b"QUOD-PROXY-SESSION-UPSTREAM-ERR-SSE")
+        req_up_err = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "messages": [{"role": "user", "content": "Upstream SSE error"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid_up_err,
+                    "stream": True,
+                    "user": "trigger-upstream-sse-error",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_up_err, timeout=10) as resp_up_err:
+            raw_up_err = resp_up_err.read().decode("utf-8", errors="replace")
+        assert_true("data: [DONE]" not in raw_up_err, "upstream SSE error MUST NOT finalize data: [DONE]")
+        assert_true('"quod_sampling"' not in raw_up_err, "upstream SSE error MUST NOT emit quod_sampling")
+        st_uperr_tr, _ = _post_json_status(f"{base}/v1/audit-trace", {"session_id": sid_up_err})
+        assert_eq(st_uperr_tr, 404, "upstream SSE error session MUST NOT be recorded in AuditTraceStore")
+        print("  [PASS] 15. Truncated SSE & upstream SSE error emit NO [DONE]/quod_sampling and record NO trace (Astra M16)")
+
         print("============================================================================")
-        print("  ALL 12 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 15 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()
