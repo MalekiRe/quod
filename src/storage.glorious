@@ -12,7 +12,7 @@
 
 use std::fs::{create_dir_all, read_file, write_file_atomic};
 use std::host::{FileRead, FileWrite, FileChange, FileMetadata};
-use std::intrinsics::{int_and, int_or, int_shl, int_shr, ptr_address, ptr_const};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, ptr_address, ptr_const, ptr_read};
 use std::vec::{Vec};
 use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use smt::{SparseMerkleTree, smt_insert, smt_get, smt_root};
@@ -41,6 +41,7 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn rename(oldpath: usize, newpath: usize) -> i32;
     fn unlink(path: usize) -> i32;
+    fn __errno_location() -> usize;
 }
 
 const STORAGE_VERSION: u8 = 5u8;
@@ -1078,33 +1079,84 @@ fn c_path_bytes(path: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn posix_read_all(path: &str) -> Option<Vec<u8>> {
-    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(None, @posix_read_all) };
+enum PosixReadResult {
+    Bytes(Vec<u8>),
+    NotFound,
+    IoError,
+}
+
+// [Astra H3] Classify POSIX read failures into NotFound (ENOENT) vs IoError (EACCES/EMFILE/EIO/etc.)
+// so transient I/O errors NEVER masquerade as structural EOF/truncation or trigger destructive truncation!
+fn posix_read_all_classified(path: &str) -> PosixReadResult {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(PosixReadResult::IoError, @posix_read_all_classified) };
     // AT_FDCWD = -100, O_RDONLY = 0
-    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 0i32, 0u32) };
+    let mut fd = -1i32;
+    let mut open_retries = 0usize;
+    let mut last_err = 0i32;
+    while({ fd < 0i32 and { open_retries < 64usize } }) {
+        fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 0i32, 0u32) };
+        if(fd < 0i32) {
+            last_err = unsafe { ptr_read<i64>(__errno_location(), 32) } as i32;
+            if(last_err == 4i32) { // EINTR
+                open_retries = open_retries + 1usize
+            } else {
+                open_retries = 64usize
+            }
+        };
+    };
     if(fd < 0i32) {
-        return(None, @posix_read_all)
+        if(last_err == 2i32) { // ENOENT
+            return(PosixReadResult::NotFound, @posix_read_all_classified)
+        } else {
+            return(PosixReadResult::IoError, @posix_read_all_classified)
+        }
     };
     let sz = unsafe { lseek(fd, 0i64, 2i32) }; // SEEK_END
     if(sz < 0i64) {
         let _ = unsafe { close(fd) };
-        return(None, @posix_read_all)
+        return(PosixReadResult::IoError, @posix_read_all_classified)
     };
-    let _ = unsafe { lseek(fd, 0i64, 0i32) }; // SEEK_SET
+    if(unsafe { lseek(fd, 0i64, 0i32) } < 0i64) { // SEEK_SET
+        let _ = unsafe { close(fd) };
+        return(PosixReadResult::IoError, @posix_read_all_classified)
+    };
     let n = sz as usize;
     let mut out = Vec::filled(n, 0u8);
     let mut got = 0usize;
-    while({ got < n }) {
+    let mut eintr_retries = 0usize;
+    let mut hit_eof = false;
+    while({ got < n and { not(hit_eof) } }) {
         let addr = ptr_address(ptr_const(Vec::as_mut_ptr(&out))) + got;
         let rd = unsafe { read(fd, addr, n - got) };
-        if(rd <= 0i64) {
-            let _ = unsafe { close(fd) };
-            return(None, @posix_read_all)
-        };
-        got = got + (rd as usize)
+        if(rd < 0i64) {
+            let err = unsafe { ptr_read<i64>(__errno_location(), 32) } as i32;
+            if(err == 4i32 and { eintr_retries < 64usize }) { // EINTR
+                eintr_retries = eintr_retries + 1usize
+            } else {
+                let _ = unsafe { close(fd) };
+                return(PosixReadResult::IoError, @posix_read_all_classified)
+            }
+        } else if(rd == 0i64) {
+            hit_eof = true
+        } else {
+            got = got + (rd as usize)
+        }
     };
     let _ = unsafe { close(fd) };
-    Some(out)
+    if(got < n) {
+        let mut short_out = Vec::with_capacity(got);
+        for(0..got) { k => Vec::push(&mut short_out, out[k]) };
+        PosixReadResult::Bytes(short_out)
+    } else {
+        PosixReadResult::Bytes(out)
+    }
+}
+
+fn posix_read_all(path: &str) -> Option<Vec<u8>> {
+    match(posix_read_all_classified(path)) {
+        PosixReadResult::Bytes(v) => Some(v),
+        _ => None
+    }
 }
 
 fn posix_write_all_fd(fd: i32, data: &Vec<u8>) -> Bool {
@@ -1713,9 +1765,10 @@ fn load_chain_from_disk_legacy(dir: &str) -> Option<Ledger> / {FileRead} {
 
 pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
     let ipath = index_file_path(dir);
-    let idx_raw = match(read_file(ipath.clone())) {
-        Ok(v) => v,
-        Err(_) => return(load_chain_from_disk_legacy(dir), @load_chain_from_disk)
+    let idx_raw = match(posix_read_all_classified(ipath.as_str())) {
+        PosixReadResult::Bytes(v) => v,
+        PosixReadResult::NotFound => return(load_chain_from_disk_legacy(dir), @load_chain_from_disk),
+        PosixReadResult::IoError => return(None, @load_chain_from_disk)
     };
 
     let idx_total = Vec::len(&idx_raw);
@@ -1745,11 +1798,15 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
             if(not(hit_corrupt_tail)) {
                 if(entry.segment_id != cached_seg_id) {
                     let sp = segment_file_path(dir, entry.segment_id);
-                    match(posix_read_all(sp.as_str())) {
-                        Some(sb) =>
+                    match(posix_read_all_classified(sp.as_str())) {
+                        PosixReadResult::Bytes(sb) =>
                             cached_seg_id = entry.segment_id;
                             cached_seg_bytes = sb,
-                        None =>
+                        PosixReadResult::IoError =>
+                            // [Astra H3] Transient I/O error (EACCES/EMFILE/EIO): fail closed WITHOUT
+                            // truncating `index.bin` or unlinking any canonical segment files!
+                            return(None, @load_chain_from_disk),
+                        PosixReadResult::NotFound =>
                             hit_corrupt_tail = true
                     }
                 };
