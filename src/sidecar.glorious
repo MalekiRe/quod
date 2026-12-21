@@ -303,7 +303,7 @@ fn step_kv_and_residual_commit(
 
 // ---- Pluggable Backend Execution (Built-in Deterministic Local Engine) ----
 
-fn run_backend_generate_tokens(
+pub fn run_backend_generate_tokens(
     cfg: &BackendConfig,
     model_id: &[u8; 32],
     prompt_bytes: &Vec<u8>
@@ -356,26 +356,33 @@ fn run_backend_generate_tokens(
 
 // ---- Sidecar Main Session Handler: Replay-Guard -> PQ Decrypt -> Infer -> Stream Encrypt -> Zeroize -> Sign Receipt ----
 
-pub fn sidecar_handle_pq_request(
+pub struct DecryptedSidecarSession {
+    pub session_id: [u8; 32],
+    pub model_id: [u8; 32],
+    pub p2c_nonce_base: [u8; 24],
+    pub k_p2c: [u8; 32],
+    pub prompt_hash: [u8; 32],
+    pub prompt_plain: Vec<u8>,
+}
+
+pub fn sidecar_begin_pq_session(
     state: &mut SidecarState,
-    provider_wallet: &mut Wallet,
-    cfg: &BackendConfig,
+    provider_wallet: &Wallet,
     expected_model_id: &[u8; 32],
-    current_height: u64,
     req: &PqInferRequest
-) -> Option<SidecarResponse> {
+) -> Option<DecryptedSidecarSession> {
     if(not(ct_eq_32(&req.model_id, expected_model_id))) {
-        return(None, @sidecar_handle_pq_request)
+        return(None, @sidecar_begin_pq_session)
     };
     if(Vec::len(&req.kem_ct) != MLKEM_CT_BYTES
         or { not(validate_dk(Vec::as_slice(&provider_wallet.kem.dk))) }) {
-        return(None, @sidecar_handle_pq_request)
+        return(None, @sidecar_begin_pq_session)
     };
 
     // 0. Check server-side replay cache BEFORE decrypting (blocks duplicate session_id or kem_ct)
     let kem_ct_dig = b3_hash(Vec::as_slice(&req.kem_ct));
     if(sidecar_state_is_replay(state, &req.session_id, &kem_ct_dig)) {
-        return(None, @sidecar_handle_pq_request)
+        return(None, @sidecar_begin_pq_session)
     };
 
     // 1. Constant-time ML-KEM-768 decapsulation + directional key derivation (C2P vs P2C)
@@ -383,18 +390,18 @@ pub fn sidecar_handle_pq_request(
         Vec::as_slice(&provider_wallet.kem.dk),
         Vec::as_slice(&req.kem_ct)
     );
-    let (mut k_c2p, mut k_p2c) = pq_derive_stream_keys(
+    let (mut k_c2p, k_p2c) = pq_derive_stream_keys(
         &ss,
         Vec::as_slice(&req.kem_ct),
         Vec::as_slice(&provider_wallet.kem.ek)
     );
 
-    // 2. Decrypt prompt strictly in memory using XChaCha20-Poly1305 + bound AAD (including c2p_nonce & p2c_nonce_base!)
+    // 2. Decrypt prompt strictly in memory using XChaCha20-Poly1305 + bound AAD
     let c2p_aad = build_c2p_aad(
         &req.session_id, &req.model_id, &req.client_pk, &req.kem_ct,
         &req.c2p_nonce, &req.p2c_nonce_base
     );
-    let mut prompt_plain = match(xchacha20_poly1305_open(
+    let prompt_plain = match(xchacha20_poly1305_open(
         &k_c2p,
         &req.c2p_nonce,
         Vec::as_slice(&c2p_aad),
@@ -402,30 +409,46 @@ pub fn sidecar_handle_pq_request(
         &req.prompt_tag
     )) {
         None =>
+            let mut k_p2c_tmp = k_p2c;
             zeroize_32(&mut ss);
             zeroize_32(&mut k_c2p);
-            zeroize_32(&mut k_p2c);
-            return(None, @sidecar_handle_pq_request),
+            zeroize_32(&mut k_p2c_tmp);
+            return(None, @sidecar_begin_pq_session),
         Some(pt) => pt
     };
 
+    zeroize_32(&mut ss);
+    zeroize_32(&mut k_c2p);
+
     // Record authenticated session & kem_ct digest in replay cache so replays are permanently rejected!
     sidecar_state_record(state, &req.session_id, &kem_ct_dig);
-
     let prompt_hash = b3_hash(Vec::as_slice(&prompt_plain));
 
-    // 3. Execute pluggable inference backend strictly on in-memory prompt
-    let mut tokens = run_backend_generate_tokens(cfg, &req.model_id, &prompt_plain);
+    Some(DecryptedSidecarSession {
+        session_id: req.session_id,
+        model_id: req.model_id,
+        p2c_nonce_base: req.p2c_nonce_base,
+        k_p2c: k_p2c,
+        prompt_hash: prompt_hash,
+        prompt_plain: prompt_plain,
+    })
+}
 
+pub fn sidecar_finish_pq_session(
+    provider_wallet: &mut Wallet,
+    sess: &mut DecryptedSidecarSession,
+    current_height: u64,
+    tokens: &mut Vec<Vec<u8>>
+) -> SidecarResponse {
     // 4. Zeroize sensitive plaintext prompt bytes in memory immediately!
-    zeroize_vec(&mut prompt_plain);
+    zeroize_vec(&mut sess.prompt_plain);
 
     // 5. Stream-encrypt every token under `k_p2c` + update streaming Com(C_KV) & Com(R_H)
-    let n_tok = Vec::len(&tokens);
+    let n_tok = Vec::len(tokens);
     let mut frames: Vec<EncryptedTokenFrame> = Vec::with_capacity(n_tok);
     let mut all_out_bytes: Vec<u8> = Vec::new();
-    let mut com_kv = prompt_hash;
-    let mut com_rh = req.session_id;
+    let mut com_kv = sess.prompt_hash;
+    let mut com_rh = sess.session_id;
 
     for(0..n_tok) { i =>
         let seq = i as u32;
@@ -434,21 +457,21 @@ pub fn sidecar_handle_pq_request(
         for(0..Vec::len(tok_ref)) { b => Vec::push(&mut all_out_bytes, tok_ref[b]) };
 
         let (n_kv, n_rh) = step_kv_and_residual_commit(
-            &com_kv, &com_rh, &req.model_id, seq, Vec::as_slice(tok_ref)
+            &com_kv, &com_rh, &sess.model_id, seq, Vec::as_slice(tok_ref)
         );
         com_kv = n_kv;
         com_rh = n_rh;
 
-        let tok_nonce = derive_token_nonce(&req.p2c_nonce_base, seq);
-        let tok_aad = build_p2c_token_aad(&req.session_id, &req.model_id, seq, is_final);
+        let tok_nonce = derive_token_nonce(&sess.p2c_nonce_base, seq);
+        let tok_aad = build_p2c_token_aad(&sess.session_id, &sess.model_id, seq, is_final);
         let boxed = xchacha20_poly1305_seal(
-            &k_p2c,
+            &sess.k_p2c,
             &tok_nonce,
             Vec::as_slice(&tok_aad),
             Vec::as_slice(tok_ref)
         );
         Vec::push(&mut frames, EncryptedTokenFrame {
-            session_id: req.session_id,
+            session_id: sess.session_id,
             seq: seq,
             is_final: is_final,
             nonce: tok_nonce,
@@ -460,17 +483,15 @@ pub fn sidecar_handle_pq_request(
     let output_hash = b3_hash(Vec::as_slice(&all_out_bytes));
 
     // 5b. Zeroize all session keys & plaintext output buffers immediately!
-    zeroize_32(&mut ss);
-    zeroize_32(&mut k_c2p);
-    zeroize_32(&mut k_p2c);
+    zeroize_32(&mut sess.k_p2c);
     zeroize_vec(&mut all_out_bytes);
     for(0..n_tok) { i => zeroize_vec(&mut tokens[i]) };
 
     let mut receipt = InferenceReceipt {
-        session_id: req.session_id,
-        model_id: req.model_id,
+        session_id: sess.session_id,
+        model_id: sess.model_id,
         provider_pk: provider_wallet.slh.pk,
-        prompt_hash: prompt_hash,
+        prompt_hash: sess.prompt_hash,
         output_hash: output_hash,
         token_count: n_tok as u32,
         com_kv: com_kv,
@@ -481,7 +502,7 @@ pub fn sidecar_handle_pq_request(
 
     // 6. Sign the receipt with the provider's SLH-DSA-BLAKE3-128s secret key!
     let mut opt_buf = Vec::with_capacity(40);
-    push_bytes32(&mut opt_buf, &req.session_id);
+    push_bytes32(&mut opt_buf, &sess.session_id);
     push_u64_le_buf(&mut opt_buf, provider_wallet.nonce_counter);
     provider_wallet.nonce_counter = provider_wallet.nonce_counter + 1u64;
     let opt_h = b3_hash(Vec::as_slice(&opt_buf));
@@ -491,10 +512,26 @@ pub fn sidecar_handle_pq_request(
     let payload = receipt_signing_payload(&receipt);
     receipt.slh_sig = slh_sign(&provider_wallet.slh.sk, Vec::as_slice(&payload), &opt_rand);
 
-    Some(SidecarResponse {
+    SidecarResponse {
         token_frames: frames,
         receipt: receipt,
-    })
+    }
+}
+
+pub fn sidecar_handle_pq_request(
+    state: &mut SidecarState,
+    provider_wallet: &mut Wallet,
+    cfg: &BackendConfig,
+    expected_model_id: &[u8; 32],
+    current_height: u64,
+    req: &PqInferRequest
+) -> Option<SidecarResponse> {
+    let mut sess = match(sidecar_begin_pq_session(state, provider_wallet, expected_model_id, req)) {
+        Some(s) => s,
+        None => return(None, @sidecar_handle_pq_request)
+    };
+    let mut tokens = run_backend_generate_tokens(cfg, &req.model_id, &sess.prompt_plain);
+    Some(sidecar_finish_pq_session(provider_wallet, &mut sess, current_height, &mut tokens))
 }
 
 // ---- Wire Framing Codecs for `/spotzk/infer/1` ----

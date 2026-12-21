@@ -38,6 +38,7 @@ use seal::{SECTOR_BYTES, SEAL_LAYERS, SealedReplica, seal_sector, replica_key_ro
 use challenge::{prove_por};
 use bech32m::{encode_quod_address, decode_quod_address};
 use mnemonic::{entropy_to_mnemonic_24, validate_mnemonic_24, is_valid_ascii_passphrase};
+use keyring::{keyring_store_password, keyring_load_password, keyring_clear_password};
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, MAX_BLOCK_TIME_DRIFT_SECS, MIN_BOND_UNBOND_LOCK_BLOCKS,
     CONSENSUS_KIND_POR, TX_VERSION,
@@ -65,8 +66,9 @@ use wallet::{
     wallet_save, wallet_load, wallet_build_signed_tx, wallet_build_self_bond_tx,
 };
 use sidecar::{
-    SidecarState, sidecar_state_new, local_deterministic_backend,
+    SidecarState, SidecarResponse, sidecar_state_new, local_deterministic_backend,
     json_escape_utf8, sidecar_handle_pq_request,
+    sidecar_begin_pq_session, sidecar_finish_pq_session,
     encode_infer_request, encode_token_frame, encode_inference_receipt,
 };
 use client::{
@@ -147,6 +149,10 @@ pub struct WalletRpcState {
     pub unlocked_account: u32,
     pub failed_unlock_attempts: u32,
     pub unlock_cooldown_until_ns: i64,
+    pub backend_url: String,
+    pub autolock_secs: u64,
+    pub last_activity_ns: i64,
+    pub keyring_active: Bool,
     pub requests_handled: u64,
     pub p2p_datagrams_rx: u64,
 }
@@ -837,6 +843,8 @@ pub fn wallet_rpc_state_init(
     ui_dir: &str,
     network_arg: &str,
     local_sandbox: Bool,
+    backend_url: &str,
+    autolock_secs: u64,
 ) -> WalletRpcState / {FileRead, FileWrite, FileChange, FileMetadata, Clock} {
     let _ = create_dir_all(datadir);
     let default_net = if(network_arg == "testnet") { "testnet" } else { "mainnet" };
@@ -914,7 +922,7 @@ pub fn wallet_rpc_state_init(
         Vec::new()
     };
 
-    WalletRpcState {
+    let mut st = WalletRpcState {
         datadir: String::from(datadir),
         ui_dir: String::from(ui_dir),
         wallet_path: resolved_wpath,
@@ -939,8 +947,60 @@ pub fn wallet_rpc_state_init(
         unlocked_account: 0u32,
         failed_unlock_attempts: 0u32,
         unlock_cooldown_until_ns: 0i64,
+        backend_url: String::from(backend_url),
+        autolock_secs: autolock_secs,
+        last_activity_ns: monotonic(),
+        keyring_active: false,
         requests_handled: 0u64,
         p2p_datagrams_rx: 0u64,
+    };
+
+    try_keyring_autounlock(&mut st);
+    st
+}
+
+fn try_keyring_autounlock(st: &mut WalletRpcState) / {FileRead, FileWrite, Clock} {
+    if(st.local_sandbox or { not(st.wallet_meta.exists) }) {
+        return((), @try_keyring_autounlock)
+    };
+    let wpath = st.wallet_path.clone();
+    match(keyring_load_password(wpath.as_str())) {
+        Some(kr_pass) =>
+            match(wallet_load(wpath.as_str(), kr_pass.as_str())) {
+                Some(w) =>
+                    let is_m = w.network_id != NETWORK_TESTNET and { w.network_id != GENESIS_TESTNET_NETWORK_ID };
+                    let addr = wallet_address_bech32m(&w, is_m);
+                    st.wallet_meta.address = addr;
+                    st.wallet_meta.label = w.label.clone();
+                    let _ = save_wallet_public_meta(st);
+                    st.unlocked_wallet = Some(w);
+                    st.unlocked_account = st.wallet_meta.account;
+                    st.keyring_active = true;
+                    st.last_activity_ns = monotonic(),
+                None =>
+                    let _ = keyring_clear_password(wpath.as_str());
+            },
+        None => ()
+    }
+}
+
+pub fn wallet_rpc_check_idle_autolock(st: &mut WalletRpcState) -> Bool / {Clock} {
+    if(st.unlocked_wallet.is_none() or { st.autolock_secs == 0u64 }) {
+        return(false, @wallet_rpc_check_idle_autolock)
+    };
+    let elapsed_ns = monotonic() - st.last_activity_ns;
+    let limit_ns = (st.autolock_secs as i64) * 1000000000i64;
+    if(elapsed_ns >= limit_ns) {
+        match(&mut st.unlocked_wallet) {
+            Some(w) => wallet_zeroize(w),
+            None => ()
+        };
+        st.unlocked_wallet = None;
+        let _ = keyring_clear_password(st.wallet_path.as_str());
+        st.keyring_active = false;
+        true
+    } else {
+        false
     }
 }
 
@@ -1143,6 +1203,9 @@ fn build_status_json(st: &WalletRpcState) -> String {
         + "\"network\":" + jstr(st.network.as_str()).as_str()
         + ",\"local_sandbox\":" + jbool(st.local_sandbox)
         + ",\"openai_base_url\":" + jstr(api_base.as_str()).as_str()
+        + ",\"backend_connected\":" + jbool(st.backend_url.len() > 0usize)
+        + ",\"keyring_active\":" + jbool(st.keyring_active)
+        + ",\"autolock_secs\":" + u64_to_decimal_string(st.autolock_secs).as_str()
         + ",\"height\":" + u64_to_decimal_string(l.height).as_str()
         + ",\"epoch_id\":" + u64_to_decimal_string(epoch_id).as_str()
         + ",\"tip_hash\":" + jstr(hex_32(&l.tip_hash).as_str()).as_str()
@@ -2000,6 +2063,16 @@ fn handle_wallet_unlock(
     let lbl = w.label.clone();
     st.unlocked_wallet = Some(w);
     st.unlocked_account = st.wallet_meta.account;
+    st.last_activity_ns = monotonic();
+
+    let remember_kr = json_get_bool(body, "remember_keyring", not(st.local_sandbox));
+    if(remember_kr and { not(st.local_sandbox) }) {
+        let ttl = if(st.autolock_secs > 0u64) { st.autolock_secs as u32 } else { 28800u32 };
+        st.keyring_active = keyring_store_password(wpath.as_str(), password.as_str(), ttl)
+    } else {
+        let _ = keyring_clear_password(wpath.as_str());
+        st.keyring_active = false
+    };
 
     ensure_devnet_starter_grant(st, &pk32, addr.as_str());
 
@@ -2021,7 +2094,9 @@ fn handle_wallet_lock(st: &mut WalletRpcState, stream: &mut TcpStream, deadline_
         None => ()
     };
     st.unlocked_wallet = None;
-    send_json(stream, 200u32, "{\"locked\":true,\"unlocked\":false}", deadline_ns)
+    let _ = keyring_clear_password(st.wallet_path.as_str());
+    st.keyring_active = false;
+    send_json(stream, 200u32, "{\"locked\":true,\"unlocked\":false,\"keyring_cleared\":true}", deadline_ns)
 }
 
 fn handle_tx_send(
@@ -2280,6 +2355,163 @@ fn handle_tx_bond(
     send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
+// ---- Pluggable Real Loopback HTTP LLM Backend (`quod serve-qwen` / vLLM / SGLang / llama-server) ----
+
+fn split_reply_into_chunks(reply: &str) -> Vec<Vec<u8>> {
+    let rb = reply.as_bytes();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if(rb.len() == 0usize) {
+        Vec::push(&mut out, " ".as_bytes().to_vec());
+        return(out, @split_reply_into_chunks)
+    };
+    let mut cur: Vec<u8> = Vec::new();
+    for(0..rb.len()) { i =>
+        Vec::push(&mut cur, rb[i]);
+        if(rb[i] == 32u8 and { cur.len() >= 4usize }) {
+            Vec::push(&mut out, cur);
+            cur = Vec::new()
+        };
+    };
+    if(cur.len() > 0usize) {
+        Vec::push(&mut out, cur)
+    };
+    out
+}
+
+fn http_post_openai_backend(
+    backend_url: &str,
+    model_name: &str,
+    prompt: &str,
+    max_tokens: u32
+) -> Option<String> / {Net} {
+    if(not(backend_url.starts_with("http://127.0.0.1:"))) {
+        return(None, @http_post_openai_backend)
+    };
+    let rest = backend_url.slice(7usize, backend_url.len()); // "127.0.0.1:<port>[/path]"
+    let (host_port, req_path) = match(rest.find("/")) {
+        Some(sl) => (String::from(rest.slice(0usize, sl)), String::from(rest.slice(sl, rest.len()))),
+        None => (String::from(rest), String::from("/v1/chat/completions"))
+    };
+    let mut stream = match(TcpStream::connect(host_port.as_str())) {
+        Ok(s) => s,
+        Err(_) => return(None, @http_post_openai_backend)
+    };
+    let _ = TcpStream::set_read_timeout(&mut stream, Some(Duration::from_millis(300000u64)));
+    let _ = TcpStream::set_write_timeout(&mut stream, Some(Duration::from_millis(5000u64)));
+
+    let jbody = String::from("{\"model\":\"") + json_escape_utf8(model_name).as_str()
+        + "\",\"messages\":[{\"role\":\"user\",\"content\":\"" + json_escape_utf8(prompt).as_str()
+        + "\"}],\"max_tokens\":" + u64_to_decimal_string(max_tokens as u64).as_str() + "}";
+    let req = String::from("POST ") + req_path.as_str() + " HTTP/1.1\r\n"
+        + "Host: " + host_port.as_str() + "\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Content-Length: " + u64_to_decimal_string(jbody.len() as u64).as_str() + "\r\n"
+        + "Connection: close\r\n\r\n" + jbody.as_str();
+    match(TcpStream::write(&mut stream, req.as_bytes())) {
+        Ok(_) => (),
+        Err(_) => return(None, @http_post_openai_backend)
+    };
+
+    let mut raw: Vec<u8> = Vec::with_capacity(4096);
+    let mut reading = true;
+    while({ reading and { raw.len() < MAX_HTTP_TOTAL_BYTES } }) {
+        match(TcpStream::read(&mut stream, 4096usize)) {
+            Ok(c) =>
+                if(c.len() == 0usize) { reading = false }
+                else { for(0..c.len()) { i => Vec::push(&mut raw, c[i]) } },
+            Err(_) => reading = false
+        }
+    };
+    let sep = "\r\n\r\n".as_bytes();
+    let he = match(find_bytes_sub(&raw, sep)) { Some(p) => p, None => return(None, @http_post_openai_backend) };
+    let body_str = vec_slice_to_string(&raw, he + 4usize, raw.len());
+    let obj = match(Json::parse(body_str.as_str())) { Ok(j) => j, Err(_) => return(None, @http_post_openai_backend) };
+    match(Json::get(&obj, "choices")) {
+        Some(cv) => match(Json::as_array(cv)) {
+            Some(arr) =>
+                if(arr.len() > 0usize) {
+                    match(Json::get(&arr[0], "message")) {
+                        Some(mv) => match(Json::get(mv, "content")) {
+                            Some(tv) => match(Json::as_str(tv)) {
+                                Some(s) => return(Some(String::from(s)), @http_post_openai_backend),
+                                None => ()
+                            },
+                            None => ()
+                        },
+                        None => ()
+                    }
+                };,
+            None => ()
+        },
+        None => ()
+    };
+    None
+}
+
+fn run_provider_pq_inference(
+    st: &mut WalletRpcState,
+    pidx: usize,
+    model_id: &[u8; 32],
+    prov_slh_pk: &[u8; 32],
+    max_tokens: u32,
+    req: &sidecar::PqInferRequest
+) -> Option<SidecarResponse> / {Net} {
+    let height = st.chain.active.height;
+    let model_name = st.providers[pidx].model.clone();
+    let backend_url = st.backend_url.clone();
+    let has_sim = st.providers[pidx].sim_wallet.is_some();
+
+    // 1. Decrypt request strictly inside provider's ML-KEM-768 + XChaCha20-Poly1305 session
+    let mut dec_sess = if(has_sim) {
+        match(&st.providers[pidx].sim_wallet) {
+            Some(sw) => match(sidecar_begin_pq_session(&mut st.sidecar_state, sw, model_id, req)) {
+                Some(s) => s,
+                None => return(None, @run_provider_pq_inference)
+            },
+            None => return(None, @run_provider_pq_inference)
+        }
+    } else {
+        match(&st.unlocked_wallet) {
+            Some(uw) =>
+                if(ct_eq_32(&uw.slh.pk, prov_slh_pk)) {
+                    match(sidecar_begin_pq_session(&mut st.sidecar_state, uw, model_id, req)) {
+                        Some(s) => s,
+                        None => return(None, @run_provider_pq_inference)
+                    }
+                } else { return(None, @run_provider_pq_inference) },
+            None => return(None, @run_provider_pq_inference)
+        }
+    };
+
+    // 2. Generate reply tokens: real loopback LLM backend (`quod serve-qwen` / vLLM / SGLang / llama-server)
+    //    if configured; otherwise sandbox deterministic test stub (sandbox only) or clear setup notice!
+    let mut tokens = if(backend_url.len() > 0usize) {
+        let prompt_str = match(String::from_utf8(dec_sess.prompt_plain.clone())) { Ok(s) => s, Err(_) => String::new() };
+        match(http_post_openai_backend(backend_url.as_str(), model_name.as_str(), prompt_str.as_str(), max_tokens)) {
+            Some(reply) => split_reply_into_chunks(reply.as_str()),
+            None => split_reply_into_chunks("Inference backend unreachable. Start `quod serve-qwen` or verify `--backend-url`.")
+        }
+    } else if(st.local_sandbox) {
+        let cfg = local_deterministic_backend(model_name.as_str(), max_tokens);
+        sidecar::run_backend_generate_tokens(&cfg, model_id, &dec_sess.prompt_plain)
+    } else {
+        split_reply_into_chunks("No live GPU inference backend is attached to this CPU node yet. Start `target/bin/quod serve-qwen` and restart the node with `--backend-url http://127.0.0.1:8088/v1/chat/completions` (or point to vLLM / SGLang / llama-server).")
+    };
+
+    // 3. Zeroize prompt, AEAD-encrypt response frames, and sign SLH-DSA InferenceReceipt!
+    if(has_sim) {
+        match(&mut st.providers[pidx].sim_wallet) {
+            Some(sw) => Some(sidecar_finish_pq_session(sw, &mut dec_sess, height, &mut tokens)),
+            None => None
+        }
+    } else {
+        match(&mut st.unlocked_wallet) {
+            Some(uw) => Some(sidecar_finish_pq_session(uw, &mut dec_sess, height, &mut tokens)),
+            None => None
+        }
+    }
+}
+
 fn handle_ai_chat(
     body: &Json,
     st: &mut WalletRpcState,
@@ -2363,29 +2595,8 @@ fn handle_ai_chat(
             return((), @handle_ai_chat)
     };
 
-    let cfg = local_deterministic_backend(st.providers[pidx].model.as_str(), 16u32);
     let height = st.chain.active.height;
-    let has_sim = st.providers[pidx].sim_wallet.is_some();
-    let resp_opt = if(has_sim) {
-        match(&mut st.providers[pidx].sim_wallet) {
-            Some(sw) => sidecar_handle_pq_request(
-                &mut st.sidecar_state, sw, &cfg, &model_id, height, &sess.request
-            ),
-            None => None
-        }
-    } else {
-        // User selected their own self-bonded provider: use active unlocked_wallet directly (ZERO key cloning!)
-        match(&mut st.unlocked_wallet) {
-            Some(uw) =>
-                if(ct_eq_32(&uw.slh.pk, &prov_slh_pk)) {
-                    sidecar_handle_pq_request(
-                        &mut st.sidecar_state, uw, &cfg, &model_id, height, &sess.request
-                    )
-                } else { None },
-            None => None
-        }
-    };
-    let sc_resp = match(resp_opt) {
+    let sc_resp = match(run_provider_pq_inference(st, pidx, &model_id, &prov_slh_pk, 64u32, &sess.request)) {
         Some(r) => r,
         None =>
             client_tunnel_zeroize(&mut sess);
@@ -2436,11 +2647,7 @@ fn handle_ai_chat(
         + (if(surp_frac < 10u64) { "00" } else if(surp_frac < 100u64) { "0" } else { "" })
         + u64_to_decimal_string(surp_frac).as_str();
 
-    let reply_text = String::from("Processed privately over real FIPS 203 ML-KEM-768 + XChaCha20-Poly1305 inside ")
-        + st.providers[pidx].name.as_str() + " (" + st.providers[pidx].model.as_str() + ").\n\n"
-        + "Verified Sidecar Stream Output: " + raw_out.as_str() + "\n"
-        + "Receipt SLH-DSA-BLAKE3-128s verified (" + u64_to_decimal_string(sc_resp.receipt.slh_sig.len() as u64).as_str()
-        + " B signature, " + u64_to_decimal_string(leaks).as_str() + " plaintext wire leaks).";
+    let reply_text = raw_out;
 
     let resp = String::from("{")
         + "\"response\":" + jstr(reply_text.as_str()).as_str()
@@ -2707,28 +2914,7 @@ fn handle_openai_chat_completions(
             return((), @handle_openai_chat_completions)
     };
 
-    let cfg = local_deterministic_backend(st.providers[pidx].model.as_str(), max_toks);
-    let height = st.chain.active.height;
-    let has_sim = st.providers[pidx].sim_wallet.is_some();
-    let resp_opt = if(has_sim) {
-        match(&mut st.providers[pidx].sim_wallet) {
-            Some(sw) => sidecar_handle_pq_request(
-                &mut st.sidecar_state, sw, &cfg, &model_id, height, &sess.request
-            ),
-            None => None
-        }
-    } else {
-        match(&mut st.unlocked_wallet) {
-            Some(uw) =>
-                if(ct_eq_32(&uw.slh.pk, &prov_slh_pk)) {
-                    sidecar_handle_pq_request(
-                        &mut st.sidecar_state, uw, &cfg, &model_id, height, &sess.request
-                    )
-                } else { None },
-            None => None
-        }
-    };
-    let sc_resp = match(resp_opt) {
+    let sc_resp = match(run_provider_pq_inference(st, pidx, &model_id, &prov_slh_pk, max_toks, &sess.request)) {
         Some(r) => r,
         None =>
             client_tunnel_zeroize(&mut sess);
@@ -2816,6 +3002,9 @@ pub fn handle_http_client(
     st: &mut WalletRpcState
 ) / {Net, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
     st.requests_handled = st.requests_handled + 1u64;
+    if(st.unlocked_wallet.is_some()) {
+        st.last_activity_ns = monotonic()
+    };
     let deadline_ns = monotonic() + HTTP_REQUEST_DEADLINE_NS;
     let req = match(read_bounded_http_request(stream, deadline_ns)) {
         Ok(r) => r,

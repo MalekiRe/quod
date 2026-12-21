@@ -448,8 +448,9 @@
     ev.preventDefault();
     hideAuthAlert();
     const pw = $("unlock-password").value;
+    const rememberKeyring = $("unlock-remember-keyring") ? $("unlock-remember-keyring").checked : true;
     try {
-      const res = await api("POST", "/api/wallet/unlock", { password: pw });
+      const res = await api("POST", "/api/wallet/unlock", { password: pw, remember_keyring: rememberKeyring });
       $("unlock-password").value = "";
       enterAppShell(res.status, res.balances);
       showToast("Wallet unlocked.", true);
@@ -799,6 +800,15 @@ curl -sS ${base_url}/chat/completions \\
       renderTopbar(st);
       $("ex-height").textContent = fmtInt(st.height);
       $("ex-epoch").textContent = fmtInt(st.epoch_id);
+      if ($("ex-backend")) {
+        $("ex-backend").textContent = st.backend_connected ? "Live GPU Backend" : (st.local_sandbox ? "Sandbox Stub" : "Not Connected");
+      }
+      if ($("ex-keyring")) {
+        const mins = st.autolock_secs ? Math.round(st.autolock_secs / 60) : 0;
+        $("ex-keyring").textContent = st.keyring_active
+          ? (mins > 0 ? `Active · ${mins}m auto-lock` : "Active (@u)")
+          : (mins > 0 ? `Manual · ${mins}m auto-lock` : "Manual");
+      }
       $("ex-state-root").textContent = shortHex(st.state_root, 14, 10);
       $("ex-beacon").textContent = shortHex(st.epoch_beacon, 14, 10);
 
