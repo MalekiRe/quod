@@ -3,142 +3,37 @@
 //   - Subcommand: `quod serve-qwen [--listen 127.0.0.1:8088] [--model-dir <dir>]`
 //   - Loads 8.7 GB FP8 Safetensors via mmap + BPE tokenizer + RTX 3080 sm_86
 //     streaming workspace ONCE at startup (< 140 MB peak VRAM!)
-//   - Serves loopback-only OpenAI-compatible `POST /v1/chat/completions` & `GET /health`
-//     so `quod-cpu node --backend-url http://127.0.0.1:8088/v1/chat/completions`
-//     delivers 100% REAL Qwen2.5-7B-FP8 inference through ML-KEM-768 + SLH-DSA!
+//   - Accepts `temperature`, `beacon_hex`, `session_id_hex`, `stream` and
+//     returns `quod_sampling` metadata + `POST /v1/audit-trace` backed by
+//     `qwen_generate_greedy`'s real OCP FP8 Spot-ZK trace capture!
+//   - Serves loopback-only OpenAI-compatible `POST /v1/chat/completions`,
+//     `POST /v1/audit-trace`, & `GET /health`
 // ============================================================================
 
 use std::cuda::{CudaCtx};
 use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock, FileRead};
 use std::json::{Json};
 use std::net::{TcpListener, TcpStream, Net};
-use std::time::{Duration};
 use std::vec::{Vec};
 
+use hash::{b3_hash, hex_32};
 use safetensors::{safetensors_open_qwen25};
 use qwen_tok::{qwen_tokenizer_load, qwen_encode_chat_prompt, qwen_decode_tokens_to_string};
-use qwen_engine::{build_qwen_model_idx, qwen_gpu_engine_new, qwen_generate_greedy};
+use qwen_engine::{
+    QWEN_HIDDEN, QWEN_INTER, QWEN_LAYERS,
+    build_qwen_model_idx, qwen_gpu_engine_new, qwen_generate_greedy,
+};
 use sidecar::{json_escape_utf8};
 use genesis_config::{u64_to_decimal_string, parse_u64_strict};
-
-fn qs_find_sub(hay: &Vec<u8>, needle: &[u8]) -> Option<usize> {
-    let hl = hay.len();
-    let nl = needle.len();
-    if(nl == 0usize or { nl > hl }) { return(None, @qs_find_sub) };
-    let lim = hl - nl + 1usize;
-    for(0..lim) { i =>
-        let mut ok = true;
-        for(0..nl) { j =>
-            if(hay[i + j] != needle[j]) { ok = false };
-        };
-        if(ok) { return(Some(i), @qs_find_sub) };
-    };
-    None
-}
-
-fn qs_trim(s: &str) -> String {
-    let bs = s.as_bytes();
-    let mut a = 0usize;
-    let mut b = bs.len();
-    while({ a < b and { bs[a] == 32u8 or { bs[a] == 9u8 } or { bs[a] == 10u8 } or { bs[a] == 13u8 } } }) { a = a + 1usize };
-    while({ b > a and { bs[b - 1usize] == 32u8 or { bs[b - 1usize] == 9u8 } or { bs[b - 1usize] == 10u8 } or { bs[b - 1usize] == 13u8 } } }) { b = b - 1usize };
-    String::from(s.slice(a, b))
-}
-
-fn qs_send_json(stream: &mut TcpStream, status: u32, body: &str) / {Net} {
-    let reason = if(status == 200u32) { "OK" } else if(status == 400u32) { "Bad Request" } else { "Not Found" };
-    let resp = String::from("HTTP/1.1 ") + u64_to_decimal_string(status as u64).as_str() + " " + reason + "\r\n"
-        + "Content-Type: application/json; charset=utf-8\r\n"
-        + "Content-Length: " + u64_to_decimal_string(body.len() as u64).as_str() + "\r\n"
-        + "Connection: close\r\n\r\n" + body;
-    let _ = TcpStream::write(stream, resp.as_bytes());
-}
-
-fn qs_read_http(stream: &mut TcpStream) -> Option<(String, String, String)> / {Net} {
-    let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_millis(5000u64)));
-    let _ = TcpStream::set_write_timeout(stream, Some(Duration::from_millis(10000u64)));
-    let mut raw: Vec<u8> = Vec::with_capacity(4096);
-    let sep = "\r\n\r\n".as_bytes();
-    let mut hdr_end: Option<usize> = None;
-    while({ hdr_end.is_none() and { raw.len() < 32768usize } }) {
-        match(TcpStream::read(stream, 4096usize)) {
-            Ok(c) =>
-                if(c.len() == 0usize) { return(None, @qs_read_http) };
-                for(0..c.len()) { i => Vec::push(&mut raw, c[i]) };
-                hdr_end = qs_find_sub(&raw, sep),
-            Err(_) => return(None, @qs_read_http)
-        }
-    };
-    let he = match(hdr_end) { Some(p) => p, None => return(None, @qs_read_http) };
-    let mut hbytes = Vec::with_capacity(he);
-    for(0..he) { i => Vec::push(&mut hbytes, raw[i]) };
-    let hstr = match(String::from_utf8(hbytes)) { Ok(s) => s, Err(_) => return(None, @qs_read_http) };
-    let lines = hstr.as_str().split("\r\n");
-    if(lines.len() == 0usize) { return(None, @qs_read_http) };
-    let rp = lines[0].split(" ");
-    if(rp.len() < 2usize) { return(None, @qs_read_http) };
-    let method = String::from(rp[0]);
-    let path = String::from(rp[1]);
-    let mut cl = 0usize;
-    for(1..lines.len()) { i =>
-        match(lines[i].find(":")) {
-            Some(c) =>
-                let k = qs_trim(lines[i].slice(0, c));
-                if(k.as_str() == "Content-Length" or { k.as_str() == "content-length" }) {
-                    match(parse_u64_strict(qs_trim(lines[i].slice(c + 1usize, lines[i].len())).as_str())) {
-                        Some(v) => if(v <= 131072u64) { cl = v as usize } else { () },
-                        None => ()
-                    }
-                };,
-            None => ()
-        }
-    };
-    let bstart = he + 4usize;
-    while({ raw.len() < bstart + cl }) {
-        match(TcpStream::read(stream, 4096usize)) {
-            Ok(c) =>
-                if(c.len() == 0usize) { return(None, @qs_read_http) };
-                for(0..c.len()) { i => Vec::push(&mut raw, c[i]) },
-            Err(_) => return(None, @qs_read_http)
-        }
-    };
-    let mut bbytes = Vec::with_capacity(cl);
-    for(bstart..(bstart + cl)) { i => Vec::push(&mut bbytes, raw[i]) };
-    let body = match(String::from_utf8(bbytes)) { Ok(s) => s, Err(_) => String::new() };
-    Some((method, path, body))
-}
-
-fn qs_extract_user_prompt(obj: &Json) -> String {
-    match(Json::get(obj, "messages")) {
-        Some(mv) => match(Json::as_array(mv)) {
-            Some(arr) =>
-                // Prefer the last user message cleanly; include prior context if multi-turn
-                let mut last_user = String::new();
-                for(0..arr.len()) { i =>
-                    let role = match(Json::get(&arr[i], "role")) {
-                        Some(rv) => match(Json::as_str(rv)) { Some(s) => s, None => "user" },
-                        None => "user"
-                    };
-                    let txt = match(Json::get(&arr[i], "content")) {
-                        Some(cv) => match(Json::as_str(cv)) { Some(s) => s, None => "" },
-                        None => ""
-                    };
-                    if(role == "user" and { txt.len() > 0usize }) {
-                        last_user = String::from(txt)
-                    };
-                };
-                if(last_user.len() > 0usize) {
-                    return(last_user, @qs_extract_user_prompt)
-                };,
-            None => ()
-        },
-        None => ()
-    };
-    match(Json::get(obj, "prompt")) {
-        Some(pv) => match(Json::as_str(pv)) { Some(s) => String::from(s), None => String::new() },
-        None => String::new()
-    }
-}
+use stories_server::{
+    LayerActivationTrace, AuditTraceEntry,
+    audit_ring_new, audit_ring_push,
+    ss_hash_u32_vec, ss_hash_f32_vec, ss_layer_commit, ss_roll_commit,
+    ss_compute_audit_trace_id, ss_vec_stats, ss_preview_f32,
+    ss_handle_audit_trace_http, ss_trim, ss_read_http, ss_send_json,
+    ss_extract_prompt, ss_extract_sampling_req, ss_format_quod_sampling_json,
+    ss_send_sse_headers, ss_send_sse_role_chunk, ss_flush_stream_token, ss_send_sse_final_chunk,
+};
 
 fn qs_extract_max_tokens(obj: &Json) -> usize {
     match(Json::get(obj, "max_tokens")) {
@@ -199,29 +94,41 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, Clock, FileRead, 
     println(("  GPU Device : " + ctx.device_name().as_str() + " (< 140 MB peak VRAM streaming)").as_str());
     println(("  Model Dir  : " + model_dir.as_str() + " (loaded in " + load_ms + " ms)").as_str());
     println(("  Endpoint   : http://" + listen_addr.as_str() + "/v1/chat/completions").as_str());
+    println(("  Audit API  : http://" + listen_addr.as_str() + "/v1/audit-trace").as_str());
     println("========================================================================");
+
+    let mut audit_ring = audit_ring_new();
+    let mut req_seq = 1u64;
 
     while({ true }) {
         match(TcpListener::accept(&tcp)) {
             Ok((mut stream, _peer)) =>
-                match(qs_read_http(&mut stream)) {
+                match(ss_read_http(&mut stream)) {
                     Some((method, path, body)) =>
                         if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
-                            qs_send_json(&mut stream, 200u32, "{\"ok\":true,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\"}")
+                            ss_send_json(&mut stream, 200u32, "{\"ok\":true,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"audit_trace\":true,\"streaming\":true}")
+                        } else if(method.as_str() == "POST" and { path.as_str() == "/v1/audit-trace" }) {
+                            ss_handle_audit_trace_http(&mut stream, body.as_str(), &audit_ring)
                         } else if(method.as_str() == "POST" and { path.as_str() == "/v1/chat/completions" }) {
                             match(Json::parse(body.as_str())) {
                                 Ok(obj) =>
-                                    let prompt = qs_trim(qs_extract_user_prompt(&obj).as_str());
+                                    let prompt = ss_trim(ss_extract_prompt(&obj).as_str());
                                     if(prompt.len() == 0usize) {
-                                        qs_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
+                                        ss_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
                                     } else {
                                         let max_toks = qs_extract_max_tokens(&obj);
+                                        let sreq = ss_extract_sampling_req(&obj, prompt.as_str(), req_seq);
+                                        req_seq = req_seq + 1u64;
+                                        let target_layer = (sreq.beacon[0] as usize) % QWEN_LAYERS;
+
                                         let t_inf = monotonic();
                                         let prompt_ids = qwen_encode_chat_prompt(&qwen_tok, prompt.as_bytes());
+                                        let pn = prompt_ids.len();
                                         let gen = qwen_generate_greedy(
                                             &ctx, &qwen_eng, &weights, &model_idx,
-                                            &prompt_ids, max_toks, 0usize, 0u32
+                                            &prompt_ids, max_toks, target_layer, 0u32
                                         );
+
                                         // Strip stop tokens (<|im_end|>=151645, <|endoftext|>=151643)
                                         let mut clean_ids: Vec<u32> = Vec::with_capacity(gen.generated_tokens.len());
                                         for(0..gen.generated_tokens.len()) { k =>
@@ -230,18 +137,105 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, Clock, FileRead, 
                                                 Vec::push(&mut clean_ids, tid)
                                             };
                                         };
-                                        let reply = qs_trim(qwen_decode_tokens_to_string(&qwen_tok, &clean_ids).as_str());
+                                        let tok_count = clean_ids.len();
+
+                                        // Commit real OCP FP8 Spot-ZK trace from `gen.trace` into bounded 16-slot ring!
+                                        let h_in = ss_hash_u32_vec("QUOD-QWEN-XQKV-FP8-V1", &gen.trace.x_qkv_fp8);
+                                        let h_qkv = ss_hash_f32_vec("QUOD-QWEN-YQ-F32-V1", &gen.trace.y_q_f32);
+                                        let h_ffn = ss_hash_f32_vec("QUOD-QWEN-YGATE-F32-V1", &gen.trace.y_gate_f32);
+                                        let h_out = ss_hash_u32_vec("QUOD-QWEN-XDOWN-FP8-V1", &gen.trace.x_down_fp8);
+                                        let lc = ss_layer_commit(gen.trace.audit_layer, gen.trace.audit_pos, &h_in, &h_qkv, &h_ffn, &h_out);
+                                        let com_r_init = b3_hash("QUOD-RHEADS-INIT-V1-QWEN25-7B-FP8".as_bytes());
+                                        let com_kv_init = b3_hash("QUOD-KV-INIT-V1-QWEN25-7B-FP8".as_bytes());
+                                        let com_r_heads = ss_roll_commit("QUOD-RHEADS-STEP-V1", &com_r_init, gen.trace.audit_layer, gen.trace.audit_pos, &h_out);
+                                        let com_kv = ss_roll_commit("QUOD-KV-STEP-V1", &com_kv_init, gen.trace.audit_layer, gen.trace.audit_pos, &h_qkv);
+                                        let (l2_in, _mn_in, _mx_in, _mean_in) = ss_vec_stats(&gen.trace.y_q_f32);
+                                        let (l2_out, mn_out, mx_out, mean_out) = ss_vec_stats(&gen.trace.y_gate_f32);
+
+                                        let mut layer_traces: Vec<LayerActivationTrace> = Vec::with_capacity(1);
+                                        Vec::push(&mut layer_traces, LayerActivationTrace {
+                                            layer: gen.trace.audit_layer,
+                                            token_pos: gen.trace.audit_pos,
+                                            hidden_dim: QWEN_HIDDEN,
+                                            inter_dim: QWEN_INTER,
+                                            hidden_in_hash: h_in,
+                                            qkv_hash: h_qkv,
+                                            ffn_hash: h_ffn,
+                                            hidden_out_hash: h_out,
+                                            layer_commit: lc,
+                                            hidden_in_preview: ss_preview_f32(&gen.trace.y_q_f32, 8usize),
+                                            hidden_out_preview: ss_preview_f32(&gen.trace.y_gate_f32, 8usize),
+                                            l2_norm_in: l2_in,
+                                            l2_norm_out: l2_out,
+                                            min_out: mn_out,
+                                            max_out: mx_out,
+                                            mean_out: mean_out,
+                                        });
+
+                                        let sid_hex = hex_32(&sreq.session_id);
+                                        let beacon_hex = hex_32(&sreq.beacon);
+                                        let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
+                                        let audit_trace_id = ss_compute_audit_trace_id(
+                                            &sreq.session_id, &sreq.beacon, &com_r_heads, &com_kv, tok_count, 0u64
+                                        );
+                                        audit_ring_push(&mut audit_ring, AuditTraceEntry {
+                                            audit_trace_id: audit_trace_id.clone(),
+                                            session_id_hex: sid_hex.clone(),
+                                            beacon_hex: beacon_hex,
+                                            model_name: String::from("Qwen2.5-7B-Instruct-FP8-dynamic"),
+                                            n_layers: QWEN_LAYERS,
+                                            hidden_dim: QWEN_HIDDEN,
+                                            inter_dim: QWEN_INTER,
+                                            prompt_tokens: pn,
+                                            token_count: tok_count,
+                                            surprisal_millibits: 0u64,
+                                            target_layer: gen.trace.audit_layer,
+                                            target_token_pos: gen.trace.audit_pos,
+                                            com_r_heads: com_r_heads,
+                                            com_kv: com_kv,
+                                            layer_traces: layer_traces,
+                                        });
+
                                         let inf_ms = (monotonic() - t_inf) / 1000000i64;
-                                        println(("[serve-qwen] " + (clean_ids.len() as i64) + " tok in " + inf_ms + " ms").as_str());
-                                        let resp = String::from("{\"object\":\"chat.completion\",\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
-                                            + json_escape_utf8(reply.as_str()).as_str()
-                                            + "\"},\"finish_reason\":\"stop\"}]}";
-                                        qs_send_json(&mut stream, 200u32, resp.as_str())
+                                        println(("[serve-qwen] " + (tok_count as i64) + " tok in " + inf_ms + " ms | layer=" + (gen.trace.audit_layer as i64)).as_str());
+
+                                        if(sreq.stream) {
+                                            ss_send_sse_headers(&mut stream);
+                                            ss_send_sse_role_chunk(&mut stream, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic");
+                                            let mut pending: Vec<u8> = Vec::new();
+                                            for(0..clean_ids.len()) { k =>
+                                                ss_flush_stream_token(
+                                                    &mut stream, &qwen_tok, clean_ids[k], &mut pending,
+                                                    req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic"
+                                                )
+                                            };
+                                            ss_send_sse_final_chunk(
+                                                &mut stream, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic",
+                                                pn, tok_count, 0u64, 0.0f32, false,
+                                                sid_hex.as_str(), audit_trace_id.as_str()
+                                            )
+                                        } else {
+                                            let reply = ss_trim(qwen_decode_tokens_to_string(&qwen_tok, &clean_ids).as_str());
+                                            let qs = ss_format_quod_sampling_json(
+                                                0u64, tok_count, 0.0f32, false,
+                                                sid_hex.as_str(), audit_trace_id.as_str()
+                                            );
+                                            let total_tokens = pn + tok_count;
+                                            let resp = String::from("{\"id\":\"") + req_id.as_str()
+                                                + "\",\"object\":\"chat.completion\",\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+                                                + json_escape_utf8(reply.as_str()).as_str()
+                                                + "\"},\"finish_reason\":\"stop\"}]"
+                                                + ",\"usage\":{\"prompt_tokens\":" + u64_to_decimal_string(pn as u64).as_str()
+                                                + ",\"completion_tokens\":" + u64_to_decimal_string(tok_count as u64).as_str()
+                                                + ",\"total_tokens\":" + u64_to_decimal_string(total_tokens as u64).as_str() + "}"
+                                                + ",\"quod_sampling\":" + qs.as_str() + "}";
+                                            ss_send_json(&mut stream, 200u32, resp.as_str())
+                                        }
                                     },
-                                Err(_) => qs_send_json(&mut stream, 400u32, "{\"error\":\"Invalid JSON\"}")
+                                Err(_) => ss_send_json(&mut stream, 400u32, "{\"error\":\"Invalid JSON\"}")
                             }
                         } else {
-                            qs_send_json(&mut stream, 404u32, "{\"error\":\"Not found\"}")
+                            ss_send_json(&mut stream, 404u32, "{\"error\":\"Not found\"}")
                         },
                     None => ()
                 },

@@ -9,6 +9,11 @@
 //     in ~150 ms, runs warp-per-output sm_86 CUDA GEMV across all 8 layers +
 //     50,257-vocab lm_head (~50-200 ms for a full story!), and automatically
 //     evicts all GPU buffers + CUDA context after `idle_unload_secs` of idle!
+//   - Real BLAKE3-DRBG beacon-seeded multinomial sampling (`temperature > 0`)
+//     with exact real Shannon surprisal in millibits (`round(-log2(p) * 1000)`)
+//   - True token-by-token live SSE streaming (`"stream": true`)
+//   - Bounded 16-slot host-RAM activation trace ring buffer & `POST /v1/audit-trace`
+//     (persists even after GPU auto-evicts back to 0 MB VRAM!)
 // ============================================================================
 
 use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
@@ -19,18 +24,26 @@ use std::gpu::{
     gpu_shfl_down_f32, gpu_f32_add, gpu_f32_fma,
 };
 use std::host::{println, eprintln, exit, monotonic, Console, Process, ProcessEnvironment, Clock, FileRead};
-use std::intrinsics::{int_and, int_or, ptr_address, ptr_const};
+use std::intrinsics::{int_or};
 use std::json::{Json};
 use std::net::{TcpListener, TcpStream, Net};
 use std::reactor::{Epoll, EPOLLIN, EPOLLERR, EPOLLHUP, set_nonblocking};
 use std::vec::{Vec};
 
-use qwen_tok::{qwen_tokenizer_load, qwen_encode_text, qwen_decode_tokens_to_string};
+use hash::{b3_hash, hex_32};
+use qwen_tok::{QwenTokenizer, qwen_tokenizer_load, qwen_encode_text, qwen_decode_tokens_to_string};
 use sidecar::{json_escape_utf8};
-use genesis_config::{parse_u64_strict};
+use genesis_config::{u64_to_decimal_string, parse_u64_strict};
 use stories_server::{
-    StoriesModel, load_stories_model, st_ln_1, st_gelu,
-    ss_trim, ss_send_json, ss_read_http, ss_extract_prompt, ss_extract_max_tokens,
+    StoriesModel, StoriesSamplingReq, LayerActivationTrace, AuditTraceEntry, AuditTraceRing,
+    load_stories_model, st_ln_1, st_gelu,
+    sample_token_beacon_seeded,
+    audit_ring_new, audit_ring_push, ss_capture_layer_trace, ss_roll_commit,
+    ss_compute_audit_trace_id, ss_handle_audit_trace_http,
+    ss_trim, ss_format_f64_fixed, ss_send_json, ss_read_http,
+    ss_extract_prompt, ss_extract_max_tokens, ss_extract_sampling_req,
+    ss_format_quod_sampling_json, ss_send_sse_headers, ss_send_sse_role_chunk,
+    ss_flush_stream_token, ss_send_sse_final_chunk,
 };
 
 #[link(name = "m")]
@@ -231,15 +244,18 @@ fn gpu_gemv_run(
     out
 }
 
-fn stories_gpu_forward_step(
+fn stories_gpu_forward_step_traced(
     m: &StoriesModel,
     g: &StoriesGpuResident,
     tok_id: u32,
     pos: usize,
     k_cache: &mut Vec<Vec<f32>>,
     v_cache: &mut Vec<Vec<f32>>,
-    compute_logits: Bool
-) -> u32 {
+    compute_logits: Bool,
+    com_r_heads: &mut [u8; 32],
+    com_kv: &mut [u8; 32],
+    layer_traces: &mut Vec<LayerActivationTrace>
+) -> Option<Vec<f32>> {
     let h = m.hidden;
     let nh = m.n_heads;
     let hd = h / nh;
@@ -255,6 +271,7 @@ fn stories_gpu_forward_step(
     for(0..m.n_layers) { l =>
         let ly = &m.layers[l];
         let gly = &g.layers[l];
+        let x_in = x.clone();
         let h1 = st_ln_1(&x, &ly.ln1_w, &ly.ln1_b, h);
         let q = gpu_gemv_run(g, &gly.d_q_w, &h1, &g.d_dummy_b, 0u32, h, h);
         let k = gpu_gemv_run(g, &gly.d_k_w, &h1, &g.d_dummy_b, 0u32, h, h);
@@ -305,47 +322,77 @@ fn stories_gpu_forward_step(
         let mut ff = gpu_gemv_run(g, &gly.d_fc_w, &h2, &gly.d_fc_b, 1u32, h, m.inter);
         for(0..m.inter) { i => ff[i] = st_gelu(ff[i]) };
         let ff_out = gpu_gemv_run(g, &gly.d_proj_w, &ff, &gly.d_proj_b, 1u32, m.inter, h);
-        for(0..h) { i => x[i] = x[i] + ff_out[i] }
+        for(0..h) { i => x[i] = x[i] + ff_out[i] };
+
+        let lt = ss_capture_layer_trace(l, pos, h, m.inter, &x_in, &q, &k, &v, &ff_out, &x);
+        *com_r_heads = ss_roll_commit("QUOD-RHEADS-STEP-V1", com_r_heads, l, pos, &lt.hidden_out_hash);
+        *com_kv = ss_roll_commit("QUOD-KV-STEP-V1", com_kv, l, pos, &lt.qkv_hash);
+        Vec::push(layer_traces, lt)
     };
 
     if(not(compute_logits)) {
-        return(0u32, @stories_gpu_forward_step)
+        return(None, @stories_gpu_forward_step_traced)
     };
 
     let xn = st_ln_1(&x, &m.ln_f_w, &m.ln_f_b, h);
     let logits = gpu_gemv_run(g, &g.d_wte, &xn, &g.d_dummy_b, 0u32, h, m.vocab_size);
-    let mut best_id = 0u32;
-    let mut best_v = -1000000000.0f32;
-    for(0..m.vocab_size) { vid =>
-        if(logits[vid] > best_v) {
-            best_v = logits[vid];
-            best_id = vid as u32
-        };
-    };
-    best_id
+    Some(logits)
 }
 
-fn stories_gpu_generate(
+fn stories_gpu_generate_and_respond(
+    stream: &mut TcpStream,
     m: &StoriesModel,
     g: &StoriesGpuResident,
+    tok: &QwenTokenizer,
     prompt_ids: &Vec<u32>,
-    max_new: usize
-) -> Vec<u32> {
+    max_new: usize,
+    req: &StoriesSamplingReq,
+    audit_ring: &mut AuditTraceRing
+) -> (usize, u64) / {Net} {
     let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(m.n_layers);
     let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(m.n_layers);
     for(0..m.n_layers) { _ =>
         Vec::push(&mut k_cache, Vec::new());
         Vec::push(&mut v_cache, Vec::new())
     };
+
+    let sid_hex = hex_32(&req.session_id);
+    let beacon_hex = hex_32(&req.beacon);
+    let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
+    let beacon_seeded = req.temperature > 0.000001f32;
+
+    let mut com_r_heads = b3_hash("QUOD-RHEADS-INIT-V1-TINYSTORIES".as_bytes());
+    let mut com_kv = b3_hash("QUOD-KV-INIT-V1-TINYSTORIES".as_bytes());
+    let mut layer_traces: Vec<LayerActivationTrace> = Vec::new();
+    let mut pending_utf8: Vec<u8> = Vec::new();
+
+    if(req.stream) {
+        ss_send_sse_headers(stream);
+        ss_send_sse_role_chunk(stream, req_id.as_str(), "TinyStories-8M")
+    };
+
     let mut pos = 0usize;
     let mut next_tok = 50256u32;
+    let mut next_step_mb = 0u64;
     let pn = prompt_ids.len();
     for(0..pn) { i =>
         let is_last = (i + 1usize) == pn;
-        next_tok = stories_gpu_forward_step(m, g, prompt_ids[i], pos, &mut k_cache, &mut v_cache, is_last);
+        let logits_opt = stories_gpu_forward_step_traced(
+            m, g, prompt_ids[i], pos, &mut k_cache, &mut v_cache, is_last,
+            &mut com_r_heads, &mut com_kv, &mut layer_traces
+        );
+        match(logits_opt) {
+            Some(logits) =>
+                let (t_id, mb) = sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, 0u32);
+                next_tok = t_id;
+                next_step_mb = mb,
+            None => ()
+        };
         pos = pos + 1usize
     };
+
     let mut generated: Vec<u32> = Vec::with_capacity(max_new);
+    let mut total_surprisal = 0u64;
     let mut step = 0usize;
     let mut done = false;
     while({ step < max_new and { not(done) } and { pos < m.max_pos } }) {
@@ -353,14 +400,76 @@ fn stories_gpu_generate(
             done = true
         } else {
             Vec::push(&mut generated, next_tok);
+            total_surprisal = total_surprisal + next_step_mb;
+            if(req.stream) {
+                ss_flush_stream_token(stream, tok, next_tok, &mut pending_utf8, req_id.as_str(), "TinyStories-8M")
+            };
             step = step + 1usize;
-            if(step < max_new) {
-                next_tok = stories_gpu_forward_step(m, g, next_tok, pos, &mut k_cache, &mut v_cache, true);
+            if(step < max_new and { pos < m.max_pos }) {
+                let logits_opt = stories_gpu_forward_step_traced(
+                    m, g, next_tok, pos, &mut k_cache, &mut v_cache, true,
+                    &mut com_r_heads, &mut com_kv, &mut layer_traces
+                );
+                match(logits_opt) {
+                    Some(logits) =>
+                        let (t_id, mb) = sample_token_beacon_seeded(&logits, req.temperature, &req.beacon, &req.session_id, step as u32);
+                        next_tok = t_id;
+                        next_step_mb = mb,
+                    None => done = true
+                };
                 pos = pos + 1usize
             };
         }
     };
-    generated
+
+    let tok_count = generated.len();
+    let audit_trace_id = ss_compute_audit_trace_id(
+        &req.session_id, &req.beacon, &com_r_heads, &com_kv, tok_count, total_surprisal
+    );
+    let target_layer = (req.beacon[0] as usize) % m.n_layers;
+    let target_pos = if(pn > 0usize) { pn - 1usize } else { 0usize };
+    audit_ring_push(audit_ring, AuditTraceEntry {
+        audit_trace_id: audit_trace_id.clone(),
+        session_id_hex: sid_hex.clone(),
+        beacon_hex: beacon_hex,
+        model_name: String::from("TinyStories-8M"),
+        n_layers: m.n_layers,
+        hidden_dim: m.hidden,
+        inter_dim: m.inter,
+        prompt_tokens: pn,
+        token_count: tok_count,
+        surprisal_millibits: total_surprisal,
+        target_layer: target_layer,
+        target_token_pos: target_pos,
+        com_r_heads: com_r_heads,
+        com_kv: com_kv,
+        layer_traces: layer_traces,
+    });
+
+    if(req.stream) {
+        ss_send_sse_final_chunk(
+            stream, req_id.as_str(), "TinyStories-8M", pn, tok_count,
+            total_surprisal, req.temperature, beacon_seeded,
+            sid_hex.as_str(), audit_trace_id.as_str()
+        )
+    } else {
+        let reply = ss_trim(qwen_decode_tokens_to_string(tok, &generated).as_str());
+        let qs = ss_format_quod_sampling_json(
+            total_surprisal, tok_count, req.temperature, beacon_seeded,
+            sid_hex.as_str(), audit_trace_id.as_str()
+        );
+        let total_tokens = pn + tok_count;
+        let resp = String::from("{\"id\":\"") + req_id.as_str()
+            + "\",\"object\":\"chat.completion\",\"model\":\"TinyStories-8M\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+            + json_escape_utf8(reply.as_str()).as_str()
+            + "\"},\"finish_reason\":\"stop\"}]"
+            + ",\"usage\":{\"prompt_tokens\":" + u64_to_decimal_string(pn as u64).as_str()
+            + ",\"completion_tokens\":" + u64_to_decimal_string(tok_count as u64).as_str()
+            + ",\"total_tokens\":" + u64_to_decimal_string(total_tokens as u64).as_str() + "}"
+            + ",\"quod_sampling\":" + qs.as_str() + "}";
+        ss_send_json(stream, 200u32, resp.as_str())
+    };
+    (tok_count, total_surprisal)
 }
 
 // ============================================================================
@@ -428,9 +537,12 @@ pub fn cli_serve_stories_gpu(argv: &Vec<String>) / {Console, Process, ProcessEnv
     println(("  Model Dir        : " + model_dir.as_str() + " (host RAM loaded in " + load_ms + " ms)").as_str());
     println(("  GPU Policy       : Lazy load on inference -> auto-evict to 0 MB VRAM after " + (idle_unload_secs as i64) + "s idle").as_str());
     println(("  Endpoint         : http://" + listen_addr.as_str() + "/v1/chat/completions").as_str());
+    println(("  Audit API        : http://" + listen_addr.as_str() + "/v1/audit-trace").as_str());
     println("========================================================================");
 
     let mut gpu_opt: Option<StoriesGpuResident> = None;
+    let mut audit_ring = audit_ring_new();
+    let mut req_seq = 1u64;
     let mut last_req_ns = monotonic();
     let idle_limit_ns = (idle_unload_secs as i64) * 1000000000i64;
 
@@ -448,8 +560,10 @@ pub fn cli_serve_stories_gpu(argv: &Vec<String>) / {Console, Process, ProcessEnv
                                         Some((method, path, body)) =>
                                             if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
                                                 let loaded_s = if(gpu_opt.is_some()) { "true" } else { "false" };
-                                                let hresp = String::from("{\"ok\":true,\"model\":\"TinyStories-8M\",\"gpu_loaded\":") + loaded_s + "}";
+                                                let hresp = String::from("{\"ok\":true,\"model\":\"TinyStories-8M\",\"gpu_loaded\":") + loaded_s + ",\"sampling\":\"beacon-drbg-v1\",\"streaming\":true,\"audit_trace\":true}";
                                                 ss_send_json(&mut stream, 200u32, hresp.as_str())
+                                            } else if(method.as_str() == "POST" and { path.as_str() == "/v1/audit-trace" }) {
+                                                ss_handle_audit_trace_http(&mut stream, body.as_str(), &audit_ring)
                                             } else if(method.as_str() == "POST" and { path.as_str() == "/v1/chat/completions" }) {
                                                 match(Json::parse(body.as_str())) {
                                                     Ok(obj) =>
@@ -458,6 +572,8 @@ pub fn cli_serve_stories_gpu(argv: &Vec<String>) / {Console, Process, ProcessEnv
                                                             ss_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
                                                         } else {
                                                             let max_toks = ss_extract_max_tokens(&obj);
+                                                            let sreq = ss_extract_sampling_req(&obj, prompt.as_str(), req_seq);
+                                                            req_seq = req_seq + 1u64;
                                                             if(gpu_opt.is_none()) {
                                                                 let tg0 = monotonic();
                                                                 gpu_opt = stories_gpu_load(&model);
@@ -470,15 +586,12 @@ pub fn cli_serve_stories_gpu(argv: &Vec<String>) / {Console, Process, ProcessEnv
                                                                     let t_inf = monotonic();
                                                                     let mut pids = qwen_encode_text(&tok, prompt.as_bytes());
                                                                     if(pids.len() == 0usize) { Vec::push(&mut pids, 50256u32) };
-                                                                    let gen_ids = stories_gpu_generate(&model, g, &pids, max_toks);
-                                                                    let reply = ss_trim(qwen_decode_tokens_to_string(&tok, &gen_ids).as_str());
+                                                                    let (ntok, surprisal_mb) = stories_gpu_generate_and_respond(
+                                                                        &mut stream, &model, g, &tok, &pids, max_toks, &sreq, &mut audit_ring
+                                                                    );
                                                                     let inf_ms = (monotonic() - t_inf) / 1000000i64;
                                                                     last_req_ns = monotonic();
-                                                                    println(("[serve-stories-gpu] " + (gen_ids.len() as i64) + " tok in " + inf_ms + " ms on RTX GPU").as_str());
-                                                                    let resp = String::from("{\"object\":\"chat.completion\",\"model\":\"TinyStories-8M\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
-                                                                        + json_escape_utf8(reply.as_str()).as_str()
-                                                                        + "\"},\"finish_reason\":\"stop\"}]}";
-                                                                    ss_send_json(&mut stream, 200u32, resp.as_str()),
+                                                                    println(("[serve-stories-gpu] " + (ntok as i64) + " tok in " + inf_ms + " ms on RTX GPU | temp=" + ss_format_f64_fixed(sreq.temperature as f64, 2usize).as_str() + " | surprisal=" + (surprisal_mb as i64) + " mbit | stream=" + (if(sreq.stream) { "true" } else { "false" })).as_str()),
                                                                 None =>
                                                                     ss_send_json(&mut stream, 500u32, "{\"error\":\"Failed to load TinyStories-8M onto GPU\"}")
                                                             }
