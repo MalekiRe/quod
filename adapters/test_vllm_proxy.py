@@ -1108,8 +1108,38 @@ def main() -> None:
         assert_eq(st_plp_tr, 404, "mid-stream exception MUST NOT record a trace")
         print("  [PASS] 16. Malformed SSE JSON & mid-stream exception emit NO [DONE]/quod_sampling and record NO trace (Astra R2 M17)")
 
+        # 17. [Fable B M4] Explicit `--model` (`cfg.default_model`) ALWAYS overrides incoming `model` field!
+        cfg_override_model = QuodVllmProxyConfig(
+            upstream=f"http://127.0.0.1:{mock_port}",
+            default_model="Qwen/Qwen2.5-7B-Instruct-FP8",
+            ingest_token=ingest_token,
+        )
+        srv_ovm = create_proxy_server("127.0.0.1:0", cfg_override_model)
+        port_ovm = srv_ovm.server_address[1]
+        t_ovm = threading.Thread(target=srv_ovm.serve_forever, daemon=True)
+        t_ovm.start()
+        try:
+            _post_json(
+                f"http://127.0.0.1:{port_ovm}/v1/chat/completions",
+                {
+                    "model": "Qwen2.5-7B-Instruct-FP8-dynamic",
+                    "messages": [{"role": "user", "content": "Override model label test"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                },
+            )
+            assert_eq(
+                seen[-1].get("model"),
+                "Qwen/Qwen2.5-7B-Instruct-FP8",
+                "explicit --model overrides incoming Quod canonical model label before upstream",
+            )
+        finally:
+            srv_ovm.shutdown()
+            srv_ovm.server_close()
+        print("  [PASS] 17. Explicit --model ALWAYS overrides incoming model field before upstream (Fable B M4)")
+
         print("============================================================================")
-        print("  ALL 16 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 17 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()

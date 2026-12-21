@@ -982,7 +982,9 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             # Strict OpenAI key allowlist: strips Quod-only keys AND surprisal-gaming parameters
             # (logit_bias, top_k, top_p, presence_penalty, frequency_penalty, min_p, etc.)
             up_body = {k: v for k, v in body.items() if k in ALLOWED_OPENAI_KEYS}
-            if cfg.default_model and not up_body.get("model"):
+            # [Fable B M4] Always apply explicit `--model` override so upstream vLLM/SGLang
+            # receives its served model ID instead of Quod's canonical label!
+            if cfg.default_model:
                 up_body["model"] = cfg.default_model
             up_body["n"] = 1
             up_body["temperature"] = temperature
@@ -1320,7 +1322,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--listen", default="127.0.0.1:8089", help="Loopback bind address (default: 127.0.0.1:8089)")
     parser.add_argument("--upstream", required=True, help="Upstream vLLM/SGLang OpenAI URL (e.g. http://127.0.0.1:8000)")
     parser.add_argument("--quod-node", default=None, help="Optional Quod node RPC URL (e.g. http://127.0.0.1:8545)")
-    parser.add_argument("--model", default=None, help="Optional default model name override")
+    parser.add_argument("--model", default=None, help="Explicit upstream model name override (replaces incoming model when set)")
     parser.add_argument("--n-layers", type=int, default=28, help="Model layer count for audit traces (default: 28)")
     parser.add_argument("--hidden-dim", type=int, default=3584, help="Model hidden dim (default: 3584)")
     parser.add_argument("--inter-dim", type=int, default=18944, help="Model FFN intermediate dim (default: 18944)")

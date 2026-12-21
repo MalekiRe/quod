@@ -36,7 +36,7 @@ Passphrases are read exclusively from the `QUOD_WALLET_PASS` environment variabl
 ```bash
 export QUOD_WALLET_PASS="choose-a-strong-passphrase"
 mkdir -p ~/.local/share/quod
-quod-cpu keygen ~/.local/share/quod/quod.wallet --network mainnet
+quod-cpu keygen ~/.local/share/quod/wallet.qod --network mainnet
 unset QUOD_WALLET_PASS
 ```
 
@@ -103,14 +103,21 @@ quod serve-qwen \
 
 ### Option C: External `vLLM` / `SGLang` / `llama-server` Proxy
 
-Point `quod-cpu node` at any loopback OpenAI-compatible inference server (and use `adapters/` for sidecar verification hooks):
+Point `quod-cpu node` at any loopback OpenAI-compatible inference server via `adapters/quod_vllm_proxy.py` (pass `--model <served-vllm-model>` so the proxy maps Quod's canonical model label onto the exact model name served by vLLM/SGLang):
 
 ```bash
-# Example: vLLM bound strictly to loopback
-vllm serve Qwen/Qwen2.5-7B-Instruct-FP8-dynamic \
-  --host 127.0.0.1 --port 8088
+# 1. Example: vLLM bound strictly to loopback
+vllm serve Qwen/Qwen2.5-7B-Instruct-FP8 \
+  --host 127.0.0.1 --port 8000
 
-# Point the Quod node at it
+# 2. Start the Quod adapter proxy with explicit --model <served-vllm-model>
+python3 adapters/quod_vllm_proxy.py \
+  --listen 127.0.0.1:8088 \
+  --upstream http://127.0.0.1:8000 \
+  --quod-node http://127.0.0.1:8545 \
+  --model Qwen/Qwen2.5-7B-Instruct-FP8
+
+# 3. Point the Quod node at the proxy
 quod-cpu node --network mainnet --backend-url http://127.0.0.1:8088/v1/chat/completions
 ```
 
@@ -122,7 +129,7 @@ Once your wallet is unlocked and funded (or bootstrapping via PoR storage), enab
 
 Your local Quod node exposes a drop-in OpenAI-compatible API on loopback (`http://127.0.0.1:8545/v1`) that transparently routes prompts through post-quantum ML-KEM-768 + XChaCha20-Poly1305 tunnels and verifies every SLH-DSA `InferenceReceipt`.
 
-1. Unlock your wallet and copy your local API key (`quod-sk-...`) from the **Node** tab in `quod-desktop` (or read `<datadir>/api.key`, mode `0600`).
+1. Unlock your wallet and copy your local API key (`quod-sk-...`) from the **Node** tab in `quod-desktop` (or read `<datadir>/api_key`, mode `0600`).
 2. Configure your client:
 
 ### Python (`openai` SDK)
