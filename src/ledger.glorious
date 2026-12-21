@@ -500,7 +500,11 @@ pub struct Mempool {
     pub finality_ckpt: Option<Ledger>,
     pub rejected_hashes: Vec<[u8; 32]>,
     pub last_reorg_disconnected_gov_ops: Vec<GovernanceOp>,
+    pub pending_por_leaf_hashes: Vec<[u8; 32]>,
+    pub pending_por_replica_ids: Vec<[u8; 32]>,
 }
+
+pub const MAX_PENDING_POR_LEAVES: usize = 64usize;
 
 // ---- Deep Clone Helpers ----
 
@@ -3587,6 +3591,8 @@ pub fn mempool_new() -> Mempool {
         finality_ckpt: None,
         rejected_hashes: Vec::new(),
         last_reorg_disconnected_gov_ops: Vec::new(),
+        pending_por_leaf_hashes: Vec::new(),
+        pending_por_replica_ids: Vec::new(),
     }
 }
 
@@ -4419,7 +4425,56 @@ fn hash_vec_contains_32(hashes: &Vec<[u8; 32]>, target: &[u8; 32]) -> Bool {
     false
 }
 
+// [FP9 Fable R8 MEDIUM-1] Bounded FIFO memoization of leaves waiting on an unregistered PoR replica_id.
+// Prevents quadratic O(L * 1152) replay stalls while keeping honest pending PoR revival 100% exact!
+fn cm_pending_por_is_still_blocked(cm: &ChainManager, leaf_hash: &[u8; 32]) -> Bool {
+    let n = Vec::len(&cm.mempool.pending_por_leaf_hashes);
+    for(0..n) { i =>
+        if(ct_eq_32(&cm.mempool.pending_por_leaf_hashes[i], leaf_hash)) {
+            return(ledger_find_por_replica(&cm.active, &cm.mempool.pending_por_replica_ids[i]).is_none(), @cm_pending_por_is_still_blocked)
+        };
+    };
+    false
+}
+
+fn cm_pending_por_remove(cm: &mut ChainManager, leaf_hash: &[u8; 32]) {
+    let n = Vec::len(&cm.mempool.pending_por_leaf_hashes);
+    if(n == 0usize) {
+        return((), @cm_pending_por_remove)
+    };
+    let mut new_h: Vec<[u8; 32]> = Vec::with_capacity(n);
+    let mut new_r: Vec<[u8; 32]> = Vec::with_capacity(n);
+    for(0..n) { i =>
+        if(not(ct_eq_32(&cm.mempool.pending_por_leaf_hashes[i], leaf_hash))) {
+            Vec::push(&mut new_h, cm.mempool.pending_por_leaf_hashes[i]);
+            Vec::push(&mut new_r, cm.mempool.pending_por_replica_ids[i])
+        };
+    };
+    cm.mempool.pending_por_leaf_hashes = new_h;
+    cm.mempool.pending_por_replica_ids = new_r;
+}
+
+fn cm_pending_por_record(cm: &mut ChainManager, leaf_hash: [u8; 32], replica_id: [u8; 32]) {
+    cm_pending_por_remove(cm, &leaf_hash);
+    if(Vec::len(&cm.mempool.pending_por_leaf_hashes) >= MAX_PENDING_POR_LEAVES) {
+        let evicted_h = cm.mempool.pending_por_leaf_hashes[0];
+        let n = Vec::len(&cm.mempool.pending_por_leaf_hashes);
+        let mut new_h: Vec<[u8; 32]> = Vec::with_capacity(MAX_PENDING_POR_LEAVES);
+        let mut new_r: Vec<[u8; 32]> = Vec::with_capacity(MAX_PENDING_POR_LEAVES);
+        for(1..n) { i =>
+            Vec::push(&mut new_h, cm.mempool.pending_por_leaf_hashes[i]);
+            Vec::push(&mut new_r, cm.mempool.pending_por_replica_ids[i])
+        };
+        cm.mempool.pending_por_leaf_hashes = new_h;
+        cm.mempool.pending_por_replica_ids = new_r;
+        let _ = cm_remove_block_by_hash(cm, &evicted_h);
+    };
+    Vec::push(&mut cm.mempool.pending_por_leaf_hashes, leaf_hash);
+    Vec::push(&mut cm.mempool.pending_por_replica_ids, replica_id);
+}
+
 fn cm_remove_block_by_hash(cm: &mut ChainManager, target: &[u8; 32]) -> Bool {
+    cm_pending_por_remove(cm, target);
     match(cm_find_block_idx(cm, target)) {
         Some(idx) =>
             if(idx == 0usize) {
@@ -4606,6 +4661,8 @@ pub fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 
                         };,
                     None => ()
                 };
+                let evicted_h_disc = cm.all_hashes[evict_idx];
+                cm_pending_por_remove(cm, &evicted_h_disc);
                 let _ = Vec::swap_remove(&mut cm.all_blocks, evict_idx);
                 let _ = Vec::swap_remove(&mut cm.all_hashes, evict_idx);
                 let _ = Vec::swap_remove(&mut conn, evict_idx);
@@ -4703,6 +4760,8 @@ pub fn cm_store_block_bounded(cm: &mut ChainManager, blk: Block, blk_hash: [u8; 
         if(not(found)) {
             return(false, @cm_store_block_bounded)
         };
+        let evicted_h_cap = cm.all_hashes[evict_idx];
+        cm_pending_por_remove(cm, &evicted_h_cap);
         let _ = Vec::swap_remove(&mut cm.all_blocks, evict_idx);
         let _ = Vec::swap_remove(&mut cm.all_hashes, evict_idx);
     };
@@ -4729,15 +4788,15 @@ fn ledger_extract_block_por_replica_id(blk: &Block) -> Option<[u8; 32]> {
     }
 }
 
-// [Astra R2 H4, Fable HIGH-4, & FP8 Astra #3] Replay candidate branch sequentially from canonical finality snapshot
-// (or genesis for shallow chains) and return the longest valid connected prefix PLUS invalid hashes!
-// Orphans failing specifically due to an unregistered PoR `replica_id` are PRESERVED (NOT added to `invalid_hashes`)!
+// [Astra R2 H4, Fable HIGH-4, FP8 Astra #3, & FP9 Fable R8 MEDIUM-1] Replay candidate branch sequentially
+// from canonical finality snapshot (or genesis for shallow chains) and return the longest valid connected
+// prefix, invalid hashes, AND optional unregistered PoR `replica_id` that blocked the stopping block!
 fn validate_branch_longest_valid_prefix(
     genesis: &GenesisConfig,
     base_ledger: &Ledger,
     ckpt_opt: &Option<Ledger>,
     branch: &Vec<Block>,
-) -> (Option<Ledger>, Vec<[u8; 32]>) {
+) -> (Option<Ledger>, Vec<[u8; 32]>, Option<[u8; 32]>) {
     let mut scratch = match(ckpt_opt) {
         Some(ck) =>
             if(Vec::len(branch) > 0usize
@@ -4761,26 +4820,34 @@ fn validate_branch_longest_valid_prefix(
     let mut invalid_hashes: Vec<[u8; 32]> = Vec::new();
     let mut hit_invalid = false;
     let mut stopped_pending_por = false;
+    let mut pending_por_rid_opt: Option<[u8; 32]> = None;
     for(0..Vec::len(branch)) { i =>
         let blk_ref = &branch[i];
         if(not(hit_invalid) and { not(stopped_pending_por) }) {
             if(ledger_apply_block(&mut scratch, blk_ref)) {
                 valid_count = valid_count + 1usize
             } else {
-                let waiting_for_por_reg = if(blk_ref.consensus_kind == CONSENSUS_KIND_POR) {
+                let missing_rid_opt: Option<[u8; 32]> = if(blk_ref.consensus_kind == CONSENSUS_KIND_POR) {
                     match(ledger_extract_block_por_replica_id(blk_ref)) {
-                        Some(rid) => ledger_find_por_replica(&scratch, &rid).is_none(),
-                        None => false
+                        Some(rid) =>
+                            if(ledger_find_por_replica(&scratch, &rid).is_none()) {
+                                Some(rid)
+                            } else {
+                                None
+                            },
+                        None => None
                     }
                 } else {
-                    false
+                    None
                 };
-                if(waiting_for_por_reg) {
-                    stopped_pending_por = true
-                } else {
-                    hit_invalid = true;
-                    let bad_h = block_header_hash(&blk_ref.header);
-                    Vec::push(&mut invalid_hashes, bad_h)
+                match(missing_rid_opt) {
+                    Some(rid) =>
+                        stopped_pending_por = true;
+                        pending_por_rid_opt = Some(rid),
+                    None =>
+                        hit_invalid = true;
+                        let bad_h = block_header_hash(&blk_ref.header);
+                        Vec::push(&mut invalid_hashes, bad_h)
                 }
             }
         } else if(hit_invalid) {
@@ -4789,9 +4856,9 @@ fn validate_branch_longest_valid_prefix(
         } else { () }
     };
     if(valid_count > 0usize) {
-        (Some(scratch), invalid_hashes)
+        (Some(scratch), invalid_hashes, pending_por_rid_opt)
     } else {
-        (None, invalid_hashes)
+        (None, invalid_hashes, pending_por_rid_opt)
     }
 }
 
@@ -4829,25 +4896,36 @@ pub fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
     let mut best_height = cm.active.height;
     let mut best_tip = cm.active.tip_hash;
     let mut invalid_to_discard: Vec<[u8; 32]> = Vec::new();
+    let mut pending_por_to_record_h: Vec<[u8; 32]> = Vec::new();
+    let mut pending_por_to_record_r: Vec<[u8; 32]> = Vec::new();
+    let mut pending_por_to_clear: Vec<[u8; 32]> = Vec::new();
 
     for(1..Vec::len(&cm.all_blocks)) { i =>
         let cand_hash = cm.all_hashes[i];
-        // [Astra H3 & R2 H4] Evaluate EVERY non-active maximal leaf tip by full canonical fork choice
-        // (cumulative_work primary, height secondary, first-seen tie-break) AND track the longest valid
-        // connected prefix so an invalid orphan descendant can NEVER suppress a valid heavier prefix!
+        // [Astra H3, R2 H4, & FP9 Fable R8 MEDIUM-1] Evaluate non-active maximal leaf tips by full
+        // canonical fork choice, skipping memoized PoR-pending leaves BEFORE tracing while their
+        // blocking `replica_id` is still unregistered in `cm.active`!
         if(not(cm_has_children(cm, &cand_hash))
             and { not(ct_eq_32(&cand_hash, &best_tip)) }
-            and { not(ct_eq_32(&cand_hash, &cm.active.tip_hash)) }) {
+            and { not(ct_eq_32(&cand_hash, &cm.active.tip_hash)) }
+            and { not(cm_pending_por_is_still_blocked(cm, &cand_hash)) }) {
             let blk_copy = clone_block(&cm.all_blocks[i]);
             match(trace_lineage_to_genesis(cm, &blk_copy)) {
                 LineageTrace::ReachedGenesis(branch) =>
                     if(not(cm_branch_exceeds_finality_depth(cm, &branch))) {
-                        let (prefix_opt, bad_hashes) = validate_branch_longest_valid_prefix(&cm.genesis, &cm.active, &cm.mempool.finality_ckpt, &branch);
+                        let (prefix_opt, bad_hashes, pending_rid_opt) = validate_branch_longest_valid_prefix(&cm.genesis, &cm.active, &cm.mempool.finality_ckpt, &branch);
                         for(0..Vec::len(&bad_hashes)) { bi =>
                             let bh = bad_hashes[bi];
                             if(not(hash_vec_contains_32(&invalid_to_discard, &bh))) {
                                 Vec::push(&mut invalid_to_discard, bh)
                             };
+                        };
+                        match(pending_rid_opt) {
+                            Some(rid) =>
+                                Vec::push(&mut pending_por_to_record_h, cand_hash);
+                                Vec::push(&mut pending_por_to_record_r, rid),
+                            None =>
+                                Vec::push(&mut pending_por_to_clear, cand_hash)
                         };
                         match(prefix_opt) {
                             Some(best_valid_ledger) =>
@@ -4860,6 +4938,8 @@ pub fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
                                 } else { () },
                             None => ()
                         }
+                    } else {
+                        Vec::push(&mut pending_por_to_clear, cand_hash)
                     };,
                 _ => ()
             }
@@ -4869,6 +4949,14 @@ pub fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
     // Discard all state-invalid orphan descendants discovered during replay
     for(0..Vec::len(&invalid_to_discard)) { di =>
         let _ = cm_remove_block_by_hash(cm, &invalid_to_discard[di]);
+    };
+    // Clear any previously-memoized leaves that are now unblocked/resolved
+    for(0..Vec::len(&pending_por_to_clear)) { ci =>
+        cm_pending_por_remove(cm, &pending_por_to_clear[ci]);
+    };
+    // Record memoized PoR-pending leaves into bounded 64-entry FIFO (evicting oldest on overflow!)
+    for(0..Vec::len(&pending_por_to_record_h)) { pi =>
+        cm_pending_por_record(cm, pending_por_to_record_h[pi], pending_por_to_record_r[pi]);
     };
 
     match(best_ledger_opt) {
