@@ -10,6 +10,7 @@
 //   6) Bitcoin BIP-9 `versionbits` Signaling + Circuit Unlock + Reorg Replay
 // ============================================================================
 
+use std::fs::{create_dir_all, read, write_file_atomic, path_exists};
 use std::host::{println, eprintln, monotonic, exit, Console, Clock, Process, FileRead, FileWrite, FileChange, FileMetadata};
 use std::intrinsics::{int_and, int_or, int_xor, int_shr};
 use std::vec::{Vec};
@@ -23,7 +24,10 @@ use challenge::{prove_por};
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, BLOCKS_PER_DAY, FOUNDER_VEST_DAYS,
     EMISSION_HALF_LIFE_DIVISOR, TX_VERSION, BLOCK_MAX_SUBSIDY, CONSENSUS_KIND_POR,
-    TxIn, TxOut, Transaction, GenesisConfig, Ledger, Block, BlockHeader,
+    GOV_OP_PROPOSE_WORKLOAD, GOV_OP_CHALLENGE_WORKLOAD, GOV_OP_RETIRE_WORKLOAD,
+    FRAUD_HASH_MISMATCH, FRAUD_LOW_RANK, FRAUD_SPARSITY,
+    ONCHAIN_WL_STATUS_ACTIVE, ONCHAIN_WL_STATUS_INVALIDATED, ONCHAIN_WL_STATUS_RETIRED,
+    TxIn, TxOut, Transaction, SlashRecord, GovernanceOp, GenesisConfig, Ledger, Block, BlockHeader,
     u128_max, checked_add_u128, checked_sub_u128,
     push_u64_le_buf, push_u128_le_buf, read_u128_le_buf,
     u128_to_decimal_string, parse_u128_decimal, format_qod_amount,
@@ -31,10 +35,20 @@ use ledger::{
     ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy,
     ledger_balance, ledger_active_bond, ledger_utxos_for_owner,
     ledger_archive_epoch_beacon, ledger_register_por_model, ledger_register_por_replica,
+    ledger_copy_registries, ledger_clone_state, ledger_find_onchain_workload_idx, ledger_active_onchain_workload_count,
+    ledger_supports_circuit, ledger_add_versionbit_deployment, ledger_total_curator_bond_utxos_for_workload,
+    ledger_apply_gov_op,
     validate_spend_tx, sign_transaction_all_inputs,
     encode_por_consensus_proof, ledger_produce_block, ledger_produce_block_with_version_bits,
+    ledger_produce_block_with_gov, ledger_apply_block, block_extract_gov_ops,
 };
-use storage::{save_chain_to_disk, load_chain_from_disk};
+use storage::{
+    BLOCKS_PER_SEGMENT, CHECKPOINT_INTERVAL,
+    TX_KIND_COINBASE, TX_KIND_SEND, TX_KIND_RECEIVE, TX_KIND_BOND,
+    save_chain_to_disk, load_chain_from_disk, append_block_to_disk,
+    serialize_blocks_log, serialize_ledger_state,
+    storage_reconstruct_wallet_txs,
+};
 use genesis_config::{
     genesis_build_mainnet, genesis_build_testnet,
     genesis_serialize_json, genesis_parse_json, genesis_verify_manifest,
@@ -62,6 +76,10 @@ use governance::{
     VersionBitDeployment, versionbit_deployment_new, versionbit_mask,
     versionbits_step_header, versionbits_recompute_from_chain,
     governance_sync_unlocked_circuits, versionbits_state_hash,
+    build_propose_workload_gov_op, build_challenge_sparsity_gov_op,
+    build_challenge_low_rank_gov_op, build_challenge_por_unavail_gov_op,
+    build_challenge_degen_output_gov_op, build_retire_workload_gov_op,
+    ledger_sync_workload_registry,
 };
 
 fn g_seed32(tag: &str, ctr: u64) -> [u8; 32] {
@@ -1214,7 +1232,483 @@ pub fn run_governance_test() / {Console, Process, Clock, FileRead, FileWrite, Fi
         "Suite 8f [A-HIGH-2]: versionbits_step_header rejects non-sequential header (height != last_height + 1)!");
 
     println(("  [PASS] Suite 8: Red-Team A Exploit Regressions (I_4, genesis, i64::MIN, BF16 Gauss, cherry-pick, double-pledge, expired bond, BIP-9) (" + fmt_gov_ms(monotonic() - t8).as_str() + ")").as_str());
+
+    // ========================================================================
+    // SUITE 9: P0 #4 — Scalable O(1) Append-Only Segmented Disk Storage (155 Blocks)
+    //   - Segment rollover (`blk00000.dat` -> `blk00001.dat`) + `index.bin`
+    //   - Periodic atomic `state_ckpt.bin` every 64 blocks + tail-only replay
+    //   - Simulated truncated-tail crash recovery on BOTH `blk00001.dat` & `index.bin`
+    //   - Legacy `blocks.bin`/`state.bin` fallback & `storage_reconstruct_wallet_txs`
+    // ========================================================================
+    let t9 = monotonic();
+    let seg_dir = "/tmp/quod-gov-test-segmented-155";
+    let mut seg_ledger = ledger_from_genesis(&fair_cfg);
+    let alice_kp = g_slh_kp("gov-seg-alice", 70u64);
+    let bob_kp   = g_slh_kp("gov-seg-bob", 71u64);
+    let rep_alice = seal_sector(&Digest { bytes: alice_kp.pk }, &por_mtree.model_id, 0u64, &por_sector0);
+    reg_gov_por_on_ledger(&mut seg_ledger, &alice_kp.pk, &por_mtree, &rep_alice);
+
+    // Save genesis cleanly via `save_chain_to_disk` (writes fresh segmented dir + checkpoint h=0)
+    check_gov(save_chain_to_disk(seg_dir, &seg_ledger), "Suite 9: Save genesis to segmented store");
+    check_gov(path_exists((String::from(seg_dir) + "/blocks/blk00000.dat").as_str())
+        and { path_exists((String::from(seg_dir) + "/blocks/index.bin").as_str()) }
+        and { path_exists((String::from(seg_dir) + "/state_ckpt.bin").as_str()) },
+        "Suite 9: Segmented layout created (blk00000.dat, index.bin, state_ckpt.bin)");
+
+    let mut sr_h154 = bytes32_zero();
+    let mut tip_h154 = bytes32_zero();
+    let mut send_amt_9 = 100u128 * ONE_QOD;
+    let mut bond_amt_9 = 50u128 * ONE_QOD;
+
+    // Produce 155 real SLH-DSA-signed PoR blocks with real coinbase, send, receive, and bond txs!
+    //   - Blocks 1..=154: save via O(1) `save_chain_to_disk` fast-path (blocks 1..100) & direct `append_block_to_disk` (blocks 101..155)
+    for(1u64..156u64) { h =>
+        let mut spend_vec: Vec<Transaction> = Vec::new();
+        let cb_opt = if(h == 1u64 or { h == 2u64 } or { h == 10u64 }) {
+            let sub = ledger_block_max_subsidy(&seg_ledger);
+            let mut cb_outs: Vec<TxOut> = Vec::new();
+            Vec::push(&mut cb_outs, TxOut {
+                amount: sub, owner_pk: alice_kp.pk, unlock_height: h + 1u64,
+                is_bond: false, bond_workload_id: bytes32_zero(),
+            });
+            Some(Transaction {
+                version: TX_VERSION, network_id: NETWORK_DEVNET, is_coinbase: true,
+                inputs: Vec::new(), outputs: cb_outs, burn: 0u128, nonce: h,
+            })
+        } else {
+            None
+        };
+        if(h == 3u64) {
+            // Alice sends 100 QOD to Bob (tests SEND for Alice + RECEIVE for Bob!)
+            let owned = ledger_utxos_for_owner(&seg_ledger, &alice_kp.pk);
+            let u0 = &owned[0];
+            let mut ins: Vec<TxIn> = Vec::new();
+            Vec::push(&mut ins, TxIn { prev_txid: u0.txid, prev_vout: u0.vout, sig: Vec::new() });
+            let mut outs: Vec<TxOut> = Vec::new();
+            Vec::push(&mut outs, TxOut {
+                amount: send_amt_9, owner_pk: bob_kp.pk, unlock_height: h,
+                is_bond: false, bond_workload_id: bytes32_zero(),
+            });
+            Vec::push(&mut outs, TxOut {
+                amount: u0.out.amount - send_amt_9 - ONE_QOD, owner_pk: alice_kp.pk, unlock_height: h,
+                is_bond: false, bond_workload_id: bytes32_zero(),
+            });
+            let mut tx = Transaction {
+                version: TX_VERSION, network_id: NETWORK_DEVNET, is_coinbase: false,
+                inputs: ins, outputs: outs, burn: ONE_QOD, nonce: 9001u64,
+            };
+            sign_transaction_all_inputs(&mut tx, &alice_kp, &g_seed16("seg-send", h));
+            Vec::push(&mut spend_vec, tx)
+        } else if(h == 4u64) {
+            // Alice creates a 50 QOD self-bond UTXO (tests BOND reconstruction!)
+            let owned = ledger_utxos_for_owner(&seg_ledger, &alice_kp.pk);
+            let mut pick_idx = 0usize;
+            for(0..Vec::len(&owned)) { k =>
+                if(owned[k].out.unlock_height <= h and { owned[k].out.amount > bond_amt_9 + ONE_QOD }) {
+                    pick_idx = k
+                };
+            };
+            let u1 = &owned[pick_idx];
+            let mut ins: Vec<TxIn> = Vec::new();
+            Vec::push(&mut ins, TxIn { prev_txid: u1.txid, prev_vout: u1.vout, sig: Vec::new() });
+            let mut outs: Vec<TxOut> = Vec::new();
+            Vec::push(&mut outs, TxOut {
+                amount: bond_amt_9, owner_pk: alice_kp.pk, unlock_height: h + 500u64,
+                is_bond: true, bond_workload_id: bytes32_zero(),
+            });
+            Vec::push(&mut outs, TxOut {
+                amount: u1.out.amount - bond_amt_9, owner_pk: alice_kp.pk, unlock_height: h,
+                is_bond: false, bond_workload_id: bytes32_zero(),
+            });
+            let mut tx = Transaction {
+                version: TX_VERSION, network_id: NETWORK_DEVNET, is_coinbase: false,
+                inputs: ins, outputs: outs, burn: 0u128, nonce: 9002u64,
+            };
+            sign_transaction_all_inputs(&mut tx, &alice_kp, &g_seed16("seg-bond", h));
+            Vec::push(&mut spend_vec, tx)
+        } else { () };
+
+        let d_eta = Digest { bytes: seg_ledger.beacon_eta };
+        let por = prove_por(&rep_alice, &por_mtree, &synth_model, &d_eta, 4u32);
+        let cp = encode_por_consensus_proof(4u32, &por);
+        let blk = match(ledger_produce_block(&mut seg_ledger, &alice_kp, cb_opt, &spend_vec, CONSENSUS_KIND_POR, &cp, 1770000000u64 + h * 60u64)) {
+            Some(b) => b,
+            None => check_gov(false, "Suite 9: Produce segmented PoR block"); exit(1i32)
+        };
+        if(h <= 100u64) {
+            check_gov(save_chain_to_disk(seg_dir, &seg_ledger), "Suite 9: O(1) save_chain_to_disk fast-path")
+        } else {
+            check_gov(append_block_to_disk(seg_dir, &blk, &seg_ledger), "Suite 9: Direct O(1) append_block_to_disk")
+        };
+        if(h == 154u64) {
+            sr_h154 = ledger_state_root(&seg_ledger);
+            tip_h154 = seg_ledger.tip_hash
+        };
+    };
+
+    // 9a. Verify segment rollover occurred (blk00000.dat for 0..127, blk00001.dat for 128..155) & index size = 156 * 64!
+    let p_seg0 = String::from(seg_dir) + "/blocks/blk00000.dat";
+    let p_seg1 = String::from(seg_dir) + "/blocks/blk00001.dat";
+    let p_idx  = String::from(seg_dir) + "/blocks/index.bin";
+    check_gov(BLOCKS_PER_SEGMENT == 128u64 and { CHECKPOINT_INTERVAL == 64u64 }, "Suite 9a: Segment/checkpoint constants");
+    check_gov(path_exists(p_seg0.as_str()) and { path_exists(p_seg1.as_str()) },
+        "Suite 9a: Segment rollover created BOTH blk00000.dat and blk00001.dat across 155 blocks!");
+    let idx_bytes_9 = match(read(p_idx.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+    check_gov(Vec::len(&idx_bytes_9) == 156usize * 64usize, "Suite 9a: index.bin exact 156 * 64 bytes");
+
+    // 9b. Fast cold reload from checkpoint (height 128) + 27 tail blocks (129..=155)!
+    let t9_reload = monotonic();
+    let seg_reloaded = match(load_chain_from_disk(seg_dir)) {
+        Some(l) => l,
+        None => check_gov(false, "Suite 9b: Cold reload 155-block segmented chain"); exit(1i32)
+    };
+    let reload_ms = monotonic() - t9_reload;
+    check_gov(seg_reloaded.height == 155u64
+        and { ct_eq_32(&seg_reloaded.tip_hash, &seg_ledger.tip_hash) }
+        and { ct_eq_32(&ledger_state_root(&seg_reloaded), &ledger_state_root(&seg_ledger)) }
+        and { ledger_balance(&seg_reloaded, &bob_kp.pk).liquid_unlocked == send_amt_9 }
+        and { ledger_active_bond(&seg_reloaded, &alice_kp.pk) == bond_amt_9 },
+        "Suite 9b: Cold reload from checkpoint(128) + 27 tail blocks is BIT-EXACT!");
+
+    // 9c. Reconstruct full wallet tx history across cold restart via `storage_reconstruct_wallet_txs`!
+    let alice_hist = storage_reconstruct_wallet_txs(&seg_reloaded, &alice_kp.pk);
+    let bob_hist   = storage_reconstruct_wallet_txs(&seg_reloaded, &bob_kp.pk);
+    let mut a_cb = 0usize; let mut a_send = 0usize; let mut a_bond = 0usize;
+    for(0..Vec::len(&alice_hist)) { i =>
+        if(alice_hist[i].kind == TX_KIND_COINBASE) { a_cb = a_cb + 1usize }
+        else if(alice_hist[i].kind == TX_KIND_SEND and { alice_hist[i].amount == send_amt_9 } and { ct_eq_32(&alice_hist[i].counterparty_pk, &bob_kp.pk) }) { a_send = a_send + 1usize }
+        else if(alice_hist[i].kind == TX_KIND_BOND and { alice_hist[i].amount == bond_amt_9 }) { a_bond = a_bond + 1usize }
+        else { () };
+    };
+    check_gov(a_cb == 3usize and { a_send == 1usize } and { a_bond == 1usize },
+        "Suite 9c: storage_reconstruct_wallet_txs recovered Alice's 3 coinbases + 1 send (100 QOD) + 1 bond (50 QOD)!");
+    check_gov(Vec::len(&bob_hist) == 1usize and { bob_hist[0].kind == TX_KIND_RECEIVE }
+        and { bob_hist[0].amount == send_amt_9 } and { ct_eq_32(&bob_hist[0].counterparty_pk, &alice_kp.pk) },
+        "Suite 9c: storage_reconstruct_wallet_txs recovered Bob's 100 QOD receive from Alice!");
+
+    // 9d. Simulated truncated-tail crash recovery:
+    //     Truncate the last 25 bytes off `blk00001.dat` (corrupting block 155) AND append 17 garbage bytes to `index.bin`!
+    let seg1_orig = match(read(p_seg1.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+    let mut seg1_trunc: Vec<u8> = Vec::with_capacity(Vec::len(&seg1_orig) - 25usize);
+    for(0..(Vec::len(&seg1_orig) - 25usize)) { i => Vec::push(&mut seg1_trunc, seg1_orig[i]) };
+    check_gov(match(write_file_atomic(p_seg1.clone(), seg1_trunc)) { Ok(_) => true, Err(_) => false }, "Suite 9d: Inject truncated tail into blk00001.dat");
+    let mut idx_garb: Vec<u8> = Vec::with_capacity(Vec::len(&idx_bytes_9) + 17usize);
+    for(0..Vec::len(&idx_bytes_9)) { i => Vec::push(&mut idx_garb, idx_bytes_9[i]) };
+    for(0..17usize) { k => Vec::push(&mut idx_garb, (0xAAu8 + (k as u8)) as u8) };
+    check_gov(match(write_file_atomic(p_idx.clone(), idx_garb)) { Ok(_) => true, Err(_) => false }, "Suite 9d: Inject partial tail into index.bin");
+
+    let mut crashed_reloaded = match(load_chain_from_disk(seg_dir)) {
+        Some(l) => l,
+        None => check_gov(false, "Suite 9d: Crash-recovery load_chain_from_disk succeeded"); exit(1i32)
+    };
+    check_gov(crashed_reloaded.height == 154u64
+        and { ct_eq_32(&crashed_reloaded.tip_hash, &tip_h154) }
+        and { ct_eq_32(&ledger_state_root(&crashed_reloaded), &sr_h154) },
+        "Suite 9d: Crash recovery cleanly truncated corrupt block 155 & recovered exact height 154!");
+    let idx_after_crash = match(read(p_idx.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+    check_gov(Vec::len(&idx_after_crash) == 155usize * 64usize, "Suite 9d: index.bin safely truncated to 155 * 64 bytes!");
+
+    // Verify we can cleanly append a brand new block 155 right after crash recovery!
+    let d_eta_rec = Digest { bytes: crashed_reloaded.beacon_eta };
+    let por_rec = prove_por(&rep_alice, &por_mtree, &synth_model, &d_eta_rec, 4u32);
+    let cp_rec = encode_por_consensus_proof(4u32, &por_rec);
+    let blk_rec155 = match(ledger_produce_block(&mut crashed_reloaded, &alice_kp, None, &empty_spends, CONSENSUS_KIND_POR, &cp_rec, 1770000000u64 + 155u64 * 60u64 + 5u64)) {
+        Some(b) => b, None => check_gov(false, "Suite 9d: Produce fresh block 155 post-crash"); exit(1i32)
+    };
+    check_gov(append_block_to_disk(seg_dir, &blk_rec155, &crashed_reloaded), "Suite 9d: O(1) append after crash recovery succeeded");
+    let post_rec_reload = match(load_chain_from_disk(seg_dir)) { Some(l) => l, None => exit(1i32) };
+    check_gov(post_rec_reload.height == 155u64 and { ct_eq_32(&post_rec_reload.tip_hash, &crashed_reloaded.tip_hash) },
+        "Suite 9d: Post-crash-recovery append & reload BIT-EXACT!");
+
+    // 9e. Legacy `blocks.bin` + `state.bin` fallback compatibility!
+    let legacy_dir = "/tmp/quod-gov-test-legacy-fallback";
+    check_gov(match(create_dir_all(legacy_dir)) { Ok(_) => true, Err(_) => false }, "Suite 9e: Create legacy dir");
+    let leg_b = serialize_blocks_log(&vest_ledger.blocks);
+    let leg_s = serialize_ledger_state(&vest_ledger);
+    check_gov(match(write_file_atomic(String::from(legacy_dir) + "/blocks.bin", leg_b)) { Ok(_) => true, Err(_) => false }, "Suite 9e: Write legacy blocks.bin");
+    check_gov(match(write_file_atomic(String::from(legacy_dir) + "/state.bin", leg_s)) { Ok(_) => true, Err(_) => false }, "Suite 9e: Write legacy state.bin");
+    let leg_reloaded = match(load_chain_from_disk(legacy_dir)) {
+        Some(l) => l,
+        None => check_gov(false, "Suite 9e: Legacy fallback reload succeeded"); exit(1i32)
+    };
+    check_gov(ct_eq_32(&ledger_state_root(&leg_reloaded), &ledger_state_root(&vest_ledger))
+        and { Vec::len(&leg_reloaded.utxos) == 1460usize },
+        "Suite 9e: Legacy blocks.bin/state.bin fallback reload BIT-EXACT!");
+
+    println(("  [PASS] Suite 9: P0 #4 Append-Only Segmented Storage (155 blks, 2 segs, ckpt@128, crash-recovery, legacy, wallet tx reconstruct) (" + fmt_gov_ms(monotonic() - t9).as_str() + ")").as_str());
+    println(("         Cold reload (ckpt@128 + 27 tail blks) = " + fmt_gov_ms(reload_ms).as_str() + " | truncated-tail recovery = PASS").as_str());
+
+    // ========================================================================
+    // SUITE 10: P1 #6 — End-to-End On-Chain GovernanceOps Inside Real Blocks
+    //   - `GOV_OP_PROPOSE_WORKLOAD` + `GOV_OP_CHALLENGE_WORKLOAD` (Sparsity,
+    //     Low-Rank, PoR/NaN Hash-Mismatch) + `GOV_OP_RETIRE_WORKLOAD`
+    //   - On-chain `versionbits_tracker` circuit unlock + peer `ledger_apply_block`
+    //   - Cold segmented disk reload preserving `onchain_workloads` & `state_root`!
+    // ========================================================================
+    let t10 = monotonic();
+    let mut gov_chain = ledger_from_genesis(&fair_cfg);
+    let gov_prop = g_slh_kp("gov-onchain-prop", 80u64);
+    let rep_gp = seal_sector(&Digest { bytes: gov_prop.pk }, &por_mtree.model_id, 0u64, &por_sector0);
+    reg_gov_por_on_ledger(&mut gov_chain, &gov_prop.pk, &por_mtree, &rep_gp);
+
+    // Archive canonical on-chain epoch beacons for beacon-sampled fraud proofs inside blocks!
+    check_gov(ledger_archive_epoch_beacon(&mut gov_chain, cur_epoch, bcn_50), "Suite 10: Archive epoch 50 beacon");
+    check_gov(ledger_archive_epoch_beacon(&mut gov_chain, cur_epoch + 1u32, bcn_51), "Suite 10: Archive epoch 51 beacon");
+
+    // Register an on-chain BIP-9 deployment unlocking CIRCUIT_FP4_MX (4u16) after 2/2 signals on bit 3!
+    // (Will start at height 20, window=2, 100%, lockin_delay=0 -> ACTIVE immediately at height 21!)
+    // First mint dedicated on-chain curator bonds for:
+    //   1) honest dense FP8 (`honest_fp8_pre_wid`)
+    //   2) sparse fake INT8 (`sparse_pre_wid`)
+    //   3) low-rank fake BF16 (`lowrank_pre_wid`)
+    //   4) NaN degenerate FP8 (`degen_pre_wid`)
+    mint_locked_curator_bond(&mut gov_chain, &curator_honest, MIN_WORKLOAD_CURATOR_BOND, long_lock, &honest_fp8_pre_wid, &synth_model);
+    mint_locked_curator_bond(&mut gov_chain, &curator_sparse, MIN_WORKLOAD_CURATOR_BOND, long_lock, &sparse_pre_wid, &synth_model);
+    mint_locked_curator_bond(&mut gov_chain, &curator_lowrank, MIN_WORKLOAD_CURATOR_BOND, long_lock, &lowrank_pre_wid, &synth_model);
+    mint_locked_curator_bond(&mut gov_chain, &curator_degen, MIN_WORKLOAD_CURATOR_BOND, long_lock, &degen_pre_wid, &synth_model);
+
+    // Also mint a retireable curator bond locked for `WORKLOAD_UNBOND_DELAY + 2` (we'll test early retire REJECTED,
+    // and also test a second workload whose curator unbonds or reaches unlock_height!)
+    let retire_mh = g_seed32("onchain-retire-mh", 1u64);
+    let retire_wid = compute_workload_id(
+        WORKLOAD_LLM_TRANSFORMER, CIRCUIT_FP8_E4M3, &retire_mh, 8u32, 256u64, 256u64, 8u64, 1000000u64
+    );
+    let curator_retire = g_slh_kp("gov-curator-retire", 81u64);
+    mint_locked_curator_bond(&mut gov_chain, &curator_retire, MIN_WORKLOAD_CURATOR_BOND, long_lock, &retire_wid, &synth_model);
+
+    let vb_start = gov_chain.height + 1u64;
+    check_gov(ledger_add_versionbit_deployment(&mut gov_chain, 3u8, vb_start, vb_start + 10u64, 2u64, 8000u64, 0u64, CIRCUIT_FP4_MX),
+        "Suite 10: Add on-chain versionbits deployment on Ledger");
+    check_gov(not(ledger_supports_circuit(&gov_chain, CIRCUIT_FP4_MX)), "Suite 10: CIRCUIT_FP4_MX not yet active");
+
+    // 10a. Reject forged-signature & unbonded `GOV_OP_PROPOSE_WORKLOAD` atomically!
+    let mut forged_prop_op = build_propose_workload_gov_op(
+        &curator_honest, WORKLOAD_LLM_TRANSFORMER, CIRCUIT_FP8_E4M3,
+        &dense_tree.root, 8u32, 4096u64, 4096u64, 32u64, 20000000000u64,
+        MIN_WORKLOAD_CURATOR_BOND, &g_seed16("oc-prop-bad", 1u64)
+    );
+    forged_prop_op.sig[0] = int_xor(forged_prop_op.sig[0], 0xFFu8);
+    let mut bad_gops: Vec<GovernanceOp> = Vec::new();
+    Vec::push(&mut bad_gops, forged_prop_op);
+    let d_eta_g0 = Digest { bytes: gov_chain.beacon_eta };
+    let por_g0 = prove_por(&rep_gp, &por_mtree, &synth_model, &d_eta_g0, 4u32);
+    let cp_g0 = encode_por_consensus_proof(4u32, &por_g0);
+    let h_before_bad = gov_chain.height;
+    let ts_g0 = gov_chain.last_timestamp + 60u64;
+    let bad_prop_rej = ledger_produce_block_with_gov(
+        &mut gov_chain, &gov_prop, None, &empty_spends, &empty_slashes, &bad_gops,
+        CONSENSUS_KIND_POR, &cp_g0, ts_g0, 0u32
+    ).is_none();
+    check_gov(bad_prop_rej and { gov_chain.height == h_before_bad },
+        "Suite 10a: Forged-signature GOV_OP_PROPOSE_WORKLOAD 100% REJECTED atomically!");
+
+    // 10b. Commit 4 real SLH-DSA-signed `GOV_OP_PROPOSE_WORKLOAD` ops INSIDE one block (+ signal BIP-9 bit 3)!
+    let prop_honest_op = build_propose_workload_gov_op(
+        &curator_honest, WORKLOAD_LLM_TRANSFORMER, CIRCUIT_FP8_E4M3,
+        &dense_tree.root, 8u32, 4096u64, 4096u64, 32u64, 20000000000u64,
+        MIN_WORKLOAD_CURATOR_BOND, &g_seed16("oc-prop", 1u64)
+    );
+    let prop_sparse_op = build_propose_workload_gov_op(
+        &curator_sparse, WORKLOAD_GENERIC_PRNG_MATMUL, CIRCUIT_INT8,
+        &sparse_tree.root, 4u32, 256u64, 256u64, 12u64, 1000000u64,
+        MIN_WORKLOAD_CURATOR_BOND, &g_seed16("oc-prop", 2u64)
+    );
+    let prop_lowrank_op = build_propose_workload_gov_op(
+        &curator_lowrank, WORKLOAD_GENERIC_PRNG_MATMUL, CIRCUIT_BF16_128MX,
+        &lr_tree.root, 16u32, 16u64, 16u64, 8u64, 1000000u64,
+        MIN_WORKLOAD_CURATOR_BOND, &g_seed16("oc-prop", 3u64)
+    );
+    let prop_degen_op = build_propose_workload_gov_op(
+        &curator_degen, WORKLOAD_LLM_TRANSFORMER, CIRCUIT_FP8_E4M3,
+        &degen_mh, 16u32, 2048u64, 2048u64, 16u64, 5000000000u64,
+        MIN_WORKLOAD_CURATOR_BOND, &g_seed16("oc-prop", 4u64)
+    );
+    let prop_retire_op = build_propose_workload_gov_op(
+        &curator_retire, WORKLOAD_LLM_TRANSFORMER, CIRCUIT_FP8_E4M3,
+        &retire_mh, 8u32, 256u64, 256u64, 8u64, 1000000u64,
+        MIN_WORKLOAD_CURATOR_BOND, &g_seed16("oc-prop", 5u64)
+    );
+    let mut prop_gops: Vec<GovernanceOp> = Vec::new();
+    Vec::push(&mut prop_gops, prop_honest_op);
+    Vec::push(&mut prop_gops, prop_sparse_op);
+    Vec::push(&mut prop_gops, prop_lowrank_op);
+    Vec::push(&mut prop_gops, prop_degen_op);
+    Vec::push(&mut prop_gops, prop_retire_op);
+
+    let ts_g0b = gov_chain.last_timestamp + 60u64;
+    let blk_prop = match(ledger_produce_block_with_gov(
+        &mut gov_chain, &gov_prop, None, &empty_spends, &empty_slashes, &prop_gops,
+        CONSENSUS_KIND_POR, &cp_g0, ts_g0b, versionbit_mask(3u8)
+    )) {
+        Some(b) => b,
+        None => check_gov(false, "Suite 10b: Produce block with 5 GOV_OP_PROPOSE_WORKLOAD ops"); exit(1i32)
+    };
+    check_gov(ledger_active_onchain_workload_count(&gov_chain) == 5usize
+        and { Vec::len(&block_extract_gov_ops(&blk_prop)) == 5usize },
+        "Suite 10b: All 5 workloads committed atomically on-chain inside block!");
+
+    // 10c. Challenge honest workload with Sparsity fraud proof inside a block -> 100% REJECTED!
+    let mut h_sp_cps2: Vec<WeightChunkProof> = Vec::new();
+    for(0..Vec::len(&h_sp_idxs)) { i =>
+        let cp = match(prove_weight_chunk(&dense_tree, &dense_chunks, h_sp_idxs[i])) { Some(p) => p, None => exit(1i32) };
+        Vec::push(&mut h_sp_cps2, cp)
+    };
+    let chal_honest_op = build_challenge_sparsity_gov_op(
+        &challenger_kp,
+        &SparsityFraudProof { workload_id: honest_fp8_pre_wid, beacon_epoch: cur_epoch, chunk_proofs: h_sp_cps2 },
+        &g_seed16("oc-chal-honest", 1u64)
+    );
+    let mut bad_chal_gops: Vec<GovernanceOp> = Vec::new();
+    Vec::push(&mut bad_chal_gops, chal_honest_op);
+    let d_eta_g1 = Digest { bytes: gov_chain.beacon_eta };
+    let por_g1 = prove_por(&rep_gp, &por_mtree, &synth_model, &d_eta_g1, 4u32);
+    let cp_g1 = encode_por_consensus_proof(4u32, &por_g1);
+    let ts_g1 = gov_chain.last_timestamp + 60u64;
+    check_gov(ledger_produce_block_with_gov(
+        &mut gov_chain, &gov_prop, None, &empty_spends, &empty_slashes, &bad_chal_gops,
+        CONSENSUS_KIND_POR, &cp_g1, ts_g1, 0u32
+    ).is_none(), "Suite 10c: False sparsity challenge against honest workload 100% REJECTED inside block!");
+
+    // 10d. Commit REAL objective fraud-proof `GOV_OP_CHALLENGE_WORKLOAD` ops (Sparsity + Low-Rank + NaN Hash-Mismatch)
+    //      INSIDE Block + signal 2nd BIP-9 bit 3 -> unlocks CIRCUIT_FP4_MX on-chain!
+    let mut oc_sp_cps: Vec<WeightChunkProof> = Vec::new();
+    for(0..Vec::len(&sp_idxs)) { i =>
+        let cp = match(prove_weight_chunk(&sparse_tree, &sparse_chunks, sp_idxs[i])) { Some(p) => p, None => exit(1i32) };
+        Vec::push(&mut oc_sp_cps, cp)
+    };
+    let chal_sp_op = build_challenge_sparsity_gov_op(
+        &challenger_kp,
+        &SparsityFraudProof { workload_id: sparse_pre_wid, beacon_epoch: cur_epoch, chunk_proofs: oc_sp_cps },
+        &g_seed16("oc-chal", 1u64)
+    );
+
+    let mut oc_lr_v: Vec<Vec<i64>> = Vec::new();
+    let mut oc_v0: Vec<i64> = Vec::with_capacity(16);
+    for(0..16usize) { j => Vec::push(&mut oc_v0, lr_v_true[j]) };
+    Vec::push(&mut oc_lr_v, oc_v0);
+    let oc_lr_vc = compute_low_rank_v_commit(&lowrank_pre_wid, 1u64, 16u64, &oc_lr_v);
+    let oc_lr_rows = derive_low_rank_sample_rows(&bcn_51, &oc_lr_vc, &lowrank_pre_wid, 16u64, lr_n_samp);
+    let mut oc_lr_cps: Vec<WeightChunkProof> = Vec::new();
+    let mut oc_lr_u: Vec<Vec<i64>> = Vec::new();
+    for(0..lr_n_samp) { s =>
+        let r = oc_lr_rows[s];
+        let rp = match(prove_weight_chunk(&lr_tree, &lr_rows, r)) { Some(p) => p, None => exit(1i32) };
+        Vec::push(&mut oc_lr_cps, rp);
+        let mut ur: Vec<i64> = Vec::new(); Vec::push(&mut ur, lr_u_true[r as usize]);
+        Vec::push(&mut oc_lr_u, ur)
+    };
+    let chal_lr_op = build_challenge_low_rank_gov_op(
+        &challenger_kp,
+        &LowRankFraudProof {
+            workload_id: lowrank_pre_wid, rank_r: 1u64, scale_div: 1i64,
+            commit_epoch: cur_epoch, beacon_epoch: cur_epoch + 1u32, v_commit: oc_lr_vc,
+            sample_row_proofs: oc_lr_cps, u_rows: oc_lr_u, v_cols: oc_lr_v,
+        },
+        &g_seed16("oc-chal", 2u64)
+    );
+
+    let mut oc_nan_out: Vec<u8> = Vec::with_capacity(32);
+    for(0..32usize) { i => Vec::push(&mut oc_nan_out, if(i == 5usize) { 0x7fu8 } else { ((i * 7 + 3) % 80) as u8 }) };
+    let oc_nan_sig = sign_curator_output_witness(&curator_degen, &degen_pre_wid, &degen_mh, &inp_seed, &oc_nan_out, &g_seed16("oc-nan-sig", 1u64));
+    let chal_hm_op = build_challenge_degen_output_gov_op(
+        &challenger_kp,
+        &DegenerateOutputFraudProof { workload_id: degen_pre_wid, input_seed: inp_seed, output_bytes: oc_nan_out, curator_output_sig: oc_nan_sig },
+        &g_seed16("oc-chal", 3u64)
+    );
+
+    let mut chal_gops: Vec<GovernanceOp> = Vec::new();
+    Vec::push(&mut chal_gops, chal_sp_op);
+    Vec::push(&mut chal_gops, chal_lr_op);
+    Vec::push(&mut chal_gops, chal_hm_op);
+
+    let chal_bal_pre10 = ledger_balance(&gov_chain, &challenger_kp.pk).total;
+    let res_pre10 = ledger_emission_reserve(&gov_chain);
+    let ts_g1b = gov_chain.last_timestamp + 60u64;
+    let blk_chal = match(ledger_produce_block_with_gov(
+        &mut gov_chain, &gov_prop, None, &empty_spends, &empty_slashes, &chal_gops,
+        CONSENSUS_KIND_POR, &cp_g1, ts_g1b, versionbit_mask(3u8)
+    )) {
+        Some(b) => b,
+        None => check_gov(false, "Suite 10d: Produce block with 3 objective GOV_OP_CHALLENGE_WORKLOAD fraud proofs"); exit(1i32)
+    };
+    check_gov(Vec::len(&block_extract_gov_ops(&blk_chal)) == 3usize, "Suite 10d: Block encodes all 3 challenge gov_ops");
+    check_gov(ledger_active_onchain_workload_count(&gov_chain) == 2usize,
+        "Suite 10d: 3 fraudulent workloads slashed & invalidated, 2 honest workloads remain ACTIVE!");
+    check_gov(ledger_total_curator_bond_utxos_for_workload(&gov_chain, &curator_sparse.pk, &sparse_pre_wid) == 0u128
+        and { ledger_total_curator_bond_utxos_for_workload(&gov_chain, &curator_lowrank.pk, &lowrank_pre_wid) == 0u128 }
+        and { ledger_total_curator_bond_utxos_for_workload(&gov_chain, &curator_degen.pk, &degen_pre_wid) == 0u128 },
+        "Suite 10d: All 3 malicious curators' dedicated bond_workload_id UTXOs 100% slashed!");
+    check_gov(ledger_balance(&gov_chain, &challenger_kp.pk).total == chal_bal_pre10 + 3u128 * exp_bounty,
+        "Suite 10d: Challenger received exact 3 * 100 QOD = 300 QOD bounty UTXOs atomically inside block!");
+    check_gov(ledger_emission_reserve(&gov_chain) == res_pre10 + 3u128 * exp_burn,
+        "Suite 10d: 3 * 900 QOD = 2,700 QOD recycled into emission_reserve atomically!");
+    check_gov(ledger_supports_circuit(&gov_chain, CIRCUIT_FP4_MX),
+        "Suite 10d: On-chain versionbits_tracker unlocked CIRCUIT_FP4_MX (4) at 2/2 signals!");
+
+    // 10e. Test `GOV_OP_RETIRE_WORKLOAD`:
+    //      (i) Premature retire while bond still locked -> REJECTED inside block!
+    let retire_op_ok = build_retire_workload_gov_op(&curator_retire, &retire_wid, &g_seed16("oc-retire", 1u64));
+    let mut ret_gops: Vec<GovernanceOp> = Vec::new();
+    Vec::push(&mut ret_gops, retire_op_ok);
+    let d_eta_g2 = Digest { bytes: gov_chain.beacon_eta };
+    let por_g2 = prove_por(&rep_gp, &por_mtree, &synth_model, &d_eta_g2, 4u32);
+    let cp_g2 = encode_por_consensus_proof(4u32, &por_g2);
+    let ts_g2 = gov_chain.last_timestamp + 60u64;
+    check_gov(ledger_produce_block_with_gov(
+        &mut gov_chain, &gov_prop, None, &empty_spends, &empty_slashes, &ret_gops,
+        CONSENSUS_KIND_POR, &cp_g2, ts_g2, 0u32
+    ).is_none(), "Suite 10e: Premature GOV_OP_RETIRE_WORKLOAD while curator bond still locked REJECTED!");
+    //      (ii) Non-curator retire attempt at unlock_height -> REJECTED; curator retire at unlock_height -> RETIRED!
+    let ret_idx = match(ledger_find_onchain_workload_idx(&gov_chain, &retire_wid)) { Some(i) => i, None => exit(1i32) };
+    let ret_unlock_h = gov_chain.onchain_workloads[ret_idx].bond_unlock_height;
+    let mut ret_sim = ledger_clone_state(&gov_chain);
+    let retire_op_impostor = build_retire_workload_gov_op(&challenger_kp, &retire_wid, &g_seed16("oc-retire-bad", 1u64));
+    check_gov(not(ledger_apply_gov_op(&mut ret_sim, &retire_op_impostor, ret_unlock_h)),
+        "Suite 10e: Non-curator GOV_OP_RETIRE_WORKLOAD REJECTED!");
+    let retire_op_ok2 = build_retire_workload_gov_op(&curator_retire, &retire_wid, &g_seed16("oc-retire", 2u64));
+    check_gov(not(ledger_apply_gov_op(&mut ret_sim, &retire_op_ok2, ret_unlock_h - 1u64)),
+        "Suite 10e: Retire at bond_unlock_height - 1 REJECTED!");
+    check_gov(ledger_apply_gov_op(&mut ret_sim, &retire_op_ok2, ret_unlock_h)
+        and { ret_sim.onchain_workloads[ret_idx].status == ONCHAIN_WL_STATUS_RETIRED }
+        and { ret_sim.onchain_workloads[ret_idx].bond_amount == 0u128 },
+        "Suite 10e: Curator GOV_OP_RETIRE_WORKLOAD at exact bond_unlock_height transitions to RETIRED!");
+
+    // 10f. Peer full replay (`ledger_apply_block`) from genesis -> BIT-EXACT `state_root` & `onchain_workloads`!
+    let mut peer_gov = ledger_from_genesis(&fair_cfg);
+    ledger_copy_registries(&mut peer_gov, &gov_chain);
+    for(1..Vec::len(&gov_chain.blocks)) { bi =>
+        check_gov(ledger_apply_block(&mut peer_gov, &gov_chain.blocks[bi]), "Suite 10f: Peer ledger_apply_block on governance block");
+    };
+    check_gov(ct_eq_32(&ledger_state_root(&peer_gov), &ledger_state_root(&gov_chain))
+        and { ct_eq_32(&peer_gov.tip_hash, &gov_chain.tip_hash) }
+        and { ledger_active_onchain_workload_count(&peer_gov) == 2usize }
+        and { ledger_supports_circuit(&peer_gov, CIRCUIT_FP4_MX) }
+        and { ledger_balance(&peer_gov, &challenger_kp.pk).total == ledger_balance(&gov_chain, &challenger_kp.pk).total },
+        "Suite 10f: Independent peer replay via ledger_apply_block matches state_root, workloads & balances BIT-EXACT!");
+
+    // 10g. Cold segmented disk save & reload of governance chain + `ledger_sync_workload_registry`!
+    let gov_disk_dir = "/tmp/quod-gov-test-onchain-gov";
+    check_gov(save_chain_to_disk(gov_disk_dir, &gov_chain), "Suite 10g: Save on-chain governance chain to segmented store");
+    let gov_reloaded = match(load_chain_from_disk(gov_disk_dir)) {
+        Some(l) => l,
+        None => check_gov(false, "Suite 10g: Cold reload on-chain governance chain"); exit(1i32)
+    };
+    check_gov(ct_eq_32(&ledger_state_root(&gov_reloaded), &ledger_state_root(&gov_chain))
+        and { Vec::len(&gov_reloaded.onchain_workloads) == 5usize }
+        and { ledger_active_onchain_workload_count(&gov_reloaded) == 2usize }
+        and { ledger_supports_circuit(&gov_reloaded, CIRCUIT_FP4_MX) },
+        "Suite 10g: Cold disk reload preserved all 5 onchain_workloads, statuses, circuits & SMT state_root BIT-EXACT!");
+    let sp_oc_idx = match(ledger_find_onchain_workload_idx(&gov_reloaded, &sparse_pre_wid)) { Some(i) => i, None => exit(1i32) };
+    check_gov(gov_reloaded.onchain_workloads[sp_oc_idx].status == ONCHAIN_WL_STATUS_INVALIDATED
+        and { gov_reloaded.onchain_workloads[sp_oc_idx].fraud_reason == FRAUD_SPARSITY },
+        "Suite 10g: Reloaded sparse workload status == INVALIDATED (FRAUD_SPARSITY)");
+    let mut synced_reg = workload_registry_new();
+    ledger_sync_workload_registry(&gov_reloaded, &mut synced_reg);
+    check_gov(registry_active_workload_count(&synced_reg) == 2usize and { registry_supports_circuit(&synced_reg, CIRCUIT_FP4_MX) },
+        "Suite 10g: ledger_sync_workload_registry synced on-chain workloads & unlocked circuits cleanly!");
+
+    println(("  [PASS] Suite 10: P1 #6 End-to-End On-Chain GovernanceOps (Propose, Sparsity/LowRank/NaN Challenge Slash, Retire Guard, Peer Replay, Disk Reload) (" + fmt_gov_ms(monotonic() - t10).as_str() + ")").as_str());
     println("============================================================================");
-    println(("  ALL 8 MILESTONE 6C-1 GOVERNANCE, u128 & RED-TEAM A SUITES PASSED! (" + fmt_gov_ms(monotonic() - t_all).as_str() + ")").as_str());
+    println(("  ALL 10 MILESTONE 6C-1 + P0 #4 STORAGE + P1 #6 ON-CHAIN GOVERNANCE SUITES PASSED! (" + fmt_gov_ms(monotonic() - t_all).as_str() + ")").as_str());
     println("============================================================================")
 }
