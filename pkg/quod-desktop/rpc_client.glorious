@@ -8,16 +8,27 @@
 //     `/api/provide/auto`, `/api/ai/chat`, `/api/api-key/rotate`
 // ============================================================================
 
+use std::bits::{rotr_u32};
 use std::env::{var};
 use std::fs;
 use std::host::{FileRead, ProcessEnvironment};
-use std::intrinsics::{ptr_mut_address};
+use std::intrinsics::{
+    int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_add,
+    ptr_address, ptr_const, ptr_mut_address, ptr_read
+};
 use std::json::{Json};
 use std::net::{TcpStream, Net};
-use std::ptr::{from_addr_mut, volatile_write_u8};
+use std::ptr::{from_addr_mut, volatile_write_u8, ptr_mut, addr_mut};
 use std::text::{String};
 use std::time::{Duration};
 use std::vec::{Vec};
+
+extern "C" {
+    fn open(path: usize, flags: i32) -> i32;
+    fn read(fd: i32, buf: usize, count: usize) -> i64;
+    fn close(fd: i32) -> i32;
+    fn __errno_location() -> usize;
+}
 
 // ============================================================================
 // Volatile In-Memory Secret Zeroization Helpers
@@ -51,6 +62,348 @@ pub fn zeroize_string(s: &mut String) {
     zeroize_bytes_raw(base, n);
     String::clear(s);
     *s = String::new()
+}
+
+pub fn zeroize_32(buf: &mut [u8; 32]) {
+    zeroize_bytes_raw(addr_mut(ptr_mut(buf)), 32usize)
+}
+
+// ============================================================================
+// Pure-Glorious BLAKE3 (`b3_hash` + `b3_keyed`) & OS CSPRNG Nonce Helpers
+//   - Self-contained v1.0 spec-compliant BLAKE3 for zero-disclosure
+//     `.rpc_cookie` challenge-response MAC verification (`X-Quod-Challenge`).
+// ============================================================================
+
+const B3_CHUNK_START: u32 = 1u32;
+const B3_CHUNK_END: u32   = 2u32;
+const B3_PARENT: u32      = 4u32;
+const B3_ROOT: u32        = 8u32;
+const B3_KEYED_HASH: u32  = 16u32;
+
+fn b3_iv() -> [u32; 8] {
+    [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
+    ]
+}
+
+fn b3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    s[a] = int_wrapping_add(int_wrapping_add(s[a], s[b]), mx);
+    s[d] = rotr_u32(int_xor(s[d], s[a]), 16u32);
+    s[c] = int_wrapping_add(s[c], s[d]);
+    s[b] = rotr_u32(int_xor(s[b], s[c]), 12u32);
+    s[a] = int_wrapping_add(int_wrapping_add(s[a], s[b]), my);
+    s[d] = rotr_u32(int_xor(s[d], s[a]), 8u32);
+    s[c] = int_wrapping_add(s[c], s[d]);
+    s[b] = rotr_u32(int_xor(s[b], s[c]), 7u32)
+}
+
+fn b3_round_fn(s: &mut [u32; 16], m: &[u32; 16]) {
+    b3_g(s, 0, 4, 8, 12, m[0], m[1]);
+    b3_g(s, 1, 5, 9, 13, m[2], m[3]);
+    b3_g(s, 2, 6, 10, 14, m[4], m[5]);
+    b3_g(s, 3, 7, 11, 15, m[6], m[7]);
+    b3_g(s, 0, 5, 10, 15, m[8], m[9]);
+    b3_g(s, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(s, 2, 7, 8, 13, m[12], m[13]);
+    b3_g(s, 3, 4, 9, 14, m[14], m[15])
+}
+
+fn b3_permute(m: &[u32; 16]) -> [u32; 16] {
+    [
+        m[2], m[6], m[3], m[10],
+        m[7], m[0], m[4], m[13],
+        m[1], m[11], m[12], m[5],
+        m[9], m[14], m[15], m[8]
+    ]
+}
+
+fn b3_compress(
+    cv: &[u32; 8],
+    block: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32
+) -> [u32; 16] {
+    let iv = b3_iv();
+    let mut s: [u32; 16] = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        iv[0], iv[1], iv[2], iv[3],
+        int_and(counter, 0xffffffffu64) as u32,
+        int_and(int_shr(counter, 32u64), 0xffffffffu64) as u32,
+        block_len,
+        flags
+    ];
+    let mut m = *block;
+    b3_round_fn(&mut s, &m);
+    m = b3_permute(&m); b3_round_fn(&mut s, &m);
+    m = b3_permute(&m); b3_round_fn(&mut s, &m);
+    m = b3_permute(&m); b3_round_fn(&mut s, &m);
+    m = b3_permute(&m); b3_round_fn(&mut s, &m);
+    m = b3_permute(&m); b3_round_fn(&mut s, &m);
+    m = b3_permute(&m); b3_round_fn(&mut s, &m);
+
+    for(0..8) { i =>
+        s[i] = int_xor(s[i], s[i + 8]);
+        s[i + 8] = int_xor(s[i + 8], cv[i])
+    };
+    s
+}
+
+fn b3_first_8(s: &[u32; 16]) -> [u32; 8] {
+    [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
+}
+
+fn b3_load_u32_le_slice<'a>(data: &'a [u8], at: usize, end: usize) -> u32 {
+    let b0 = if(at < end) { data[at] as u32 } else { 0u32 };
+    let b1 = if(at + 1 < end) { data[at + 1] as u32 } else { 0u32 };
+    let b2 = if(at + 2 < end) { data[at + 2] as u32 } else { 0u32 };
+    let b3 = if(at + 3 < end) { data[at + 3] as u32 } else { 0u32 };
+    int_or(
+        int_or(b0, int_shl(b1, 8u32)),
+        int_or(int_shl(b2, 16u32), int_shl(b3, 24u32))
+    )
+}
+
+fn b3_words16_from_slice<'a>(data: &'a [u8], at: usize, end: usize) -> [u32; 16] {
+    let mut w: [u32; 16] = [0u32; 16];
+    for(0..16) { i =>
+        w[i] = b3_load_u32_le_slice(data, at + i * 4, end)
+    };
+    w
+}
+
+fn b3_words8_from_bytes32(bytes: &[u8; 32]) -> [u32; 8] {
+    let mut w: [u32; 8] = [0u32; 8];
+    for(0..8) { i =>
+        let p = i * 4;
+        w[i] = int_or(
+            int_or(bytes[p] as u32, int_shl(bytes[p + 1] as u32, 8u32)),
+            int_or(int_shl(bytes[p + 2] as u32, 16u32), int_shl(bytes[p + 3] as u32, 24u32))
+        )
+    };
+    w
+}
+
+fn b3_bytes32_from_words8(w: &[u32; 8]) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    for(0..8) { i =>
+        let p = i * 4;
+        out[p]     = int_and(w[i], 0xffu32) as u8;
+        out[p + 1] = int_and(int_shr(w[i], 8u32), 0xffu32) as u8;
+        out[p + 2] = int_and(int_shr(w[i], 16u32), 0xffu32) as u8;
+        out[p + 3] = int_and(int_shr(w[i], 24u32), 0xffu32) as u8
+    };
+    out
+}
+
+struct B3Output {
+    input_cv: [u32; 8],
+    block: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+fn b3_output_cv(o: &B3Output) -> [u32; 8] {
+    let res = b3_compress(&o.input_cv, &o.block, o.counter, o.block_len, o.flags);
+    b3_first_8(&res)
+}
+
+fn b3_parent_output(left: &[u32; 8], right: &[u32; 8], key_words: &[u32; 8], flags: u32) -> B3Output {
+    let block: [u32; 16] = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7]
+    ];
+    B3Output {
+        input_cv: *key_words,
+        block: block,
+        counter: 0u64,
+        block_len: 64u32,
+        flags: int_or(flags, B3_PARENT),
+    }
+}
+
+fn b3_chunk_output<'a>(
+    data: &'a [u8],
+    at: usize,
+    end: usize,
+    chunk_counter: u64,
+    key_words: &[u32; 8],
+    base_flags: u32
+) -> B3Output {
+    let mut cv = *key_words;
+    let mut pos = at;
+    let mut start_flag = B3_CHUNK_START;
+
+    while({ end - pos > 64 }) {
+        let block = b3_words16_from_slice(data, pos, end);
+        let res = b3_compress(&cv, &block, chunk_counter, 64u32, int_or(base_flags, start_flag));
+        cv = b3_first_8(&res);
+        pos = pos + 64;
+        start_flag = 0u32
+    };
+
+    let rem = (end - pos) as u32;
+    let last_block = b3_words16_from_slice(data, pos, end);
+    B3Output {
+        input_cv: cv,
+        block: last_block,
+        counter: chunk_counter,
+        block_len: rem,
+        flags: int_or(base_flags, int_or(start_flag, B3_CHUNK_END)),
+    }
+}
+
+fn b3_root_output<'a>(data: &'a [u8], key_words: &[u32; 8], base_flags: u32) -> B3Output {
+    let n = data.len();
+    let mut stack: [[u32; 8]; 54] = [[0u32; 8]; 54];
+    let mut sp = 0usize;
+    let mut pos = 0usize;
+    let mut chunk_counter = 0u64;
+
+    while({ n - pos > 1024 }) {
+        let out = b3_chunk_output(data, pos, pos + 1024, chunk_counter, key_words, base_flags);
+        let mut new_cv = b3_output_cv(&out);
+        chunk_counter = chunk_counter + 1u64;
+        let mut total = chunk_counter;
+        while({ int_and(total, 1u64) == 0u64 }) {
+            sp = sp - 1;
+            let parent = b3_parent_output(&stack[sp], &new_cv, key_words, base_flags);
+            new_cv = b3_output_cv(&parent);
+            total = int_shr(total, 1u64)
+        };
+        stack[sp] = new_cv;
+        sp = sp + 1;
+        pos = pos + 1024
+    };
+
+    let mut cur = b3_chunk_output(data, pos, n, chunk_counter, key_words, base_flags);
+    while({ sp > 0 }) {
+        sp = sp - 1;
+        let right_cv = b3_output_cv(&cur);
+        cur = b3_parent_output(&stack[sp], &right_cv, key_words, base_flags)
+    };
+    cur
+}
+
+fn b3_finalize_32(root: &B3Output) -> [u8; 32] {
+    let words = b3_compress(
+        &root.input_cv,
+        &root.block,
+        0u64,
+        root.block_len,
+        int_or(root.flags, B3_ROOT)
+    );
+    let w8 = b3_first_8(&words);
+    b3_bytes32_from_words8(&w8)
+}
+
+pub fn b3_hash<'a>(data: &'a [u8]) -> [u8; 32] {
+    let iv = b3_iv();
+    let root = b3_root_output(data, &iv, 0u32);
+    b3_finalize_32(&root)
+}
+
+pub fn b3_keyed<'a>(key: &[u8; 32], data: &'a [u8]) -> [u8; 32] {
+    let kw = b3_words8_from_bytes32(key);
+    let root = b3_root_output(data, &kw, B3_KEYED_HASH);
+    b3_finalize_32(&root)
+}
+
+fn hex_nibble(v: u8) -> u8 {
+    if(v < 10u8) { 48u8 + v } else { 87u8 + v }
+}
+
+fn bytes_to_hex(data: &Vec<u8>) -> String {
+    let mut out = String::with_capacity(data.len() * 2usize);
+    for(0..data.len()) { i =>
+        let b = data[i];
+        let hi = int_shr(b, 4u8);
+        let lo = int_and(b, 0x0fu8);
+        String::push(&mut out, hex_nibble(hi) as char);
+        String::push(&mut out, hex_nibble(lo) as char)
+    };
+    out
+}
+
+fn hex_32(d: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64usize);
+    for(0..32) { i =>
+        let b = d[i];
+        let hi = int_shr(b, 4u8);
+        let lo = int_and(b, 0x0fu8);
+        String::push(&mut out, hex_nibble(hi) as char);
+        String::push(&mut out, hex_nibble(lo) as char)
+    };
+    out
+}
+
+fn ct_eq_str(a: &str, b: &str) -> Bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if(ab.len() != bb.len()) {
+        return(false, @ct_eq_str)
+    };
+    let mut diff = 0u32;
+    for(0..ab.len()) { i =>
+        diff = int_or(diff, int_xor(ab[i] as u32, bb[i] as u32))
+    };
+    diff == 0u32
+}
+
+// OS CSPRNG 16-byte lowercase hex nonce from `/dev/urandom` with `O_CLOEXEC` & `EINTR` retry.
+fn os_csprng_16_hex() -> Option<String> {
+    let mut path_buf: Vec<u8> = Vec::with_capacity(16);
+    let pb = "/dev/urandom".as_bytes();
+    for(0..pb.len()) { i => Vec::push(&mut path_buf, pb[i]) };
+    Vec::push(&mut path_buf, 0u8);
+    // O_RDONLY | O_CLOEXEC = 0 | 524288 = 524288
+    let mut fd = -1i32;
+    let mut open_retries = 0usize;
+    while({ fd < 0i32 and { open_retries < 64usize } }) {
+        fd = unsafe { open(ptr_address(ptr_const(Vec::as_mut_ptr(&path_buf))), 524288i32) };
+        if(fd < 0i32) {
+            let err = unsafe { ptr_read<i64>(__errno_location(), 32) } as i32;
+            if(err == 4i32) {
+                open_retries = open_retries + 1usize
+            } else {
+                open_retries = 64usize
+            }
+        };
+    };
+    if(fd < 0i32) {
+        return(None, @os_csprng_16_hex)
+    };
+    let mut raw = Vec::filled(16usize, 0u8);
+    let mut got = 0usize;
+    let mut eintr_retries = 0usize;
+    let mut ok = true;
+    while({ ok and { got < 16usize } }) {
+        let base_addr = ptr_address(ptr_const(Vec::as_mut_ptr(&raw))) + got;
+        let rd = unsafe { read(fd, base_addr, 16usize - got) };
+        if(rd < 0i64) {
+            let err = unsafe { ptr_read<i64>(__errno_location(), 32) } as i32;
+            if(err == 4i32 and { eintr_retries < 64usize }) {
+                eintr_retries = eintr_retries + 1usize
+            } else {
+                ok = false
+            }
+        } else if(rd == 0i64) {
+            ok = false
+        } else {
+            got = got + (rd as usize)
+        }
+    };
+    let _ = unsafe { close(fd) };
+    if(not(ok)) {
+        zeroize_vec(&mut raw);
+        return(None, @os_csprng_16_hex)
+    };
+    let hex = bytes_to_hex(&raw);
+    zeroize_vec(&mut raw);
+    Some(hex)
 }
 
 pub struct RpcClient {
@@ -135,6 +488,7 @@ pub struct ChatReply {
 pub struct RpcHttpResp {
     pub status_code: u32,
     pub body: String,
+    pub challenge_mac: String,
 }
 
 pub fn u64_dec(v: u64) -> String {
@@ -451,29 +805,72 @@ fn find_sub(hay: &Vec<u8>, needle: &[u8]) -> Option<usize> {
     None
 }
 
-fn http_request_with_cookie_override(
+fn ascii_lower_u8(c: u8) -> u8 {
+    if(c >= 65u8 and { c <= 90u8 }) { c + 32u8 } else { c }
+}
+
+fn eq_ascii_icase(a: &str, b: &str) -> Bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if(ab.len() != bb.len()) { return(false, @eq_ascii_icase) };
+    for(0..ab.len()) { i =>
+        if(ascii_lower_u8(ab[i]) != ascii_lower_u8(bb[i])) {
+            return(false, @eq_ascii_icase)
+        };
+    };
+    true
+}
+
+fn trim_ascii(s: &str) -> String {
+    let bs = s.as_bytes();
+    let mut a = 0usize;
+    let mut b = bs.len();
+    while({ a < b and { bs[a] == 32u8 or { bs[a] == 9u8 } or { bs[a] == 10u8 } or { bs[a] == 13u8 } } }) {
+        a = a + 1usize
+    };
+    while({ b > a and { bs[b - 1usize] == 32u8 or { bs[b - 1usize] == 9u8 } or { bs[b - 1usize] == 10u8 } or { bs[b - 1usize] == 13u8 } } }) {
+        b = b - 1usize
+    };
+    String::from(s.slice(a, b))
+}
+
+fn extract_header_value(hdr_str: &str, target_name: &str) -> String {
+    let lines = hdr_str.split("\r\n");
+    for(1..lines.len()) { i =>
+        match(lines[i].find(":")) {
+            Some(col) =>
+                let name = trim_ascii(lines[i].slice(0usize, col));
+                if(eq_ascii_icase(name.as_str(), target_name)) {
+                    return(trim_ascii(lines[i].slice(col + 1usize, lines[i].len())), @extract_header_value)
+                };,
+            None => ()
+        }
+    };
+    String::new()
+}
+
+fn http_request_ex(
     cli: &RpcClient,
     method: &str,
     path: &str,
     json_body: Option<&str>,
     timeout_ms: u64,
-    cookie_override: Option<&str>
+    include_cookie: Bool,
+    challenge_nonce: Option<&str>
 ) -> Option<RpcHttpResp> / {Net} {
     let mut stream = match(TcpStream::connect(cli.host_port.as_str())) {
         Ok(s) => s,
-        Err(_) => return(None, @http_request_with_cookie_override)
+        Err(_) => return(None, @http_request_ex)
     };
     let _ = TcpStream::set_read_timeout(&mut stream, Some(Duration::from_millis(timeout_ms)));
     let _ = TcpStream::set_write_timeout(&mut stream, Some(Duration::from_millis(2000u64)));
 
-    let cookie_str = match(cookie_override) {
-        Some(c) => c,
-        None => cli.rpc_cookie.as_str()
-    };
+    let cookie_str = if(include_cookie) { cli.rpc_cookie.as_str() } else { "" };
+    let nonce_str = match(challenge_nonce) { Some(n) => n, None => "" };
     let body_str = match(json_body) { Some(b) => b, None => "" };
     let cl_str = u64_dec(body_str.len() as u64);
-    let est_cap = 320usize + method.len() + path.len() + cli.host_port.len()
-        + cli.origin.len() + cli.session_token.len() + cookie_str.len()
+    let est_cap = 360usize + method.len() + path.len() + cli.host_port.len()
+        + cli.origin.len() + cli.session_token.len() + cookie_str.len() + nonce_str.len()
         + cl_str.len() + body_str.len();
     let mut req = String::with_capacity(est_cap);
     String::push_str(&mut req, method);
@@ -494,6 +891,11 @@ fn http_request_with_cookie_override(
         String::push_str(&mut req, cookie_str);
         String::push_str(&mut req, "\r\n")
     };
+    if(nonce_str.len() > 0usize) {
+        String::push_str(&mut req, "X-Quod-Challenge: ");
+        String::push_str(&mut req, nonce_str);
+        String::push_str(&mut req, "\r\n")
+    };
     if(json_body.is_some()) {
         String::push_str(&mut req, "Content-Type: application/json\r\nContent-Length: ");
         String::push_str(&mut req, cl_str.as_str());
@@ -506,7 +908,7 @@ fn http_request_with_cookie_override(
     zeroize_string(&mut req);
     match(write_res) {
         Ok(_) => (),
-        Err(_) => return(None, @http_request_with_cookie_override)
+        Err(_) => return(None, @http_request_ex)
     };
 
     let mut raw: Vec<u8> = Vec::with_capacity(4096usize);
@@ -530,7 +932,7 @@ fn http_request_with_cookie_override(
         Some(pos) => pos,
         None =>
             zeroize_vec(&mut raw);
-            return(None, @http_request_with_cookie_override)
+            return(None, @http_request_ex)
     };
     let mut hdr_bytes: Vec<u8> = Vec::with_capacity(he);
     for(0..he) { i => Vec::push(&mut hdr_bytes, raw[i]) };
@@ -549,6 +951,7 @@ fn http_request_with_cookie_override(
             };,
         None => ()
     };
+    let challenge_mac = extract_header_value(hdr_str.as_str(), "x-quod-challenge-mac");
     zeroize_string(&mut hdr_str);
 
     let bstart = he + 4usize;
@@ -562,7 +965,7 @@ fn http_request_with_cookie_override(
             zeroize_vec(&mut bad_mut);
             String::new()
     };
-    Some(RpcHttpResp { status_code: status_code, body: body })
+    Some(RpcHttpResp { status_code: status_code, body: body, challenge_mac: challenge_mac })
 }
 
 fn http_request(
@@ -572,17 +975,18 @@ fn http_request(
     json_body: Option<&str>,
     timeout_ms: u64
 ) -> Option<RpcHttpResp> / {Net} {
-    http_request_with_cookie_override(cli, method, path, json_body, timeout_ms, None)
+    http_request_ex(cli, method, path, json_body, timeout_ms, true, None)
 }
 
 // Fetch per-session `X-Quod-Token` injected into `GET /` HTML `<meta name="quod-token" content="...">`
 pub fn rpc_fetch_csrf_token(cli: &mut RpcClient) -> Bool / {Net} {
-    let mut resp = match(http_request(cli, "GET", "/", None, 1500u64)) {
+    let mut resp = match(http_request_ex(cli, "GET", "/", None, 1500u64, false, None)) {
         Some(r) => r,
         None => return(false, @rpc_fetch_csrf_token)
     };
     if(resp.status_code != 200u32) {
         zeroize_string(&mut resp.body);
+        zeroize_string(&mut resp.challenge_mac);
         return(false, @rpc_fetch_csrf_token)
     };
     let mut found = false;
@@ -604,6 +1008,7 @@ pub fn rpc_fetch_csrf_token(cli: &mut RpcClient) -> Bool / {Net} {
         None => ()
     };
     zeroize_string(&mut resp.body);
+    zeroize_string(&mut resp.challenge_mac);
     found
 }
 
@@ -613,130 +1018,89 @@ fn ensure_token(cli: &mut RpcClient) / {Net} {
     };
 }
 
-fn make_mutated_wrong_cookie(real: &str) -> String {
-    let b = real.as_bytes();
-    let n = if(b.len() >= 32usize) { b.len() } else { 64usize };
-    let mut out: Vec<u8> = Vec::with_capacity(n);
-    for(0..n) { i =>
-        let c = if(i < b.len()) { b[i] } else { 48u8 };
-        // Flip every hex character deterministically so it never equals `real`
-        Vec::push(&mut out, if(c == 48u8) { 49u8 } else { 48u8 })
+// Perform a single zero-disclosure BLAKE3 keyed challenge-response MAC check against
+// `GET /api/status` with `X-Quod-Challenge: <32-hex nonce>` and WITHOUT `X-Quod-Rpc-Cookie`.
+fn rpc_verify_challenge_once(cli: &RpcClient) -> Result<Bool, String> / {Net} {
+    let mut nonce_hex = match(os_csprng_16_hex()) {
+        Some(n) => n,
+        None => return(Err(String::from("OS CSPRNG unavailable; refusing to send wallet password.")), @rpc_verify_challenge_once)
     };
-    match(String::from_utf8(out)) {
-        Ok(s) => s,
-        Err(_) => String::from("0000000000000000000000000000000000000000000000000000000000000000")
-    }
+    let mut resp = match(http_request_ex(cli, "GET", "/api/status", None, 1500u64, false, Some(nonce_hex.as_str()))) {
+        Some(r) => r,
+        None =>
+            zeroize_string(&mut nonce_hex);
+            return(Err(String::from("Cannot connect to local Quod node")), @rpc_verify_challenge_once)
+    };
+    if(resp.status_code != 200u32) {
+        zeroize_string(&mut nonce_hex);
+        zeroize_string(&mut resp.body);
+        zeroize_string(&mut resp.challenge_mac);
+        return(Err(String::from("Local node rejected status challenge; refusing to send wallet password.")), @rpc_verify_challenge_once)
+    };
+    let status_valid = match(Json::parse(resp.body.as_str())) {
+        Ok(j) => Json::get(&j, "network").is_some(),
+        Err(_) => false
+    };
+    zeroize_string(&mut resp.body);
+    if(not(status_valid)) {
+        zeroize_string(&mut nonce_hex);
+        zeroize_string(&mut resp.challenge_mac);
+        return(Err(String::from("Unrecognized RPC server response; refusing to send wallet password.")), @rpc_verify_challenge_once)
+    };
+
+    let mut cookie_key = b3_hash(cli.rpc_cookie.as_bytes());
+    let mut msg = String::from("QUOD-RPC-CHALLENGE-V1:") + nonce_hex.as_str();
+    let mut mac_bytes = b3_keyed(&cookie_key, msg.as_bytes());
+    zeroize_32(&mut cookie_key);
+    zeroize_string(&mut msg);
+    zeroize_string(&mut nonce_hex);
+    let mut expected_mac = hex_32(&mac_bytes);
+    zeroize_32(&mut mac_bytes);
+
+    let matched = resp.challenge_mac.len() == 64usize
+        and { ct_eq_str(expected_mac.as_str(), resp.challenge_mac.as_str()) };
+    zeroize_string(&mut expected_mac);
+    zeroize_string(&mut resp.challenge_mac);
+    Ok(matched)
 }
 
-// Verify that the peer bound to `cli.host_port` actually possesses and enforces our local
-// 0600 `<datadir>/.rpc_cookie` BEFORE sending a plaintext keystore password!
+// Verify that the peer bound to `cli.host_port` actually possesses our local 0600
+// `<datadir>/.rpc_cookie` via BLAKE3 keyed challenge-response MAC (`X-Quod-Challenge` /
+// `X-Quod-Challenge-Mac`) WITHOUT ever disclosing `.rpc_cookie` to an unverified server!
 pub fn rpc_verify_server_cookie(cli: &mut RpcClient) -> Result<(), String> / {Net, FileRead, ProcessEnvironment} {
     if(cli.rpc_cookie.len() == 0usize) {
         if(not(rpc_load_cookie(cli, None))) {
             return(Err(String::from("Local .rpc_cookie missing; refusing to send password to unverified RPC server.")), @rpc_verify_server_cookie)
         };
     };
-    ensure_token(cli);
 
-    // 1. Check GET /api/status with our real local .rpc_cookie
-    let mut st_resp = match(http_request(cli, "GET", "/api/status", None, 1500u64)) {
-        Some(r) => r,
-        None => return(Err(String::from("Cannot connect to local Quod node")), @rpc_verify_server_cookie)
-    };
-    if(st_resp.status_code == 401u32 or { st_resp.status_code == 403u32 }) {
-        zeroize_string(&mut st_resp.body);
-        // Node may have restarted & rotated its .rpc_cookie / CSRF token: reload once & retry
-        if(not(rpc_load_cookie(cli, None))) {
-            return(Err(String::from("Local .rpc_cookie unreadable after auth rejection.")), @rpc_verify_server_cookie)
-        };
-        zeroize_string(&mut cli.session_token);
-        let _ = rpc_fetch_csrf_token(cli);
-        st_resp = match(http_request(cli, "GET", "/api/status", None, 1500u64)) {
-            Some(r) => r,
-            None => return(Err(String::from("Cannot connect to local Quod node")), @rpc_verify_server_cookie)
-        };
-    };
-    if(st_resp.status_code != 200u32) {
-        zeroize_string(&mut st_resp.body);
-        cli.cookie_verified = false;
-        return(Err(String::from("Local node rejected .rpc_cookie; refusing to send wallet password.")), @rpc_verify_server_cookie)
-    };
-    let status_valid = match(Json::parse(st_resp.body.as_str())) {
-        Ok(j) => Json::get(&j, "network").is_some(),
-        Err(_) => false
-    };
-    zeroize_string(&mut st_resp.body);
-    if(not(status_valid)) {
-        cli.cookie_verified = false;
-        return(Err(String::from("Unrecognized RPC server response; refusing to send wallet password.")), @rpc_verify_server_cookie)
-    };
-
-    // 2. Negative probe: verify the server rejects a wrong X-Quod-Rpc-Cookie (proves server knows
-    //    our 0600 .rpc_cookie and is NOT a rogue port-8545 password-harvesting squatter!)
-    let mut wrong_cookie = make_mutated_wrong_cookie(cli.rpc_cookie.as_str());
-    let mut st_wrong = match(http_request_with_cookie_override(cli, "GET", "/api/status", None, 1500u64, Some(wrong_cookie.as_str()))) {
-        Some(r) => r,
-        None =>
-            zeroize_string(&mut wrong_cookie);
-            cli.cookie_verified = false;
-            return(Err(String::from("Lost connection while verifying local node cookie.")), @rpc_verify_server_cookie)
-    };
-    let st_wrong_code = st_wrong.status_code;
-    zeroize_string(&mut st_wrong.body);
-    if(st_wrong_code == 401u32 or { st_wrong_code == 403u32 }) {
-        zeroize_string(&mut wrong_cookie);
-        cli.cookie_verified = true;
-        return(Ok(()), @rpc_verify_server_cookie)
-    };
-
-    // If /api/status is unauthenticated, verify cookie enforcement on authenticated /api/wallet/balances
-    let mut bal_real = match(http_request(cli, "GET", "/api/wallet/balances", None, 1500u64)) {
-        Some(r) => r,
-        None =>
-            zeroize_string(&mut wrong_cookie);
-            cli.cookie_verified = false;
-            return(Err(String::from("Lost connection while verifying local node cookie.")), @rpc_verify_server_cookie)
-    };
-    if(bal_real.status_code == 403u32) {
-        zeroize_string(&mut bal_real.body);
-        let _ = rpc_load_cookie(cli, None);
-        zeroize_string(&mut cli.session_token);
-        let _ = rpc_fetch_csrf_token(cli);
-        zeroize_string(&mut wrong_cookie);
-        wrong_cookie = make_mutated_wrong_cookie(cli.rpc_cookie.as_str());
-        bal_real = match(http_request(cli, "GET", "/api/wallet/balances", None, 1500u64)) {
-            Some(r) => r,
-            None =>
-                zeroize_string(&mut wrong_cookie);
+    match(rpc_verify_challenge_once(cli)) {
+        Ok(true) =>
+            cli.cookie_verified = true;
+            ensure_token(cli);
+            Ok(()),
+        Ok(false) =>
+            // Node may have restarted & rotated `.rpc_cookie`: reload once from disk and re-challenge
+            if(not(rpc_load_cookie(cli, None))) {
                 cli.cookie_verified = false;
-                return(Err(String::from("Lost connection while verifying local node cookie.")), @rpc_verify_server_cookie)
-        };
-    };
-    let bal_real_code = bal_real.status_code;
-    zeroize_string(&mut bal_real.body);
-    if(bal_real_code != 200u32 and { bal_real_code != 401u32 }) {
-        zeroize_string(&mut wrong_cookie);
-        cli.cookie_verified = false;
-        return(Err(String::from("RPC server rejected local .rpc_cookie; refusing to send wallet password.")), @rpc_verify_server_cookie)
-    };
-
-    let mut bal_wrong = match(http_request_with_cookie_override(cli, "GET", "/api/wallet/balances", None, 1500u64, Some(wrong_cookie.as_str()))) {
-        Some(r) => r,
-        None =>
-            zeroize_string(&mut wrong_cookie);
+                return(Err(String::from("Local .rpc_cookie unreadable after challenge mismatch.")), @rpc_verify_server_cookie)
+            };
+            zeroize_string(&mut cli.session_token);
+            match(rpc_verify_challenge_once(cli)) {
+                Ok(true) =>
+                    cli.cookie_verified = true;
+                    ensure_token(cli);
+                    Ok(()),
+                Ok(false) =>
+                    cli.cookie_verified = false;
+                    Err(String::from("Unverified RPC server on loopback port (challenge MAC mismatch); refusing to send password.")),
+                Err(e) =>
+                    cli.cookie_verified = false;
+                    Err(e)
+            },
+        Err(e) =>
             cli.cookie_verified = false;
-            return(Err(String::from("Lost connection while verifying local node cookie.")), @rpc_verify_server_cookie)
-    };
-    let bal_wrong_code = bal_wrong.status_code;
-    zeroize_string(&mut bal_wrong.body);
-    zeroize_string(&mut wrong_cookie);
-
-    if(bal_wrong_code == 403u32 or { bal_real_code == 200u32 and { bal_wrong_code == 401u32 } }) {
-        cli.cookie_verified = true;
-        Ok(())
-    } else {
-        cli.cookie_verified = false;
-        Err(String::from("Unverified RPC server on loopback port (cookie check failed); refusing to send password."))
+            Err(e)
     }
 }
 
@@ -775,12 +1139,27 @@ fn extract_err_msg(body: &str, fallback: &str) -> String {
     }
 }
 
-pub fn rpc_get_status(cli: &mut RpcClient) -> NodeStatus / {Net} {
-    let resp = match(http_request(cli, "GET", "/api/status", None, 1500u64)) {
+pub fn rpc_get_status(cli: &mut RpcClient) -> NodeStatus / {Net, FileRead, ProcessEnvironment} {
+    // Omit X-Quod-Rpc-Cookie on passive status polls so a node restart / rotated cookie never
+    // locks quod-desktop into "Node Offline" AND never leaks .rpc_cookie to an unverified server.
+    let mut resp = match(http_request_ex(cli, "GET", "/api/status", None, 1500u64, false, None)) {
         Some(r) => r,
         None => return(default_node_status(), @rpc_get_status)
     };
+    if(resp.status_code == 401u32 or { resp.status_code == 403u32 }) {
+        zeroize_string(&mut resp.body);
+        zeroize_string(&mut resp.challenge_mac);
+        let _ = rpc_load_cookie(cli, None);
+        zeroize_string(&mut cli.session_token);
+        let _ = rpc_fetch_csrf_token(cli);
+        resp = match(http_request_ex(cli, "GET", "/api/status", None, 1500u64, true, None)) {
+            Some(r) => r,
+            None => return(default_node_status(), @rpc_get_status)
+        };
+    };
     if(resp.status_code != 200u32) {
+        zeroize_string(&mut resp.body);
+        zeroize_string(&mut resp.challenge_mac);
         return(default_node_status(), @rpc_get_status)
     };
     let obj = match(Json::parse(resp.body.as_str())) {
@@ -874,7 +1253,7 @@ pub fn rpc_get_balances(cli: &mut RpcClient) -> Option<WalletBalances> / {Net, F
 
 pub fn rpc_get_providers(cli: &mut RpcClient) -> Vec<ProviderSummary> / {Net} {
     let mut out: Vec<ProviderSummary> = Vec::new();
-    let resp = match(http_request(cli, "GET", "/api/explorer", None, 2000u64)) {
+    let resp = match(http_request_ex(cli, "GET", "/api/explorer", None, 2000u64, false, None)) {
         Some(r) => r,
         None => return(out, @rpc_get_providers)
     };

@@ -712,8 +712,87 @@ def main() -> None:
         assert_eq(body_badlp.get("ok"), False, "502 positive-logprob response is valid JSON")
         print("  [PASS] 11. Wave 2 hardening: n!=1->400, /v1/chat/completions Host/Origin->403, 30s timeout, credited-only ring, 502 ordering PASS")
 
+        # 12. [Final Polish B] Real worker_forward_hook trace overrides synthetic proxy_io_logprob_commit
+        #     at the EXACT (target_layer, target_pos) + malformed com_r_heads/com_kv rejected with 400!
+        sid_override = blake3_hex(b"QUOD-PROXY-SESSION-HOOK-PRECEDENCE")
+        target_pos = 7  # mock server returns prompt_tokens=8 -> target_pos = 8 - 1 = 7
+
+        # Malformed com_r_heads and com_kv MUST be rejected with HTTP 400
+        st_bad_cr, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": sid_override, "layer": target_layer, "token_pos": target_pos, "com_r_heads": "not-64-hex"},
+            headers=auth_hdr,
+        )
+        assert_eq(st_bad_cr, 400, "malformed com_r_heads rejected with HTTP 400")
+
+        st_bad_ck, _ = _post_json_status(
+            f"{base}/v1/audit-trace/ingest",
+            {"session_id": sid_override, "layer": target_layer, "token_pos": target_pos, "com_kv": "z" * 64},
+            headers=auth_hdr,
+        )
+        assert_eq(st_bad_ck, 400, "non-hex 64-char com_kv rejected with HTTP 400")
+
+        # Ingest real worker_forward_hook trace at the EXACT (target_layer, target_pos)
+        real_hin = blake3_hex(b"REAL-HOOK-TARGET-HIN")
+        real_qkv = blake3_hex(b"REAL-HOOK-TARGET-QKV")
+        real_ffn = blake3_hex(b"REAL-HOOK-TARGET-FFN")
+        real_hout = blake3_hex(b"REAL-HOOK-TARGET-HOUT")
+        real_lcommit = blake3_hex(b"REAL-HOOK-TARGET-LAYER-COMMIT")
+        real_com_r = blake3_hex(b"REAL-HOOK-TARGET-COM-R")
+        real_com_kv = blake3_hex(b"REAL-HOOK-TARGET-COM-KV")
+        ing_ov = _post_json(
+            f"{base}/v1/audit-trace/ingest",
+            {
+                "session_id": sid_override,
+                "com_r_heads": real_com_r,
+                "com_kv": real_com_kv,
+                "layers": [
+                    {
+                        "layer": target_layer,
+                        "token_pos": target_pos,
+                        "hidden_in_hash": real_hin,
+                        "qkv_hash": real_qkv,
+                        "ffn_hash": real_ffn,
+                        "hidden_out_hash": real_hout,
+                        "layer_commit": real_lcommit,
+                    }
+                ],
+            },
+            headers=auth_hdr,
+        )
+        assert_true(ing_ov["ok"], "pre-staged target (layer, pos) hook ingest ok")
+
+        res_ov = _post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Override synthetic target trace"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid_override,
+            },
+        )
+        qs_ov = res_ov["quod_sampling"]
+        assert_eq(qs_ov["com_r_heads"], real_com_r, "override com_r_heads in quod_sampling")
+        assert_eq(qs_ov["com_kv"], real_com_kv, "override com_kv in quod_sampling")
+
+        # Querying /v1/audit-trace for (target_layer, target_pos) MUST return the real worker_forward_hook trace!
+        tr_ov = _post_json(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_override, "layer": target_layer, "token_pos": target_pos},
+        )
+        assert_eq(tr_ov["ok"], True, "override lookup ok")
+        assert_eq(tr_ov["exact_match"], True, "override lookup exact_match")
+        assert_eq(tr_ov["trace_source"], "worker_forward_hook", "real worker_forward_hook overrides synthetic trace")
+        assert_eq(tr_ov["hidden_in_hash"], real_hin, "override hidden_in_hash matches worker hook")
+        assert_eq(tr_ov["qkv_hash"], real_qkv, "override qkv_hash matches worker hook")
+        assert_eq(tr_ov["ffn_hash"], real_ffn, "override ffn_hash matches worker hook")
+        assert_eq(tr_ov["hidden_out_hash"], real_hout, "override hidden_out_hash matches worker hook")
+        assert_eq(tr_ov["layer_commit"], real_lcommit, "override layer_commit matches worker hook")
+        assert_eq(tr_ov["audit_trace_id"], qs_ov["audit_trace_id"], "recomputed audit_trace_id matches quod_sampling")
+        print("  [PASS] 12. Real worker_forward_hook overrides synthetic (target_layer, target_pos) trace + hex32 validation PASS")
+
         print("============================================================================")
-        print("  ALL 11 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 12 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()
