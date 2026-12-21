@@ -542,7 +542,6 @@
       const res = await api("POST", "/api/provide/auto", {
         enabled: wantEnabled,
         model: $("ap-model").value,
-        target_pct: parseInt($("ap-pct").value, 10),
       });
       state.status = res.status;
       state.balances = res.balances;
