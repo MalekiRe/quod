@@ -10,37 +10,97 @@
 //     enforces bit-exact `reloaded_state_root == persisted_state_root`!
 // ============================================================================
 
-use std::fs::{create_dir_all, read, write_file_atomic};
+use std::fs::{create_dir_all, read_file, write_file_atomic};
 use std::host::{FileRead, FileWrite, FileChange, FileMetadata};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, ptr_address, ptr_const};
 use std::vec::{Vec};
-use hash::{b3_hash, ct_eq_32};
+use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use smt::{SparseMerkleTree, smt_insert, smt_get, smt_root};
 use ledger::{
     MAX_SUPPLY, FOUNDER_ALLOC, MAX_CONSENSUS_PROOF_BYTES, MAX_SLASH_EVIDENCE_BYTES,
-    TXOUT_SERIALIZED_BYTES, MAX_ONCHAIN_REG_ENTRIES,
+    TXOUT_SERIALIZED_BYTES, MAX_ONCHAIN_REG_ENTRIES, MAX_ONCHAIN_WORKLOADS,
     push_u32_le_buf, push_u64_le_buf, push_u128_le_buf, push_bytes32,
     read_u32_le_buf, read_u64_le_buf, read_u128_le_buf, read_bytes32_buf,
     checked_add_u128, checked_sub_u128,
     TxIn, TxOut, Transaction, UtxoEntry, SlashRecord, BlockHeader, Block, GenesisConfig, Ledger,
     ArchivedEpochBeacon, OnChainApprovedModel, LedgerPorModel, LedgerPorReplica, LedgerVrfKey,
+    GovernanceOp, OnChainWorkload, OnChainVersionBit,
     utxo_smt_key, serialize_txout, deserialize_txout, block_header_hash, ledger_state_root,
-    ledger_new_genesis, ledger_apply_block,
+    ledger_new_genesis, ledger_apply_block, clone_block, tx_id,
+    encode_governance_op, decode_governance_op, block_extract_gov_ops,
 };
 use por_consensus::{RegisteredModel, RegisteredReplica, ModelRegistry};
 
+extern "C" {
+    fn openat(dirfd: i32, path: usize, flags: i32, mode: u32) -> i32;
+    fn read(fd: i32, buf: usize, count: usize) -> i64;
+    fn write(fd: i32, buf: usize, count: usize) -> i64;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn ftruncate(fd: i32, length: i64) -> i32;
+    fn fsync(fd: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn rename(oldpath: usize, newpath: usize) -> i32;
+    fn unlink(path: usize) -> i32;
+}
+
 const STORAGE_VERSION: u8 = 5u8;
+pub const BLOCKS_PER_SEGMENT: u64 = 128u64;
+pub const MAX_SEGMENT_BYTES: u64 = 16777216u64;             // 16 MiB per segment
+pub const CHECKPOINT_INTERVAL: u64 = 64u64;                 // Atomic state_ckpt.bin every 64 blocks
+const INDEX_RECORD_BYTES: usize = 64usize;                  // 8 height + 4 seg + 8 off + 4 len + 32 hash + 8 chk
+const SEG_RECORD_OVERHEAD: usize = 40usize;                 // 4 "QREC" + 4 len + 32 BLAKE3
 pub const HEADER_SERIALIZED_BYTES: usize = 212usize;        // 208 + 4B version_bits
 pub const SLASH_RECORD_MIN_SERIALIZED_BYTES: usize = 117usize; // 113 fixed (16B u128 slash_amount) + 4 ev_len
 const MIN_TX_BYTES: usize = 45usize;                        // 4 ver + 8 net + 1 cb + 4 n_in + 4 n_out + 16 burn + 8 nonce
 const MIN_BLOCK_BYTES: usize = 229usize;                    // 212 header + 4 sig_len + 1 ckind + 4 cplen + 4 n_tx + 4 n_slashes
 const STATE_HEADER_BYTES: usize = 148usize;                 // 8 net + 8 h + 32 tip + 32 eta + 16 mint + 16 burn + 32 sr + 4 n_u
 const STATE_UTXO_RECORD_BYTES: usize = 125usize;            // 32 txid + 4 vout + 89 txout
+const ONCHAIN_WL_SERIALIZED_BYTES: usize = 169usize;
+const ONCHAIN_VB_SERIALIZED_BYTES: usize = 76usize;
 const MAX_DISK_BLOCKS: usize = 1000000usize;
 const MAX_DISK_UTXOS: usize = 10000000usize;
 const MAX_DISK_MODELS: usize = 65536usize;
 const MAX_DISK_REPLICAS: usize = 65536usize;
 const MIN_MODEL_BYTES: usize = 52usize;
 const MIN_REPLICA_BYTES: usize = 148usize;
+
+pub const TX_KIND_COINBASE: u8 = 1u8;
+pub const TX_KIND_SEND: u8     = 2u8;
+pub const TX_KIND_RECEIVE: u8  = 3u8;
+pub const TX_KIND_BOND: u8     = 4u8;
+pub const TX_KIND_SELF: u8     = 5u8;
+
+pub struct OnChainTxSummary {
+    pub block_height: u64,
+    pub timestamp: u64,
+    pub txid: [u8; 32],
+    pub kind: u8,
+    pub amount: u128,
+    pub burn: u128,
+    pub unlock_height: u64,
+    pub counterparty_pk: [u8; 32],
+}
+
+fn push_u16_le_s(buf: &mut Vec<u8>, v: u16) {
+    Vec::push(buf, int_and(v, 0xffu16) as u8);
+    Vec::push(buf, int_and(int_shr(v, 8u16), 0xffu16) as u8)
+}
+
+fn read_u16_le_s(buf: &Vec<u8>, off: usize) -> u16 {
+    int_or(buf[off] as u16, int_shl(buf[off + 1] as u16, 8u16))
+}
+
+pub fn storage_encode_gov_op(op: &GovernanceOp) -> Vec<u8> {
+    encode_governance_op(op)
+}
+
+pub fn storage_decode_gov_op(buf: &Vec<u8>) -> Option<GovernanceOp> {
+    decode_governance_op(buf)
+}
+
+pub fn storage_block_gov_ops(blk: &Block) -> Vec<GovernanceOp> {
+    block_extract_gov_ops(blk)
+}
 
 // ---- Integrity Envelope: MAGIC(4) | VER(1) | PAYLOAD | BLAKE3(32) ----
 
@@ -425,6 +485,50 @@ pub fn serialize_ledger_state(ledger: &Ledger) -> Vec<u8> {
         push_u64_le_buf(&mut p, k.vrf_reg_slot);
         push_u64_le_buf(&mut p, k.reg_height)
     };
+
+    // P1 #6 on-chain governance state: workloads, supported circuits, versionbits tracker
+    let n_wl = Vec::len(&ledger.onchain_workloads);
+    push_u32_le_buf(&mut p, n_wl as u32);
+    for(0..n_wl) { i =>
+        let w = &ledger.onchain_workloads[i];
+        push_bytes32(&mut p, &w.workload_id);
+        push_bytes32(&mut p, &w.manifest_hash);
+        Vec::push(&mut p, w.arch_kind);
+        push_u16_le_s(&mut p, w.dtype);
+        push_u32_le_buf(&mut p, w.total_chunks);
+        push_u64_le_buf(&mut p, w.rows_m);
+        push_u64_le_buf(&mut p, w.cols_n);
+        push_u64_le_buf(&mut p, w.num_layers);
+        push_u64_le_buf(&mut p, w.flops_per_unit);
+        push_bytes32(&mut p, &w.curator_pk);
+        push_u128_le_buf(&mut p, w.bond_amount);
+        push_u64_le_buf(&mut p, w.bond_unlock_height);
+        push_u64_le_buf(&mut p, w.listed_height);
+        Vec::push(&mut p, w.status);
+        Vec::push(&mut p, w.fraud_reason)
+    };
+
+    let n_sc = Vec::len(&ledger.supported_circuits);
+    push_u32_le_buf(&mut p, n_sc as u32);
+    for(0..n_sc) { i => push_u16_le_s(&mut p, ledger.supported_circuits[i]) };
+
+    let n_vb = Vec::len(&ledger.versionbits_tracker);
+    push_u32_le_buf(&mut p, n_vb as u32);
+    for(0..n_vb) { i =>
+        let d = &ledger.versionbits_tracker[i];
+        Vec::push(&mut p, d.bit);
+        push_u64_le_buf(&mut p, d.start_height);
+        push_u64_le_buf(&mut p, d.timeout_height);
+        push_u64_le_buf(&mut p, d.window_blocks);
+        push_u64_le_buf(&mut p, d.threshold_bps);
+        push_u64_le_buf(&mut p, d.lockin_delay);
+        push_u16_le_s(&mut p, d.unlocks_circuit_id);
+        Vec::push(&mut p, d.state);
+        push_u64_le_buf(&mut p, d.window_signals);
+        push_u64_le_buf(&mut p, d.window_elapsed);
+        push_u64_le_buf(&mut p, d.locked_in_height);
+        push_u64_le_buf(&mut p, d.active_height)
+    };
     // Magic "GSTA"
     wrap_disk_blob(71u8, 83u8, 84u8, 65u8, &p)
 }
@@ -595,7 +699,86 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
         });
         cur = cur + 88usize
     };
-    if(cur != total) { return(None, @deserialize_ledger_state) };
+    let mut onchain_workloads: Vec<OnChainWorkload> = Vec::new();
+    let mut supported_circuits: Vec<u16> = Vec::with_capacity(4);
+    let mut versionbits_tracker: Vec<OnChainVersionBit> = Vec::new();
+    if(cur == total) {
+        // Legacy v5 state blob without trailing governance section
+        Vec::push(&mut supported_circuits, 1u16);
+        Vec::push(&mut supported_circuits, 2u16);
+        Vec::push(&mut supported_circuits, 3u16)
+    } else {
+        if(total - cur < 4usize) { return(None, @deserialize_ledger_state) };
+        let n_wl = read_u32_le_buf(&p, cur) as usize;
+        cur = cur + 4usize;
+        if(n_wl > MAX_ONCHAIN_WORKLOADS or { n_wl > (total - cur) / ONCHAIN_WL_SERIALIZED_BYTES }) {
+            return(None, @deserialize_ledger_state)
+        };
+        for(0..n_wl) { _ =>
+            let wid   = read_bytes32_buf(&p, cur);
+            let mh    = read_bytes32_buf(&p, cur + 32);
+            let ak    = p[cur + 64];
+            let dt    = read_u16_le_s(&p, cur + 65);
+            let tc    = read_u32_le_buf(&p, cur + 67);
+            let rm    = read_u64_le_buf(&p, cur + 71);
+            let cn    = read_u64_le_buf(&p, cur + 79);
+            let nl    = read_u64_le_buf(&p, cur + 87);
+            let fpu   = read_u64_le_buf(&p, cur + 95);
+            let cpk   = read_bytes32_buf(&p, cur + 103);
+            let ba    = read_u128_le_buf(&p, cur + 135);
+            let buh   = read_u64_le_buf(&p, cur + 151);
+            let lh    = read_u64_le_buf(&p, cur + 159);
+            let st    = p[cur + 167];
+            let fr    = p[cur + 168];
+            Vec::push(&mut onchain_workloads, OnChainWorkload {
+                workload_id: wid, manifest_hash: mh, arch_kind: ak, dtype: dt,
+                total_chunks: tc, rows_m: rm, cols_n: cn, num_layers: nl, flops_per_unit: fpu,
+                curator_pk: cpk, bond_amount: ba, bond_unlock_height: buh, listed_height: lh,
+                status: st, fraud_reason: fr,
+            });
+            cur = cur + ONCHAIN_WL_SERIALIZED_BYTES
+        };
+
+        if(total - cur < 4usize) { return(None, @deserialize_ledger_state) };
+        let n_sc = read_u32_le_buf(&p, cur) as usize;
+        cur = cur + 4usize;
+        if(n_sc > 256usize or { n_sc > (total - cur) / 2usize }) {
+            return(None, @deserialize_ledger_state)
+        };
+        for(0..n_sc) { _ =>
+            Vec::push(&mut supported_circuits, read_u16_le_s(&p, cur));
+            cur = cur + 2usize
+        };
+
+        if(total - cur < 4usize) { return(None, @deserialize_ledger_state) };
+        let n_vb = read_u32_le_buf(&p, cur) as usize;
+        cur = cur + 4usize;
+        if(n_vb > 64usize or { n_vb > (total - cur) / ONCHAIN_VB_SERIALIZED_BYTES }) {
+            return(None, @deserialize_ledger_state)
+        };
+        for(0..n_vb) { _ =>
+            let bit   = p[cur];
+            let sh    = read_u64_le_buf(&p, cur + 1);
+            let th    = read_u64_le_buf(&p, cur + 9);
+            let wb    = read_u64_le_buf(&p, cur + 17);
+            let tb    = read_u64_le_buf(&p, cur + 25);
+            let ld    = read_u64_le_buf(&p, cur + 33);
+            let uc    = read_u16_le_s(&p, cur + 41);
+            let st    = p[cur + 43];
+            let ws    = read_u64_le_buf(&p, cur + 44);
+            let we    = read_u64_le_buf(&p, cur + 52);
+            let lih   = read_u64_le_buf(&p, cur + 60);
+            let ah    = read_u64_le_buf(&p, cur + 68);
+            Vec::push(&mut versionbits_tracker, OnChainVersionBit {
+                bit: bit, start_height: sh, timeout_height: th, window_blocks: wb,
+                threshold_bps: tb, lockin_delay: ld, unlocks_circuit_id: uc,
+                state: st, window_signals: ws, window_elapsed: we,
+                locked_in_height: lih, active_height: ah,
+            });
+            cur = cur + ONCHAIN_VB_SERIALIZED_BYTES
+        };
+        if(cur != total) { return(None, @deserialize_ledger_state) };
+    };
 
     // MED-3 & Circular Emission Reserve: Exact conservation check:
     //   sum(utxos) == total_minted - total_burned (and no u128 overflow in sum(utxos) + total_burned)!
@@ -647,6 +830,9 @@ pub fn deserialize_ledger_state(blob: &Vec<u8>, blocks: Vec<Block>) -> Option<Le
         registered_por_models: registered_por_models,
         registered_por_replicas: registered_por_replicas,
         registered_vrf_keys: registered_vrf_keys,
+        onchain_workloads: onchain_workloads,
+        supported_circuits: supported_circuits,
+        versionbits_tracker: versionbits_tracker,
     })
 }
 
@@ -837,6 +1023,509 @@ fn state_blob_network_id(blob: &Vec<u8>) -> Option<u64> {
     }
 }
 
+// ---- Low-Level POSIX File Primitives for O(1) Append-Only Segmented Block Store ----
+
+fn c_path_bytes(path: &str) -> Option<Vec<u8>> {
+    let pb = path.as_bytes();
+    if(pb.len() == 0usize) {
+        return(None, @c_path_bytes)
+    };
+    let mut out = Vec::with_capacity(pb.len() + 1usize);
+    for(0..pb.len()) { i =>
+        if(pb[i] == 0u8) { return(None, @c_path_bytes) };
+        Vec::push(&mut out, pb[i])
+    };
+    Vec::push(&mut out, 0u8);
+    Some(out)
+}
+
+fn posix_read_all(path: &str) -> Option<Vec<u8>> {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(None, @posix_read_all) };
+    // AT_FDCWD = -100, O_RDONLY = 0
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 0i32, 0u32) };
+    if(fd < 0i32) {
+        return(None, @posix_read_all)
+    };
+    let sz = unsafe { lseek(fd, 0i64, 2i32) }; // SEEK_END
+    if(sz < 0i64) {
+        let _ = unsafe { close(fd) };
+        return(None, @posix_read_all)
+    };
+    let _ = unsafe { lseek(fd, 0i64, 0i32) }; // SEEK_SET
+    let n = sz as usize;
+    let mut out = Vec::filled(n, 0u8);
+    let mut got = 0usize;
+    while({ got < n }) {
+        let addr = ptr_address(ptr_const(Vec::as_mut_ptr(&out))) + got;
+        let rd = unsafe { read(fd, addr, n - got) };
+        if(rd <= 0i64) {
+            let _ = unsafe { close(fd) };
+            return(None, @posix_read_all)
+        };
+        got = got + (rd as usize)
+    };
+    let _ = unsafe { close(fd) };
+    Some(out)
+}
+
+fn posix_write_all_fd(fd: i32, data: &Vec<u8>) -> Bool {
+    let n = Vec::len(data);
+    let mut written = 0usize;
+    while({ written < n }) {
+        let addr = ptr_address(ptr_const(Vec::as_mut_ptr(data))) + written;
+        let wr = unsafe { write(fd, addr, n - written) };
+        if(wr <= 0i64) {
+            return(false, @posix_write_all_fd)
+        };
+        written = written + (wr as usize)
+    };
+    true
+}
+
+fn posix_write_file_atomic(path: &str, data: &Vec<u8>) -> Bool {
+    let tmp_path = String::from(path) + ".tmp";
+    let tbuf = match(c_path_bytes(tmp_path.as_str())) { Some(v) => v, None => return(false, @posix_write_file_atomic) };
+    let dbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_write_file_atomic) };
+    // O_WRONLY | O_CREAT | O_TRUNC = 1 | 64 | 512 = 577, mode = 0o644 (420)
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&tbuf))), 577i32, 420u32) };
+    if(fd < 0i32) {
+        return(false, @posix_write_file_atomic)
+    };
+    let ok_w = posix_write_all_fd(fd, data);
+    let ok_s = if(ok_w) { unsafe { fsync(fd) } == 0i32 } else { false };
+    let _ = unsafe { close(fd) };
+    if(not(ok_w) or { not(ok_s) }) {
+        let _ = unsafe { unlink(ptr_address(ptr_const(Vec::as_mut_ptr(&tbuf)))) };
+        return(false, @posix_write_file_atomic)
+    };
+    let rc = unsafe { rename(ptr_address(ptr_const(Vec::as_mut_ptr(&tbuf))), ptr_address(ptr_const(Vec::as_mut_ptr(&dbuf)))) };
+    rc == 0i32
+}
+
+fn posix_append_and_sync(path: &str, expected_offset: u64, data: &Vec<u8>) -> Bool {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_append_and_sync) };
+    // First ensure file size matches expected_offset (cleans up any unindexed crashed tail!)
+    // O_RDWR | O_CREAT = 2 | 64 = 66, mode = 0o644 (420)
+    let fd_chk = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 66i32, 420u32) };
+    if(fd_chk < 0i32) {
+        return(false, @posix_append_and_sync)
+    };
+    let cur_sz = unsafe { lseek(fd_chk, 0i64, 2i32) };
+    if(cur_sz < 0i64 or { (cur_sz as u64) < expected_offset }) {
+        let _ = unsafe { close(fd_chk) };
+        return(false, @posix_append_and_sync)
+    };
+    if((cur_sz as u64) > expected_offset) {
+        let _ = unsafe { ftruncate(fd_chk, expected_offset as i64) };
+        let _ = unsafe { fsync(fd_chk) };
+    };
+    let _ = unsafe { close(fd_chk) };
+
+    // True O_APPEND write + fsync in O(1) disk I/O!
+    // O_WRONLY | O_CREAT | O_APPEND = 1 | 64 | 1024 = 1089
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 1089i32, 420u32) };
+    if(fd < 0i32) {
+        return(false, @posix_append_and_sync)
+    };
+    let ok_w = posix_write_all_fd(fd, data);
+    let ok_s = if(ok_w) { unsafe { fsync(fd) } == 0i32 } else { false };
+    let _ = unsafe { close(fd) };
+    ok_w and { ok_s }
+}
+
+fn posix_truncate_and_sync(path: &str, new_len: u64) -> Bool {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_truncate_and_sync) };
+    // O_RDWR = 2
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 2i32, 0u32) };
+    if(fd < 0i32) {
+        return(false, @posix_truncate_and_sync)
+    };
+    let rc = unsafe { ftruncate(fd, new_len as i64) };
+    let _ = unsafe { fsync(fd) };
+    let _ = unsafe { close(fd) };
+    rc == 0i32
+}
+
+fn posix_unlink_if_exists(path: &str) -> Bool {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_unlink_if_exists) };
+    let rc = unsafe { unlink(ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf)))) };
+    rc == 0i32
+}
+
+fn posix_file_exists(path: &str) -> Bool {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_file_exists) };
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 0i32, 0u32) };
+    if(fd >= 0i32) {
+        let _ = unsafe { close(fd) };
+        true
+    } else {
+        false
+    }
+}
+
+// ---- Segmented Block Store Framing, Index Records & Registry-Change Hash ----
+
+struct BlockIndexEntry {
+    height: u64,
+    segment_id: u32,
+    byte_offset: u64,
+    byte_len: u32,
+    block_hash: [u8; 32],
+}
+
+fn segment_file_path(dir: &str, seg_id: u32) -> String {
+    let mut digits: Vec<u8> = Vec::with_capacity(5);
+    let mut x = seg_id;
+    let d4 = (x % 10u32) as u8; x = x / 10u32;
+    let d3 = (x % 10u32) as u8; x = x / 10u32;
+    let d2 = (x % 10u32) as u8; x = x / 10u32;
+    let d1 = (x % 10u32) as u8; x = x / 10u32;
+    let d0 = (x % 10u32) as u8;
+    Vec::push(&mut digits, 48u8 + d0);
+    Vec::push(&mut digits, 48u8 + d1);
+    Vec::push(&mut digits, 48u8 + d2);
+    Vec::push(&mut digits, 48u8 + d3);
+    Vec::push(&mut digits, 48u8 + d4);
+    let num_s = match(String::from_utf8(digits)) { Ok(s) => s, Err(_) => String::from("00000") };
+    String::from(dir) + "/blocks/blk" + num_s.as_str() + ".dat"
+}
+
+fn index_file_path(dir: &str) -> String {
+    String::from(dir) + "/blocks/index.bin"
+}
+
+fn ckpt_file_path(dir: &str) -> String {
+    String::from(dir) + "/state_ckpt.bin"
+}
+
+fn reg_hash_file_path(dir: &str) -> String {
+    String::from(dir) + "/blocks/reg_hash.bin"
+}
+
+fn encode_segment_record(blk: &Block) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(512);
+    encode_block(&mut payload, blk);
+    let plen = Vec::len(&payload);
+    let mut rec = Vec::with_capacity(SEG_RECORD_OVERHEAD + plen);
+    // Magic "QREC" | payload_len(4B LE) | payload | BLAKE3(32B)
+    Vec::push(&mut rec, 81u8);
+    Vec::push(&mut rec, 82u8);
+    Vec::push(&mut rec, 69u8);
+    Vec::push(&mut rec, 67u8);
+    push_u32_le_buf(&mut rec, plen as u32);
+    for(0..plen) { i => Vec::push(&mut rec, payload[i]) };
+    let chk = b3_hash(Vec::as_slice(&rec));
+    push_bytes32(&mut rec, &chk);
+    rec
+}
+
+fn decode_segment_record_at(seg_bytes: &Vec<u8>, off: usize, rec_len: usize) -> Option<Block> {
+    let total = Vec::len(seg_bytes);
+    if(rec_len < SEG_RECORD_OVERHEAD or { off > total } or { total - off < rec_len }) {
+        return(None, @decode_segment_record_at)
+    };
+    if(seg_bytes[off] != 81u8 or { seg_bytes[off + 1] != 82u8 }
+        or { seg_bytes[off + 2] != 69u8 } or { seg_bytes[off + 3] != 67u8 }) {
+        return(None, @decode_segment_record_at)
+    };
+    let plen = read_u32_le_buf(seg_bytes, off + 4) as usize;
+    if(plen + SEG_RECORD_OVERHEAD != rec_len) {
+        return(None, @decode_segment_record_at)
+    };
+    let body_len = 8usize + plen;
+    let mut body = Vec::with_capacity(body_len);
+    for(0..body_len) { i => Vec::push(&mut body, seg_bytes[off + i]) };
+    let expected = b3_hash(Vec::as_slice(&body));
+    let stored = read_bytes32_buf(seg_bytes, off + body_len);
+    if(not(ct_eq_32(&expected, &stored))) {
+        return(None, @decode_segment_record_at)
+    };
+    match(decode_block(&body, 8usize)) {
+        Some((blk, end_pos)) => if(end_pos == body_len) { Some(blk) } else { None },
+        None => None
+    }
+}
+
+fn index_entry_chk8(raw56: &Vec<u8>, off: usize) -> [u8; 8] {
+    let mut buf = Vec::with_capacity(68);
+    let tag = "QUOD-IDX-V1".as_bytes();
+    for(0..tag.len()) { i => Vec::push(&mut buf, tag[i]) };
+    for(0..56usize) { i => Vec::push(&mut buf, raw56[off + i]) };
+    let h = b3_hash(Vec::as_slice(&buf));
+    let mut out: [u8; 8] = [0u8; 8];
+    for(0..8usize) { i => out[i] = h[i] };
+    out
+}
+
+fn encode_index_entry(e: &BlockIndexEntry) -> Vec<u8> {
+    let mut out = Vec::with_capacity(INDEX_RECORD_BYTES);
+    push_u64_le_buf(&mut out, e.height);
+    push_u32_le_buf(&mut out, e.segment_id);
+    push_u64_le_buf(&mut out, e.byte_offset);
+    push_u32_le_buf(&mut out, e.byte_len);
+    push_bytes32(&mut out, &e.block_hash);
+    let chk = index_entry_chk8(&out, 0usize);
+    for(0..8usize) { i => Vec::push(&mut out, chk[i]) };
+    out
+}
+
+fn decode_index_entry(buf: &Vec<u8>, off: usize) -> Option<BlockIndexEntry> {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < INDEX_RECORD_BYTES }) {
+        return(None, @decode_index_entry)
+    };
+    let exp = index_entry_chk8(buf, off);
+    for(0..8usize) { i =>
+        if(buf[off + 56usize + i] != exp[i]) {
+            return(None, @decode_index_entry)
+        };
+    };
+    Some(BlockIndexEntry {
+        height: read_u64_le_buf(buf, off),
+        segment_id: read_u32_le_buf(buf, off + 8),
+        byte_offset: read_u64_le_buf(buf, off + 12),
+        byte_len: read_u32_le_buf(buf, off + 20),
+        block_hash: read_bytes32_buf(buf, off + 24),
+    })
+}
+
+// O(1) seek-to-tail lookup of the last valid entry in `<dir>/blocks/index.bin`
+fn read_index_tail_o1(dir: &str) -> Option<(usize, BlockIndexEntry)> {
+    let ipath = index_file_path(dir);
+    let pbuf = match(c_path_bytes(ipath.as_str())) { Some(v) => v, None => return(None, @read_index_tail_o1) };
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 0i32, 0u32) };
+    if(fd < 0i32) {
+        return(None, @read_index_tail_o1)
+    };
+    let sz = unsafe { lseek(fd, 0i64, 2i32) };
+    if(sz < (INDEX_RECORD_BYTES as i64) or { ((sz as usize) % INDEX_RECORD_BYTES) != 0usize }) {
+        let _ = unsafe { close(fd) };
+        return(None, @read_index_tail_o1)
+    };
+    let count = (sz as usize) / INDEX_RECORD_BYTES;
+    let tail_off = ((count - 1usize) * INDEX_RECORD_BYTES) as i64;
+    if(unsafe { lseek(fd, tail_off, 0i32) } < 0i64) {
+        let _ = unsafe { close(fd) };
+        return(None, @read_index_tail_o1)
+    };
+    let mut raw = Vec::filled(INDEX_RECORD_BYTES, 0u8);
+    let mut got = 0usize;
+    while({ got < INDEX_RECORD_BYTES }) {
+        let addr = ptr_address(ptr_const(Vec::as_mut_ptr(&raw))) + got;
+        let rd = unsafe { read(fd, addr, INDEX_RECORD_BYTES - got) };
+        if(rd <= 0i64) {
+            let _ = unsafe { close(fd) };
+            return(None, @read_index_tail_o1)
+        };
+        got = got + (rd as usize)
+    };
+    let _ = unsafe { close(fd) };
+    match(decode_index_entry(&raw, 0usize)) {
+        Some(e) => if(e.height == ((count as u64) - 1u64)) { Some((count, e)) } else { None },
+        None => None
+    }
+}
+
+// Compute lightweight 32-byte digest of out-of-band registries so checkpoints refresh cleanly
+// if a node registers new PoR replicas/VRF keys/beacons between periodic checkpoints!
+fn ledger_registries_hash(ledger: &Ledger) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(256);
+    push_u64_le_buf(&mut buf, ledger.por_eligibility_target);
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.epoch_beacons) as u32);
+    for(0..Vec::len(&ledger.epoch_beacons)) { i =>
+        let eb = &ledger.epoch_beacons[i];
+        push_u32_le_buf(&mut buf, eb.epoch_id);
+        push_bytes32(&mut buf, &eb.beacon)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.approved_models) as u32);
+    for(0..Vec::len(&ledger.approved_models)) { i =>
+        let am = &ledger.approved_models[i];
+        push_bytes32(&mut buf, &am.model_id)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.registered_por_models) as u32);
+    for(0..Vec::len(&ledger.registered_por_models)) { i =>
+        let pm = &ledger.registered_por_models[i];
+        push_bytes32(&mut buf, &pm.model_id)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.registered_por_replicas) as u32);
+    for(0..Vec::len(&ledger.registered_por_replicas)) { i =>
+        let pr = &ledger.registered_por_replicas[i];
+        push_bytes32(&mut buf, &pr.replica_id);
+        push_bytes32(&mut buf, &pr.replica_root)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.registered_vrf_keys) as u32);
+    for(0..Vec::len(&ledger.registered_vrf_keys)) { i =>
+        let vk = &ledger.registered_vrf_keys[i];
+        push_bytes32(&mut buf, &vk.vrf_root)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.versionbits_tracker) as u32);
+    for(0..Vec::len(&ledger.versionbits_tracker)) { i =>
+        Vec::push(&mut buf, ledger.versionbits_tracker[i].bit);
+        push_u64_le_buf(&mut buf, ledger.versionbits_tracker[i].start_height)
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+fn registries_changed_since_ckpt(dir: &str, ledger: &Ledger) -> Bool {
+    let cur_h = ledger_registries_hash(ledger);
+    let rpath = reg_hash_file_path(dir);
+    match(posix_read_all(rpath.as_str())) {
+        Some(raw) =>
+            if(Vec::len(&raw) != 32usize) {
+                true
+            } else {
+                let stored = read_bytes32_buf(&raw, 0usize);
+                not(ct_eq_32(&cur_h, &stored))
+            },
+        None => true
+    }
+}
+
+fn write_state_checkpoint_atomic(dir: &str, ledger: &Ledger) -> Bool {
+    let ckpt_blob = serialize_ledger_state(ledger);
+    let cpath = ckpt_file_path(dir);
+    if(not(posix_write_file_atomic(cpath.as_str(), &ckpt_blob))) {
+        return(false, @write_state_checkpoint_atomic)
+    };
+    let rh = ledger_registries_hash(ledger);
+    let rh_v = Vec::from_array(rh);
+    let rpath = reg_hash_file_path(dir);
+    posix_write_file_atomic(rpath.as_str(), &rh_v)
+}
+
+fn ckpt_blob_height(blob: &Vec<u8>) -> Option<u64> {
+    match(unwrap_disk_blob(blob, 71u8, 83u8, 84u8, 65u8)) {
+        None => None,
+        Some(p) => if(Vec::len(&p) >= 16usize) { Some(read_u64_le_buf(&p, 8)) } else { None }
+    }
+}
+
+// ---- O(1) Append-Only Block Persistence (`append_block_to_disk`) ----
+
+pub fn append_block_to_disk(
+    dir: &str,
+    blk: &Block,
+    ledger: &Ledger
+) -> Bool / {FileWrite, FileChange, FileMetadata} {
+    let blocks_dir = String::from(dir) + "/blocks";
+    match(create_dir_all(blocks_dir.as_str())) {
+        Err(_) => return(false, @append_block_to_disk),
+        Ok(_) => ()
+    };
+    let rec = encode_segment_record(blk);
+    let rec_len = Vec::len(&rec) as u32;
+    let blk_hash = block_header_hash(&blk.header);
+
+    let (seg_id, byte_offset, idx_offset) = match(read_index_tail_o1(dir)) {
+        None =>
+            if(blk.header.height != 0u64) {
+                return(false, @append_block_to_disk)
+            };
+            (0u32, 0u64, 0u64),
+        Some((count, prev)) =>
+            if(blk.header.height != prev.height + 1u64
+                or { not(ct_eq_32(&blk.header.parent_hash, &prev.block_hash)) }) {
+                return(false, @append_block_to_disk)
+            };
+            let cur_seg_end = prev.byte_offset + (prev.byte_len as u64);
+            let rollover = ((blk.header.height % BLOCKS_PER_SEGMENT) == 0u64)
+                or { cur_seg_end + (rec_len as u64) > MAX_SEGMENT_BYTES };
+            let next_seg = if(rollover) { prev.segment_id + 1u32 } else { prev.segment_id };
+            let next_off = if(rollover) { 0u64 } else { cur_seg_end };
+            (next_seg, next_off, (count * INDEX_RECORD_BYTES) as u64)
+    };
+
+    // 1. Append framed & BLAKE3-checksummed block record to segment file (O(1) + fsync!)
+    let seg_path = segment_file_path(dir, seg_id);
+    if(not(posix_append_and_sync(seg_path.as_str(), byte_offset, &rec))) {
+        return(false, @append_block_to_disk)
+    };
+
+    // 2. Append 64-byte checksummed index entry to `<dir>/blocks/index.bin` (O(1) + fsync!)
+    let idx_entry = BlockIndexEntry {
+        height: blk.header.height,
+        segment_id: seg_id,
+        byte_offset: byte_offset,
+        byte_len: rec_len,
+        block_hash: blk_hash,
+    };
+    let idx_bytes = encode_index_entry(&idx_entry);
+    let idx_path = index_file_path(dir);
+    if(not(posix_append_and_sync(idx_path.as_str(), idx_offset, &idx_bytes))) {
+        return(false, @append_block_to_disk)
+    };
+
+    // 3. Periodic atomic state checkpoint every CHECKPOINT_INTERVAL (64) blocks (or genesis/registry update)
+    let need_ckpt = (blk.header.height == 0u64)
+        or { (blk.header.height % CHECKPOINT_INTERVAL) == 0u64 }
+        or { not(posix_file_exists(ckpt_file_path(dir).as_str())) }
+        or { registries_changed_since_ckpt(dir, ledger) };
+    if(need_ckpt and { blk.header.height == ledger.height }) {
+        if(not(write_state_checkpoint_atomic(dir, ledger))) {
+            return(false, @append_block_to_disk)
+        };
+    };
+    true
+}
+
+// Clean atomic full segmented write (used for fresh directories & canonical reorgs)
+fn write_full_segmented_chain(dir: &str, ledger: &Ledger) -> Bool / {FileWrite, FileChange, FileMetadata} {
+    let blocks_dir = String::from(dir) + "/blocks";
+    match(create_dir_all(blocks_dir.as_str())) {
+        Err(_) => return(false, @write_full_segmented_chain),
+        Ok(_) => ()
+    };
+    let nb = Vec::len(&ledger.blocks);
+    let mut cur_seg: u32 = 0u32;
+    let mut seg_buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut idx_buf: Vec<u8> = Vec::with_capacity(nb * INDEX_RECORD_BYTES);
+
+    for(0..nb) { i =>
+        let blk = &ledger.blocks[i];
+        let rec = encode_segment_record(blk);
+        let rec_len = Vec::len(&rec);
+        let cur_off = Vec::len(&seg_buf) as u64;
+        if(i > 0usize and {
+            (((blk.header.height % BLOCKS_PER_SEGMENT) == 0u64)
+                or { cur_off + (rec_len as u64) > MAX_SEGMENT_BYTES })
+        }) {
+            let sp = segment_file_path(dir, cur_seg);
+            if(not(posix_write_file_atomic(sp.as_str(), &seg_buf))) {
+                return(false, @write_full_segmented_chain)
+            };
+            cur_seg = cur_seg + 1u32;
+            seg_buf = Vec::with_capacity(65536)
+        };
+        let off_now = Vec::len(&seg_buf) as u64;
+        for(0..rec_len) { k => Vec::push(&mut seg_buf, rec[k]) };
+        let entry = BlockIndexEntry {
+            height: blk.header.height,
+            segment_id: cur_seg,
+            byte_offset: off_now,
+            byte_len: rec_len as u32,
+            block_hash: block_header_hash(&blk.header),
+        };
+        let eb = encode_index_entry(&entry);
+        for(0..INDEX_RECORD_BYTES) { k => Vec::push(&mut idx_buf, eb[k]) }
+    };
+
+    let last_sp = segment_file_path(dir, cur_seg);
+    if(not(posix_write_file_atomic(last_sp.as_str(), &seg_buf))) {
+        return(false, @write_full_segmented_chain)
+    };
+    // Remove any stale higher-numbered segment files left from a longer pre-reorg branch
+    let mut cleanup_seg = cur_seg + 1u32;
+    while({ posix_unlink_if_exists(segment_file_path(dir, cleanup_seg).as_str()) }) {
+        cleanup_seg = cleanup_seg + 1u32
+    };
+
+    let ipath = index_file_path(dir);
+    if(not(posix_write_file_atomic(ipath.as_str(), &idx_buf))) {
+        return(false, @write_full_segmented_chain)
+    };
+    write_state_checkpoint_atomic(dir, ledger)
+}
+
 // ---- Atomic Disk Save & Cold-Restart Reload ----
 
 pub fn storage_save_node(
@@ -844,59 +1533,24 @@ pub fn storage_save_node(
     ledger: &Ledger,
     reg: &ModelRegistry
 ) -> Bool / {FileWrite, FileChange, FileMetadata} {
-    match(create_dir_all(dir)) {
-        Err(_) => return(false, @storage_save_node),
-        Ok(_) => ()
+    if(not(save_chain_to_disk(dir, ledger))) {
+        return(false, @storage_save_node)
     };
-    let blocks_blob = serialize_blocks_log(&ledger.blocks);
-    let state_blob = serialize_ledger_state(ledger);
     let models_blob = serialize_model_registry(reg);
-
-    let p_blocks = String::from(dir) + "/blocks.bin";
-    let p_state  = String::from(dir) + "/state.bin";
     let p_models = String::from(dir) + "/models.bin";
-
-    let ok1 = match(write_file_atomic(p_blocks, blocks_blob)) { Ok(_) => true, Err(_) => false };
-    let ok2 = match(write_file_atomic(p_state, state_blob)) { Ok(_) => true, Err(_) => false };
-    let ok3 = match(write_file_atomic(p_models, models_blob)) { Ok(_) => true, Err(_) => false };
-    ok1 and { ok2 } and { ok3 }
+    match(write_file_atomic(p_models, models_blob)) { Ok(_) => true, Err(_) => false }
 }
 
 pub fn storage_load_node(dir: &str) -> Option<(Ledger, ModelRegistry)> / {FileRead} {
-    let p_blocks = String::from(dir) + "/blocks.bin";
-    let p_state  = String::from(dir) + "/state.bin";
-    let p_models = String::from(dir) + "/models.bin";
-
-    let b_raw = match(read(p_blocks.as_str())) { Ok(v) => v, Err(_) => return(None, @storage_load_node) };
-    let s_raw = match(read(p_state.as_str()))  { Ok(v) => v, Err(_) => return(None, @storage_load_node) };
-    let m_raw = match(read(p_models.as_str())) { Ok(v) => v, Err(_) => return(None, @storage_load_node) };
-
-    let blocks = match(deserialize_blocks_log(&b_raw)) {
-        None => return(None, @storage_load_node),
-        Some(b) => b
-    };
-    let fallback_nid = match(state_blob_network_id(&s_raw)) { Some(n) => n, None => 0u64 };
-    let blocks_for_fallback = match(deserialize_blocks_log(&b_raw)) {
-        None => return(None, @storage_load_node),
-        Some(b) => b
-    };
-    let ledger = match(deserialize_ledger_state(&s_raw, blocks)) {
+    let ledger = match(load_chain_from_disk(dir)) {
         Some(l) => l,
-        None =>
-            // MED-3: If state.bin lags behind blocks.bin, fall back to deterministic full replay!
-            match(replay_ledger_from_blocks(&blocks_for_fallback, fallback_nid)) {
-                Some(l) => l,
-                None => return(None, @storage_load_node)
-            }
+        None => return(None, @storage_load_node)
     };
+    let p_models = String::from(dir) + "/models.bin";
+    let m_raw = match(read_file(p_models)) { Ok(v) => v, Err(_) => return(None, @storage_load_node) };
     let reg = match(deserialize_model_registry(&m_raw)) {
         None => return(None, @storage_load_node),
         Some(r) => r
-    };
-    // A-MED-1: Verify canonical block chain linkage before returning reloaded node state!
-    let sr = ledger_state_root(&ledger);
-    if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {
-        return(None, @storage_load_node)
     };
     Some((ledger, reg))
 }
@@ -941,33 +1595,60 @@ pub fn save_chain_to_disk(
         Err(_) => return(false, @save_chain_to_disk),
         Ok(_) => ()
     };
-    let blocks_blob = serialize_blocks_log(&ledger.blocks);
-    let state_blob = serialize_ledger_state(ledger);
-
-    let p_blocks = String::from(dir) + "/blocks.bin";
-    let p_state  = String::from(dir) + "/state.bin";
-
-    let ok1 = match(write_file_atomic(p_blocks, blocks_blob)) { Ok(_) => true, Err(_) => false };
-    let ok2 = match(write_file_atomic(p_state, state_blob)) { Ok(_) => true, Err(_) => false };
-    ok1 and { ok2 }
+    let nb = Vec::len(&ledger.blocks);
+    match(read_index_tail_o1(dir)) {
+        Some((disk_count, last_idx)) =>
+            if(disk_count == nb and { ct_eq_32(&last_idx.block_hash, &ledger.tip_hash) }) {
+                // Already persisted up to exact tip; refresh checkpoint on shutdown/explicit save if behind!
+                let need_ckpt = not(posix_file_exists(ckpt_file_path(dir).as_str()))
+                    or { registries_changed_since_ckpt(dir, ledger) }
+                    or { match(posix_read_all(ckpt_file_path(dir).as_str())) {
+                        Some(cb) => match(ckpt_blob_height(&cb)) {
+                            Some(ch) => ch != ledger.height,
+                            None => true
+                        },
+                        None => true
+                    } };
+                if(need_ckpt) { write_state_checkpoint_atomic(dir, ledger) } else { true }
+            } else if(disk_count + 1usize == nb
+                and { ct_eq_32(&ledger.blocks[nb - 1].header.parent_hash, &last_idx.block_hash) }) {
+                // O(1) fast-path: single-block append!
+                append_block_to_disk(dir, &ledger.blocks[nb - 1], ledger)
+            } else if(disk_count > 0usize and { disk_count < nb }
+                and { ct_eq_32(&block_header_hash(&ledger.blocks[disk_count - 1].header), &last_idx.block_hash) }) {
+                // Multi-block append without reorg!
+                for(disk_count..nb) { i =>
+                    if(not(append_block_to_disk(dir, &ledger.blocks[i], ledger))) {
+                        return(false, @save_chain_to_disk)
+                    };
+                };
+                true
+            } else {
+                // Reorg detected -> rewrite clean segmented store + checkpoint atomically!
+                write_full_segmented_chain(dir, ledger)
+            },
+        None =>
+            // Fresh directory or uninitialized segmented store -> clean segmented write + checkpoint!
+            write_full_segmented_chain(dir, ledger)
+    }
 }
 
-pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
+fn load_chain_from_disk_legacy(dir: &str) -> Option<Ledger> / {FileRead} {
     let p_blocks = String::from(dir) + "/blocks.bin";
     let p_state  = String::from(dir) + "/state.bin";
 
-    let b_raw = match(read(p_blocks.as_str())) { Ok(v) => v, Err(_) => return(None, @load_chain_from_disk) };
-    let s_raw_opt = match(read(p_state.as_str())) { Ok(v) => Some(v), Err(_) => None };
+    let b_raw = match(read_file(p_blocks)) { Ok(v) => v, Err(_) => return(None, @load_chain_from_disk_legacy) };
+    let s_raw_opt = match(read_file(p_state)) { Ok(v) => Some(v), Err(_) => None };
 
     let blocks = match(deserialize_blocks_log(&b_raw)) {
-        None => return(None, @load_chain_from_disk),
+        None => return(None, @load_chain_from_disk_legacy),
         Some(b) => b
     };
     let ledger = match(&s_raw_opt) {
         Some(s_raw) =>
             let fallback_nid = match(state_blob_network_id(s_raw)) { Some(n) => n, None => 0u64 };
             let blocks_copy = match(deserialize_blocks_log(&b_raw)) {
-                None => return(None, @load_chain_from_disk),
+                None => return(None, @load_chain_from_disk_legacy),
                 Some(b) => b
             };
             match(deserialize_ledger_state(s_raw, blocks)) {
@@ -975,18 +1656,322 @@ pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
                 None =>
                     match(replay_ledger_from_blocks(&blocks_copy, fallback_nid)) {
                         Some(l) => l,
-                        None => return(None, @load_chain_from_disk)
+                        None => return(None, @load_chain_from_disk_legacy)
                     }
             },
         None =>
             match(replay_ledger_from_blocks(&blocks, 0u64)) {
                 Some(l) => l,
+                None => return(None, @load_chain_from_disk_legacy)
+            }
+    };
+    let sr = ledger_state_root(&ledger);
+    if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {
+        return(None, @load_chain_from_disk_legacy)
+    };
+    Some(ledger)
+}
+
+pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
+    let ipath = index_file_path(dir);
+    let idx_raw = match(read_file(ipath.clone())) {
+        Ok(v) => v,
+        Err(_) => return(load_chain_from_disk_legacy(dir), @load_chain_from_disk)
+    };
+
+    let idx_total = Vec::len(&idx_raw);
+    let n_entries = idx_total / INDEX_RECORD_BYTES;
+    if(n_entries == 0usize or { n_entries > MAX_DISK_BLOCKS }) {
+        return(None, @load_chain_from_disk)
+    };
+
+    let mut blocks: Vec<Block> = Vec::with_capacity(n_entries);
+    let mut cached_seg_id: u32 = 4294967295u32;
+    let mut cached_seg_bytes: Vec<u8> = Vec::new();
+    let mut prev_hash = bytes32_zero();
+    let mut last_valid_seg: u32 = 0u32;
+    let mut last_valid_seg_end: u64 = 0u64;
+    let mut valid_n: usize = 0usize;
+    let mut hit_corrupt_tail = false;
+
+    for(0..n_entries) { i =>
+        if(not(hit_corrupt_tail)) {
+            let entry = match(decode_index_entry(&idx_raw, i * INDEX_RECORD_BYTES)) {
+                Some(e) => e,
+                None => hit_corrupt_tail = true; BlockIndexEntry { height: 0u64, segment_id: 0u32, byte_offset: 0u64, byte_len: 0u32, block_hash: bytes32_zero() }
+            };
+            if(not(hit_corrupt_tail) and { entry.height != (i as u64) }) {
+                hit_corrupt_tail = true
+            };
+            if(not(hit_corrupt_tail)) {
+                if(entry.segment_id != cached_seg_id) {
+                    let sp = segment_file_path(dir, entry.segment_id);
+                    match(posix_read_all(sp.as_str())) {
+                        Some(sb) =>
+                            cached_seg_id = entry.segment_id;
+                            cached_seg_bytes = sb,
+                        None =>
+                            hit_corrupt_tail = true
+                    }
+                };
+            };
+            if(not(hit_corrupt_tail)) {
+                match(decode_segment_record_at(&cached_seg_bytes, entry.byte_offset as usize, entry.byte_len as usize)) {
+                    Some(blk) =>
+                        let bh = block_header_hash(&blk.header);
+                        let link_ok = if(i == 0usize) {
+                            blk.header.height == 0u64
+                        } else {
+                            blk.header.height == (i as u64) and { ct_eq_32(&blk.header.parent_hash, &prev_hash) }
+                        };
+                        if(link_ok and { ct_eq_32(&bh, &entry.block_hash) }) {
+                            prev_hash = bh;
+                            last_valid_seg = entry.segment_id;
+                            last_valid_seg_end = entry.byte_offset + (entry.byte_len as u64);
+                            Vec::push(&mut blocks, blk);
+                            valid_n = i + 1usize
+                        } else {
+                            hit_corrupt_tail = true
+                        },
+                    None =>
+                        hit_corrupt_tail = true
+                }
+            };
+        };
+    };
+
+    if(valid_n == 0usize) {
+        return(None, @load_chain_from_disk)
+    };
+
+    // Crash recovery: safely truncate any partial or corrupt tail in `index.bin` and segment file!
+    let expected_idx_len = (valid_n * INDEX_RECORD_BYTES) as u64;
+    if(hit_corrupt_tail or { (idx_total as u64) != expected_idx_len }) {
+        let _ = posix_truncate_and_sync(ipath.as_str(), expected_idx_len);
+    };
+    let last_sp = segment_file_path(dir, last_valid_seg);
+    if(cached_seg_id == last_valid_seg and { (Vec::len(&cached_seg_bytes) as u64) > last_valid_seg_end }) {
+        let _ = posix_truncate_and_sync(last_sp.as_str(), last_valid_seg_end);
+    };
+    if(hit_corrupt_tail) {
+        let mut stale_seg = last_valid_seg + 1u32;
+        while({ posix_unlink_if_exists(segment_file_path(dir, stale_seg).as_str()) }) {
+            stale_seg = stale_seg + 1u32
+        };
+    };
+
+    // Fast reload: load latest valid `state_ckpt.bin` + replay ONLY tail blocks `(H_ckpt + 1)..valid_n`!
+    let cpath = ckpt_file_path(dir);
+    let ckpt_opt = posix_read_all(cpath.as_str());
+    let mut loaded_opt: Option<Ledger> = None;
+
+    match(&ckpt_opt) {
+        Some(c_raw) =>
+            match(ckpt_blob_height(c_raw)) {
+                Some(h_ckpt) =>
+                    let ckpt_count = (h_ckpt as usize) + 1usize;
+                    if(ckpt_count <= valid_n) {
+                        let mut prefix_blocks: Vec<Block> = Vec::with_capacity(ckpt_count);
+                        for(0..ckpt_count) { k => Vec::push(&mut prefix_blocks, clone_block(&blocks[k])) };
+                        match(deserialize_ledger_state(c_raw, prefix_blocks)) {
+                            Some(mut l) =>
+                                let mut tail_ok = true;
+                                for(ckpt_count..valid_n) { k =>
+                                    if(tail_ok) {
+                                        if(not(ledger_apply_block(&mut l, &blocks[k]))) {
+                                            tail_ok = false
+                                        };
+                                    };
+                                };
+                                if(tail_ok) {
+                                    loaded_opt = Some(l)
+                                };
+                                (),
+                            None => ()
+                        }
+                    };
+                    (),
+                None => ()
+            },
+        None => ()
+    };
+
+    let ledger = match(loaded_opt) {
+        Some(l) => l,
+        None =>
+            let fallback_nid = match(&ckpt_opt) {
+                Some(c_raw) => match(state_blob_network_id(c_raw)) { Some(n) => n, None => 0u64 },
+                None => 0u64
+            };
+            match(replay_ledger_from_blocks(&blocks, fallback_nid)) {
+                Some(l) => l,
                 None => return(None, @load_chain_from_disk)
             }
     };
+
     let sr = ledger_state_root(&ledger);
     if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {
         return(None, @load_chain_from_disk)
     };
     Some(ledger)
+}
+
+// ---- Wallet Transaction History Reconstruction Across Cold Restarts ----
+
+struct OutpointOwner {
+    txid: [u8; 32],
+    vout: u32,
+    owner_pk: [u8; 32],
+    amount: u128,
+}
+
+fn find_outpoint_owner(table: &Vec<OutpointOwner>, tid: &[u8; 32], vout: u32) -> Option<usize> {
+    let n = Vec::len(table);
+    for(0..n) { i =>
+        let idx = n - 1usize - i;
+        if(table[idx].vout == vout and { ct_eq_32(&table[idx].txid, tid) }) {
+            return(Some(idx), @find_outpoint_owner)
+        };
+    };
+    None
+}
+
+pub fn storage_reconstruct_wallet_txs(ledger: &Ledger, owner_pk: &[u8; 32]) -> Vec<OnChainTxSummary> {
+    let mut history: Vec<OnChainTxSummary> = Vec::new();
+    let mut known_outs: Vec<OutpointOwner> = Vec::with_capacity(256);
+    let nb = Vec::len(&ledger.blocks);
+
+    for(0..nb) { bi =>
+        let blk = &ledger.blocks[bi];
+        let h = blk.header.height;
+        let ts = blk.header.timestamp;
+        let nt = Vec::len(&blk.txs);
+        for(0..nt) { ti =>
+            let tx = &blk.txs[ti];
+            let tid = tx_id(tx);
+
+            let mut in_from_owner = 0u128;
+            let mut sender_pk = bytes32_zero();
+            let mut has_other_sender = false;
+            for(0..Vec::len(&tx.inputs)) { ii =>
+                let inp = &tx.inputs[ii];
+                match(find_outpoint_owner(&known_outs, &inp.prev_txid, inp.prev_vout)) {
+                    Some(k) =>
+                        let rec = &known_outs[k];
+                        if(ct_eq_32(&rec.owner_pk, owner_pk)) {
+                            in_from_owner = in_from_owner + rec.amount
+                        } else if(not(has_other_sender)) {
+                            sender_pk = rec.owner_pk;
+                            has_other_sender = true
+                        } else { () },
+                    None => ()
+                }
+            };
+
+            let mut out_owner_liq = 0u128;
+            let mut out_owner_bond = 0u128;
+            let mut out_other = 0u128;
+            let mut first_other_pk = bytes32_zero();
+            let mut has_other_rcpt = false;
+            let mut owner_liq_unlock = 0u64;
+            let mut owner_bond_unlock = 0u64;
+            let mut other_unlock = 0u64;
+
+            for(0..Vec::len(&tx.outputs)) { oi =>
+                let o = &tx.outputs[oi];
+                Vec::push(&mut known_outs, OutpointOwner {
+                    txid: tid,
+                    vout: oi as u32,
+                    owner_pk: o.owner_pk,
+                    amount: o.amount,
+                });
+                if(ct_eq_32(&o.owner_pk, owner_pk)) {
+                    if(o.is_bond) {
+                        out_owner_bond = out_owner_bond + o.amount;
+                        if(o.unlock_height > owner_bond_unlock) { owner_bond_unlock = o.unlock_height };
+                    } else {
+                        out_owner_liq = out_owner_liq + o.amount;
+                        if(o.unlock_height > owner_liq_unlock) { owner_liq_unlock = o.unlock_height };
+                    }
+                } else {
+                    out_other = out_other + o.amount;
+                    if(not(has_other_rcpt)) {
+                        first_other_pk = o.owner_pk;
+                        other_unlock = o.unlock_height;
+                        has_other_rcpt = true
+                    };
+                }
+            };
+
+            if(tx.is_coinbase) {
+                let total_owner = out_owner_liq + out_owner_bond;
+                if(total_owner > 0u128) {
+                    let kind = if(out_owner_bond > 0u128 and { out_owner_liq == 0u128 }) {
+                        TX_KIND_BOND
+                    } else {
+                        TX_KIND_COINBASE
+                    };
+                    let uh = if(kind == TX_KIND_BOND) { owner_bond_unlock } else { owner_liq_unlock };
+                    Vec::push(&mut history, OnChainTxSummary {
+                        block_height: h,
+                        timestamp: ts,
+                        txid: tid,
+                        kind: kind,
+                        amount: total_owner,
+                        burn: tx.burn,
+                        unlock_height: uh,
+                        counterparty_pk: blk.header.proposer_pk,
+                    })
+                };
+            } else if(in_from_owner > 0u128) {
+                if(out_other > 0u128) {
+                    Vec::push(&mut history, OnChainTxSummary {
+                        block_height: h,
+                        timestamp: ts,
+                        txid: tid,
+                        kind: TX_KIND_SEND,
+                        amount: out_other,
+                        burn: tx.burn,
+                        unlock_height: other_unlock,
+                        counterparty_pk: first_other_pk,
+                    })
+                } else if(out_owner_bond > 0u128) {
+                    Vec::push(&mut history, OnChainTxSummary {
+                        block_height: h,
+                        timestamp: ts,
+                        txid: tid,
+                        kind: TX_KIND_BOND,
+                        amount: out_owner_bond,
+                        burn: tx.burn,
+                        unlock_height: owner_bond_unlock,
+                        counterparty_pk: *owner_pk,
+                    })
+                } else {
+                    let net = if(in_from_owner > out_owner_liq) { in_from_owner - out_owner_liq } else { out_owner_liq };
+                    Vec::push(&mut history, OnChainTxSummary {
+                        block_height: h,
+                        timestamp: ts,
+                        txid: tid,
+                        kind: TX_KIND_SELF,
+                        amount: net,
+                        burn: tx.burn,
+                        unlock_height: owner_liq_unlock,
+                        counterparty_pk: *owner_pk,
+                    })
+                }
+            } else if(out_owner_liq + out_owner_bond > 0u128) {
+                Vec::push(&mut history, OnChainTxSummary {
+                    block_height: h,
+                    timestamp: ts,
+                    txid: tid,
+                    kind: TX_KIND_RECEIVE,
+                    amount: out_owner_liq + out_owner_bond,
+                    burn: tx.burn,
+                    unlock_height: if(out_owner_bond > 0u128) { owner_bond_unlock } else { owner_liq_unlock },
+                    counterparty_pk: sender_pk,
+                })
+            } else { () }
+        }
+    };
+    history
 }
