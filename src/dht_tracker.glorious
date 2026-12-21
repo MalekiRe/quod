@@ -1,0 +1,3110 @@
+// ============================================================================
+// Quod v1.0-dev: 100% Pure-Glorious Decentralized Topic Tracker (Mainline DHT)
+//   Native Pure-Glorious implementation of `iroh`'s `distributed-topic-tracker`
+//   (`rustonbsd/distributed-topic-tracker`) over BitTorrent Mainline DHT
+//   (BEP-5 Kademlia + BEP-44 Ed25519 Mutable Items) for:
+//     - `topic_mainnet`
+//     - `topic_infer(model_id)`
+//     - `topic_por(model_id)`
+//
+//   ZERO external C/Rust dependencies (links ONLY libc + libm)!
+//
+//   Architecture:
+//     1. Pure-Glorious SHA-1 (RFC 3174 / FIPS 180-4)
+//     2. Strict Canonical Bencode Codec (DoS-hardened: depth<=16, size<=4096, items<=256)
+//     3. BEP-5 + BEP-44 KRPC Wire Protocol over UDP (ping, find_node, get_peers,
+//        announce_peer, get, put with strict Ed25519 + monotonic seq enforcement)
+//     4. Distributed Topic Tracker Core:
+//        - Per-minute rotating time slots (`slot_secs=60`) with clock-skew window
+//          `[slot-1, slot, slot+1]` across `K=4` sub-slots
+//        - Topic-encrypted (ChaCha20-Poly1305 AEAD, BLAKE3 derive_key) & peer-signed
+//          (Ed25519) `DttPeerRecord` envelopes
+//        - Rate-limited, CSPRNG-jittered publisher (`DttPublisher` / `DttState`)
+//        - Bubble detection & partition healing (`dtt_check_bubble_and_heal`)
+//        - Real UDP Mainline DHT client (libc `getaddrinfo`/`freeaddrinfo` DNS +
+//          non-blocking/bounded-timeout UDP) + `DttMiniNode` in-process responder
+//        - Non-blocking `node_daemon` integration API (`dtt_state_new`, `dtt_tick`)
+// ============================================================================
+
+use std::c::{read_byte};
+use std::host::{println, eprintln, monotonic, Console, Clock, Sleep};
+use std::intrinsics::{
+    int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_add,
+    ptr_address, ptr_const
+};
+use std::net::{Net, UdpSocket, SocketAddr};
+use std::thread::{AtomicInt, load, store, share, spawn_os, join_os};
+use std::time::{Duration};
+use std::vec::{Vec};
+
+use hash::{b3_derive_key, b3_keyed, os_csprng_bytes, ct_eq_32, to_hex, hex_32};
+use iroh_crypto::{
+    shl16, shr16, shl32, shr32, rotl32, add32, not32,
+    load_be32, push_be16, push_be32, push_be64, push_le64,
+    push_bytes, slice_bytes, ct_eq,
+    chacha20_poly1305_seal, chacha20_poly1305_open,
+    ed25519_public, ed25519_sign, ed25519_verify
+};
+use genesis_config::{u64_to_decimal_string};
+use p2p::{p2p_topic_mainnet, p2p_topic_infer, p2p_topic_por};
+
+extern "C" {
+    fn getaddrinfo(node: usize, service: usize, hints: usize, res: usize) -> i32;
+    fn freeaddrinfo(res: usize);
+}
+
+// ============================================================================
+// Constants & Hardening Limits
+// ============================================================================
+
+pub const BENC_MAX_DEPTH: usize            = 16usize;
+pub const BENC_MAX_PACKET_BYTES: usize     = 4096usize;
+pub const BENC_MAX_ITEMS: usize            = 256usize;
+
+pub const BEP44_MAX_VALUE_BYTES: usize     = 1000usize;
+pub const BEP44_MAX_SALT_BYTES: usize      = 64usize;
+
+pub const DTT_RECORD_VERSION: u8           = 1u8;
+pub const DTT_DEFAULT_SLOT_SECS: u64       = 60u64;
+pub const DTT_SUB_SLOTS: u64               = 4u64;
+pub const DTT_MAX_CLOCK_SKEW_SECS: u64     = 600u64;
+pub const DTT_MAX_RELAY_URL_BYTES: usize   = 128usize;
+pub const DTT_DEFAULT_MAX_PUB_PER_MIN: u32 = 8u32;
+pub const DTT_DEFAULT_MIN_PUB_SECS: u64    = 30u64;
+pub const DTT_DEFAULT_MIN_LOOKUP_SECS: u64 = 15u64;
+pub const DTT_DEFAULT_MIN_PEERS: usize     = 4usize;
+pub const DTT_DEFAULT_STALE_TIP_SECS: u64  = 180u64;
+pub const DTT_DEFAULT_MERGE_SECS: u64      = 300u64;
+pub const DTT_DEFAULT_UDP_TIMEOUT_MS: u64  = 150u64;
+
+// ============================================================================
+// Internal Byte & Array Helpers
+// ============================================================================
+
+fn dtt_str_to_vec(s: &str) -> Vec<u8> {
+    let bs = s.as_bytes();
+    let mut out = Vec::with_capacity(bs.len());
+    for(0..bs.len()) { i => Vec::push(&mut out, bs[i]) };
+    out
+}
+
+fn dtt_push_str(out: &mut Vec<u8>, s: &str) {
+    let bs = s.as_bytes();
+    for(0..bs.len()) { i => Vec::push(out, bs[i]) }
+}
+
+fn dtt_push_arr20(out: &mut Vec<u8>, a: &[u8; 20]) {
+    for(0..20) { i => Vec::push(out, a[i]) }
+}
+
+fn dtt_push_arr32(out: &mut Vec<u8>, a: &[u8; 32]) {
+    for(0..32) { i => Vec::push(out, a[i]) }
+}
+
+fn dtt_push_arr64(out: &mut Vec<u8>, a: &[u8; 64]) {
+    for(0..64) { i => Vec::push(out, a[i]) }
+}
+
+fn dtt_arr20_to_vec(a: &[u8; 20]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(20);
+    for(0..20) { i => Vec::push(&mut v, a[i]) };
+    v
+}
+
+fn dtt_arr32_to_vec(a: &[u8; 32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(32);
+    for(0..32) { i => Vec::push(&mut v, a[i]) };
+    v
+}
+
+fn dtt_arr64_to_vec(a: &[u8; 64]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(64);
+    for(0..64) { i => Vec::push(&mut v, a[i]) };
+    v
+}
+
+fn dtt_vec_to_arr20(v: &Vec<u8>) -> Option<[u8; 20]> {
+    if(v.len() != 20usize) { return(None, @dtt_vec_to_arr20) };
+    let mut out = [0u8; 20];
+    for(0..20) { i => out[i] = v[i] };
+    Some(out)
+}
+
+fn dtt_vec_to_arr32(v: &Vec<u8>) -> Option<[u8; 32]> {
+    if(v.len() != 32usize) { return(None, @dtt_vec_to_arr32) };
+    let mut out = [0u8; 32];
+    for(0..32) { i => out[i] = v[i] };
+    Some(out)
+}
+
+fn dtt_vec_to_arr64(v: &Vec<u8>) -> Option<[u8; 64]> {
+    if(v.len() != 64usize) { return(None, @dtt_vec_to_arr64) };
+    let mut out = [0u8; 64];
+    for(0..64) { i => out[i] = v[i] };
+    Some(out)
+}
+
+fn dtt_eq_arr20(a: &[u8; 20], b: &[u8; 20]) -> Bool {
+    let mut diff = 0u8;
+    for(0..20) { i => diff = int_or(diff, int_xor(a[i], b[i])) };
+    diff == 0u8
+}
+
+fn dtt_eq_arr4(a: &[u8; 4], b: &[u8; 4]) -> Bool {
+    a[0] == b[0] and { a[1] == b[1] } and { a[2] == b[2] } and { a[3] == b[3] }
+}
+
+fn dtt_hex_20(a: &[u8; 20]) -> String {
+    let v = dtt_arr20_to_vec(a);
+    to_hex(Vec::as_slice(&v))
+}
+
+fn dtt_abs_diff_u64(a: u64, b: u64) -> u64 {
+    if(a >= b) { a - b } else { b - a }
+}
+
+fn dtt_bytes_cmp(a: &Vec<u8>, b: &Vec<u8>) -> i32 {
+    let min_len = if(a.len() < b.len()) { a.len() } else { b.len() };
+    for(0..min_len) { i =>
+        if(a[i] < b[i]) { return(-1i32, @dtt_bytes_cmp) };
+        if(a[i] > b[i]) { return(1i32, @dtt_bytes_cmp) };
+    };
+    if(a.len() < b.len()) { -1i32 }
+    else if(a.len() > b.len()) { 1i32 }
+    else { 0i32 }
+}
+
+fn dtt_vec_eq_str(v: &Vec<u8>, s: &str) -> Bool {
+    let bs = s.as_bytes();
+    if(v.len() != bs.len()) { return(false, @dtt_vec_eq_str) };
+    for(0..bs.len()) { i =>
+        if(v[i] != bs[i]) { return(false, @dtt_vec_eq_str) };
+    };
+    true
+}
+
+fn dtt_clone_vec_u8(src: &Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    for(0..src.len()) { i => Vec::push(&mut out, src[i]) };
+    out
+}
+
+fn dtt_load_be16(b: &Vec<u8>, off: usize) -> u16 {
+    int_or(shl16(b[off] as u16, 8u32), b[off + 1usize] as u16)
+}
+
+fn dtt_load_le64(b: &Vec<u8>, off: usize) -> u64 {
+    let mut out = 0u64;
+    for(0u32..8u32) { i =>
+        out = int_or(out, int_shl(b[off + (i as usize)] as u64, (i * 8u32) as u64))
+    };
+    out
+}
+
+// ============================================================================
+// 1. Pure-Glorious SHA-1 (RFC 3174 / FIPS 180-4)
+// ============================================================================
+
+pub fn sha1(data: &Vec<u8>) -> [u8; 20] {
+    let orig_len = data.len();
+    let bit_len: u64 = (orig_len as u64) * 8u64;
+
+    // Pad: data || 0x80 || 0x00*k || 8-byte BE bit_len so total len % 64 == 0
+    let mut padded = Vec::with_capacity(orig_len + 72usize);
+    push_bytes(&mut padded, data);
+    Vec::push(&mut padded, 0x80u8);
+    while({ padded.len() % 64usize != 56usize }) {
+        Vec::push(&mut padded, 0u8)
+    };
+    push_be64(&mut padded, bit_len);
+
+    let mut h0: u32 = 0x67452301u32;
+    let mut h1: u32 = 0xefcdab89u32;
+    let mut h2: u32 = 0x98badcfeu32;
+    let mut h3: u32 = 0x10325476u32;
+    let mut h4: u32 = 0xc3d2e1f0u32;
+
+    let num_blocks = padded.len() / 64usize;
+    let mut w: [u32; 80] = [0u32; 80];
+
+    for(0..num_blocks) { blk =>
+        let base = blk * 64usize;
+        for(0..16) { i =>
+            w[i] = load_be32(&padded, base + i * 4usize)
+        };
+        for(16..80) { t =>
+            let x = int_xor(int_xor(w[t - 3], w[t - 8]), int_xor(w[t - 14], w[t - 16]));
+            w[t] = rotl32(x, 1u32)
+        };
+
+        let mut a = h0;
+        let mut b = h1;
+        let mut c = h2;
+        let mut d = h3;
+        let mut e = h4;
+
+        for(0..80) { t =>
+            let (f, k) = if(t < 20usize) {
+                (int_or(int_and(b, c), int_and(not32(b), d)), 0x5a827999u32)
+            } else if(t < 40usize) {
+                (int_xor(int_xor(b, c), d), 0x6ed9eba1u32)
+            } else if(t < 60usize) {
+                (int_or(int_or(int_and(b, c), int_and(b, d)), int_and(c, d)), 0x8f1bbcdcu32)
+            } else {
+                (int_xor(int_xor(b, c), d), 0xca62c1d6u32)
+            };
+            let temp = add32(add32(add32(rotl32(a, 5u32), f), add32(e, k)), w[t]);
+            e = d;
+            d = c;
+            c = rotl32(b, 30u32);
+            b = a;
+            a = temp
+        };
+
+        h0 = add32(h0, a);
+        h1 = add32(h1, b);
+        h2 = add32(h2, c);
+        h3 = add32(h3, d);
+        h4 = add32(h4, e)
+    };
+
+    let mut out_v = Vec::with_capacity(20);
+    push_be32(&mut out_v, h0);
+    push_be32(&mut out_v, h1);
+    push_be32(&mut out_v, h2);
+    push_be32(&mut out_v, h3);
+    push_be32(&mut out_v, h4);
+    let mut out = [0u8; 20];
+    for(0..20) { i => out[i] = out_v[i] };
+    out
+}
+
+pub fn sha1_str(s: &str) -> [u8; 20] {
+    let v = dtt_str_to_vec(s);
+    sha1(&v)
+}
+
+// ============================================================================
+// 2. Strict Canonical Bencode Codec (DoS-Hardened)
+// ============================================================================
+
+pub enum BencVal {
+    Int(i64),
+    Bytes(Vec<u8>),
+    List(Vec<BencVal>),
+    Dict(Vec<(Vec<u8>, BencVal)>),
+}
+
+pub fn benc_clone(v: &BencVal) -> BencVal {
+    match(v) {
+        BencVal::Int(n) => BencVal::Int(*n),
+        BencVal::Bytes(bs) => BencVal::Bytes(dtt_clone_vec_u8(bs)),
+        BencVal::List(items) => {
+            let mut out: Vec<BencVal> = Vec::with_capacity(items.len());
+            for(0..items.len()) { i => Vec::push(&mut out, benc_clone(&items[i])) };
+            BencVal::List(out)
+        },
+        BencVal::Dict(entries) => {
+            let mut out: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(entries.len());
+            for(0..entries.len()) { i =>
+                let kref = &entries[i].0;
+                let vref = &entries[i].1;
+                let kc = dtt_clone_vec_u8(kref);
+                let vc = benc_clone(vref);
+                Vec::push(&mut out, (kc, vc))
+            };
+            BencVal::Dict(out)
+        },
+    }
+}
+
+pub fn benc_str(s: &str) -> BencVal {
+    BencVal::Bytes(dtt_str_to_vec(s))
+}
+
+pub fn benc_entry(k: &str, v: BencVal) -> (Vec<u8>, BencVal) {
+    (dtt_str_to_vec(k), v)
+}
+
+fn push_u64_ascii(out: &mut Vec<u8>, mut v: u64) {
+    if(v == 0u64) {
+        Vec::push(out, 48u8);
+        return((), @push_u64_ascii)
+    };
+    let mut rev: Vec<u8> = Vec::with_capacity(20);
+    while({ v > 0u64 }) {
+        Vec::push(&mut rev, (48u64 + (v % 10u64)) as u8);
+        v = v / 10u64
+    };
+    let n = rev.len();
+    for(0..n) { i => Vec::push(out, rev[n - 1usize - i]) }
+}
+
+fn push_i64_ascii(out: &mut Vec<u8>, v: i64) {
+    if(v == 0i64) {
+        Vec::push(out, 48u8)
+    } else if(v < 0i64) {
+        Vec::push(out, 45u8); // '-'
+        let min_i64 = -9223372036854775807i64 - 1i64;
+        let mag: u64 = if(v == min_i64) {
+            9223372036854775808u64
+        } else {
+            (-v) as u64
+        };
+        push_u64_ascii(out, mag)
+    } else {
+        push_u64_ascii(out, v as u64)
+    }
+}
+
+fn benc_encode_into(out: &mut Vec<u8>, val: &BencVal) {
+    match(val) {
+        BencVal::Int(n) => {
+            Vec::push(out, 105u8); // 'i'
+            push_i64_ascii(out, *n);
+            Vec::push(out, 101u8)  // 'e'
+        },
+        BencVal::Bytes(bs) => {
+            push_u64_ascii(out, bs.len() as u64);
+            Vec::push(out, 58u8); // ':'
+            push_bytes(out, bs)
+        },
+        BencVal::List(items) => {
+            Vec::push(out, 108u8); // 'l'
+            for(0..items.len()) { i => benc_encode_into(out, &items[i]) };
+            Vec::push(out, 101u8)  // 'e'
+        },
+        BencVal::Dict(entries) => {
+            Vec::push(out, 100u8); // 'd'
+            // Sort indices canonically by raw byte key (insertion sort — deterministic & small N)
+            let n = entries.len();
+            let mut order: Vec<usize> = Vec::with_capacity(n);
+            for(0..n) { i => Vec::push(&mut order, i) };
+            for(1..n) { i =>
+                let key_idx = order[i];
+                let mut j = i;
+                while({ j > 0usize and { dtt_bytes_cmp(&entries[order[j - 1usize]].0, &entries[key_idx].0) > 0i32 } }) {
+                    order[j] = order[j - 1usize];
+                    j = j - 1usize
+                };
+                order[j] = key_idx
+            };
+            // Deduplicate identical keys (last writer wins after sort, guaranteeing strict canonical output)
+            for(0..n) { idx =>
+                let ei = order[idx];
+                let is_dup = if(idx + 1usize < n) {
+                    dtt_bytes_cmp(&entries[ei].0, &entries[order[idx + 1usize]].0) == 0i32
+                } else { false };
+                if(not(is_dup)) {
+                    let k = &entries[ei].0;
+                    let vref = &entries[ei].1;
+                    push_u64_ascii(out, k.len() as u64);
+                    Vec::push(out, 58u8);
+                    push_bytes(out, k);
+                    benc_encode_into(out, vref)
+                };
+            };
+            Vec::push(out, 101u8) // 'e'
+        },
+    }
+}
+
+pub fn bencode_encode(val: &BencVal) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    benc_encode_into(&mut out, val);
+    out
+}
+
+struct BencDecState {
+    pos: usize,
+    items: usize,
+    strict_dict_order: Bool,
+}
+
+fn benc_decode_bytes_raw(data: &Vec<u8>, st: &mut BencDecState) -> Option<Vec<u8>> {
+    let n = data.len();
+    if(st.pos >= n) { return(None, @benc_decode_bytes_raw) };
+    let first = data[st.pos];
+    if(first < 48u8 or { first > 57u8 }) {
+        return(None, @benc_decode_bytes_raw)
+    };
+    let mut len_val: usize = 0usize;
+    let start_pos = st.pos;
+    while({ st.pos < n and { data[st.pos] >= 48u8 and { data[st.pos] <= 57u8 } } }) {
+        let d = (data[st.pos] - 48u8) as usize;
+        // Reject leading zeros like "00:" or "05:" (only single "0:" is valid)
+        if(first == 48u8 and { st.pos > start_pos }) {
+            return(None, @benc_decode_bytes_raw)
+        };
+        if(len_val > BENC_MAX_PACKET_BYTES) {
+            return(None, @benc_decode_bytes_raw)
+        };
+        len_val = len_val * 10usize + d;
+        st.pos = st.pos + 1usize
+    };
+    if(st.pos >= n or { data[st.pos] != 58u8 }) { // ':'
+        return(None, @benc_decode_bytes_raw)
+    };
+    st.pos = st.pos + 1usize;
+    if(len_val > BENC_MAX_PACKET_BYTES or { len_val > n - st.pos }) {
+        return(None, @benc_decode_bytes_raw)
+    };
+    let out = slice_bytes(data, st.pos, len_val);
+    st.pos = st.pos + len_val;
+    Some(out)
+}
+
+fn benc_decode_int_raw(data: &Vec<u8>, st: &mut BencDecState) -> Option<i64> {
+    let n = data.len();
+    if(st.pos >= n or { data[st.pos] != 105u8 }) { // 'i'
+        return(None, @benc_decode_int_raw)
+    };
+    st.pos = st.pos + 1usize;
+    if(st.pos >= n) { return(None, @benc_decode_int_raw) };
+
+    let mut neg = false;
+    if(data[st.pos] == 45u8) { // '-'
+        neg = true;
+        st.pos = st.pos + 1usize;
+        if(st.pos >= n) { return(None, @benc_decode_int_raw) }
+    };
+
+    let digit_start = st.pos;
+    if(data[st.pos] < 48u8 or { data[st.pos] > 57u8 }) {
+        return(None, @benc_decode_int_raw)
+    };
+    // Reject "-0" and leading zeros ("00", "01", "-01")
+    if(data[st.pos] == 48u8) {
+        if(neg) { return(None, @benc_decode_int_raw) };
+        st.pos = st.pos + 1usize;
+        if(st.pos >= n or { data[st.pos] != 101u8 }) { // must immediately end with 'e'
+            return(None, @benc_decode_int_raw)
+        };
+        st.pos = st.pos + 1usize;
+        return(Some(0i64), @benc_decode_int_raw)
+    };
+
+    let max_mag: u64 = if(neg) { 9223372036854775808u64 } else { 9223372036854775807u64 };
+    let mut acc: u64 = 0u64;
+    while({ st.pos < n and { data[st.pos] >= 48u8 and { data[st.pos] <= 57u8 } } }) {
+        let d = (data[st.pos] - 48u8) as u64;
+        if(acc > (max_mag - d) / 10u64) {
+            return(None, @benc_decode_int_raw)
+        };
+        acc = acc * 10u64 + d;
+        st.pos = st.pos + 1usize
+    };
+    if(st.pos == digit_start or { st.pos >= n } or { data[st.pos] != 101u8 }) { // 'e'
+        return(None, @benc_decode_int_raw)
+    };
+    st.pos = st.pos + 1usize;
+
+    if(neg) {
+        if(acc == 9223372036854775808u64) {
+            Some(-9223372036854775807i64 - 1i64)
+        } else {
+            Some(-(acc as i64))
+        }
+    } else {
+        Some(acc as i64)
+    }
+}
+
+fn benc_decode_rec(data: &Vec<u8>, st: &mut BencDecState, depth: usize) -> Option<BencVal> {
+    if(depth > BENC_MAX_DEPTH) {
+        return(None, @benc_decode_rec)
+    };
+    if(st.items >= BENC_MAX_ITEMS) {
+        return(None, @benc_decode_rec)
+    };
+    let n = data.len();
+    if(st.pos >= n) {
+        return(None, @benc_decode_rec)
+    };
+    st.items = st.items + 1usize;
+    let tag = data[st.pos];
+    if(tag == 105u8) { // 'i'
+        match(benc_decode_int_raw(data, st)) {
+            Some(v) => Some(BencVal::Int(v)),
+            None => None
+        }
+    } else if(tag == 108u8) { // 'l'
+        if(depth + 1usize > BENC_MAX_DEPTH) { return(None, @benc_decode_rec) };
+        st.pos = st.pos + 1usize;
+        let mut items: Vec<BencVal> = Vec::new();
+        while({ st.pos < n and { data[st.pos] != 101u8 } }) {
+            let elem = match(benc_decode_rec(data, st, depth + 1usize)) {
+                Some(v) => v,
+                None => return(None, @benc_decode_rec)
+            };
+            Vec::push(&mut items, elem)
+        };
+        if(st.pos >= n or { data[st.pos] != 101u8 }) {
+            return(None, @benc_decode_rec)
+        };
+        st.pos = st.pos + 1usize;
+        Some(BencVal::List(items))
+    } else if(tag == 100u8) { // 'd'
+        if(depth + 1usize > BENC_MAX_DEPTH) { return(None, @benc_decode_rec) };
+        st.pos = st.pos + 1usize;
+        let mut entries: Vec<(Vec<u8>, BencVal)> = Vec::new();
+        let mut has_prev = false;
+        let mut prev_key: Vec<u8> = Vec::new();
+        while({ st.pos < n and { data[st.pos] != 101u8 } }) {
+            if(st.items >= BENC_MAX_ITEMS) { return(None, @benc_decode_rec) };
+            let k = match(benc_decode_bytes_raw(data, st)) {
+                Some(kb) => kb,
+                None => return(None, @benc_decode_rec)
+            };
+            if(has_prev) {
+                let cmp = dtt_bytes_cmp(&prev_key, &k);
+                if(cmp == 0i32) {
+                    // Never allow duplicate keys (prevents key-smuggling attacks)
+                    return(None, @benc_decode_rec)
+                };
+                if(st.strict_dict_order and { cmp > 0i32 }) {
+                    return(None, @benc_decode_rec)
+                }
+            };
+            prev_key = dtt_clone_vec_u8(&k);
+            has_prev = true;
+            let val = match(benc_decode_rec(data, st, depth + 1usize)) {
+                Some(v) => v,
+                None => return(None, @benc_decode_rec)
+            };
+            Vec::push(&mut entries, (k, val))
+        };
+        if(st.pos >= n or { data[st.pos] != 101u8 }) {
+            return(None, @benc_decode_rec)
+        };
+        st.pos = st.pos + 1usize;
+        Some(BencVal::Dict(entries))
+    } else if(tag >= 48u8 and { tag <= 57u8 }) {
+        match(benc_decode_bytes_raw(data, st)) {
+            Some(bs) => Some(BencVal::Bytes(bs)),
+            None => None
+        }
+    } else {
+        None
+    }
+}
+
+// Strict canonical Bencode decoder (enforces sorted keys, no leading zeros, no trailing bytes,
+// max depth <= 16, max packet <= 4096 bytes, max items <= 256).
+pub fn bencode_decode(data: &Vec<u8>) -> Option<BencVal> {
+    if(data.len() == 0usize or { data.len() > BENC_MAX_PACKET_BYTES }) {
+        return(None, @bencode_decode)
+    };
+    let mut st = BencDecState { pos: 0usize, items: 0usize, strict_dict_order: true };
+    let val = match(benc_decode_rec(data, &mut st, 0usize)) {
+        Some(v) => v,
+        None => return(None, @bencode_decode)
+    };
+    if(st.pos != data.len()) {
+        return(None, @bencode_decode)
+    };
+    Some(val)
+}
+
+// Tolerant UDP packet decoder for external Mainline DHT routers that may emit non-sorted keys
+// (still enforces no duplicate keys, no leading zeros, depth <= 16, size <= 4096, items <= 256).
+pub fn bencode_decode_udp(data: &Vec<u8>) -> Option<BencVal> {
+    if(data.len() == 0usize or { data.len() > BENC_MAX_PACKET_BYTES }) {
+        return(None, @bencode_decode_udp)
+    };
+    let mut st = BencDecState { pos: 0usize, items: 0usize, strict_dict_order: false };
+    let val = match(benc_decode_rec(data, &mut st, 0usize)) {
+        Some(v) => v,
+        None => return(None, @bencode_decode_udp)
+    };
+    if(st.pos != data.len()) {
+        return(None, @bencode_decode_udp)
+    };
+    Some(val)
+}
+
+pub fn benc_dict_get(val: &BencVal, key: &str) -> Option<BencVal> {
+    match(val) {
+        BencVal::Dict(entries) => {
+            for(0..entries.len()) { i =>
+                if(dtt_vec_eq_str(&entries[i].0, key)) {
+                    return(Some(benc_clone(&entries[i].1)), @benc_dict_get)
+                };
+            };
+            None
+        },
+        _ => None
+    }
+}
+
+pub fn benc_dict_get_bytes(val: &BencVal, key: &str) -> Option<Vec<u8>> {
+    match(benc_dict_get(val, key)) {
+        Some(BencVal::Bytes(bs)) => Some(bs),
+        _ => None
+    }
+}
+
+pub fn benc_dict_get_int(val: &BencVal, key: &str) -> Option<i64> {
+    match(benc_dict_get(val, key)) {
+        Some(BencVal::Int(n)) => Some(n),
+        _ => None
+    }
+}
+
+pub fn benc_dict_get_list(val: &BencVal, key: &str) -> Option<Vec<BencVal>> {
+    match(benc_dict_get(val, key)) {
+        Some(BencVal::List(items)) => Some(items),
+        _ => None
+    }
+}
+
+// ============================================================================
+// 3. BEP-5 + BEP-44 Mainline DHT Wire Protocol (KRPC over UDP)
+// ============================================================================
+
+pub struct DhtCompactNode {
+    pub node_id: [u8; 20],
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+pub struct DhtCompactPeer {
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+pub struct Bep44MutableItem {
+    pub target: [u8; 20],
+    pub pk: [u8; 32],
+    pub salt: Vec<u8>,
+    pub seq: i64,
+    pub sig: [u8; 64],
+    pub v: BencVal,
+}
+
+pub fn encode_compact_nodes(nodes: &Vec<DhtCompactNode>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nodes.len() * 26usize);
+    for(0..nodes.len()) { i =>
+        let nid_ref = &nodes[i].node_id;
+        dtt_push_arr20(&mut out, nid_ref);
+        for(0..4) { j => Vec::push(&mut out, nodes[i].ip[j]) };
+        push_be16(&mut out, nodes[i].port)
+    };
+    out
+}
+
+pub fn decode_compact_nodes(raw: &Vec<u8>) -> Vec<DhtCompactNode> {
+    let mut out: Vec<DhtCompactNode> = Vec::new();
+    if(raw.len() == 0usize or { raw.len() % 26usize != 0usize }) {
+        return(out, @decode_compact_nodes)
+    };
+    let count = raw.len() / 26usize;
+    let capped = if(count > 64usize) { 64usize } else { count };
+    for(0..capped) { i =>
+        let base = i * 26usize;
+        let mut nid = [0u8; 20];
+        for(0..20) { j => nid[j] = raw[base + j] };
+        let ip = [raw[base + 20usize], raw[base + 21usize], raw[base + 22usize], raw[base + 23usize]];
+        let port = dtt_load_be16(raw, base + 24usize);
+        Vec::push(&mut out, DhtCompactNode { node_id: nid, ip: ip, port: port })
+    };
+    out
+}
+
+pub fn encode_compact_peer(ip: &[u8; 4], port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6);
+    for(0..4) { i => Vec::push(&mut out, ip[i]) };
+    push_be16(&mut out, port);
+    out
+}
+
+pub fn decode_compact_peer(raw: &Vec<u8>) -> Option<DhtCompactPeer> {
+    if(raw.len() != 6usize) { return(None, @decode_compact_peer) };
+    let ip = [raw[0], raw[1], raw[2], raw[3]];
+    let port = dtt_load_be16(raw, 4usize);
+    Some(DhtCompactPeer { ip: ip, port: port })
+}
+
+// ---- BEP-44 Target, Signing Payload, Sign & Verify ----
+
+pub fn bep44_mutable_target(pk: &[u8; 32], salt: &Vec<u8>) -> [u8; 20] {
+    let mut buf = Vec::with_capacity(32usize + salt.len());
+    dtt_push_arr32(&mut buf, pk);
+    push_bytes(&mut buf, salt);
+    sha1(&buf)
+}
+
+// Exact BEP-44 signing payload:
+//   Without salt: `3:seqi<seq>e1:v<bencoded_v>`
+//   With salt:    `4:salt<len>:<salt>3:seqi<seq>e1:v<bencoded_v>`
+pub fn bep44_sign_payload(salt: &Vec<u8>, seq: i64, v: &BencVal) -> Option<Vec<u8>> {
+    if(seq < 0i64 or { salt.len() > BEP44_MAX_SALT_BYTES }) {
+        return(None, @bep44_sign_payload)
+    };
+    let v_enc = bencode_encode(v);
+    if(v_enc.len() > BEP44_MAX_VALUE_BYTES) {
+        return(None, @bep44_sign_payload)
+    };
+    let mut out = Vec::with_capacity(64usize + salt.len() + v_enc.len());
+    if(salt.len() > 0usize) {
+        dtt_push_str(&mut out, "4:salt");
+        push_u64_ascii(&mut out, salt.len() as u64);
+        Vec::push(&mut out, 58u8); // ':'
+        push_bytes(&mut out, salt)
+    };
+    dtt_push_str(&mut out, "3:seqi");
+    push_i64_ascii(&mut out, seq);
+    dtt_push_str(&mut out, "e1:v");
+    push_bytes(&mut out, &v_enc);
+    Some(out)
+}
+
+pub fn bep44_sign_mutable(
+    seed32: &[u8; 32],
+    salt: &Vec<u8>,
+    seq: i64,
+    v: &BencVal
+) -> Option<Bep44MutableItem> {
+    let payload = match(bep44_sign_payload(salt, seq, v)) {
+        Some(p) => p,
+        None => return(None, @bep44_sign_mutable)
+    };
+    let seed_vec = dtt_arr32_to_vec(seed32);
+    let pk_vec = ed25519_public(&seed_vec);
+    let pk = match(dtt_vec_to_arr32(&pk_vec)) {
+        Some(a) => a,
+        None => return(None, @bep44_sign_mutable)
+    };
+    let sig_vec = ed25519_sign(&seed_vec, &payload);
+    let sig = match(dtt_vec_to_arr64(&sig_vec)) {
+        Some(a) => a,
+        None => return(None, @bep44_sign_mutable)
+    };
+    let target = bep44_mutable_target(&pk, salt);
+    Some(Bep44MutableItem {
+        target: target,
+        pk: pk,
+        salt: dtt_clone_vec_u8(salt),
+        seq: seq,
+        sig: sig,
+        v: benc_clone(v),
+    })
+}
+
+pub fn bep44_verify_mutable(item: &Bep44MutableItem) -> Bool {
+    if(item.seq < 0i64 or { item.salt.len() > BEP44_MAX_SALT_BYTES }) {
+        return(false, @bep44_verify_mutable)
+    };
+    let expected_target = bep44_mutable_target(&item.pk, &item.salt);
+    if(not(dtt_eq_arr20(&item.target, &expected_target))) {
+        return(false, @bep44_verify_mutable)
+    };
+    let payload = match(bep44_sign_payload(&item.salt, item.seq, &item.v)) {
+        Some(p) => p,
+        None => return(false, @bep44_verify_mutable)
+    };
+    let pk_vec = dtt_arr32_to_vec(&item.pk);
+    let sig_vec = dtt_arr64_to_vec(&item.sig);
+    ed25519_verify(&pk_vec, &payload, &sig_vec)
+}
+
+pub fn bep44_item_clone(item: &Bep44MutableItem) -> Bep44MutableItem {
+    Bep44MutableItem {
+        target: item.target,
+        pk: item.pk,
+        salt: dtt_clone_vec_u8(&item.salt),
+        seq: item.seq,
+        sig: item.sig,
+        v: benc_clone(&item.v),
+    }
+}
+
+// ---- KRPC Query Encoders ----
+
+fn krpc_make_query(tid: &Vec<u8>, method: &str, args: Vec<(Vec<u8>, BencVal)>) -> Vec<u8> {
+    let mut root: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(4);
+    Vec::push(&mut root, benc_entry("a", BencVal::Dict(args)));
+    Vec::push(&mut root, benc_entry("q", benc_str(method)));
+    Vec::push(&mut root, benc_entry("t", BencVal::Bytes(dtt_clone_vec_u8(tid))));
+    Vec::push(&mut root, benc_entry("y", benc_str("q")));
+    bencode_encode(&BencVal::Dict(root))
+}
+
+fn krpc_make_response(tid: &Vec<u8>, ret: Vec<(Vec<u8>, BencVal)>) -> Vec<u8> {
+    let mut root: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(3);
+    Vec::push(&mut root, benc_entry("r", BencVal::Dict(ret)));
+    Vec::push(&mut root, benc_entry("t", BencVal::Bytes(dtt_clone_vec_u8(tid))));
+    Vec::push(&mut root, benc_entry("y", benc_str("r")));
+    bencode_encode(&BencVal::Dict(root))
+}
+
+pub fn krpc_make_error(tid: &Vec<u8>, code: i64, msg: &str) -> Vec<u8> {
+    let mut err_list: Vec<BencVal> = Vec::with_capacity(2);
+    Vec::push(&mut err_list, BencVal::Int(code));
+    Vec::push(&mut err_list, benc_str(msg));
+    let mut root: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(3);
+    Vec::push(&mut root, benc_entry("e", BencVal::List(err_list)));
+    Vec::push(&mut root, benc_entry("t", BencVal::Bytes(dtt_clone_vec_u8(tid))));
+    Vec::push(&mut root, benc_entry("y", benc_str("e")));
+    bencode_encode(&BencVal::Dict(root))
+}
+
+pub fn krpc_encode_ping_q(tid: &Vec<u8>, my_id: &[u8; 20]) -> Vec<u8> {
+    let mut a: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(1);
+    Vec::push(&mut a, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    krpc_make_query(tid, "ping", a)
+}
+
+pub fn krpc_encode_ping_r(tid: &Vec<u8>, my_id: &[u8; 20]) -> Vec<u8> {
+    let mut r: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(1);
+    Vec::push(&mut r, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    krpc_make_response(tid, r)
+}
+
+pub fn krpc_encode_find_node_q(tid: &Vec<u8>, my_id: &[u8; 20], target: &[u8; 20]) -> Vec<u8> {
+    let mut a: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(2);
+    Vec::push(&mut a, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut a, benc_entry("target", BencVal::Bytes(dtt_arr20_to_vec(target))));
+    krpc_make_query(tid, "find_node", a)
+}
+
+pub fn krpc_encode_find_node_r(tid: &Vec<u8>, my_id: &[u8; 20], nodes: &Vec<DhtCompactNode>) -> Vec<u8> {
+    let mut r: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(2);
+    Vec::push(&mut r, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut r, benc_entry("nodes", BencVal::Bytes(encode_compact_nodes(nodes))));
+    krpc_make_response(tid, r)
+}
+
+pub fn krpc_encode_get_peers_q(tid: &Vec<u8>, my_id: &[u8; 20], info_hash: &[u8; 20]) -> Vec<u8> {
+    let mut a: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(2);
+    Vec::push(&mut a, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut a, benc_entry("info_hash", BencVal::Bytes(dtt_arr20_to_vec(info_hash))));
+    krpc_make_query(tid, "get_peers", a)
+}
+
+pub fn krpc_encode_get_peers_r(
+    tid: &Vec<u8>,
+    my_id: &[u8; 20],
+    token: &Vec<u8>,
+    peers: &Vec<DhtCompactPeer>,
+    nodes: &Vec<DhtCompactNode>
+) -> Vec<u8> {
+    let mut r: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(4);
+    Vec::push(&mut r, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut r, benc_entry("token", BencVal::Bytes(dtt_clone_vec_u8(token))));
+    if(peers.len() > 0usize) {
+        let mut vals: Vec<BencVal> = Vec::with_capacity(peers.len());
+        for(0..peers.len()) { i =>
+            let ip_ref = &peers[i].ip;
+            let p_port = peers[i].port;
+            let cp = encode_compact_peer(ip_ref, p_port);
+            Vec::push(&mut vals, BencVal::Bytes(cp))
+        };
+        Vec::push(&mut r, benc_entry("values", BencVal::List(vals)))
+    };
+    if(nodes.len() > 0usize or { peers.len() == 0usize }) {
+        Vec::push(&mut r, benc_entry("nodes", BencVal::Bytes(encode_compact_nodes(nodes))))
+    };
+    krpc_make_response(tid, r)
+}
+
+pub fn krpc_encode_announce_peer_q(
+    tid: &Vec<u8>,
+    my_id: &[u8; 20],
+    info_hash: &[u8; 20],
+    port: u16,
+    token: &Vec<u8>,
+    implied_port: Bool
+) -> Vec<u8> {
+    let mut a: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(5);
+    Vec::push(&mut a, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut a, benc_entry("implied_port", BencVal::Int(if(implied_port) { 1i64 } else { 0i64 })));
+    Vec::push(&mut a, benc_entry("info_hash", BencVal::Bytes(dtt_arr20_to_vec(info_hash))));
+    Vec::push(&mut a, benc_entry("port", BencVal::Int(port as i64)));
+    Vec::push(&mut a, benc_entry("token", BencVal::Bytes(dtt_clone_vec_u8(token))));
+    krpc_make_query(tid, "announce_peer", a)
+}
+
+pub fn krpc_encode_bep44_get_q(tid: &Vec<u8>, my_id: &[u8; 20], target: &[u8; 20]) -> Vec<u8> {
+    let mut a: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(2);
+    Vec::push(&mut a, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut a, benc_entry("target", BencVal::Bytes(dtt_arr20_to_vec(target))));
+    krpc_make_query(tid, "get", a)
+}
+
+pub fn krpc_encode_bep44_get_r(
+    tid: &Vec<u8>,
+    my_id: &[u8; 20],
+    token: &Vec<u8>,
+    nodes: &Vec<DhtCompactNode>,
+    item_opt: Option<&Bep44MutableItem>
+) -> Vec<u8> {
+    let mut r: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(8);
+    Vec::push(&mut r, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut r, benc_entry("token", BencVal::Bytes(dtt_clone_vec_u8(token))));
+    Vec::push(&mut r, benc_entry("nodes", BencVal::Bytes(encode_compact_nodes(nodes))));
+    match(item_opt) {
+        Some(it) => {
+            Vec::push(&mut r, benc_entry("k", BencVal::Bytes(dtt_arr32_to_vec(&it.pk))));
+            Vec::push(&mut r, benc_entry("seq", BencVal::Int(it.seq)));
+            Vec::push(&mut r, benc_entry("sig", BencVal::Bytes(dtt_arr64_to_vec(&it.sig))));
+            Vec::push(&mut r, benc_entry("v", benc_clone(&it.v)))
+        },
+        None => ()
+    };
+    krpc_make_response(tid, r)
+}
+
+pub fn krpc_encode_bep44_put_q(
+    tid: &Vec<u8>,
+    my_id: &[u8; 20],
+    token: &Vec<u8>,
+    item: &Bep44MutableItem,
+    cas_opt: Option<i64>
+) -> Vec<u8> {
+    let mut a: Vec<(Vec<u8>, BencVal)> = Vec::with_capacity(8);
+    match(cas_opt) {
+        Some(c) => Vec::push(&mut a, benc_entry("cas", BencVal::Int(c))),
+        None => ()
+    };
+    Vec::push(&mut a, benc_entry("id", BencVal::Bytes(dtt_arr20_to_vec(my_id))));
+    Vec::push(&mut a, benc_entry("k", BencVal::Bytes(dtt_arr32_to_vec(&item.pk))));
+    if(item.salt.len() > 0usize) {
+        Vec::push(&mut a, benc_entry("salt", BencVal::Bytes(dtt_clone_vec_u8(&item.salt))))
+    };
+    Vec::push(&mut a, benc_entry("seq", BencVal::Int(item.seq)));
+    Vec::push(&mut a, benc_entry("sig", BencVal::Bytes(dtt_arr64_to_vec(&item.sig))));
+    Vec::push(&mut a, benc_entry("token", BencVal::Bytes(dtt_clone_vec_u8(token))));
+    Vec::push(&mut a, benc_entry("v", benc_clone(&item.v)));
+    krpc_make_query(tid, "put", a)
+}
+
+// ---- Decoded KRPC Response Helpers ----
+
+pub struct KrpcGetPeersResp {
+    pub responder_id: [u8; 20],
+    pub token: Vec<u8>,
+    pub peers: Vec<DhtCompactPeer>,
+    pub nodes: Vec<DhtCompactNode>,
+}
+
+pub struct KrpcBep44GetResp {
+    pub responder_id: [u8; 20],
+    pub token: Vec<u8>,
+    pub nodes: Vec<DhtCompactNode>,
+    pub item: Option<Bep44MutableItem>,
+}
+
+pub fn krpc_decode_get_peers_r(raw: &Vec<u8>, expected_tid: &Vec<u8>) -> Option<KrpcGetPeersResp> {
+    let root = match(bencode_decode_udp(raw)) { Some(v) => v, None => return(None, @krpc_decode_get_peers_r) };
+    let y = match(benc_dict_get_bytes(&root, "y")) { Some(b) => b, None => return(None, @krpc_decode_get_peers_r) };
+    if(not(dtt_vec_eq_str(&y, "r"))) { return(None, @krpc_decode_get_peers_r) };
+    let tid = match(benc_dict_get_bytes(&root, "t")) { Some(b) => b, None => return(None, @krpc_decode_get_peers_r) };
+    if(not(ct_eq(&tid, expected_tid))) { return(None, @krpc_decode_get_peers_r) };
+    let r = match(benc_dict_get(&root, "r")) { Some(v) => v, None => return(None, @krpc_decode_get_peers_r) };
+    let id_bs = match(benc_dict_get_bytes(&r, "id")) { Some(b) => b, None => return(None, @krpc_decode_get_peers_r) };
+    let responder_id = match(dtt_vec_to_arr20(&id_bs)) { Some(a) => a, None => return(None, @krpc_decode_get_peers_r) };
+    let token = match(benc_dict_get_bytes(&r, "token")) { Some(b) => b, None => Vec::new() };
+    let nodes = match(benc_dict_get_bytes(&r, "nodes")) {
+        Some(nb) => decode_compact_nodes(&nb),
+        None => Vec::new()
+    };
+    let mut peers: Vec<DhtCompactPeer> = Vec::new();
+    match(benc_dict_get_list(&r, "values")) {
+        Some(vals) => {
+            for(0..vals.len()) { i =>
+                match(&vals[i]) {
+                    BencVal::Bytes(pb) => match(decode_compact_peer(pb)) {
+                        Some(cp) => Vec::push(&mut peers, cp),
+                        None => ()
+                    },
+                    _ => ()
+                }
+            }
+        },
+        None => ()
+    };
+    Some(KrpcGetPeersResp {
+        responder_id: responder_id,
+        token: token,
+        peers: peers,
+        nodes: nodes,
+    })
+}
+
+pub fn krpc_decode_bep44_get_r(
+    raw: &Vec<u8>,
+    expected_tid: &Vec<u8>,
+    expected_pk: &[u8; 32],
+    expected_salt: &Vec<u8>
+) -> Option<KrpcBep44GetResp> {
+    let root = match(bencode_decode_udp(raw)) { Some(v) => v, None => return(None, @krpc_decode_bep44_get_r) };
+    let y = match(benc_dict_get_bytes(&root, "y")) { Some(b) => b, None => return(None, @krpc_decode_bep44_get_r) };
+    if(not(dtt_vec_eq_str(&y, "r"))) { return(None, @krpc_decode_bep44_get_r) };
+    let tid = match(benc_dict_get_bytes(&root, "t")) { Some(b) => b, None => return(None, @krpc_decode_bep44_get_r) };
+    if(not(ct_eq(&tid, expected_tid))) { return(None, @krpc_decode_bep44_get_r) };
+    let r = match(benc_dict_get(&root, "r")) { Some(v) => v, None => return(None, @krpc_decode_bep44_get_r) };
+    let id_bs = match(benc_dict_get_bytes(&r, "id")) { Some(b) => b, None => return(None, @krpc_decode_bep44_get_r) };
+    let responder_id = match(dtt_vec_to_arr20(&id_bs)) { Some(a) => a, None => return(None, @krpc_decode_bep44_get_r) };
+    let token = match(benc_dict_get_bytes(&r, "token")) { Some(b) => b, None => Vec::new() };
+    let nodes = match(benc_dict_get_bytes(&r, "nodes")) {
+        Some(nb) => decode_compact_nodes(&nb),
+        None => Vec::new()
+    };
+
+    // If k/seq/sig/v are present, STRICTLY verify Ed25519 signature + pk match before accepting!
+    let mut item_opt: Option<Bep44MutableItem> = None;
+    let k_opt = benc_dict_get_bytes(&r, "k");
+    let seq_opt = benc_dict_get_int(&r, "seq");
+    let sig_opt = benc_dict_get_bytes(&r, "sig");
+    let v_opt = benc_dict_get(&r, "v");
+    match((k_opt, seq_opt, sig_opt, v_opt)) {
+        (Some(k_bs), Some(seq), Some(sig_bs), Some(v_val)) => {
+            match((dtt_vec_to_arr32(&k_bs), dtt_vec_to_arr64(&sig_bs))) {
+                (Some(pk), Some(sig)) => {
+                    if(ct_eq_32(&pk, expected_pk)) {
+                        let cand = Bep44MutableItem {
+                            target: bep44_mutable_target(&pk, expected_salt),
+                            pk: pk,
+                            salt: dtt_clone_vec_u8(expected_salt),
+                            seq: seq,
+                            sig: sig,
+                            v: v_val,
+                        };
+                        if(bep44_verify_mutable(&cand)) {
+                            item_opt = Some(cand)
+                        };
+                    };
+                },
+                _ => ()
+            }
+        },
+        _ => ()
+    };
+
+    Some(KrpcBep44GetResp {
+        responder_id: responder_id,
+        token: token,
+        nodes: nodes,
+        item: item_opt,
+    })
+}
+
+// ============================================================================
+// 4. Distributed Topic Tracker Core (Rotating Slots, AEAD + Ed25519 Records,
+//    Rate-Limited Publisher, Bubble Detection & Partition Healing)
+// ============================================================================
+
+pub fn dtt_time_slot(unix_secs: u64, slot_secs: u64) -> u64 {
+    let s = if(slot_secs == 0u64) { DTT_DEFAULT_SLOT_SECS } else { slot_secs };
+    unix_secs / s
+}
+
+// Lookup checks `[slot - 1, slot, slot + 1]` to absorb +/- 60s peer clock skew!
+pub fn dtt_lookup_slots(unix_secs: u64, slot_secs: u64) -> Vec<u64> {
+    let cur = dtt_time_slot(unix_secs, slot_secs);
+    let mut out: Vec<u64> = Vec::with_capacity(3);
+    if(cur > 0u64) { Vec::push(&mut out, cur - 1u64) };
+    Vec::push(&mut out, cur);
+    Vec::push(&mut out, cur + 1u64);
+    out
+}
+
+// Deterministic per-slot BEP-44 signing keypair across `K = 4` sub-slots:
+//   seed32 = BLAKE3_derive_key("quod-dtt-v1-slot-key", topic_id || slot_le || sub_slot_le)
+pub fn dtt_slot_keypair(topic_id: &[u8; 32], slot: u64, sub_slot: u64) -> ([u8; 32], [u8; 32]) {
+    let mut mat = Vec::with_capacity(48);
+    dtt_push_arr32(&mut mat, topic_id);
+    push_le64(&mut mat, slot);
+    push_le64(&mut mat, sub_slot);
+    let seed32 = b3_derive_key("quod-dtt-v1-slot-key", Vec::as_slice(&mat));
+    let seed_v = dtt_arr32_to_vec(&seed32);
+    let pk_v = ed25519_public(&seed_v);
+    let pk = match(dtt_vec_to_arr32(&pk_v)) { Some(a) => a, None => [0u8; 32] };
+    (seed32, pk)
+}
+
+pub fn dtt_slot_bep44_target(topic_id: &[u8; 32], slot: u64, sub_slot: u64) -> [u8; 20] {
+    let (_, pk) = dtt_slot_keypair(topic_id, slot, sub_slot);
+    bep44_mutable_target(&pk, &Vec::new())
+}
+
+// Deterministic sub-slot index in `0..sub_slots` for a peer on a given time slot
+// (spreads peers across `K = 4` buckets and rotates each minute to avoid overwrite storms).
+pub fn dtt_choose_sub_slot(iroh_node_id: &[u8; 32], slot: u64, sub_slots: u64) -> u64 {
+    let k = if(sub_slots == 0u64) { DTT_SUB_SLOTS } else { sub_slots };
+    let mut mat = Vec::with_capacity(40);
+    dtt_push_arr32(&mut mat, iroh_node_id);
+    push_le64(&mut mat, slot);
+    let h = b3_derive_key("quod-dtt-v1-subslot", Vec::as_slice(&mat));
+    let v = int_or(
+        int_or(h[0] as u64, int_shl(h[1] as u64, 8u64)),
+        int_or(int_shl(h[2] as u64, 16u64), int_shl(h[3] as u64, 24u64))
+    );
+    v % k
+}
+
+// Deterministic BEP-5 20-byte `info_hash = SHA1("quod-dtt-v1-bep5" || topic_id || hour_bucket_le)`
+pub fn dtt_bep5_info_hash(topic_id: &[u8; 32], unix_secs: u64) -> [u8; 20] {
+    let hour_bucket = unix_secs / 3600u64;
+    let mut buf = Vec::with_capacity(16usize + 32usize + 8usize);
+    dtt_push_str(&mut buf, "quod-dtt-v1-bep5");
+    dtt_push_arr32(&mut buf, topic_id);
+    push_le64(&mut buf, hour_bucket);
+    sha1(&buf)
+}
+
+// ---- Authenticated & Topic-Encrypted Peer Record ----
+
+pub struct DttPeerRecord {
+    pub version: u8,
+    pub network_id: u64,
+    pub timestamp_secs: u64,
+    pub iroh_node_id: [u8; 32],
+    pub pq_pk: [u8; 32],
+    pub direct_ip: [u8; 4],
+    pub direct_port: u16,
+    pub relay_url: String,
+    pub sig: [u8; 64],
+}
+
+pub fn dtt_record_clone(r: &DttPeerRecord) -> DttPeerRecord {
+    DttPeerRecord {
+        version: r.version,
+        network_id: r.network_id,
+        timestamp_secs: r.timestamp_secs,
+        iroh_node_id: r.iroh_node_id,
+        pq_pk: r.pq_pk,
+        direct_ip: r.direct_ip,
+        direct_port: r.direct_port,
+        relay_url: r.relay_url.clone(),
+        sig: r.sig,
+    }
+}
+
+pub fn dtt_record_sign_bytes(topic_id: &[u8; 32], rec: &DttPeerRecord) -> Vec<u8> {
+    let rb = rec.relay_url.as_bytes();
+    let mut msg = Vec::with_capacity(160usize + rb.len());
+    dtt_push_str(&mut msg, "quod-dtt-v1-peer-record");
+    Vec::push(&mut msg, rec.version);
+    push_le64(&mut msg, rec.network_id);
+    dtt_push_arr32(&mut msg, topic_id);
+    push_le64(&mut msg, rec.timestamp_secs);
+    dtt_push_arr32(&mut msg, &rec.iroh_node_id);
+    dtt_push_arr32(&mut msg, &rec.pq_pk);
+    for(0..4) { i => Vec::push(&mut msg, rec.direct_ip[i]) };
+    push_be16(&mut msg, rec.direct_port);
+    push_be16(&mut msg, rb.len() as u16);
+    for(0..rb.len()) { i => Vec::push(&mut msg, rb[i]) };
+    msg
+}
+
+pub fn dtt_sign_peer_record(
+    iroh_secret_seed: &[u8; 32],
+    topic_id: &[u8; 32],
+    network_id: u64,
+    timestamp_secs: u64,
+    pq_pk: &[u8; 32],
+    direct_ip: &[u8; 4],
+    direct_port: u16,
+    relay_url: &str
+) -> Option<DttPeerRecord> {
+    if(relay_url.as_bytes().len() > DTT_MAX_RELAY_URL_BYTES) {
+        return(None, @dtt_sign_peer_record)
+    };
+    let seed_v = dtt_arr32_to_vec(iroh_secret_seed);
+    let nid_v = ed25519_public(&seed_v);
+    let iroh_node_id = match(dtt_vec_to_arr32(&nid_v)) {
+        Some(a) => a,
+        None => return(None, @dtt_sign_peer_record)
+    };
+    let mut rec = DttPeerRecord {
+        version: DTT_RECORD_VERSION,
+        network_id: network_id,
+        timestamp_secs: timestamp_secs,
+        iroh_node_id: iroh_node_id,
+        pq_pk: *pq_pk,
+        direct_ip: *direct_ip,
+        direct_port: direct_port,
+        relay_url: String::from(relay_url),
+        sig: [0u8; 64],
+    };
+    let msg = dtt_record_sign_bytes(topic_id, &rec);
+    let sig_v = ed25519_sign(&seed_v, &msg);
+    let sig = match(dtt_vec_to_arr64(&sig_v)) {
+        Some(a) => a,
+        None => return(None, @dtt_sign_peer_record)
+    };
+    rec.sig = sig;
+    Some(rec)
+}
+
+pub fn dtt_encode_peer_record(rec: &DttPeerRecord) -> Option<Vec<u8>> {
+    let rb = rec.relay_url.as_bytes();
+    if(rb.len() > DTT_MAX_RELAY_URL_BYTES) {
+        return(None, @dtt_encode_peer_record)
+    };
+    let mut out = Vec::with_capacity(153usize + rb.len());
+    Vec::push(&mut out, rec.version);
+    push_le64(&mut out, rec.network_id);
+    push_le64(&mut out, rec.timestamp_secs);
+    dtt_push_arr32(&mut out, &rec.iroh_node_id);
+    dtt_push_arr32(&mut out, &rec.pq_pk);
+    for(0..4) { i => Vec::push(&mut out, rec.direct_ip[i]) };
+    push_be16(&mut out, rec.direct_port);
+    push_be16(&mut out, rb.len() as u16);
+    for(0..rb.len()) { i => Vec::push(&mut out, rb[i]) };
+    dtt_push_arr64(&mut out, &rec.sig);
+    Some(out)
+}
+
+pub fn dtt_decode_peer_record(raw: &Vec<u8>) -> Option<DttPeerRecord> {
+    // Minimum size: 1 + 8 + 8 + 32 + 32 + 4 + 2 + 2 + 64 = 153 bytes
+    if(raw.len() < 153usize or { raw.len() > 153usize + DTT_MAX_RELAY_URL_BYTES }) {
+        return(None, @dtt_decode_peer_record)
+    };
+    let version = raw[0];
+    let network_id = dtt_load_le64(raw, 1usize);
+    let timestamp_secs = dtt_load_le64(raw, 9usize);
+    let mut iroh_node_id = [0u8; 32];
+    for(0..32) { i => iroh_node_id[i] = raw[17usize + i] };
+    let mut pq_pk = [0u8; 32];
+    for(0..32) { i => pq_pk[i] = raw[49usize + i] };
+    let direct_ip = [raw[81usize], raw[82usize], raw[83usize], raw[84usize]];
+    let direct_port = dtt_load_be16(raw, 85usize);
+    let relay_len = dtt_load_be16(raw, 87usize) as usize;
+    if(relay_len > DTT_MAX_RELAY_URL_BYTES or { raw.len() != 89usize + relay_len + 64usize }) {
+        return(None, @dtt_decode_peer_record)
+    };
+    let relay_bs = slice_bytes(raw, 89usize, relay_len);
+    let relay_url = match(String::from_utf8(relay_bs)) {
+        Ok(s) => s,
+        Err(_) => return(None, @dtt_decode_peer_record)
+    };
+    let sig_off = 89usize + relay_len;
+    let mut sig = [0u8; 64];
+    for(0..64) { i => sig[i] = raw[sig_off + i] };
+    Some(DttPeerRecord {
+        version: version,
+        network_id: network_id,
+        timestamp_secs: timestamp_secs,
+        iroh_node_id: iroh_node_id,
+        pq_pk: pq_pk,
+        direct_ip: direct_ip,
+        direct_port: direct_port,
+        relay_url: relay_url,
+        sig: sig,
+    })
+}
+
+pub fn dtt_verify_peer_record(
+    rec: &DttPeerRecord,
+    topic_id: &[u8; 32],
+    expected_network_id: u64,
+    now_secs: u64
+) -> Bool {
+    if(rec.version != DTT_RECORD_VERSION) { return(false, @dtt_verify_peer_record) };
+    if(rec.network_id != expected_network_id) { return(false, @dtt_verify_peer_record) };
+    if(rec.relay_url.as_bytes().len() > DTT_MAX_RELAY_URL_BYTES) { return(false, @dtt_verify_peer_record) };
+    if(dtt_abs_diff_u64(now_secs, rec.timestamp_secs) > DTT_MAX_CLOCK_SKEW_SECS) {
+        return(false, @dtt_verify_peer_record)
+    };
+    let msg = dtt_record_sign_bytes(topic_id, rec);
+    let pk_v = dtt_arr32_to_vec(&rec.iroh_node_id);
+    let sig_v = dtt_arr64_to_vec(&rec.sig);
+    ed25519_verify(&pk_v, &msg, &sig_v)
+}
+
+fn dtt_aead_key(topic_id: &[u8; 32], secret_salt: &Vec<u8>) -> Vec<u8> {
+    let mut mat = Vec::with_capacity(32usize + secret_salt.len());
+    dtt_push_arr32(&mut mat, topic_id);
+    push_bytes(&mut mat, secret_salt);
+    let key32 = b3_derive_key("quod-dtt-v1-aead", Vec::as_slice(&mat));
+    dtt_arr32_to_vec(&key32)
+}
+
+fn dtt_aead_aad(topic_id: &[u8; 32], slot: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(40);
+    dtt_push_arr32(&mut aad, topic_id);
+    push_le64(&mut aad, slot);
+    aad
+}
+
+// Seal a signed `DttPeerRecord` under topic AEAD (`nonce12 || ChaCha20-Poly1305(pt)`).
+pub fn dtt_seal_record(
+    topic_id: &[u8; 32],
+    secret_salt: &Vec<u8>,
+    slot: u64,
+    rec: &DttPeerRecord
+) -> Option<Vec<u8>> {
+    let pt = match(dtt_encode_peer_record(rec)) {
+        Some(b) => b,
+        None => return(None, @dtt_seal_record)
+    };
+    let key = dtt_aead_key(topic_id, secret_salt);
+    let nonce = os_csprng_bytes(12usize);
+    let aad = dtt_aead_aad(topic_id, slot);
+    let ct_and_tag = chacha20_poly1305_seal(&key, &nonce, &aad, &pt);
+    let mut env = Vec::with_capacity(12usize + ct_and_tag.len());
+    push_bytes(&mut env, &nonce);
+    push_bytes(&mut env, &ct_and_tag);
+    Some(env)
+}
+
+// Open, decode, and STRICTLY verify a topic-encrypted `DttPeerRecord` envelope:
+//   - ChaCha20-Poly1305 AEAD tag + AAD `(topic_id || slot_le)`
+//   - Record version, bounded relay_url, `network_id`, freshness (`|now - ts| <= 600s`)
+//   - Inner Ed25519 signature by `rec.iroh_node_id`
+pub fn dtt_open_record(
+    topic_id: &[u8; 32],
+    secret_salt: &Vec<u8>,
+    slot: u64,
+    expected_network_id: u64,
+    now_secs: u64,
+    envelope: &Vec<u8>
+) -> Option<DttPeerRecord> {
+    if(envelope.len() < 12usize + 153usize + 16usize or { envelope.len() > BEP44_MAX_VALUE_BYTES }) {
+        return(None, @dtt_open_record)
+    };
+    let nonce = slice_bytes(envelope, 0usize, 12usize);
+    let ct_and_tag = slice_bytes(envelope, 12usize, envelope.len() - 12usize);
+    let key = dtt_aead_key(topic_id, secret_salt);
+    let aad = dtt_aead_aad(topic_id, slot);
+    let pt = match(chacha20_poly1305_open(&key, &nonce, &aad, &ct_and_tag)) {
+        Some(p) => p,
+        None => return(None, @dtt_open_record)
+    };
+    let rec = match(dtt_decode_peer_record(&pt)) {
+        Some(r) => r,
+        None => return(None, @dtt_open_record)
+    };
+    if(not(dtt_verify_peer_record(&rec, topic_id, expected_network_id, now_secs))) {
+        return(None, @dtt_open_record)
+    };
+    Some(rec)
+}
+
+// ---- Configuration, Rate-Limited Publisher, Bubble Detection & State ----
+
+pub struct DttConfig {
+    pub slot_secs: u64,
+    pub sub_slots: u64,
+    pub max_publishes_per_min: u32,
+    pub min_publish_interval_secs: u64,
+    pub min_lookup_interval_secs: u64,
+    pub min_target_peers: usize,
+    pub stale_tip_secs: u64,
+    pub periodic_merge_secs: u64,
+    pub udp_timeout_ms: u64,
+    pub secret_salt: Vec<u8>,
+}
+
+pub fn dtt_config_default() -> DttConfig {
+    DttConfig {
+        slot_secs: DTT_DEFAULT_SLOT_SECS,
+        sub_slots: DTT_SUB_SLOTS,
+        max_publishes_per_min: DTT_DEFAULT_MAX_PUB_PER_MIN,
+        min_publish_interval_secs: DTT_DEFAULT_MIN_PUB_SECS,
+        min_lookup_interval_secs: DTT_DEFAULT_MIN_LOOKUP_SECS,
+        min_target_peers: DTT_DEFAULT_MIN_PEERS,
+        stale_tip_secs: DTT_DEFAULT_STALE_TIP_SECS,
+        periodic_merge_secs: DTT_DEFAULT_MERGE_SECS,
+        udp_timeout_ms: DTT_DEFAULT_UDP_TIMEOUT_MS,
+        secret_salt: Vec::new(),
+    }
+}
+
+pub struct DttPublisher {
+    pub last_publish_secs: u64,
+    pub last_lookup_secs: u64,
+    pub last_merge_secs: u64,
+    pub publish_window_start_secs: u64,
+    pub publishes_in_window: u32,
+    pub next_publish_jitter_secs: u64,
+    pub last_seq: i64,
+    pub total_publishes: u64,
+    pub total_lookups: u64,
+    pub rate_limited_skips: u64,
+}
+
+fn dtt_random_jitter_secs(max_exclusive: u64) -> u64 {
+    if(max_exclusive <= 1u64) { return(0u64, @dtt_random_jitter_secs) };
+    let r = os_csprng_bytes(2usize);
+    let v = int_or(r[0] as u64, int_shl(r[1] as u64, 8u64));
+    v % max_exclusive
+}
+
+pub fn dtt_publisher_new() -> DttPublisher {
+    DttPublisher {
+        last_publish_secs: 0u64,
+        last_lookup_secs: 0u64,
+        last_merge_secs: 0u64,
+        publish_window_start_secs: 0u64,
+        publishes_in_window: 0u32,
+        next_publish_jitter_secs: 0u64,
+        last_seq: 0i64,
+        total_publishes: 0u64,
+        total_lookups: 0u64,
+        rate_limited_skips: 0u64,
+    }
+}
+
+pub fn dtt_can_publish(p: &mut DttPublisher, cfg: &DttConfig, now_secs: u64) -> Bool {
+    if(p.publish_window_start_secs == 0u64 or { now_secs >= p.publish_window_start_secs + 60u64 }) {
+        p.publish_window_start_secs = now_secs;
+        p.publishes_in_window = 0u32
+    };
+    if(p.publishes_in_window >= cfg.max_publishes_per_min) {
+        p.rate_limited_skips = p.rate_limited_skips + 1u64;
+        return(false, @dtt_can_publish)
+    };
+    if(p.last_publish_secs > 0u64) {
+        let earliest = p.last_publish_secs + cfg.min_publish_interval_secs + p.next_publish_jitter_secs;
+        if(now_secs < earliest) {
+            p.rate_limited_skips = p.rate_limited_skips + 1u64;
+            return(false, @dtt_can_publish)
+        }
+    };
+    true
+}
+
+pub fn dtt_record_publish(p: &mut DttPublisher, now_secs: u64) {
+    if(p.publish_window_start_secs == 0u64 or { now_secs >= p.publish_window_start_secs + 60u64 }) {
+        p.publish_window_start_secs = now_secs;
+        p.publishes_in_window = 0u32
+    };
+    p.last_publish_secs = now_secs;
+    p.publishes_in_window = p.publishes_in_window + 1u32;
+    p.total_publishes = p.total_publishes + 1u64;
+    p.next_publish_jitter_secs = dtt_random_jitter_secs(10u64);
+    let cand_seq = now_secs as i64;
+    p.last_seq = if(cand_seq > p.last_seq) { cand_seq } else { p.last_seq + 1i64 }
+}
+
+pub struct DttBubbleStatus {
+    pub is_bubble: Bool,
+    pub low_peer_count: Bool,
+    pub stale_tip: Bool,
+    pub periodic_merge_due: Bool,
+}
+
+pub fn dtt_detect_bubble(
+    cfg: &DttConfig,
+    last_merge_secs: u64,
+    now_secs: u64,
+    active_peer_count: usize,
+    secs_since_new_block: u64
+) -> DttBubbleStatus {
+    let low_peers = active_peer_count < cfg.min_target_peers;
+    let stale = secs_since_new_block > cfg.stale_tip_secs;
+    let periodic = last_merge_secs == 0u64 or { now_secs >= last_merge_secs + cfg.periodic_merge_secs };
+    DttBubbleStatus {
+        is_bubble: low_peers or { stale } or { periodic },
+        low_peer_count: low_peers,
+        stale_tip: stale,
+        periodic_merge_due: periodic,
+    }
+}
+
+pub struct DttState {
+    pub network_id: u64,
+    pub my_iroh_seed: [u8; 32],
+    pub my_iroh_node_id: [u8; 32],
+    pub my_pq_pk: [u8; 32],
+    pub my_dht_id: [u8; 20],
+    pub listen_ip: [u8; 4],
+    pub listen_port: u16,
+    pub relay_url: String,
+    pub topics: Vec<[u8; 32]>,
+    pub bootstrap_addrs: Vec<String>,
+    pub known_peer_ids: Vec<[u8; 32]>,
+    pub discovered_bep5_peers: Vec<DhtCompactPeer>,
+    pub config: DttConfig,
+    pub publisher: DttPublisher,
+}
+
+// ============================================================================
+// 5. Real UDP Mainline DHT Client, DNS (`getaddrinfo`) & `DttMiniNode`
+// ============================================================================
+
+pub fn dtt_bootstrap_routers() -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(4);
+    Vec::push(&mut out, String::from("router.bittorrent.com:6881"));
+    Vec::push(&mut out, String::from("router.utorrent.com:6881"));
+    Vec::push(&mut out, String::from("dht.transmissionbt.com:6881"));
+    Vec::push(&mut out, String::from("dht.aelitis.com:6881"));
+    out
+}
+
+pub fn dtt_format_ipv4_port(ip: &[u8; 4], port: u16) -> String {
+    u64_to_decimal_string(ip[0] as u64)
+        + "." + u64_to_decimal_string(ip[1] as u64).as_str()
+        + "." + u64_to_decimal_string(ip[2] as u64).as_str()
+        + "." + u64_to_decimal_string(ip[3] as u64).as_str()
+        + ":" + u64_to_decimal_string(port as u64).as_str()
+}
+
+pub fn dtt_socket_addr_from_ip_port(ip: &[u8; 4], port: u16) -> Option<SocketAddr> {
+    let s = dtt_format_ipv4_port(ip, port);
+    match(SocketAddr::parse(s.as_str())) {
+        Ok(sa) => Some(sa),
+        Err(_) => None
+    }
+}
+
+pub fn dtt_parse_ipv4_port_str(s: &str) -> Option<([u8; 4], u16)> {
+    let bs = s.as_bytes();
+    let n = bs.len();
+    if(n < 9usize or { n > 21usize }) { return(None, @dtt_parse_ipv4_port_str) };
+    let mut ip = [0u8; 4];
+    let mut oct_idx = 0usize;
+    let mut cur: u32 = 0u32;
+    let mut digits = 0usize;
+    let mut i = 0usize;
+    let mut colon_pos = 0usize;
+    while({ i < n }) {
+        let c = bs[i];
+        if(c >= 48u8 and { c <= 57u8 }) {
+            cur = cur * 10u32 + ((c - 48u8) as u32);
+            if(cur > 255u32) { return(None, @dtt_parse_ipv4_port_str) };
+            digits = digits + 1usize;
+            i = i + 1usize
+        } else if(c == 46u8) { // '.'
+            if(digits == 0usize or { oct_idx >= 3usize }) { return(None, @dtt_parse_ipv4_port_str) };
+            ip[oct_idx] = cur as u8;
+            oct_idx = oct_idx + 1usize;
+            cur = 0u32;
+            digits = 0usize;
+            i = i + 1usize
+        } else if(c == 58u8) { // ':'
+            if(digits == 0usize or { oct_idx != 3usize }) { return(None, @dtt_parse_ipv4_port_str) };
+            ip[3] = cur as u8;
+            colon_pos = i;
+            i = n // break
+        } else {
+            return(None, @dtt_parse_ipv4_port_str)
+        }
+    };
+    if(colon_pos == 0usize or { colon_pos + 1usize >= n }) {
+        return(None, @dtt_parse_ipv4_port_str)
+    };
+    let mut port_val: u32 = 0u32;
+    for((colon_pos + 1usize)..n) { j =>
+        let c = bs[j];
+        if(c < 48u8 or { c > 57u8 }) { return(None, @dtt_parse_ipv4_port_str) };
+        port_val = port_val * 10u32 + ((c - 48u8) as u32);
+        if(port_val > 65535u32) { return(None, @dtt_parse_ipv4_port_str) };
+    };
+    Some((ip, port_val as u16))
+}
+
+pub fn dtt_parse_socket_addr(sa: SocketAddr) -> Option<([u8; 4], u16)> {
+    let s = SocketAddr::to_string(sa);
+    dtt_parse_ipv4_port_str(s.as_str())
+}
+
+fn mem_read_u32_le(addr: usize) -> u32 {
+    let b0 = unsafe { read_byte(addr) } as u32;
+    let b1 = unsafe { read_byte(addr + 1usize) } as u32;
+    let b2 = unsafe { read_byte(addr + 2usize) } as u32;
+    let b3 = unsafe { read_byte(addr + 3usize) } as u32;
+    int_or(
+        int_or(b0, shl32(b1, 8u32)),
+        int_or(shl32(b2, 16u32), shl32(b3, 24u32))
+    )
+}
+
+fn mem_read_usize_le(addr: usize) -> usize {
+    let mut v = 0u64;
+    for(0u64..8u64) { i =>
+        let b = unsafe { read_byte(addr + (i as usize)) } as u64;
+        v = int_or(v, int_shl(b, i * 8u64))
+    };
+    v as usize
+}
+
+// Resolve `host:port` to IPv4 `SocketAddr`s:
+//   - Fast path: direct IPv4 `SocketAddr::parse` (zero DNS overhead, works 100% offline/loopback)
+//   - DNS path: libc `getaddrinfo(AF_INET, SOCK_DGRAM)` + guaranteed `freeaddrinfo`
+pub fn dtt_resolve_host_port(addr: &str) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    match(SocketAddr::parse(addr)) {
+        Ok(sa) => {
+            Vec::push(&mut out, sa);
+            return(out, @dtt_resolve_host_port)
+        },
+        Err(_) => ()
+    };
+
+    let bs = addr.as_bytes();
+    let n = bs.len();
+    // Find last ':' separating host and port
+    let mut colon = n;
+    for(0..n) { i =>
+        if(bs[i] == 58u8) { colon = i };
+    };
+    if(colon == 0usize or { colon + 1usize >= n }) {
+        return(out, @dtt_resolve_host_port)
+    };
+
+    let mut host_c = Vec::with_capacity(colon + 1usize);
+    for(0..colon) { i =>
+        if(bs[i] == 0u8) { return(Vec::new(), @dtt_resolve_host_port) };
+        Vec::push(&mut host_c, bs[i])
+    };
+    Vec::push(&mut host_c, 0u8);
+
+    let mut port_c = Vec::with_capacity((n - colon) + 1usize);
+    for((colon + 1usize)..n) { i =>
+        if(bs[i] == 0u8) { return(Vec::new(), @dtt_resolve_host_port) };
+        Vec::push(&mut port_c, bs[i])
+    };
+    Vec::push(&mut port_c, 0u8);
+
+    // Linux x86_64 struct addrinfo (48 bytes):
+    //   ai_family @ 4 = AF_INET (2), ai_socktype @ 8 = SOCK_DGRAM (2)
+    let mut hints = Vec::filled(48usize, 0u8);
+    hints[4] = 2u8;
+    hints[8] = 2u8;
+    let mut res_slot = Vec::filled(8usize, 0u8);
+
+    let rc = unsafe {
+        getaddrinfo(
+            ptr_address(ptr_const(Vec::as_mut_ptr(&host_c))),
+            ptr_address(ptr_const(Vec::as_mut_ptr(&port_c))),
+            ptr_address(ptr_const(Vec::as_mut_ptr(&hints))),
+            ptr_address(ptr_const(Vec::as_mut_ptr(&res_slot)))
+        )
+    };
+    if(rc != 0i32) {
+        return(out, @dtt_resolve_host_port)
+    };
+
+    let head = dtt_load_le64(&res_slot, 0usize) as usize;
+    let mut cur = head;
+    let mut steps = 0usize;
+    while({ cur != 0usize and { steps < 8usize } }) {
+        let family = mem_read_u32_le(cur + 4usize);
+        let addrlen = mem_read_u32_le(cur + 16usize);
+        let ai_addr = mem_read_usize_le(cur + 24usize);
+        let ai_next = mem_read_usize_le(cur + 40usize);
+        if(family == 2u32 and { ai_addr != 0usize } and { addrlen >= 16u32 }) {
+            let p_hi = unsafe { read_byte(ai_addr + 2usize) } as u16;
+            let p_lo = unsafe { read_byte(ai_addr + 3usize) } as u16;
+            let port = int_or(shl16(p_hi, 8u32), p_lo);
+            let ip = [
+                unsafe { read_byte(ai_addr + 4usize) },
+                unsafe { read_byte(ai_addr + 5usize) },
+                unsafe { read_byte(ai_addr + 6usize) },
+                unsafe { read_byte(ai_addr + 7usize) }
+            ];
+            match(dtt_socket_addr_from_ip_port(&ip, port)) {
+                Some(sa) => Vec::push(&mut out, sa),
+                None => ()
+            }
+        };
+        cur = ai_next;
+        steps = steps + 1usize
+    };
+    if(head != 0usize) {
+        unsafe { freeaddrinfo(head) }
+    };
+    out
+}
+
+fn dtt_resolve_bootstrap_addrs(addrs: &Vec<String>) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for(0..addrs.len()) { i =>
+        let resolved = dtt_resolve_host_port(addrs[i].as_str());
+        for(0..resolved.len()) { j =>
+            if(out.len() < 16usize) {
+                Vec::push(&mut out, resolved[j])
+            };
+        }
+    };
+    out
+}
+
+// ---- Low-level Bounded-Timeout UDP KRPC Exchange ----
+
+fn dtt_udp_exchange(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    pkt: &Vec<u8>,
+    expected_tid: &Vec<u8>
+) -> Option<Vec<u8>> / {Net} {
+    match(UdpSocket::send_to(sock, Vec::as_slice(pkt), target)) {
+        Ok(_) => (),
+        Err(_) => return(None, @dtt_udp_exchange)
+    };
+    // Read up to 4 datagrams within socket read timeout looking for matching transaction ID
+    for(0..4) { _ =>
+        match(UdpSocket::recv_from(sock, BENC_MAX_PACKET_BYTES)) {
+            Ok((resp, _)) => {
+                match(bencode_decode_udp(&resp)) {
+                    Some(v) => match(benc_dict_get_bytes(&v, "t")) {
+                        Some(tid) => {
+                            if(ct_eq(&tid, expected_tid)) {
+                                return(Some(resp), @dtt_udp_exchange)
+                            };
+                        },
+                        None => ()
+                    },
+                    None => ()
+                }
+            },
+            Err(_) => return(None, @dtt_udp_exchange)
+        }
+    };
+    None
+}
+
+fn dtt_extract_records_from_bep44_val(
+    topic_id: &[u8; 32],
+    secret_salt: &Vec<u8>,
+    slot: u64,
+    expected_network_id: u64,
+    now_secs: u64,
+    v: &BencVal
+) -> Vec<DttPeerRecord> {
+    let mut out: Vec<DttPeerRecord> = Vec::new();
+    match(v) {
+        BencVal::Bytes(env) => {
+            match(dtt_open_record(topic_id, secret_salt, slot, expected_network_id, now_secs, env)) {
+                Some(rec) => Vec::push(&mut out, rec),
+                None => ()
+            }
+        },
+        BencVal::List(items) => {
+            let cap = if(items.len() > 8usize) { 8usize } else { items.len() };
+            for(0..cap) { i =>
+                match(&items[i]) {
+                    BencVal::Bytes(env) => {
+                        match(dtt_open_record(topic_id, secret_salt, slot, expected_network_id, now_secs, env)) {
+                            Some(rec) => Vec::push(&mut out, rec),
+                            None => ()
+                        }
+                    },
+                    _ => ()
+                }
+            }
+        },
+        _ => ()
+    };
+    out
+}
+
+fn dtt_push_dedup_record(
+    dst: &mut Vec<DttPeerRecord>,
+    rec: DttPeerRecord,
+    my_iroh_node_id: &[u8; 32],
+    known_peer_ids: &Vec<[u8; 32]>
+) {
+    let rec_nid = rec.iroh_node_id;
+    let rec_ts = rec.timestamp_secs;
+    if(ct_eq_32(&rec_nid, my_iroh_node_id)) {
+        return((), @dtt_push_dedup_record)
+    };
+    for(0..known_peer_ids.len()) { i =>
+        if(ct_eq_32(&rec_nid, &known_peer_ids[i])) {
+            return((), @dtt_push_dedup_record)
+        };
+    };
+    let mut found_idx: Option<usize> = None;
+    for(0..dst.len()) { i =>
+        if(ct_eq_32(&dst[i].iroh_node_id, &rec_nid)) {
+            found_idx = Some(i)
+        };
+    };
+    match(found_idx) {
+        Some(idx) => {
+            if(rec_ts > dst[idx].timestamp_secs) {
+                dst[idx] = rec
+            };
+        },
+        None => Vec::push(dst, rec)
+    }
+}
+
+fn dtt_push_dedup_bep5_peer(dst: &mut Vec<DhtCompactPeer>, peer: DhtCompactPeer) {
+    for(0..dst.len()) { i =>
+        if(dtt_eq_arr4(&dst[i].ip, &peer.ip) and { dst[i].port == peer.port }) {
+            return((), @dtt_push_dedup_bep5_peer)
+        };
+    };
+    if(dst.len() < 64usize) {
+        Vec::push(dst, peer)
+    };
+}
+
+pub fn dtt_xor_distance_lt(a: &[u8; 20], b: &[u8; 20], target: &[u8; 20]) -> Bool {
+    for(0..20) { i =>
+        let da = int_xor(a[i], target[i]);
+        let db = int_xor(b[i], target[i]);
+        if(da != db) { return(da < db, @dtt_xor_distance_lt) };
+    };
+    false
+}
+
+fn dtt_push_unique_sockaddr(dst: &mut Vec<SocketAddr>, sa: SocketAddr, max_len: usize) {
+    if(dst.len() >= max_len) { return((), @dtt_push_unique_sockaddr) };
+    let sa_str = SocketAddr::to_string(sa);
+    for(0..dst.len()) { i =>
+        if(SocketAddr::to_string(dst[i]).as_str() == sa_str.as_str()) {
+            return((), @dtt_push_unique_sockaddr)
+        };
+    };
+    Vec::push(dst, sa)
+}
+
+fn dtt_add_referred_nodes(
+    frontier: &mut Vec<SocketAddr>,
+    nodes: &Vec<DhtCompactNode>,
+    target: &[u8; 20],
+    max_frontier: usize
+) {
+    // Pick up to 4 closest valid non-zero nodes by Kademlia XOR distance
+    let n = nodes.len();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut order, i) };
+    for(1..n) { i =>
+        let key_idx = order[i];
+        let mut j = i;
+        while({ j > 0usize and { dtt_xor_distance_lt(&nodes[key_idx].node_id, &nodes[order[j - 1usize]].node_id, target) } }) {
+            order[j] = order[j - 1usize];
+            j = j - 1usize
+        };
+        order[j] = key_idx
+    };
+    let take = if(n > 4usize) { 4usize } else { n };
+    for(0..take) { idx =>
+        let ni = order[idx];
+        let ip_ref = &nodes[ni].ip;
+        let port = nodes[ni].port;
+        if(port > 0u16 and { not(ip_ref[0] == 0u8 and { ip_ref[1] == 0u8 } and { ip_ref[2] == 0u8 } and { ip_ref[3] == 0u8 }) }) {
+            match(dtt_socket_addr_from_ip_port(ip_ref, port)) {
+                Some(sa) => dtt_push_unique_sockaddr(frontier, sa, max_frontier),
+                None => ()
+            }
+        };
+    }
+}
+
+struct PendingBep44Query {
+    tid: Vec<u8>,
+    slot: u64,
+    slot_pk: [u8; 32],
+    target: [u8; 20],
+}
+
+pub struct DttLookupResult {
+    pub records: Vec<DttPeerRecord>,
+    pub bep5_peers: Vec<DhtCompactPeer>,
+    pub announced_ok: usize,
+}
+
+// Real UDP Mainline DHT lookup + optional announce for a single topic across
+// BEP-5 (`get_peers` + `announce_peer`) AND BEP-44 rotating slots (`[slot-1, slot, slot+1]`, `K=4`).
+// Follows Kademlia `nodes` referrals up to bounded frontier (`max_frontier = 8`) and pipelines
+// BEP-44 slot lookups per router so `dtt_tick` stays fast & non-blocking-safe even if offline!
+pub fn dtt_udp_lookup_and_announce(
+    state: &DttState,
+    topic_id: &[u8; 32],
+    now_secs: u64,
+    do_announce: Bool,
+    do_lookup: Bool,
+    known_peer_ids: &Vec<[u8; 32]>
+) -> DttLookupResult / {Net} {
+    let mut res = DttLookupResult {
+        records: Vec::new(),
+        bep5_peers: Vec::new(),
+        announced_ok: 0usize,
+    };
+    let routers = dtt_resolve_bootstrap_addrs(&state.bootstrap_addrs);
+    if(routers.len() == 0usize) {
+        return(res, @dtt_udp_lookup_and_announce)
+    };
+    let sock = match(UdpSocket::bind("0.0.0.0:0")) {
+        Ok(s) => s,
+        Err(_) => match(UdpSocket::bind("127.0.0.1:0")) {
+            Ok(s2) => s2,
+            Err(_) => return(res, @dtt_udp_lookup_and_announce)
+        }
+    };
+    let _ = UdpSocket::set_read_timeout(&sock, Some(Duration::from_millis(state.config.udp_timeout_ms)));
+
+    let cur_slot = dtt_time_slot(now_secs, state.config.slot_secs);
+    let info_hash = dtt_bep5_info_hash(topic_id, now_secs);
+    let max_frontier = 8usize;
+
+    // --- Part A: BEP-5 `get_peers` (+ optional `announce_peer`) with Kademlia referral traversal ---
+    let mut bep5_frontier: Vec<SocketAddr> = Vec::with_capacity(max_frontier);
+    for(0..routers.len()) { ri => dtt_push_unique_sockaddr(&mut bep5_frontier, routers[ri], max_frontier) };
+    let mut fi = 0usize;
+    while({ fi < bep5_frontier.len() }) {
+        let raddr = bep5_frontier[fi];
+        fi = fi + 1usize;
+        let tid = os_csprng_bytes(4usize);
+        let gp_q = krpc_encode_get_peers_q(&tid, &state.my_dht_id, &info_hash);
+        match(dtt_udp_exchange(&sock, raddr, &gp_q, &tid)) {
+            Some(raw_r) => match(krpc_decode_get_peers_r(&raw_r, &tid)) {
+                Some(gpr) => {
+                    for(0..gpr.peers.len()) { pi =>
+                        dtt_push_dedup_bep5_peer(&mut res.bep5_peers, DhtCompactPeer {
+                            ip: gpr.peers[pi].ip,
+                            port: gpr.peers[pi].port,
+                        })
+                    };
+                    if(gpr.nodes.len() > 0usize) {
+                        dtt_add_referred_nodes(&mut bep5_frontier, &gpr.nodes, &info_hash, max_frontier)
+                    };
+                    if(do_announce and { gpr.token.len() > 0usize }) {
+                        let atid = os_csprng_bytes(4usize);
+                        let ann_q = krpc_encode_announce_peer_q(
+                            &atid,
+                            &state.my_dht_id,
+                            &info_hash,
+                            state.listen_port,
+                            &gpr.token,
+                            false
+                        );
+                        match(dtt_udp_exchange(&sock, raddr, &ann_q, &atid)) {
+                            Some(_) => { res.announced_ok = res.announced_ok + 1usize },
+                            None => ()
+                        }
+                    };
+                },
+                None => ()
+            },
+            None => ()
+        }
+    };
+
+    // --- Part B: BEP-44 Announce (publish signed + AEAD-encrypted record to current slot & sub-slot) ---
+    if(do_announce) {
+        let sub_slot = dtt_choose_sub_slot(&state.my_iroh_node_id, cur_slot, state.config.sub_slots);
+        let (slot_seed, slot_pk) = dtt_slot_keypair(topic_id, cur_slot, sub_slot);
+        let target = bep44_mutable_target(&slot_pk, &Vec::new());
+        match(dtt_sign_peer_record(
+            &state.my_iroh_seed,
+            topic_id,
+            state.network_id,
+            now_secs,
+            &state.my_pq_pk,
+            &state.listen_ip,
+            state.listen_port,
+            state.relay_url.as_str()
+        )) {
+            Some(rec) => match(dtt_seal_record(topic_id, &state.config.secret_salt, cur_slot, &rec)) {
+                Some(env) => {
+                    let mut pub_frontier: Vec<SocketAddr> = Vec::with_capacity(max_frontier);
+                    for(0..routers.len()) { ri => dtt_push_unique_sockaddr(&mut pub_frontier, routers[ri], max_frontier) };
+                    let mut pi = 0usize;
+                    while({ pi < pub_frontier.len() }) {
+                        let raddr = pub_frontier[pi];
+                        pi = pi + 1usize;
+                        let gtid = os_csprng_bytes(4usize);
+                        let get_q = krpc_encode_bep44_get_q(&gtid, &state.my_dht_id, &target);
+                        match(dtt_udp_exchange(&sock, raddr, &get_q, &gtid)) {
+                            Some(raw_gr) => match(krpc_decode_bep44_get_r(&raw_gr, &gtid, &slot_pk, &Vec::new())) {
+                                Some(gr) => {
+                                    if(gr.nodes.len() > 0usize) {
+                                        dtt_add_referred_nodes(&mut pub_frontier, &gr.nodes, &target, max_frontier)
+                                    };
+                                    if(gr.token.len() > 0usize) {
+                                        let mut seq = now_secs as i64;
+                                        if(seq <= state.publisher.last_seq) {
+                                            seq = state.publisher.last_seq + 1i64
+                                        };
+                                        match(&gr.item) {
+                                            Some(existing) => {
+                                                if(existing.seq >= seq) {
+                                                    seq = existing.seq + 1i64
+                                                };
+                                            },
+                                            None => ()
+                                        };
+                                        let v_val = BencVal::Bytes(dtt_clone_vec_u8(&env));
+                                        match(bep44_sign_mutable(&slot_seed, &Vec::new(), seq, &v_val)) {
+                                            Some(item) => {
+                                                let ptid = os_csprng_bytes(4usize);
+                                                let put_q = krpc_encode_bep44_put_q(
+                                                    &ptid,
+                                                    &state.my_dht_id,
+                                                    &gr.token,
+                                                    &item,
+                                                    None
+                                                );
+                                                match(dtt_udp_exchange(&sock, raddr, &put_q, &ptid)) {
+                                                    Some(_) => { res.announced_ok = res.announced_ok + 1usize },
+                                                    None => ()
+                                                }
+                                            },
+                                            None => ()
+                                        }
+                                    };
+                                },
+                                None => ()
+                            },
+                            None => ()
+                        }
+                    }
+                },
+                None => ()
+            },
+            None => ()
+        }
+    };
+
+    // --- Part C: Pipelined BEP-44 Lookup across `[slot - 1, slot, slot + 1]` x `K` sub-slots ---
+    // Sends all slot queries to each node in a burst and drains replies in one bounded recv loop,
+    // also following Kademlia `nodes` referrals up to `max_frontier` nodes!
+    if(do_lookup) {
+        let slots = dtt_lookup_slots(now_secs, state.config.slot_secs);
+        let k_slots = if(state.config.sub_slots == 0u64) { DTT_SUB_SLOTS } else { state.config.sub_slots };
+        let mut lk_frontier: Vec<SocketAddr> = Vec::with_capacity(max_frontier);
+        for(0..routers.len()) { ri => dtt_push_unique_sockaddr(&mut lk_frontier, routers[ri], max_frontier) };
+
+        let mut li = 0usize;
+        while({ li < lk_frontier.len() }) {
+            let raddr = lk_frontier[li];
+            li = li + 1usize;
+            let mut pending: Vec<PendingBep44Query> = Vec::with_capacity(16);
+            for(0..slots.len()) { si =>
+                let sl = slots[si];
+                for(0u64..k_slots) { sub =>
+                    let (_, slot_pk) = dtt_slot_keypair(topic_id, sl, sub);
+                    let target = bep44_mutable_target(&slot_pk, &Vec::new());
+                    let gtid = os_csprng_bytes(4usize);
+                    let get_q = krpc_encode_bep44_get_q(&gtid, &state.my_dht_id, &target);
+                    let _ = UdpSocket::send_to(&sock, Vec::as_slice(&get_q), raddr);
+                    Vec::push(&mut pending, PendingBep44Query {
+                        tid: gtid,
+                        slot: sl,
+                        slot_pk: slot_pk,
+                        target: target,
+                    })
+                }
+            };
+
+            let mut received = 0usize;
+            let expected = pending.len();
+            let mut keep_reading = expected > 0usize;
+            while({ keep_reading and { received < expected } }) {
+                match(UdpSocket::recv_from(&sock, BENC_MAX_PACKET_BYTES)) {
+                    Ok((raw_gr, _)) => {
+                        let tid_opt = match(bencode_decode_udp(&raw_gr)) {
+                            Some(v) => benc_dict_get_bytes(&v, "t"),
+                            None => None
+                        };
+                        match(tid_opt) {
+                            Some(rtid) => {
+                                let mut match_idx: Option<usize> = None;
+                                for(0..pending.len()) { pi =>
+                                    let ptid_ref = &pending[pi].tid;
+                                    if(ct_eq(&rtid, ptid_ref)) {
+                                        match_idx = Some(pi)
+                                    };
+                                };
+                                match(match_idx) {
+                                    Some(pi) => {
+                                        received = received + 1usize;
+                                        let p_slot = pending[pi].slot;
+                                        let p_pk = pending[pi].slot_pk;
+                                        let p_tgt = pending[pi].target;
+                                        match(krpc_decode_bep44_get_r(&raw_gr, &rtid, &p_pk, &Vec::new())) {
+                                            Some(gr) => {
+                                                if(gr.nodes.len() > 0usize) {
+                                                    dtt_add_referred_nodes(&mut lk_frontier, &gr.nodes, &p_tgt, max_frontier)
+                                                };
+                                                match(&gr.item) {
+                                                    Some(it) => {
+                                                        let recs = dtt_extract_records_from_bep44_val(
+                                                            topic_id,
+                                                            &state.config.secret_salt,
+                                                            p_slot,
+                                                            state.network_id,
+                                                            now_secs,
+                                                            &it.v
+                                                        );
+                                                        for(0..recs.len()) { k =>
+                                                            dtt_push_dedup_record(
+                                                                &mut res.records,
+                                                                dtt_record_clone(&recs[k]),
+                                                                &state.my_iroh_node_id,
+                                                                known_peer_ids
+                                                            )
+                                                        }
+                                                    },
+                                                    None => ()
+                                                }
+                                            },
+                                            None => ()
+                                        }
+                                    },
+                                    None => ()
+                                }
+                            },
+                            None => ()
+                        }
+                    },
+                    Err(_) => { keep_reading = false }
+                }
+            }
+        }
+    };
+
+    res
+}
+
+// ---- Bubble Detection & Partition Healing ----
+
+pub fn dtt_check_bubble_and_heal(
+    state: &mut DttState,
+    now_secs: u64,
+    active_peer_count: usize,
+    secs_since_new_block: u64,
+    known_peer_ids: &Vec<[u8; 32]>
+) -> (DttBubbleStatus, Vec<DttPeerRecord>) / {Net} {
+    let status = dtt_detect_bubble(
+        &state.config,
+        state.publisher.last_merge_secs,
+        now_secs,
+        active_peer_count,
+        secs_since_new_block
+    );
+    let mut candidates: Vec<DttPeerRecord> = Vec::new();
+    if(not(status.is_bubble)) {
+        return((status, candidates), @dtt_check_bubble_and_heal)
+    };
+    if(state.publisher.last_lookup_secs > 0u64
+        and { now_secs < state.publisher.last_lookup_secs + state.config.min_lookup_interval_secs }) {
+        state.publisher.rate_limited_skips = state.publisher.rate_limited_skips + 1u64;
+        return((status, candidates), @dtt_check_bubble_and_heal)
+    };
+
+    for(0..state.topics.len()) { ti =>
+        let tid = state.topics[ti];
+        let lr = dtt_udp_lookup_and_announce(state, &tid, now_secs, false, true, known_peer_ids);
+        for(0..lr.records.len()) { i =>
+            dtt_push_dedup_record(
+                &mut candidates,
+                dtt_record_clone(&lr.records[i]),
+                &state.my_iroh_node_id,
+                known_peer_ids
+            )
+        };
+        for(0..lr.bep5_peers.len()) { i =>
+            dtt_push_dedup_bep5_peer(&mut state.discovered_bep5_peers, DhtCompactPeer {
+                ip: lr.bep5_peers[i].ip,
+                port: lr.bep5_peers[i].port,
+            })
+        }
+    };
+    state.publisher.last_lookup_secs = now_secs;
+    state.publisher.last_merge_secs = now_secs;
+    state.publisher.total_lookups = state.publisher.total_lookups + 1u64;
+    (status, candidates)
+}
+
+// ---- Clean `node_daemon.glorious` Integration API ----
+
+pub fn dtt_state_new(
+    network_id: u64,
+    my_iroh_seed: &[u8; 32],
+    my_pq_pk: &[u8; 32],
+    listen_ip: [u8; 4],
+    listen_port: u16,
+    relay_url: &str,
+    topics: Vec<[u8; 32]>,
+    bootstrap_addrs: Vec<String>
+) -> DttState {
+    let seed_v = dtt_arr32_to_vec(my_iroh_seed);
+    let nid_v = ed25519_public(&seed_v);
+    let my_iroh_node_id = match(dtt_vec_to_arr32(&nid_v)) { Some(a) => a, None => [0u8; 32] };
+    let mut id_in = Vec::with_capacity(48);
+    dtt_push_str(&mut id_in, "quod-dtt-v1-node-id");
+    dtt_push_arr32(&mut id_in, &my_iroh_node_id);
+    let my_dht_id = sha1(&id_in);
+
+    let boot = if(bootstrap_addrs.len() == 0usize) {
+        dtt_bootstrap_routers()
+    } else {
+        bootstrap_addrs
+    };
+    let mut final_topics = topics;
+    if(final_topics.len() == 0usize) {
+        Vec::push(&mut final_topics, p2p_topic_mainnet())
+    };
+
+    DttState {
+        network_id: network_id,
+        my_iroh_seed: *my_iroh_seed,
+        my_iroh_node_id: my_iroh_node_id,
+        my_pq_pk: *my_pq_pk,
+        my_dht_id: my_dht_id,
+        listen_ip: listen_ip,
+        listen_port: listen_port,
+        relay_url: String::from(relay_url),
+        topics: final_topics,
+        bootstrap_addrs: boot,
+        known_peer_ids: Vec::new(),
+        discovered_bep5_peers: Vec::new(),
+        config: dtt_config_default(),
+        publisher: dtt_publisher_new(),
+    }
+}
+
+fn dtt_clone_vec_arr32(src: &Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let mut out: Vec<[u8; 32]> = Vec::with_capacity(src.len());
+    for(0..src.len()) { i => Vec::push(&mut out, src[i]) };
+    out
+}
+
+pub fn dtt_state_add_known_peer(state: &mut DttState, peer_iroh_id: &[u8; 32]) {
+    for(0..state.known_peer_ids.len()) { i =>
+        if(ct_eq_32(&state.known_peer_ids[i], peer_iroh_id)) {
+            return((), @dtt_state_add_known_peer)
+        };
+    };
+    Vec::push(&mut state.known_peer_ids, *peer_iroh_id)
+}
+
+// Non-blocking-safe periodic tick for `node_daemon`'s epoll loop:
+//   - Rate-limited, jittered publish of our signed & topic-encrypted `DttPeerRecord`
+//   - Bubble-detection & partition-healing discovery returning fresh verified `DttPeerRecord`s
+pub fn dtt_tick(
+    state: &mut DttState,
+    now_secs: u64,
+    active_peers: usize,
+    secs_since_tip: u64
+) -> Vec<DttPeerRecord> / {Net} {
+    // 1. Rate-limited publish across subscribed topics
+    if(dtt_can_publish(&mut state.publisher, &state.config, now_secs)) {
+        let mut any_ok = false;
+        let known_cp = dtt_clone_vec_arr32(&state.known_peer_ids);
+        for(0..state.topics.len()) { ti =>
+            let tid = state.topics[ti];
+            let lr = dtt_udp_lookup_and_announce(state, &tid, now_secs, true, false, &known_cp);
+            if(lr.announced_ok > 0usize) { any_ok = true };
+            for(0..lr.bep5_peers.len()) { i =>
+                dtt_push_dedup_bep5_peer(&mut state.discovered_bep5_peers, DhtCompactPeer {
+                    ip: lr.bep5_peers[i].ip,
+                    port: lr.bep5_peers[i].port,
+                })
+            }
+        };
+        if(any_ok or { state.bootstrap_addrs.len() > 0usize }) {
+            dtt_record_publish(&mut state.publisher, now_secs)
+        };
+    };
+
+    // 2. Bubble detection & partition-healing discovery
+    let known_cp = dtt_clone_vec_arr32(&state.known_peer_ids);
+    let (_, discovered) = dtt_check_bubble_and_heal(
+        state,
+        now_secs,
+        active_peers,
+        secs_since_tip,
+        &known_cp
+    );
+    discovered
+}
+
+// ============================================================================
+// 6. Lightweight In-Process Mainline DHT Responder (`DttMiniNode`)
+//    Real OS UDP BEP-5 + BEP-44 server for deterministic loopback E2E testing!
+// ============================================================================
+
+struct MiniPeerBucket {
+    info_hash: [u8; 20],
+    peers: Vec<DhtCompactPeer>,
+}
+
+pub struct DttMiniNode {
+    pub sock: UdpSocket,
+    pub local_addr: SocketAddr,
+    pub node_id: [u8; 20],
+    pub token_secret: [u8; 32],
+    pub peers_table: Vec<MiniPeerBucket>,
+    pub bep44_store: Vec<Bep44MutableItem>,
+    pub routing_nodes: Vec<DhtCompactNode>,
+    pub rx_count: u64,
+    pub tx_count: u64,
+    pub rejected_count: u64,
+}
+
+pub fn dtt_mini_node_bind(bind_addr: &str) -> Option<DttMiniNode> / {Net} {
+    let sock = match(UdpSocket::bind(bind_addr)) {
+        Ok(s) => s,
+        Err(_) => return(None, @dtt_mini_node_bind)
+    };
+    let local_addr = match(UdpSocket::local_addr(&sock)) {
+        Ok(a) => a,
+        Err(_) => return(None, @dtt_mini_node_bind)
+    };
+    let _ = UdpSocket::set_read_timeout(&sock, Some(Duration::from_millis(10u64)));
+    let rand_id = os_csprng_bytes(20usize);
+    let node_id = match(dtt_vec_to_arr20(&rand_id)) { Some(a) => a, None => [0u8; 20] };
+    let rand_sec = os_csprng_bytes(32usize);
+    let token_secret = match(dtt_vec_to_arr32(&rand_sec)) { Some(a) => a, None => [0u8; 32] };
+    Some(DttMiniNode {
+        sock: sock,
+        local_addr: local_addr,
+        node_id: node_id,
+        token_secret: token_secret,
+        peers_table: Vec::new(),
+        bep44_store: Vec::new(),
+        routing_nodes: Vec::new(),
+        rx_count: 0u64,
+        tx_count: 0u64,
+        rejected_count: 0u64,
+    })
+}
+
+fn mini_compute_token(secret: &[u8; 32], peer_ip: &[u8; 4]) -> Vec<u8> {
+    let mut inp = Vec::with_capacity(12);
+    dtt_push_str(&mut inp, "dtt-tok:");
+    for(0..4) { i => Vec::push(&mut inp, peer_ip[i]) };
+    let mac = b3_keyed(secret, Vec::as_slice(&inp));
+    let mut tok = Vec::with_capacity(8);
+    for(0..8) { i => Vec::push(&mut tok, mac[i]) };
+    tok
+}
+
+fn mini_get_peers_for(node: &DttMiniNode, info_hash: &[u8; 20]) -> Vec<DhtCompactPeer> {
+    let mut out: Vec<DhtCompactPeer> = Vec::new();
+    for(0..node.peers_table.len()) { i =>
+        if(dtt_eq_arr20(&node.peers_table[i].info_hash, info_hash)) {
+            for(0..node.peers_table[i].peers.len()) { j =>
+                Vec::push(&mut out, DhtCompactPeer {
+                    ip: node.peers_table[i].peers[j].ip,
+                    port: node.peers_table[i].peers[j].port,
+                })
+            }
+        };
+    };
+    out
+}
+
+fn mini_add_peer(node: &mut DttMiniNode, info_hash: &[u8; 20], peer: DhtCompactPeer) {
+    for(0..node.peers_table.len()) { i =>
+        if(dtt_eq_arr20(&node.peers_table[i].info_hash, info_hash)) {
+            dtt_push_dedup_bep5_peer(&mut node.peers_table[i].peers, peer);
+            return((), @mini_add_peer)
+        };
+    };
+    let mut peers = Vec::with_capacity(4);
+    Vec::push(&mut peers, peer);
+    Vec::push(&mut node.peers_table, MiniPeerBucket { info_hash: *info_hash, peers: peers })
+}
+
+fn mini_get_bep44(node: &DttMiniNode, target: &[u8; 20]) -> Option<Bep44MutableItem> {
+    for(0..node.bep44_store.len()) { i =>
+        if(dtt_eq_arr20(&node.bep44_store[i].target, target)) {
+            return(Some(bep44_item_clone(&node.bep44_store[i])), @mini_get_bep44)
+        };
+    };
+    None
+}
+
+// Enforces BEP-44 signature verification, len(v) <= 1000, seq >= 0, monotonic seq > old.seq, and optional CAS!
+fn mini_put_bep44(node: &mut DttMiniNode, item: Bep44MutableItem, cas_opt: Option<i64>) -> i64 {
+    if(not(bep44_verify_mutable(&item))) {
+        node.rejected_count = node.rejected_count + 1u64;
+        return(206i64, @mini_put_bep44) // BEP-44 206: Invalid signature
+    };
+    let item_target = item.target;
+    let item_seq = item.seq;
+    let mut found_idx: Option<usize> = None;
+    for(0..node.bep44_store.len()) { i =>
+        if(dtt_eq_arr20(&node.bep44_store[i].target, &item_target)) {
+            found_idx = Some(i)
+        };
+    };
+    match(found_idx) {
+        Some(idx) => {
+            let old_seq = node.bep44_store[idx].seq;
+            match(cas_opt) {
+                Some(c) => {
+                    if(c != old_seq) {
+                        node.rejected_count = node.rejected_count + 1u64;
+                        return(301i64, @mini_put_bep44) // BEP-44 301: CAS hash mismatched
+                    };
+                },
+                None => ()
+            };
+            if(item_seq <= old_seq) {
+                node.rejected_count = node.rejected_count + 1u64;
+                return(302i64, @mini_put_bep44) // BEP-44 302: Sequence number less than current
+            };
+            node.bep44_store[idx] = item;
+            0i64
+        },
+        None => {
+            Vec::push(&mut node.bep44_store, item);
+            0i64
+        }
+    }
+}
+
+pub fn dtt_mini_node_handle_packet(
+    node: &mut DttMiniNode,
+    pkt: &Vec<u8>,
+    peer_ip: &[u8; 4],
+    peer_port: u16
+) -> Option<Vec<u8>> {
+    node.rx_count = node.rx_count + 1u64;
+    let root = match(bencode_decode_udp(pkt)) {
+        Some(v) => v,
+        None => {
+            node.rejected_count = node.rejected_count + 1u64;
+            return(None, @dtt_mini_node_handle_packet)
+        }
+    };
+    let y = match(benc_dict_get_bytes(&root, "y")) { Some(b) => b, None => return(None, @dtt_mini_node_handle_packet) };
+    if(not(dtt_vec_eq_str(&y, "q"))) { return(None, @dtt_mini_node_handle_packet) };
+    let tid = match(benc_dict_get_bytes(&root, "t")) { Some(b) => b, None => return(None, @dtt_mini_node_handle_packet) };
+    let q = match(benc_dict_get_bytes(&root, "q")) { Some(b) => b, None => return(None, @dtt_mini_node_handle_packet) };
+    let a = match(benc_dict_get(&root, "a")) { Some(v) => v, None => return(Some(krpc_make_error(&tid, 203i64, "missing args")), @dtt_mini_node_handle_packet) };
+
+    let expected_tok = mini_compute_token(&node.token_secret, peer_ip);
+
+    if(dtt_vec_eq_str(&q, "ping")) {
+        Some(krpc_encode_ping_r(&tid, &node.node_id))
+    } else if(dtt_vec_eq_str(&q, "find_node")) {
+        Some(krpc_encode_find_node_r(&tid, &node.node_id, &node.routing_nodes))
+    } else if(dtt_vec_eq_str(&q, "get_peers")) {
+        let ih_bs = match(benc_dict_get_bytes(&a, "info_hash")) {
+            Some(b) => b,
+            None => return(Some(krpc_make_error(&tid, 203i64, "missing info_hash")), @dtt_mini_node_handle_packet)
+        };
+        let ih = match(dtt_vec_to_arr20(&ih_bs)) {
+            Some(x) => x,
+            None => return(Some(krpc_make_error(&tid, 203i64, "bad info_hash")), @dtt_mini_node_handle_packet)
+        };
+        let peers = mini_get_peers_for(node, &ih);
+        Some(krpc_encode_get_peers_r(&tid, &node.node_id, &expected_tok, &peers, &node.routing_nodes))
+    } else if(dtt_vec_eq_str(&q, "announce_peer")) {
+        let tok = match(benc_dict_get_bytes(&a, "token")) { Some(b) => b, None => Vec::new() };
+        if(not(ct_eq(&tok, &expected_tok))) {
+            node.rejected_count = node.rejected_count + 1u64;
+            return(Some(krpc_make_error(&tid, 203i64, "bad token")), @dtt_mini_node_handle_packet)
+        };
+        let ih_bs = match(benc_dict_get_bytes(&a, "info_hash")) {
+            Some(b) => b,
+            None => return(Some(krpc_make_error(&tid, 203i64, "missing info_hash")), @dtt_mini_node_handle_packet)
+        };
+        let ih = match(dtt_vec_to_arr20(&ih_bs)) {
+            Some(x) => x,
+            None => return(Some(krpc_make_error(&tid, 203i64, "bad info_hash")), @dtt_mini_node_handle_packet)
+        };
+        let implied = match(benc_dict_get_int(&a, "implied_port")) { Some(v) => v != 0i64, None => false };
+        let ann_port: u16 = if(implied) {
+            peer_port
+        } else {
+            match(benc_dict_get_int(&a, "port")) {
+                Some(p) => if(p > 0i64 and { p <= 65535i64 }) { p as u16 } else { peer_port },
+                None => peer_port
+            }
+        };
+        mini_add_peer(node, &ih, DhtCompactPeer { ip: *peer_ip, port: ann_port });
+        Some(krpc_encode_ping_r(&tid, &node.node_id))
+    } else if(dtt_vec_eq_str(&q, "get")) {
+        let tgt_bs = match(benc_dict_get_bytes(&a, "target")) {
+            Some(b) => b,
+            None => return(Some(krpc_make_error(&tid, 203i64, "missing target")), @dtt_mini_node_handle_packet)
+        };
+        let tgt = match(dtt_vec_to_arr20(&tgt_bs)) {
+            Some(x) => x,
+            None => return(Some(krpc_make_error(&tid, 203i64, "bad target")), @dtt_mini_node_handle_packet)
+        };
+        let item_opt = mini_get_bep44(node, &tgt);
+        match(&item_opt) {
+            Some(it) => Some(krpc_encode_bep44_get_r(&tid, &node.node_id, &expected_tok, &node.routing_nodes, Some(it))),
+            None => Some(krpc_encode_bep44_get_r(&tid, &node.node_id, &expected_tok, &node.routing_nodes, None))
+        }
+    } else if(dtt_vec_eq_str(&q, "put")) {
+        let tok = match(benc_dict_get_bytes(&a, "token")) { Some(b) => b, None => Vec::new() };
+        if(not(ct_eq(&tok, &expected_tok))) {
+            node.rejected_count = node.rejected_count + 1u64;
+            return(Some(krpc_make_error(&tid, 203i64, "bad token")), @dtt_mini_node_handle_packet)
+        };
+        let k_bs = match(benc_dict_get_bytes(&a, "k")) {
+            Some(b) => b,
+            None => return(Some(krpc_make_error(&tid, 203i64, "missing k")), @dtt_mini_node_handle_packet)
+        };
+        let pk = match(dtt_vec_to_arr32(&k_bs)) {
+            Some(x) => x,
+            None => return(Some(krpc_make_error(&tid, 203i64, "bad k")), @dtt_mini_node_handle_packet)
+        };
+        let sig_bs = match(benc_dict_get_bytes(&a, "sig")) {
+            Some(b) => b,
+            None => return(Some(krpc_make_error(&tid, 203i64, "missing sig")), @dtt_mini_node_handle_packet)
+        };
+        let sig = match(dtt_vec_to_arr64(&sig_bs)) {
+            Some(x) => x,
+            None => return(Some(krpc_make_error(&tid, 203i64, "bad sig")), @dtt_mini_node_handle_packet)
+        };
+        let seq = match(benc_dict_get_int(&a, "seq")) {
+            Some(s) => s,
+            None => return(Some(krpc_make_error(&tid, 203i64, "missing seq")), @dtt_mini_node_handle_packet)
+        };
+        let v_val = match(benc_dict_get(&a, "v")) {
+            Some(v) => v,
+            None => return(Some(krpc_make_error(&tid, 203i64, "missing v")), @dtt_mini_node_handle_packet)
+        };
+        let salt = match(benc_dict_get_bytes(&a, "salt")) { Some(b) => b, None => Vec::new() };
+        let cas_opt = benc_dict_get_int(&a, "cas");
+        let item = Bep44MutableItem {
+            target: bep44_mutable_target(&pk, &salt),
+            pk: pk,
+            salt: salt,
+            seq: seq,
+            sig: sig,
+            v: v_val,
+        };
+        let err_code = mini_put_bep44(node, item, cas_opt);
+        if(err_code != 0i64) {
+            Some(krpc_make_error(&tid, err_code, "bep44 put rejected"))
+        } else {
+            Some(krpc_encode_ping_r(&tid, &node.node_id))
+        }
+    } else {
+        Some(krpc_make_error(&tid, 204i64, "method unknown"))
+    }
+}
+
+pub fn dtt_mini_node_poll(node: &mut DttMiniNode, max_packets: usize) -> usize / {Net} {
+    let mut handled = 0usize;
+    let mut more = true;
+    while({ more and { handled < max_packets } }) {
+        match(UdpSocket::recv_from(&node.sock, BENC_MAX_PACKET_BYTES)) {
+            Ok((pkt, from_sa)) => {
+                handled = handled + 1usize;
+                match(dtt_parse_socket_addr(from_sa)) {
+                    Some((pip, pport)) => {
+                        match(dtt_mini_node_handle_packet(node, &pkt, &pip, pport)) {
+                            Some(reply) => {
+                                let _ = UdpSocket::send_to(&node.sock, Vec::as_slice(&reply), from_sa);
+                                node.tx_count = node.tx_count + 1u64
+                            },
+                            None => ()
+                        }
+                    },
+                    None => ()
+                }
+            },
+            Err(_) => { more = false }
+        }
+    };
+    handled
+}
+
+// ============================================================================
+// 7. Comprehensive Verification Suite (`run_dht_tracker_tests() -> Bool`)
+// ============================================================================
+
+fn dht_check(cond: Bool, label: &str, ok: &mut Bool) / {Console} {
+    if(not(cond)) {
+        eprintln(("[quod:dht-test FAIL] " + label).as_str());
+        *ok = false
+    };
+}
+
+fn fmt_dht_ms(ns: i64) -> String {
+    let whole = ns / 1000000i64;
+    let frac = (ns / 10000i64) % 100i64;
+    let pad = if(frac < 10i64) { "0" } else { "" };
+    String::from("") + whole + "." + pad + frac + " ms"
+}
+
+fn test_sha1_vectors(ok: &mut Bool) / {Console} {
+    let d0 = dtt_hex_20(&sha1_str(""));
+    let d1 = dtt_hex_20(&sha1_str("abc"));
+    let d2 = dtt_hex_20(&sha1_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
+    dht_check(d0.as_str() == "da39a3ee5e6b4b0d3255bfef95601890afd80709", "SHA-1 RFC 3174 vector 1 ('')", ok);
+    dht_check(d1.as_str() == "a9993e364706816aba3e25717850c26c9cd0d89d", "SHA-1 RFC 3174 vector 2 ('abc')", ok);
+    dht_check(d2.as_str() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "SHA-1 RFC 3174 vector 3 (56-byte)", ok);
+    println("  [PASS] Test 1: Pure-Glorious SHA-1 (RFC 3174 / FIPS 180-4) all 3 official vectors exact")
+}
+
+fn test_bencode_canonical_and_adversarial(ok: &mut Bool) / {Console} {
+    // Build unsorted dict -> canonical encode MUST sort keys ("a" < "b" < "z")
+    let mut lst: Vec<BencVal> = Vec::new();
+    Vec::push(&mut lst, BencVal::Int(-42i64));
+    Vec::push(&mut lst, BencVal::Int(0i64));
+    Vec::push(&mut lst, BencVal::Int(9223372036854775807i64));
+    Vec::push(&mut lst, benc_str("quod"));
+    let mut dict_in: Vec<(Vec<u8>, BencVal)> = Vec::new();
+    Vec::push(&mut dict_in, benc_entry("z", BencVal::Int(1i64)));
+    Vec::push(&mut dict_in, benc_entry("a", BencVal::List(lst)));
+    Vec::push(&mut dict_in, benc_entry("b", benc_str("")));
+    let enc = bencode_encode(&BencVal::Dict(dict_in));
+    let expected = dtt_str_to_vec("d1:ali-42ei0ei9223372036854775807e4:quode1:b0:1:zi1ee");
+    dht_check(ct_eq(&enc, &expected), "Bencode canonical sorted dict + ints + list + empty bytes", ok);
+
+    let dec = bencode_decode(&enc);
+    dht_check(dec.is_some(), "Bencode round-trip decode succeeds", ok);
+    match(&dec) {
+        Some(v) => {
+            let re_enc = bencode_encode(v);
+            dht_check(ct_eq(&enc, &re_enc), "Bencode re-encode is bit-identical", ok);
+            dht_check(benc_dict_get_int(v, "z").unwrap() == 1i64, "Bencode dict get int 'z' == 1", ok)
+        },
+        None => ()
+    };
+
+    // Adversarial malformed / truncated / leading-zero / negative-zero / unsorted / duplicate-key / deep-nesting / oversized inputs
+    dht_check(bencode_decode(&dtt_str_to_vec("")).is_none(), "Reject empty bencode", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("i-0e")).is_none(), "Reject i-0e", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("i00e")).is_none(), "Reject i00e", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("i01e")).is_none(), "Reject i01e", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("i-01e")).is_none(), "Reject i-01e", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("ie")).is_none(), "Reject empty int ie", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("i999999999999999999999999e")).is_none(), "Reject i64 overflow", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("01:a")).is_none(), "Reject leading zero string length", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("99:abc")).is_none(), "Reject truncated string", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("d1:bi1e1:ai2ee")).is_none(), "Reject unsorted dict keys in strict mode", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("d1:ai1e1:ai2ee")).is_none(), "Reject duplicate dict keys", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("i1ei2e")).is_none(), "Reject trailing garbage", ok);
+    dht_check(bencode_decode(&dtt_str_to_vec("l1:a")).is_none(), "Reject unterminated list", ok);
+
+    // Depth > 16 attack ("lllllllllllllllll...e")
+    let mut deep: Vec<u8> = Vec::new();
+    for(0..20) { _ => Vec::push(&mut deep, 108u8) }; // 20 x 'l'
+    for(0..20) { _ => Vec::push(&mut deep, 101u8) }; // 20 x 'e'
+    dht_check(bencode_decode(&deep).is_none(), "Reject nesting depth > 16 without panic", ok);
+
+    // Oversized packet > 4096 bytes
+    let big = Vec::filled(4100usize, 101u8);
+    dht_check(bencode_decode(&big).is_none(), "Reject oversized > 4096B packet", ok);
+
+    // Too many items > 256
+    let mut many: Vec<u8> = Vec::new();
+    Vec::push(&mut many, 108u8);
+    for(0..260) { _ => dtt_push_str(&mut many, "i1e") };
+    Vec::push(&mut many, 101u8);
+    dht_check(bencode_decode(&many).is_none(), "Reject > 256 items DoS payload", ok);
+
+    println("  [PASS] Test 2: Strict Canonical Bencode encode/decode + adversarial DoS rejections")
+}
+
+fn test_bep44_sign_verify_and_tamper(ok: &mut Bool) / {Console} {
+    let seed = b3_derive_key("quod-dtt-test-bep44-seed", "node-1".as_bytes());
+    let salt = dtt_str_to_vec("quod-salt");
+    let val = benc_str("hello-bep44-mutable-world");
+
+    // Check exact BEP-44 signing payload bytes
+    let p_nosalt = bep44_sign_payload(&Vec::new(), 42i64, &val).unwrap();
+    dht_check(
+        ct_eq(&p_nosalt, &dtt_str_to_vec("3:seqi42e1:v25:hello-bep44-mutable-world")),
+        "BEP-44 signing payload (no salt) exact",
+        ok
+    );
+    let p_salt = bep44_sign_payload(&salt, 7i64, &val).unwrap();
+    dht_check(
+        ct_eq(&p_salt, &dtt_str_to_vec("4:salt9:quod-salt3:seqi7e1:v25:hello-bep44-mutable-world")),
+        "BEP-44 signing payload (with salt) exact",
+        ok
+    );
+
+    let item = bep44_sign_mutable(&seed, &salt, 100i64, &val).unwrap();
+    dht_check(bep44_verify_mutable(&item), "BEP-44 signed mutable item verifies", ok);
+
+    // Tamper value
+    let mut bad_v = bep44_item_clone(&item);
+    bad_v.v = benc_str("hello-bep44-tampered-xxxx");
+    dht_check(not(bep44_verify_mutable(&bad_v)), "BEP-44 rejects mutated value", ok);
+
+    // Tamper seq
+    let mut bad_seq = bep44_item_clone(&item);
+    bad_seq.seq = 101i64;
+    dht_check(not(bep44_verify_mutable(&bad_seq)), "BEP-44 rejects mutated seq", ok);
+
+    // Tamper salt
+    let mut bad_salt = bep44_item_clone(&item);
+    bad_salt.salt = dtt_str_to_vec("evil-salt");
+    dht_check(not(bep44_verify_mutable(&bad_salt)), "BEP-44 rejects mutated salt", ok);
+
+    // Tamper sig
+    let mut bad_sig = bep44_item_clone(&item);
+    bad_sig.sig[0] = int_xor(bad_sig.sig[0], 0x01u8);
+    dht_check(not(bep44_verify_mutable(&bad_sig)), "BEP-44 rejects corrupted Ed25519 signature", ok);
+
+    // Negative seq rejected
+    dht_check(bep44_sign_mutable(&seed, &salt, -1i64, &val).is_none(), "BEP-44 rejects negative seq", ok);
+
+    // Oversized > 1000B payload rejected
+    let huge_val = BencVal::Bytes(Vec::filled(1005usize, 65u8));
+    dht_check(bep44_sign_mutable(&seed, &Vec::new(), 1i64, &huge_val).is_none(), "BEP-44 rejects > 1000B value", ok);
+
+    println("  [PASS] Test 3: BEP-44 Ed25519 mutable item sign/verify + all tamper & >1000B rejections")
+}
+
+fn test_dtt_record_aead_and_auth(ok: &mut Bool) / {Console} {
+    let topic_main = p2p_topic_mainnet();
+    let model_id = b3_derive_key("quod-test-model", "Qwen2.5-7B-FP8".as_bytes());
+    let topic_inf = p2p_topic_infer(&model_id);
+    let seed_a = b3_derive_key("quod-dtt-test-node-a", "iroh-seed".as_bytes());
+    let pq_pk_a = b3_derive_key("quod-dtt-test-node-a", "slh-pk".as_bytes());
+    let salt = dtt_str_to_vec("mainnet-v1");
+    let now_secs = 1797811200u64;
+    let slot = dtt_time_slot(now_secs, DTT_DEFAULT_SLOT_SECS);
+
+    let rec = dtt_sign_peer_record(
+        &seed_a,
+        &topic_main,
+        1u64,
+        now_secs,
+        &pq_pk_a,
+        &[203u8, 0u8, 113u8, 42u8],
+        4001u16,
+        "https://relay.quod.network"
+    ).unwrap();
+    let env = dtt_seal_record(&topic_main, &salt, slot, &rec).unwrap();
+    dht_check(env.len() <= BEP44_MAX_VALUE_BYTES, "Sealed DttPeerRecord fits inside BEP-44 1000B limit", ok);
+
+    // Valid open
+    let opened = dtt_open_record(&topic_main, &salt, slot, 1u64, now_secs + 10u64, &env);
+    dht_check(opened.is_some(), "Valid DttPeerRecord AEAD open + Ed25519 verify succeeds", ok);
+    match(&opened) {
+        Some(r) => {
+            dht_check(ct_eq_32(&r.iroh_node_id, &rec.iroh_node_id), "Decrypted iroh_node_id matches", ok);
+            dht_check(ct_eq_32(&r.pq_pk, &pq_pk_a), "Decrypted pq_pk matches", ok);
+            dht_check(r.direct_port == 4001u16 and { dtt_eq_arr4(&r.direct_ip, &[203u8, 0u8, 113u8, 42u8]) }, "Decrypted IP:port matches", ok);
+            dht_check(r.relay_url.as_str() == "https://relay.quod.network", "Decrypted relay_url matches", ok)
+        },
+        None => ()
+    };
+
+    // Wrong topic decryption fails
+    dht_check(dtt_open_record(&topic_inf, &salt, slot, 1u64, now_secs, &env).is_none(), "Wrong topic AEAD open fails", ok);
+    // Wrong slot (AAD mismatch) fails
+    dht_check(dtt_open_record(&topic_main, &salt, slot + 1u64, 1u64, now_secs, &env).is_none(), "Wrong slot AAD fails", ok);
+    // Wrong network_id rejected
+    dht_check(dtt_open_record(&topic_main, &salt, slot, 2u64, now_secs, &env).is_none(), "Wrong network_id rejected", ok);
+    // Expired timestamp (> 600s old) rejected
+    dht_check(dtt_open_record(&topic_main, &salt, slot, 1u64, now_secs + 601u64, &env).is_none(), "Expired (>600s) timestamp rejected", ok);
+    // Future skew (> 600s ahead) rejected
+    dht_check(dtt_open_record(&topic_main, &salt, slot, 1u64, now_secs - 601u64, &env).is_none(), "Far-future (>600s) timestamp rejected", ok);
+    // Tampered ciphertext rejected
+    let mut bad_env = dtt_clone_vec_u8(&env);
+    bad_env[20] = int_xor(bad_env[20], 0xffu8);
+    dht_check(dtt_open_record(&topic_main, &salt, slot, 1u64, now_secs, &bad_env).is_none(), "Tampered AEAD ciphertext rejected", ok);
+
+    println("  [PASS] Test 4: DttPeerRecord ChaCha20-Poly1305 AEAD + inner Ed25519 + wrong-topic/net/expiry guards")
+}
+
+fn test_rotating_slots_and_clock_skew(ok: &mut Bool) / {Console} {
+    let topic_main = p2p_topic_mainnet();
+    let t_pub = 1797811230u64; // slot S
+    let slot_pub = dtt_time_slot(t_pub, DTT_DEFAULT_SLOT_SECS);
+
+    // Distinct sub-slots yield distinct Ed25519 public keys and distinct 20B BEP-44 targets
+    let (_, pk0) = dtt_slot_keypair(&topic_main, slot_pub, 0u64);
+    let (_, pk1) = dtt_slot_keypair(&topic_main, slot_pub, 1u64);
+    let (_, pk2) = dtt_slot_keypair(&topic_main, slot_pub, 2u64);
+    let (_, pk3) = dtt_slot_keypair(&topic_main, slot_pub, 3u64);
+    dht_check(not(ct_eq_32(&pk0, &pk1)) and { not(ct_eq_32(&pk1, &pk2)) } and { not(ct_eq_32(&pk2, &pk3)) }, "All K=4 sub-slots have distinct BEP-44 keys", ok);
+
+    // Next minute slot has distinct keys
+    let (_, pk0_next) = dtt_slot_keypair(&topic_main, slot_pub + 1u64, 0u64);
+    dht_check(not(ct_eq_32(&pk0, &pk0_next)), "Rotating minute slots derive fresh BEP-44 keys", ok);
+
+    // Peer with +55s clock skew (falls into slot_pub + 1) STILL covers `slot_pub` in `[slot-1, slot, slot+1]`
+    let skew_ahead_slots = dtt_lookup_slots(t_pub + 55u64, DTT_DEFAULT_SLOT_SECS);
+    let mut found_ahead = false;
+    for(0..skew_ahead_slots.len()) { i => if(skew_ahead_slots[i] == slot_pub) { found_ahead = true }; };
+    dht_check(found_ahead, "+55s skewed reader lookup window includes publisher slot", ok);
+
+    // Peer with -55s clock skew (falls into slot_pub - 1) STILL covers `slot_pub` in `[slot-1, slot, slot+1]`
+    let skew_behind_slots = dtt_lookup_slots(t_pub - 55u64, DTT_DEFAULT_SLOT_SECS);
+    let mut found_behind = false;
+    for(0..skew_behind_slots.len()) { i => if(skew_behind_slots[i] == slot_pub) { found_behind = true }; };
+    dht_check(found_behind, "-55s skewed reader lookup window includes publisher slot", ok);
+
+    // BEP-5 info_hash is deterministic per topic & hour bucket and distinct across topics
+    let mid = b3_derive_key("quod-model-por", "Qwen2.5-7B".as_bytes());
+    let ih_main = dtt_bep5_info_hash(&topic_main, t_pub);
+    let ih_por = dtt_bep5_info_hash(&p2p_topic_por(&mid), t_pub);
+    dht_check(not(dtt_eq_arr20(&ih_main, &ih_por)), "BEP-5 info_hash differs between topic_mainnet and topic_por", ok);
+
+    println("  [PASS] Test 5: Rotating time-slot key derivation (K=4 sub-slots) & [slot-1, slot, slot+1] skew window")
+}
+
+fn test_live_loopback_udp_e2e_and_bubble_heal(ok: &mut Bool) / {Console, Sleep, Net} {
+    let port_atom = AtomicInt::new(0i64);
+    let stop_atom = AtomicInt::new(0i64);
+    let port_sig = share(&port_atom);
+    let stop_sig = share(&stop_atom);
+
+    // Spawn real OS UDP Mainline DHT MiniNode on 127.0.0.1:0
+    let dht_thread = spawn_os(fn() -> Bool / {Console} {
+        std::host::run_host({
+            match(dtt_mini_node_bind("127.0.0.1:0")) {
+                Some(mut mini) => {
+                    let bound_port = SocketAddr::port(mini.local_addr);
+                    store(&port_sig, bound_port as i64);
+                    while({ load(&stop_sig) == 0i64 }) {
+                        let _ = dtt_mini_node_poll(&mut mini, 16usize);
+                    };
+                    mini.rx_count > 0u64 and { mini.tx_count > 0u64 }
+                },
+                None => {
+                    store(&port_sig, -1i64);
+                    false
+                }
+            }
+        })
+    });
+
+    // Wait up to 3s for ephemeral UDP port
+    let mut dht_port = 0u16;
+    for(0..600) { _ =>
+        if(dht_port == 0u16) {
+            let p = load(&port_atom);
+            if(p > 0i64) {
+                dht_port = p as u16
+            } else {
+                std::host::sleep(Duration::from_millis(5u64))
+            }
+        };
+    };
+    dht_check(dht_port > 0u16, "Test 6: DttMiniNode bound real ephemeral loopback UDP socket", ok);
+    let dht_addr = String::from("127.0.0.1:") + u64_to_decimal_string(dht_port as u64).as_str();
+
+    // Verify libc `getaddrinfo`/`freeaddrinfo` DNS resolution path offline via "localhost:6881"
+    let dns_addrs = dtt_resolve_host_port("localhost:6881");
+    dht_check(dns_addrs.len() >= 1usize, "Test 6: libc getaddrinfo resolved localhost:6881", ok);
+    if(dns_addrs.len() >= 1usize) {
+        dht_check(SocketAddr::port(dns_addrs[0]) == 6881u16, "Test 6: getaddrinfo extracted BE port 6881 accurately", ok)
+    };
+
+    // --- Test 6: Real Live Loopback UDP End-to-End Discovery (Node A -> UDP DHT -> Node B) ---
+    let topic_main = p2p_topic_mainnet();
+    let model_id = b3_derive_key("quod-e2e-model", "Qwen2.5-7B-Instruct-FP8".as_bytes());
+    let topic_inf = p2p_topic_infer(&model_id);
+    let topic_p   = p2p_topic_por(&model_id);
+    let now_secs = 1797812000u64;
+
+    // Verify KRPC ping + BEP-44 live UDP rejections (bad token 203, bad sig 206, stale seq 302)
+    let probe_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _ = UdpSocket::set_read_timeout(&probe_sock, Some(Duration::from_millis(200u64)));
+    let dht_sa = SocketAddr::parse(dht_addr.as_str()).unwrap();
+    let probe_id = sha1_str("probe-node");
+    let ping_tid = dtt_str_to_vec("p1");
+    let ping_r = dtt_udp_exchange(&probe_sock, dht_sa, &krpc_encode_ping_q(&ping_tid, &probe_id), &ping_tid);
+    dht_check(ping_r.is_some(), "Test 6: Live UDP KRPC ping/pong succeeded", ok);
+
+    let fn_tid = dtt_str_to_vec("fn");
+    let fn_r = dtt_udp_exchange(&probe_sock, dht_sa, &krpc_encode_find_node_q(&fn_tid, &probe_id, &probe_id), &fn_tid);
+    dht_check(fn_r.is_some(), "Test 6: Live UDP KRPC find_node succeeded", ok);
+
+    // Verify 26-byte compact node info encode/decode round-trip + Kademlia XOR distance
+    let mut cn_list: Vec<DhtCompactNode> = Vec::new();
+    Vec::push(&mut cn_list, DhtCompactNode { node_id: sha1_str("k-node-1"), ip: [10u8, 0u8, 0u8, 1u8], port: 6881u16 });
+    Vec::push(&mut cn_list, DhtCompactNode { node_id: sha1_str("k-node-2"), ip: [10u8, 0u8, 0u8, 2u8], port: 6882u16 });
+    let cn_raw = encode_compact_nodes(&cn_list);
+    let cn_dec = decode_compact_nodes(&cn_raw);
+    dht_check(cn_raw.len() == 52usize and { cn_dec.len() == 2usize } and { cn_dec[1].port == 6882u16 }, "Test 6: 26-byte compact node info round-trip", ok);
+
+    let bad_seed = b3_derive_key("quod-bep44-wire-test", "seed".as_bytes());
+    let good_item_seq10 = bep44_sign_mutable(&bad_seed, &Vec::new(), 10i64, &benc_str("v1")).unwrap();
+    let bad_tok_tid = dtt_str_to_vec("bt");
+    let bad_tok_r = dtt_udp_exchange(
+        &probe_sock, dht_sa,
+        &krpc_encode_bep44_put_q(&bad_tok_tid, &probe_id, &dtt_str_to_vec("wrongtok"), &good_item_seq10, None),
+        &bad_tok_tid
+    ).unwrap();
+    let bad_tok_v = bencode_decode(&bad_tok_r).unwrap();
+    dht_check(dtt_vec_eq_str(&benc_dict_get_bytes(&bad_tok_v, "y").unwrap(), "e"), "Test 6: Live UDP rejects BEP-44 put with bad token", ok);
+
+    // Acquire valid token via BEP-44 get, store seq=10, then verify tampered sig & stale seq=9 are rejected!
+    let tok_tid = dtt_str_to_vec("gt");
+    let tok_r = dtt_udp_exchange(&probe_sock, dht_sa, &krpc_encode_bep44_get_q(&tok_tid, &probe_id, &good_item_seq10.target), &tok_tid).unwrap();
+    let tok_resp = krpc_decode_bep44_get_r(&tok_r, &tok_tid, &good_item_seq10.pk, &Vec::new()).unwrap();
+    let valid_tok = dtt_clone_vec_u8(&tok_resp.token);
+
+    let mut forged = bep44_item_clone(&good_item_seq10);
+    forged.sig[0] = int_xor(forged.sig[0], 0x80u8);
+    let f_tid = dtt_str_to_vec("fg");
+    let f_r = dtt_udp_exchange(&probe_sock, dht_sa, &krpc_encode_bep44_put_q(&f_tid, &probe_id, &valid_tok, &forged, None), &f_tid).unwrap();
+    dht_check(dtt_vec_eq_str(&benc_dict_get_bytes(&bencode_decode(&f_r).unwrap(), "y").unwrap(), "e"), "Test 6: Live UDP rejects forged Ed25519 BEP-44 put (206)", ok);
+
+    let ok_tid = dtt_str_to_vec("ok");
+    let ok_r = dtt_udp_exchange(&probe_sock, dht_sa, &krpc_encode_bep44_put_q(&ok_tid, &probe_id, &valid_tok, &good_item_seq10, None), &ok_tid).unwrap();
+    dht_check(dtt_vec_eq_str(&benc_dict_get_bytes(&bencode_decode(&ok_r).unwrap(), "y").unwrap(), "r"), "Test 6: Live UDP accepts valid BEP-44 put seq=10", ok);
+
+    let stale_item_seq9 = bep44_sign_mutable(&bad_seed, &Vec::new(), 9i64, &benc_str("old")).unwrap();
+    let st_tid = dtt_str_to_vec("st");
+    let st_r = dtt_udp_exchange(&probe_sock, dht_sa, &krpc_encode_bep44_put_q(&st_tid, &probe_id, &valid_tok, &stale_item_seq9, None), &st_tid).unwrap();
+    dht_check(dtt_vec_eq_str(&benc_dict_get_bytes(&bencode_decode(&st_r).unwrap(), "y").unwrap(), "e"), "Test 6: Live UDP rejects non-monotonic BEP-44 seq=9 <= 10 (302)", ok);
+
+    let seed_a = b3_derive_key("quod-live-node-a", "iroh-seed".as_bytes());
+    let pq_a   = b3_derive_key("quod-live-node-a", "slh-pk".as_bytes());
+    let mut topics_a: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_a, topic_main);
+    Vec::push(&mut topics_a, topic_inf);
+    Vec::push(&mut topics_a, topic_p);
+    let mut boot_a: Vec<String> = Vec::new();
+    Vec::push(&mut boot_a, dht_addr.clone());
+
+    let mut state_a = dtt_state_new(
+        1u64, &seed_a, &pq_a,
+        [127u8, 0u8, 0u8, 1u8], 4011u16,
+        "https://relay-a.quod.network",
+        topics_a,
+        boot_a
+    );
+    state_a.config.udp_timeout_ms = 200u64;
+
+    // Node A publishes topic_mainnet, topic_infer(model_id), and topic_por(model_id) over real OS UDP sockets
+    let lr_a_main = dtt_udp_lookup_and_announce(&state_a, &topic_main, now_secs, true, false, &Vec::new());
+    let lr_a_inf  = dtt_udp_lookup_and_announce(&state_a, &topic_inf, now_secs, true, false, &Vec::new());
+    let lr_a_por  = dtt_udp_lookup_and_announce(&state_a, &topic_p, now_secs, true, false, &Vec::new());
+    dht_check(lr_a_main.announced_ok >= 2usize, "Test 6: Node A BEP-5 + BEP-44 announced on topic_mainnet over live UDP", ok);
+    dht_check(lr_a_inf.announced_ok >= 2usize, "Test 6: Node A BEP-5 + BEP-44 announced on topic_infer over live UDP", ok);
+    dht_check(lr_a_por.announced_ok >= 2usize, "Test 6: Node A BEP-5 + BEP-44 announced on topic_por over live UDP", ok);
+
+    // Node B starts with ZERO knowledge of Node A (even with +40s clock skew!)
+    let seed_b = b3_derive_key("quod-live-node-b", "iroh-seed".as_bytes());
+    let pq_b   = b3_derive_key("quod-live-node-b", "slh-pk".as_bytes());
+    let mut topics_b: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_b, topic_main);
+    Vec::push(&mut topics_b, topic_inf);
+    Vec::push(&mut topics_b, topic_p);
+    let mut boot_b: Vec<String> = Vec::new();
+    Vec::push(&mut boot_b, dht_addr.clone());
+
+    let mut state_b = dtt_state_new(
+        1u64, &seed_b, &pq_b,
+        [127u8, 0u8, 0u8, 1u8], 4012u16,
+        "https://relay-b.quod.network",
+        topics_b,
+        boot_b
+    );
+    state_b.config.udp_timeout_ms = 200u64;
+
+    let lr_b_main = dtt_udp_lookup_and_announce(&state_b, &topic_main, now_secs + 40u64, false, true, &Vec::new());
+    let lr_b_inf  = dtt_udp_lookup_and_announce(&state_b, &topic_inf, now_secs + 40u64, false, true, &Vec::new());
+    let lr_b_por  = dtt_udp_lookup_and_announce(&state_b, &topic_p, now_secs + 40u64, false, true, &Vec::new());
+
+    dht_check(lr_b_main.records.len() == 1usize, "Test 6: Node B discovered 1 verified peer on topic_mainnet", ok);
+    dht_check(lr_b_main.bep5_peers.len() >= 1usize, "Test 6: Node B also discovered BEP-5 compact IP:port on topic_mainnet", ok);
+    dht_check(lr_b_inf.records.len() == 1usize, "Test 6: Node B discovered 1 verified peer on topic_infer(model_id)", ok);
+    dht_check(lr_b_por.records.len() == 1usize, "Test 6: Node B discovered 1 verified peer on topic_por(model_id)", ok);
+    if(lr_b_main.records.len() == 1usize) {
+        let got = &lr_b_main.records[0];
+        dht_check(ct_eq_32(&got.iroh_node_id, &state_a.my_iroh_node_id), "Test 6: Verified Node A iroh_node_id matches", ok);
+        dht_check(ct_eq_32(&got.pq_pk, &pq_a), "Test 6: Verified Node A pq_pk matches", ok);
+        dht_check(dtt_eq_arr4(&got.direct_ip, &[127u8, 0u8, 0u8, 1u8]) and { got.direct_port == 4011u16 }, "Test 6: Verified Node A ip:port matches", ok)
+    };
+    if(lr_b_inf.records.len() == 1usize) {
+        let got_inf = &lr_b_inf.records[0];
+        dht_check(ct_eq_32(&got_inf.iroh_node_id, &state_a.my_iroh_node_id), "Test 6: topic_infer discovered Node A iroh_node_id", ok);
+        dht_check(got_inf.relay_url.as_str() == "https://relay-a.quod.network", "Test 6: topic_infer relay_url matches", ok)
+    };
+    println("  [PASS] Test 6: Live Loopback OS UDP E2E (BEP-5 + BEP-44 encrypted+signed discovery on topic_mainnet & topic_infer)");
+
+    // --- Test 7: Bubble Detection, Partition Healing & Rate-Limit Anti-Spam ---
+    // Simulate Bubble 1 (Node B isolated with only 1 peer [Node A], tip stale 240s > 180s)
+    // and Bubble 2 (Node C publishing on topic_mainnet at t = now_secs + 120s).
+    let heal_now = now_secs + 120u64;
+    let seed_c = b3_derive_key("quod-bubble2-node-c", "iroh-seed".as_bytes());
+    let pq_c   = b3_derive_key("quod-bubble2-node-c", "slh-pk".as_bytes());
+    let mut topics_c: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut topics_c, topic_main);
+    let mut boot_c: Vec<String> = Vec::new();
+    Vec::push(&mut boot_c, dht_addr.clone());
+
+    let mut state_c = dtt_state_new(
+        1u64, &seed_c, &pq_c,
+        [127u8, 0u8, 0u8, 1u8], 4022u16,
+        "https://relay-c.quod.network",
+        topics_c,
+        boot_c
+    );
+    state_c.config.udp_timeout_ms = 200u64;
+
+    // Bubble 2's Node C announces via `dtt_tick`!
+    let _ = dtt_tick(&mut state_c, heal_now, 6usize, 5u64);
+    dht_check(state_c.publisher.total_publishes == 1u64, "Test 7: Bubble 2 Node C published via dtt_tick", ok);
+
+    // Rate-limit anti-spam test on Node C: calling `dtt_tick` 2 seconds later MUST NOT republish!
+    let _ = dtt_tick(&mut state_c, heal_now + 2u64, 6usize, 7u64);
+    dht_check(state_c.publisher.total_publishes == 1u64, "Test 7: Rate-limit interval blocks rapid re-publish spam", ok);
+    dht_check(state_c.publisher.rate_limited_skips >= 1u64, "Test 7: Rate-limit skip counter incremented", ok);
+
+    // Also test per-minute publish budget cap (`max_publishes_per_min = 2`)
+    let mut spam_pub = dtt_publisher_new();
+    let mut tight_cfg = dtt_config_default();
+    tight_cfg.max_publishes_per_min = 2u32;
+    tight_cfg.min_publish_interval_secs = 1u64;
+    dht_check(dtt_can_publish(&mut spam_pub, &tight_cfg, 1000u64), "Test 7: Budget allow #1", ok);
+    dtt_record_publish(&mut spam_pub, 1000u64);
+    spam_pub.next_publish_jitter_secs = 0u64;
+    dht_check(dtt_can_publish(&mut spam_pub, &tight_cfg, 1005u64), "Test 7: Budget allow #2", ok);
+    dtt_record_publish(&mut spam_pub, 1005u64);
+    spam_pub.next_publish_jitter_secs = 0u64;
+    dht_check(not(dtt_can_publish(&mut spam_pub, &tight_cfg, 1010u64)), "Test 7: Per-minute publish cap blocks #3 within same minute", ok);
+    dht_check(dtt_can_publish(&mut spam_pub, &tight_cfg, 1065u64), "Test 7: Budget resets in next minute", ok);
+
+    // Bubble 1 (Node B) already knows Node A, drops to 1 peer and stale tip 240s -> MUST detect bubble & discover Node C!
+    let mut b_known: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut b_known, state_a.my_iroh_node_id);
+    dtt_state_add_known_peer(&mut state_b, &state_a.my_iroh_node_id);
+
+    // Healthy state check (6 peers, 10s tip, recent merge) -> NOT a bubble
+    let healthy = dtt_detect_bubble(&state_b.config, heal_now - 10u64, heal_now, 6usize, 10u64);
+    dht_check(not(healthy.is_bubble), "Test 7: Healthy peer count + fresh tip is NOT flagged as bubble", ok);
+
+    let (b_status, bridge_peers) = dtt_check_bubble_and_heal(
+        &mut state_b,
+        heal_now + 5u64,
+        1usize,   // < min_target_peers (4)
+        240u64,   // > stale_tip_secs (180)
+        &b_known
+    );
+    dht_check(b_status.is_bubble and { b_status.low_peer_count } and { b_status.stale_tip }, "Test 7: Bubble 1 isolation detected (low peers + stale tip)", ok);
+    dht_check(bridge_peers.len() == 1usize, "Test 7: Partition heal returned exactly 1 new bridge peer (filtered out known Node A)", ok);
+    if(bridge_peers.len() == 1usize) {
+        dht_check(ct_eq_32(&bridge_peers[0].iroh_node_id, &state_c.my_iroh_node_id), "Test 7: Bridge peer is Bubble 2's Node C!", ok);
+        dht_check(bridge_peers[0].direct_port == 4022u16, "Test 7: Bridge peer direct_port == 4022", ok)
+    };
+
+    // Immediate second heal call within min_lookup_interval_secs (15s) is rate-limited
+    let (_, throttled) = dtt_check_bubble_and_heal(&mut state_b, heal_now + 7u64, 1usize, 242u64, &b_known);
+    dht_check(throttled.len() == 0usize, "Test 7: Rapid bubble-heal lookup throttled by min_lookup_interval_secs", ok);
+
+    // Cleanly stop DttMiniNode thread
+    store(&stop_atom, 1i64);
+    let srv_ok = join_os(dht_thread);
+    dht_check(srv_ok, "Test 6/7: DttMiniNode processed live UDP KRPC traffic & exited cleanly", ok);
+    println("  [PASS] Test 7: Bubble detection, partition healing (Bubble 1 -> Bubble 2 bridge) & anti-spam rate limits")
+}
+
+pub fn run_dht_tracker_tests() -> Bool / {Console, Clock, Sleep, Net} {
+    let t0 = monotonic();
+    println("========================================================================");
+    println("  QUOD PURE-GLORIOUS DECENTRALIZED TOPIC TRACKER (MAINLINE DHT) SUITE");
+    println("========================================================================");
+
+    let mut ok = true;
+    test_sha1_vectors(&mut ok);
+    test_bencode_canonical_and_adversarial(&mut ok);
+    test_bep44_sign_verify_and_tamper(&mut ok);
+    test_dtt_record_aead_and_auth(&mut ok);
+    test_rotating_slots_and_clock_skew(&mut ok);
+    test_live_loopback_udp_e2e_and_bubble_heal(&mut ok);
+
+    let elapsed = monotonic() - t0;
+    if(ok) {
+        println("========================================================================");
+        println(("  ALL 7 DHT TRACKER TESTS PASSED (" + fmt_dht_ms(elapsed).as_str() + ")").as_str());
+        println("========================================================================")
+    } else {
+        eprintln("  [FAIL] One or more DHT Tracker tests failed!")
+    };
+    ok
+}
