@@ -1111,6 +1111,8 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                 "audit_trace_id": trace_entry["audit_trace_id"],
                 "com_r_heads": trace_entry["com_r_heads"],
                 "com_kv": trace_entry["com_kv"],
+                "target_layer": trace_entry["target_layer"],
+                "target_token_pos": trace_entry["target_token_pos"],
                 "beacon_hex": beacon_bytes.hex(),
                 "seed": seed_val,
                 "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
@@ -1152,6 +1154,7 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
             prompt_tokens = max(1, len(prompt_text.split()))
             saw_done = False
             stream_error = False
+            stream_error_msg: Optional[str] = None
 
             try:
                 while True:
@@ -1176,14 +1179,17 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                         saw_done = True
                         break
 
-                    # Forward token frame IMMEDIATELY to client!
-                    self.wfile.write(f"data: {payload_str}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-
                     try:
                         ev = json.loads(payload_str)
                     except Exception:
-                        continue
+                        stream_error = True
+                        stream_error_msg = "Upstream SSE stream emitted malformed JSON frame"
+                        break
+
+                    # Forward validated token frame IMMEDIATELY to client!
+                    self.wfile.write(f"data: {payload_str}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
                     if isinstance(ev, dict):
                         if ev.get("error") is not None:
                             stream_error = True
@@ -1248,6 +1254,8 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                             "audit_trace_id": trace_entry["audit_trace_id"],
                             "com_r_heads": trace_entry["com_r_heads"],
                             "com_kv": trace_entry["com_kv"],
+                            "target_layer": trace_entry["target_layer"],
+                            "target_token_pos": trace_entry["target_token_pos"],
                             "beacon_hex": beacon_bytes.hex(),
                             "seed": seed_val,
                             "meets_mode_a_64bit": beacon_seeded and surprisal_mb >= SPOTZK_MIN_SURPRISAL_MILLIBITS,
@@ -1258,9 +1266,9 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 else:
-                    # Premature EOF (missing [DONE]) or upstream error event:
+                    # Premature EOF (missing [DONE]), malformed JSON frame, or upstream error event:
                     # NEVER finalize synthetic [DONE], record traces, or claim verified surprisal!
-                    err_msg = (
+                    err_msg = stream_error_msg or (
                         "Upstream SSE stream emitted error event"
                         if stream_error
                         else "Upstream SSE stream terminated prematurely without [DONE]"
@@ -1272,14 +1280,14 @@ def make_proxy_handler(cfg: QuodVllmProxyConfig):
                     self.wfile.write(f"data: {err_ev}\n\n".encode("utf-8"))
                     self.wfile.flush()
             except Exception as exc:
-                # SSE headers are already sent; NEVER call _send_json(502, ...) here.
+                # SSE headers are already sent; NEVER call _send_json(502, ...),
+                # NEVER emit synthetic `data: [DONE]`, and NEVER record a trace!
                 try:
                     err_ev = json.dumps(
                         {"error": {"message": f"Upstream stream error: {exc}", "type": "proxy_stream_error"}},
                         separators=(",", ":"),
                     )
                     self.wfile.write(f"data: {err_ev}\n\n".encode("utf-8"))
-                    self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 except Exception:
                     pass

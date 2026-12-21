@@ -150,6 +150,55 @@ def _make_mock_vllm_server():
                 self.wfile.flush()
                 return
 
+            if stream and body.get("user") == "trigger-malformed-sse-json":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                first_chunk = {
+                    "id": "cmpl-badjson",
+                    "object": "chat.completion.chunk",
+                    "model": "Qwen2.5-7B-Instruct-FP8",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "ok"},
+                            "finish_reason": None,
+                            "logprobs": {"content": [{"token": "ok", "logprob": lp_quarter}]},
+                        }
+                    ],
+                }
+                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                # Emit malformed JSON frame followed by [DONE] to verify proxy aborts immediately!
+                self.wfile.write(b"data: {malformed-json-frame\n\n")
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if stream and body.get("user") == "trigger-sse-positive-logprob":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                bad_chunk = {
+                    "id": "cmpl-badlp-sse",
+                    "object": "chat.completion.chunk",
+                    "model": "Qwen2.5-7B-Instruct-FP8",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "bad"},
+                            "finish_reason": None,
+                            "logprobs": {"content": [{"token": "bad", "logprob": 1.5}]},
+                        }
+                    ],
+                }
+                self.wfile.write(f"data: {json.dumps(bad_chunk)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
             if stream and body.get("user") == "trigger-oversized-sse":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -359,9 +408,22 @@ def main() -> None:
         assert_eq(qs_a1["audit_trace_id"], qs_a2["audit_trace_id"], "reproducible audit_trace_id")
         assert_eq(len(qs_a1["com_r_heads"]), 64, "JSON quod_sampling includes 64-hex com_r_heads")
         assert_eq(len(qs_a1["com_kv"]), 64, "JSON quod_sampling includes 64-hex com_kv")
+        assert_true(isinstance(qs_a1["target_layer"], int), "JSON quod_sampling emits int target_layer")
+        assert_true(isinstance(qs_a1["target_token_pos"], int), "JSON quod_sampling emits int target_token_pos")
+        trace_a = _post_json(
+            f"{base}/v1/audit-trace",
+            {
+                "session_id": sid_a,
+                "layer": qs_a1["target_layer"],
+                "token_pos": qs_a1["target_token_pos"],
+            },
+        )
+        assert_true(trace_a["ok"], "JSON audit-trace lookup using quod_sampling (target_layer, target_token_pos) ok")
+        assert_eq(qs_a1["target_layer"], trace_a["target_layer"], "JSON quod_sampling target_layer matches /v1/audit-trace")
+        assert_eq(qs_a1["target_token_pos"], trace_a["target_token_pos"], "JSON quod_sampling target_token_pos matches /v1/audit-trace")
         assert_eq(seen[-1]["logprobs"], True, "proxy auto-enabled logprobs=True for upstream")
         assert_eq(seen[-1]["n"], 1, "proxy forces n=1 upstream")
-        print("  [PASS] 3. temperature=0.8 beacon-seeded exact 64,000 mbit surprisal + commits + reproducible seed")
+        print("  [PASS] 3. temperature=0.8 beacon-seeded exact 64,000 mbit surprisal + commits + target_layer/pos + reproducible seed")
 
         # 4. Live SSE streaming (`stream: true`) with com_r_heads + com_kv on final chunk!
         sid_s = blake3_hex(b"QUOD-PROXY-SESSION-STREAM")
@@ -400,17 +462,22 @@ def main() -> None:
         assert_eq(final_qs["session_id"], sid_s, "streaming session_id match")
         assert_eq(len(final_qs["com_r_heads"]), 64, "SSE final chunk emits 64-hex com_r_heads")
         assert_eq(len(final_qs["com_kv"]), 64, "SSE final chunk emits 64-hex com_kv")
-        print("  [PASS] 4. stream=true live SSE passthrough + final quod_sampling (with com_r_heads/com_kv) + [DONE]")
+        assert_true(isinstance(final_qs["target_layer"], int), "SSE final chunk emits int target_layer")
+        assert_true(isinstance(final_qs["target_token_pos"], int), "SSE final chunk emits int target_token_pos")
+        print("  [PASS] 4. stream=true live SSE passthrough + final quod_sampling (with com_r_heads/com_kv/target_layer/target_token_pos) + [DONE]")
 
         # 5. Exact (layer, pos) audit trace matching + pre-response staged ingest + immutable 409 post-response!
         target_layer = bytes.fromhex(beacon_hex)[0] % 28
         trace = _post_json(
             f"{base}/v1/audit-trace",
-            {"session_id": sid_s, "layer": target_layer},
+            {"session_id": sid_s, "layer": final_qs["target_layer"], "token_pos": final_qs["target_token_pos"]},
         )
         assert_true(trace["ok"], "audit-trace ok")
         assert_eq(trace["exact_match"], True, "audit-trace exact_match == True")
         assert_eq(trace["session_id"], sid_s, "audit-trace session_id")
+        assert_eq(trace["target_layer"], target_layer, "audit-trace target_layer matches beacon[0] % n_layers")
+        assert_eq(final_qs["target_layer"], trace["target_layer"], "SSE quod_sampling target_layer matches /v1/audit-trace")
+        assert_eq(final_qs["target_token_pos"], trace["target_token_pos"], "SSE quod_sampling target_token_pos matches /v1/audit-trace")
         assert_eq(trace["com_r_heads"], final_qs["com_r_heads"], "SSE com_r_heads matches /v1/audit-trace")
         assert_eq(trace["com_kv"], final_qs["com_kv"], "SSE com_kv matches /v1/audit-trace")
         assert_eq(trace["surprisal_millibits"], 64000, "audit-trace surprisal")
@@ -655,13 +722,16 @@ def main() -> None:
         assert_eq(st_bad_ing, 400, "invalid layer on /v1/audit-trace/ingest returns 400")
         print("  [PASS] 9. Strict type validation returns HTTP 400 on invalid layer/token_pos")
 
-        # 10. [H-8] Mid-stream SSE error (>64 KiB line) emits SSE error event + [DONE], NEVER HTTP 502
+        # 10. [H-8 + Astra R2 M17] Mid-stream SSE exception (>64 KiB line) emits proxy_stream_error WITHOUT [DONE], NEVER HTTP 502, NO trace!
+        sid_oversized = blake3_hex(b"QUOD-PROXY-SESSION-OVERSIZED-SSE")
         req_err_sse = urllib.request.Request(
             f"{base}/v1/chat/completions",
             data=json.dumps(
                 {
                     "messages": [{"role": "user", "content": "Trigger SSE cap"}],
-                    "temperature": 0.0,
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid_oversized,
                     "stream": True,
                     "user": "trigger-oversized-sse",
                 }
@@ -674,8 +744,11 @@ def main() -> None:
             raw_sse = resp_err.read().decode("utf-8", errors="replace")
         assert_true("HTTP/1.1 502" not in raw_sse, "NEVER emits HTTP 502 after SSE headers flushed")
         assert_true('"proxy_stream_error"' in raw_sse, "emits SSE error event on mid-stream failure")
-        assert_true("data: [DONE]" in raw_sse, "emits data: [DONE] after SSE error")
-        print("  [PASS] 10. Oversized SSE line handled cleanly via SSE error + [DONE] (no post-header 502)")
+        assert_true("data: [DONE]" not in raw_sse, "NEVER emits synthetic data: [DONE] after mid-stream SSE exception")
+        assert_true('"quod_sampling"' not in raw_sse, "NEVER emits quod_sampling after mid-stream SSE exception")
+        st_ovs_tr, _ = _post_json_status(f"{base}/v1/audit-trace", {"session_id": sid_oversized})
+        assert_eq(st_ovs_tr, 404, "oversized SSE exception MUST NOT record a trace")
+        print("  [PASS] 10. Oversized SSE line handled cleanly via proxy_stream_error WITHOUT [DONE]/quod_sampling/trace (no post-header 502)")
 
         # 11. [Wave 2] Force n=1 (reject n != 1 with 400), loopback Host/Origin on /v1/chat/completions,
         #     handler socket timeout, credited-only ring (uncredited T=0 not stored), and clean 502 on bad JSON/logprob!
@@ -982,8 +1055,61 @@ def main() -> None:
         assert_eq(st_uperr_tr, 404, "upstream SSE error session MUST NOT be recorded in AuditTraceStore")
         print("  [PASS] 15. Truncated SSE & upstream SSE error emit NO [DONE]/quod_sampling and record NO trace (Astra M16)")
 
+        # 16. [FP3B / Astra R2 M17] Malformed SSE JSON & mid-stream upstream exception emit NO [DONE], NO quod_sampling, NO trace!
+        sid_badjson_sse = blake3_hex(b"QUOD-PROXY-SESSION-MALFORMED-SSE-JSON")
+        req_badjson_sse = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "messages": [{"role": "user", "content": "Malformed SSE JSON"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid_badjson_sse,
+                    "stream": True,
+                    "user": "trigger-malformed-sse-json",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_badjson_sse, timeout=10) as resp_badjson:
+            assert_eq(resp_badjson.status, 200, "malformed SSE starts with 200")
+            raw_badjson = resp_badjson.read().decode("utf-8", errors="replace")
+        assert_true("{malformed-json-frame" not in raw_badjson, "malformed SSE JSON frame MUST NOT be forwarded")
+        assert_true("data: [DONE]" not in raw_badjson, "malformed SSE JSON MUST NOT emit data: [DONE]")
+        assert_true('"quod_sampling"' not in raw_badjson, "malformed SSE JSON MUST NOT emit quod_sampling")
+        assert_true('"proxy_stream_error"' in raw_badjson, "malformed SSE JSON emits proxy_stream_error")
+        st_bj_tr, _ = _post_json_status(f"{base}/v1/audit-trace", {"session_id": sid_badjson_sse})
+        assert_eq(st_bj_tr, 404, "malformed SSE JSON MUST NOT record a trace")
+
+        sid_poslp_sse = blake3_hex(b"QUOD-PROXY-SESSION-POS-LOGPROB-SSE")
+        req_poslp_sse = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "messages": [{"role": "user", "content": "Positive logprob mid-stream"}],
+                    "temperature": 0.8,
+                    "beacon_hex": beacon_hex,
+                    "session_id_hex": sid_poslp_sse,
+                    "stream": True,
+                    "user": "trigger-sse-positive-logprob",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_poslp_sse, timeout=10) as resp_poslp:
+            assert_eq(resp_poslp.status, 200, "positive-logprob SSE starts with 200")
+            raw_poslp = resp_poslp.read().decode("utf-8", errors="replace")
+        assert_true("data: [DONE]" not in raw_poslp, "mid-stream exception MUST NOT emit synthetic data: [DONE]")
+        assert_true('"quod_sampling"' not in raw_poslp, "mid-stream exception MUST NOT emit quod_sampling")
+        assert_true('"proxy_stream_error"' in raw_poslp, "mid-stream exception emits proxy_stream_error")
+        st_plp_tr, _ = _post_json_status(f"{base}/v1/audit-trace", {"session_id": sid_poslp_sse})
+        assert_eq(st_plp_tr, 404, "mid-stream exception MUST NOT record a trace")
+        print("  [PASS] 16. Malformed SSE JSON & mid-stream exception emit NO [DONE]/quod_sampling and record NO trace (Astra R2 M17)")
+
         print("============================================================================")
-        print("  ALL 15 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 16 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()
