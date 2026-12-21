@@ -9,8 +9,10 @@
 // ============================================================================
 
 use std::vec::{Vec};
-use std::net::{Net};
-use hash::{ct_eq_32, os_csprng_bytes};
+use std::net::{UdpSocket, SocketAddr, Net};
+use std::time::{Duration};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use hash::{ct_eq_32, os_csprng_bytes, os_csprng_32};
 use ml_kem::{MLKEM_EK_BYTES, validate_ek};
 use slh_dsa::{NodeIdBinding, verify_node_binding, verify_binding_kem_ek};
 use b3::{Digest, digest_copy, digest_eq};
@@ -22,11 +24,20 @@ use por_wire::{
     LoopbackStream, loopback_open, loopback_write_frame, loopback_read_frame,
 };
 use ledger::{
-    push_u32_le_buf, push_u64_le_buf, push_bytes32,
-    read_u32_le_buf, read_u64_le_buf, read_bytes32_buf, clone_u8_vec,
+    push_u32_le_buf, push_u64_le_buf, push_u128_le_buf, push_bytes32,
+    read_u32_le_buf, read_u64_le_buf, read_u128_le_buf, read_bytes32_buf, clone_u8_vec,
     BlockHeader, Block, Transaction, Ledger, Mempool,
+    LedgerPorModel, LedgerPorReplica, GovernanceOp,
     ChainManager, ChainSubmitResult, chain_submit_block,
     block_header_hash, next_beacon_eta, ledger_apply_block, mempool_add_tx,
+    encode_governance_op, decode_governance_op, tx_id, clone_tx,
+};
+use seal::{SEAL_LAYERS};
+use sidecar::{
+    PqInferRequest, EncryptedTokenFrame, InferenceReceipt,
+    encode_infer_request, decode_infer_request,
+    encode_token_frame, decode_token_frame,
+    encode_inference_receipt, decode_inference_receipt,
 };
 use storage::{
     HEADER_SERIALIZED_BYTES,
@@ -58,8 +69,14 @@ pub const MSG_P2P_GETDATA: u8  = 11u8;
 pub const MSG_P2P_HEADERS: u8  = 12u8;
 pub const MSG_P2P_BLOCK: u8    = 13u8;
 pub const MSG_P2P_TX: u8       = 14u8;
-pub const MSG_P2P_AUDIT: u8    = 15u8;
-pub const MSG_P2P_HELLO: u8    = 16u8;
+pub const MSG_P2P_AUDIT: u8      = 15u8;
+pub const MSG_P2P_HELLO: u8      = 16u8;
+pub const MSG_P2P_POR_REG: u8    = 17u8;
+pub const MSG_P2P_GOV_OP: u8     = 18u8;
+pub const MSG_P2P_PROV_ADV: u8   = 19u8;
+pub const MSG_P2P_INFER_REQ: u8  = 20u8;
+pub const MSG_P2P_INFER_RESP: u8 = 21u8;
+pub const MSG_P2P_PEERS: u8      = 22u8;
 
 pub const INV_KIND_BLOCK: u8   = 1u8;
 pub const INV_KIND_TX: u8      = 2u8;
@@ -69,6 +86,8 @@ pub const INV_KIND_AUDIT: u8   = 4u8;
 // Hard P2P Framing & Resource Caps (prevents OOM / DoS amplification)
 pub const MAX_P2P_FRAME_BYTES: usize      = 1048576usize; // 1 MiB max wire frame
 pub const MAX_PEERS: usize                = 128usize;
+pub const DAEMON_MAX_PEERS: usize         = 64usize;      // Live daemon peer table cap
+pub const MAX_MEMPOOL_TXS: usize          = 1024usize;    // Bounded mempool cap w/ fee-floor eviction
 pub const MAX_PEER_MSGS_PER_WINDOW: u64   = 1024u64;
 pub const MAX_BINDING_TTL: u64            = 1024u64;
 pub const MAX_PEER_TOPICS: usize          = 16usize;
@@ -1655,4 +1674,781 @@ pub fn iroh_sim_wan_sync_chain(
     sync_res.stun_ok = stun_ok;
     sync_res.disco_ok = disco_ok;
     (sync_res, sim_stats)
+}
+
+// ============================================================================
+// Bounded Mempool Admission (MAX_MEMPOOL_TXS = 1024 with Fee-Floor Eviction)
+// ============================================================================
+
+pub fn mempool_has_tx(mp: &Mempool, tid: &[u8; 32]) -> Bool {
+    for(0..Vec::len(&mp.txs)) { i =>
+        let existing_id = tx_id(&mp.txs[i]);
+        if(ct_eq_32(&existing_id, tid)) {
+            return(true, @mempool_has_tx)
+        };
+    };
+    false
+}
+
+fn mempool_rebuild_spent_index(mp: &mut Mempool) {
+    let mut s_tids: Vec<[u8; 32]> = Vec::new();
+    let mut s_vouts: Vec<u32> = Vec::new();
+    for(0..Vec::len(&mp.txs)) { i =>
+        let tx = &mp.txs[i];
+        for(0..Vec::len(&tx.inputs)) { k =>
+            Vec::push(&mut s_tids, tx.inputs[k].prev_txid);
+            Vec::push(&mut s_vouts, tx.inputs[k].prev_vout)
+        };
+    };
+    mp.spent_txids = s_tids;
+    mp.spent_vouts = s_vouts
+}
+
+pub fn mempool_add_tx_bounded(mp: &mut Mempool, ledger: &Ledger, tx: &Transaction) -> Bool {
+    let tid = tx_id(tx);
+    if(mempool_has_tx(mp, &tid)) {
+        return(false, @mempool_add_tx_bounded)
+    };
+    if(Vec::len(&mp.txs) < MAX_MEMPOOL_TXS) {
+        return(mempool_add_tx(mp, ledger, tx), @mempool_add_tx_bounded)
+    };
+    // Mempool is at capacity: evict lowest-fee (burn) tx ONLY if incoming tx strictly beats fee floor!
+    let mut min_idx = 0usize;
+    let mut min_fee = mp.txs[0].burn;
+    for(1..Vec::len(&mp.txs)) { i =>
+        if(mp.txs[i].burn < min_fee) {
+            min_fee = mp.txs[i].burn;
+            min_idx = i
+        };
+    };
+    if(tx.burn <= min_fee) {
+        return(false, @mempool_add_tx_bounded)
+    };
+    let evicted = clone_tx(&mp.txs[min_idx]);
+    Vec::swap_remove(&mut mp.txs, min_idx);
+    mempool_rebuild_spent_index(mp);
+    if(mempool_add_tx(mp, ledger, tx)) {
+        true
+    } else {
+        // Restore evicted tx if incoming tx failed validation or double-spent another queued tx
+        let _ = mempool_add_tx(mp, ledger, &evicted);
+        false
+    }
+}
+
+pub fn chain_mempool_add_tx_bounded(cm: &mut ChainManager, tx: &Transaction) -> Bool {
+    mempool_add_tx_bounded(&mut cm.mempool, &cm.active, tx)
+}
+
+// ============================================================================
+// Live Daemon P2P Wire Codecs (PoR Reg, GovernanceOp, Provider Adv, /quod/infer/1, Peers)
+// ============================================================================
+
+fn push_len_str_p2p(buf: &mut Vec<u8>, s: &str) {
+    let bs = s.as_bytes();
+    push_u32_le_buf(buf, bs.len() as u32);
+    for(0..bs.len()) { i => Vec::push(buf, bs[i]) }
+}
+
+fn read_len_str_p2p(buf: &Vec<u8>, off: usize, max_len: usize) -> Option<(String, usize)> {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < 4usize }) {
+        return(None, @read_len_str_p2p)
+    };
+    let n = read_u32_le_buf(buf, off) as usize;
+    let cur = off + 4usize;
+    if(n > max_len or { total - cur < n }) {
+        return(None, @read_len_str_p2p)
+    };
+    let mut bs = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut bs, buf[cur + i]) };
+    match(String::from_utf8(bs)) {
+        Ok(s) => Some((s, cur + n)),
+        Err(_) => None
+    }
+}
+
+// ---- MSG_P2P_POR_REG (17): Sync registered PoR models & replicas so peers validate PoR blocks ----
+
+pub struct P2pPorRegMsg {
+    pub models: Vec<LedgerPorModel>,
+    pub replicas: Vec<LedgerPorReplica>,
+}
+
+pub fn encode_p2p_por_reg(msg: &P2pPorRegMsg) -> Vec<u8> {
+    let nm = Vec::len(&msg.models);
+    let nr = Vec::len(&msg.replicas);
+    let mut p = Vec::with_capacity(8 + nm * 56 + nr * (112 + SEAL_LAYERS * 32));
+    push_u32_le_buf(&mut p, nm as u32);
+    for(0..nm) { i =>
+        let m = &msg.models[i];
+        push_bytes32(&mut p, &m.model_id);
+        push_u64_le_buf(&mut p, m.total_bytes);
+        push_u64_le_buf(&mut p, m.total_chunks);
+        push_u64_le_buf(&mut p, m.reg_height)
+    };
+    push_u32_le_buf(&mut p, nr as u32);
+    for(0..nr) { i =>
+        let r = &msg.replicas[i];
+        push_bytes32(&mut p, &r.provider_pk);
+        push_bytes32(&mut p, &r.model_id);
+        push_u64_le_buf(&mut p, r.shard_idx);
+        push_bytes32(&mut p, &r.replica_id);
+        push_bytes32(&mut p, &r.replica_root);
+        push_u64_le_buf(&mut p, r.reg_height);
+        let nk = Vec::len(&r.key_roots);
+        push_u32_le_buf(&mut p, nk as u32);
+        for(0..nk) { k => push_bytes32(&mut p, &r.key_roots[k]) }
+    };
+    wrap_frame(MSG_P2P_POR_REG, &p)
+}
+
+pub fn decode_p2p_por_reg(frame: &Vec<u8>) -> Option<P2pPorRegMsg> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_por_reg)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_POR_REG)) {
+        None => return(None, @decode_p2p_por_reg),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 8usize) { return(None, @decode_p2p_por_reg) };
+    let nm = read_u32_le_buf(&p, 0) as usize;
+    let mut cur = 4usize;
+    if(nm > 256usize or { total - cur < nm * 56usize + 4usize }) {
+        return(None, @decode_p2p_por_reg)
+    };
+    let mut models: Vec<LedgerPorModel> = Vec::with_capacity(nm);
+    for(0..nm) { _ =>
+        let mid = read_bytes32_buf(&p, cur);
+        let tb = read_u64_le_buf(&p, cur + 32);
+        let tc = read_u64_le_buf(&p, cur + 40);
+        let rh = read_u64_le_buf(&p, cur + 48);
+        cur = cur + 56usize;
+        Vec::push(&mut models, LedgerPorModel {
+            model_id: mid,
+            total_bytes: tb,
+            total_chunks: tc,
+            reg_height: rh,
+        })
+    };
+    let nr = read_u32_le_buf(&p, cur) as usize;
+    cur = cur + 4usize;
+    if(nr > 256usize) { return(None, @decode_p2p_por_reg) };
+    let mut replicas: Vec<LedgerPorReplica> = Vec::with_capacity(nr);
+    for(0..nr) { _ =>
+        if(total - cur < 148usize) { return(None, @decode_p2p_por_reg) };
+        let ppk = read_bytes32_buf(&p, cur);
+        let mid = read_bytes32_buf(&p, cur + 32);
+        let sidx = read_u64_le_buf(&p, cur + 64);
+        let rid = read_bytes32_buf(&p, cur + 72);
+        let rroot = read_bytes32_buf(&p, cur + 104);
+        let rh = read_u64_le_buf(&p, cur + 136);
+        let nk = read_u32_le_buf(&p, cur + 144) as usize;
+        cur = cur + 148usize;
+        if(nk != SEAL_LAYERS or { total - cur < nk * 32usize }) {
+            return(None, @decode_p2p_por_reg)
+        };
+        let mut krs: Vec<[u8; 32]> = Vec::with_capacity(nk);
+        for(0..nk) { _ =>
+            Vec::push(&mut krs, read_bytes32_buf(&p, cur));
+            cur = cur + 32usize
+        };
+        Vec::push(&mut replicas, LedgerPorReplica {
+            provider_pk: ppk,
+            model_id: mid,
+            shard_idx: sidx,
+            replica_id: rid,
+            replica_root: rroot,
+            key_roots: krs,
+            reg_height: rh,
+        })
+    };
+    if(cur != total) { return(None, @decode_p2p_por_reg) };
+    Some(P2pPorRegMsg { models: models, replicas: replicas })
+}
+
+// ---- MSG_P2P_GOV_OP (18): Gossip SLH-DSA-signed GovernanceOps ----
+
+pub fn encode_p2p_gov_op(op: &GovernanceOp) -> Vec<u8> {
+    let p = encode_governance_op(op);
+    wrap_frame(MSG_P2P_GOV_OP, &p)
+}
+
+pub fn decode_p2p_gov_op(frame: &Vec<u8>) -> Option<GovernanceOp> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_gov_op)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_GOV_OP)) {
+        None => return(None, @decode_p2p_gov_op),
+        Some(v) => v
+    };
+    decode_governance_op(&p)
+}
+
+// ---- MSG_P2P_PROV_ADV (19): Signed Active Bonded Provider Endpoint Advertisement ----
+
+pub struct P2pProvAdvMsg {
+    pub binding: NodeIdBinding,
+    pub kem_ek: Vec<u8>,
+    pub model_id: [u8; 32],
+    pub model_name: String,
+    pub provider_name: String,
+    pub bond_amount: u128,
+    pub unlock_height: u64,
+    pub direct_addr: String,
+    pub node_ticket: String,
+}
+
+pub fn encode_p2p_prov_adv(msg: &P2pProvAdvMsg) -> Vec<u8> {
+    let slen = Vec::len(&msg.binding.slh_dsa_sig);
+    let elen = Vec::len(&msg.binding.ed25519_co_sig);
+    let klen = Vec::len(&msg.kem_ek);
+    let mut p = Vec::with_capacity(256 + slen + elen + klen);
+    push_bytes32(&mut p, &msg.binding.pq_pk);
+    push_bytes32(&mut p, &msg.binding.iroh_node_id);
+    push_bytes32(&mut p, &msg.binding.kem_ek_digest);
+    push_u64_le_buf(&mut p, msg.binding.network_id);
+    push_u64_le_buf(&mut p, msg.binding.expiry_epoch);
+    push_u32_le_buf(&mut p, slen as u32);
+    for(0..slen) { i => Vec::push(&mut p, msg.binding.slh_dsa_sig[i]) };
+    push_u32_le_buf(&mut p, elen as u32);
+    for(0..elen) { i => Vec::push(&mut p, msg.binding.ed25519_co_sig[i]) };
+    push_u32_le_buf(&mut p, klen as u32);
+    for(0..klen) { i => Vec::push(&mut p, msg.kem_ek[i]) };
+    push_bytes32(&mut p, &msg.model_id);
+    push_len_str_p2p(&mut p, msg.model_name.as_str());
+    push_len_str_p2p(&mut p, msg.provider_name.as_str());
+    push_u128_le_buf(&mut p, msg.bond_amount);
+    push_u64_le_buf(&mut p, msg.unlock_height);
+    push_len_str_p2p(&mut p, msg.direct_addr.as_str());
+    push_len_str_p2p(&mut p, msg.node_ticket.as_str());
+    wrap_frame(MSG_P2P_PROV_ADV, &p)
+}
+
+pub fn decode_p2p_prov_adv(frame: &Vec<u8>) -> Option<P2pProvAdvMsg> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_prov_adv)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_PROV_ADV)) {
+        None => return(None, @decode_p2p_prov_adv),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 120usize) { return(None, @decode_p2p_prov_adv) };
+    let pq_pk = read_bytes32_buf(&p, 0);
+    let iroh_node_id = read_bytes32_buf(&p, 32);
+    let kem_ek_digest = read_bytes32_buf(&p, 64);
+    let network_id = read_u64_le_buf(&p, 96);
+    let expiry_epoch = read_u64_le_buf(&p, 104);
+    let slen = read_u32_le_buf(&p, 112) as usize;
+    let mut cur = 116usize;
+    if(slen > 16384usize or { total - cur < slen + 4usize }) {
+        return(None, @decode_p2p_prov_adv)
+    };
+    let mut sig = Vec::with_capacity(slen);
+    for(0..slen) { i => Vec::push(&mut sig, p[cur + i]) };
+    cur = cur + slen;
+    let elen = read_u32_le_buf(&p, cur) as usize;
+    cur = cur + 4usize;
+    if(elen > 128usize or { total - cur < elen + 4usize }) {
+        return(None, @decode_p2p_prov_adv)
+    };
+    let mut ed_sig = Vec::with_capacity(elen);
+    for(0..elen) { i => Vec::push(&mut ed_sig, p[cur + i]) };
+    cur = cur + elen;
+    let klen = read_u32_le_buf(&p, cur) as usize;
+    cur = cur + 4usize;
+    if(klen != MLKEM_EK_BYTES or { total - cur < klen + 32usize }) {
+        return(None, @decode_p2p_prov_adv)
+    };
+    let mut kem_ek = Vec::with_capacity(klen);
+    for(0..klen) { i => Vec::push(&mut kem_ek, p[cur + i]) };
+    cur = cur + klen;
+    let model_id = read_bytes32_buf(&p, cur);
+    cur = cur + 32usize;
+    let (model_name, c1) = match(read_len_str_p2p(&p, cur, 128usize)) { Some(v) => v, None => return(None, @decode_p2p_prov_adv) };
+    let (provider_name, c2) = match(read_len_str_p2p(&p, c1, 128usize)) { Some(v) => v, None => return(None, @decode_p2p_prov_adv) };
+    cur = c2;
+    if(total - cur < 24usize) { return(None, @decode_p2p_prov_adv) };
+    let bond_amount = read_u128_le_buf(&p, cur);
+    let unlock_height = read_u64_le_buf(&p, cur + 16);
+    cur = cur + 24usize;
+    let (direct_addr, c3) = match(read_len_str_p2p(&p, cur, 128usize)) { Some(v) => v, None => return(None, @decode_p2p_prov_adv) };
+    let (node_ticket, c4) = match(read_len_str_p2p(&p, c3, 2048usize)) { Some(v) => v, None => return(None, @decode_p2p_prov_adv) };
+    if(c4 != total) { return(None, @decode_p2p_prov_adv) };
+    Some(P2pProvAdvMsg {
+        binding: NodeIdBinding {
+            pq_pk: pq_pk,
+            iroh_node_id: iroh_node_id,
+            kem_ek_digest: kem_ek_digest,
+            network_id: network_id,
+            expiry_epoch: expiry_epoch,
+            slh_dsa_sig: sig,
+            ed25519_co_sig: ed_sig,
+        },
+        kem_ek: kem_ek,
+        model_id: model_id,
+        model_name: model_name,
+        provider_name: provider_name,
+        bond_amount: bond_amount,
+        unlock_height: unlock_height,
+        direct_addr: direct_addr,
+        node_ticket: node_ticket,
+    })
+}
+
+// ---- MSG_P2P_INFER_REQ (20) & MSG_P2P_INFER_RESP (21): Encrypted `/quod/infer/1` RPC ----
+
+pub struct P2pInferReqMsg {
+    pub req_id: [u8; 32],
+    pub model_id: [u8; 32],
+    pub max_tokens: u32,
+    pub mode: String,
+    pub temperature: String,
+    pub pq_req: PqInferRequest,
+}
+
+pub struct P2pInferRespMsg {
+    pub req_id: [u8; 32],
+    pub ok: Bool,
+    pub surprisal_millibits: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub token_frames: Vec<EncryptedTokenFrame>,
+    pub receipt: Option<InferenceReceipt>,
+}
+
+pub fn encode_p2p_infer_req(msg: &P2pInferReqMsg) -> Vec<u8> {
+    let rf = encode_infer_request(&msg.pq_req);
+    let mut p = Vec::with_capacity(96 + Vec::len(&rf));
+    push_bytes32(&mut p, &msg.req_id);
+    push_bytes32(&mut p, &msg.model_id);
+    push_u32_le_buf(&mut p, msg.max_tokens);
+    push_len_str_p2p(&mut p, msg.mode.as_str());
+    push_len_str_p2p(&mut p, msg.temperature.as_str());
+    push_u32_le_buf(&mut p, Vec::len(&rf) as u32);
+    for(0..Vec::len(&rf)) { i => Vec::push(&mut p, rf[i]) };
+    wrap_frame(MSG_P2P_INFER_REQ, &p)
+}
+
+pub fn decode_p2p_infer_req(frame: &Vec<u8>) -> Option<P2pInferReqMsg> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_infer_req)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_INFER_REQ)) {
+        None => return(None, @decode_p2p_infer_req),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 72usize) { return(None, @decode_p2p_infer_req) };
+    let req_id = read_bytes32_buf(&p, 0);
+    let model_id = read_bytes32_buf(&p, 32);
+    let max_tokens = read_u32_le_buf(&p, 64);
+    let (mode, c1) = match(read_len_str_p2p(&p, 68usize, 32usize)) { Some(v) => v, None => return(None, @decode_p2p_infer_req) };
+    let (temperature, c2) = match(read_len_str_p2p(&p, c1, 32usize)) { Some(v) => v, None => return(None, @decode_p2p_infer_req) };
+    if(total - c2 < 4usize) { return(None, @decode_p2p_infer_req) };
+    let rlen = read_u32_le_buf(&p, c2) as usize;
+    let cur = c2 + 4usize;
+    if(cur + rlen != total) { return(None, @decode_p2p_infer_req) };
+    let mut rbuf = Vec::with_capacity(rlen);
+    for(0..rlen) { i => Vec::push(&mut rbuf, p[cur + i]) };
+    let pq_req = match(decode_infer_request(&rbuf)) {
+        Some(r) => r,
+        None => return(None, @decode_p2p_infer_req)
+    };
+    Some(P2pInferReqMsg {
+        req_id: req_id,
+        model_id: model_id,
+        max_tokens: max_tokens,
+        mode: mode,
+        temperature: temperature,
+        pq_req: pq_req,
+    })
+}
+
+pub fn encode_p2p_infer_resp(msg: &P2pInferRespMsg) -> Vec<u8> {
+    let mut p = Vec::with_capacity(128);
+    push_bytes32(&mut p, &msg.req_id);
+    Vec::push(&mut p, if(msg.ok) { 1u8 } else { 0u8 });
+    push_u64_le_buf(&mut p, msg.surprisal_millibits);
+    push_u64_le_buf(&mut p, msg.prompt_tokens);
+    push_u64_le_buf(&mut p, msg.completion_tokens);
+    let nf = Vec::len(&msg.token_frames);
+    push_u32_le_buf(&mut p, nf as u32);
+    for(0..nf) { i =>
+        let tf = encode_token_frame(&msg.token_frames[i]);
+        push_u32_le_buf(&mut p, Vec::len(&tf) as u32);
+        for(0..Vec::len(&tf)) { j => Vec::push(&mut p, tf[j]) }
+    };
+    match(&msg.receipt) {
+        Some(rcpt) =>
+            let rb = encode_inference_receipt(rcpt);
+            push_u32_le_buf(&mut p, Vec::len(&rb) as u32);
+            for(0..Vec::len(&rb)) { j => Vec::push(&mut p, rb[j]) },
+        None =>
+            push_u32_le_buf(&mut p, 0u32)
+    };
+    wrap_frame(MSG_P2P_INFER_RESP, &p)
+}
+
+pub fn decode_p2p_infer_resp(frame: &Vec<u8>) -> Option<P2pInferRespMsg> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_infer_resp)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_INFER_RESP)) {
+        None => return(None, @decode_p2p_infer_resp),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 65usize) { return(None, @decode_p2p_infer_resp) };
+    let req_id = read_bytes32_buf(&p, 0);
+    let ok = p[32] == 1u8;
+    let surprisal_millibits = read_u64_le_buf(&p, 33);
+    let prompt_tokens = read_u64_le_buf(&p, 41);
+    let completion_tokens = read_u64_le_buf(&p, 49);
+    let nf = read_u32_le_buf(&p, 57) as usize;
+    let mut cur = 61usize;
+    if(nf > 2048usize) { return(None, @decode_p2p_infer_resp) };
+    let mut frames: Vec<EncryptedTokenFrame> = Vec::with_capacity(nf);
+    for(0..nf) { _ =>
+        if(total - cur < 4usize) { return(None, @decode_p2p_infer_resp) };
+        let flen = read_u32_le_buf(&p, cur) as usize;
+        cur = cur + 4usize;
+        if(flen > MAX_P2P_FRAME_BYTES or { total - cur < flen }) {
+            return(None, @decode_p2p_infer_resp)
+        };
+        let mut fbuf = Vec::with_capacity(flen);
+        for(0..flen) { k => Vec::push(&mut fbuf, p[cur + k]) };
+        cur = cur + flen;
+        let tf = match(decode_token_frame(&fbuf)) {
+            Some(v) => v,
+            None => return(None, @decode_p2p_infer_resp)
+        };
+        Vec::push(&mut frames, tf)
+    };
+    if(total - cur < 4usize) { return(None, @decode_p2p_infer_resp) };
+    let rlen = read_u32_le_buf(&p, cur) as usize;
+    cur = cur + 4usize;
+    if(cur + rlen != total) { return(None, @decode_p2p_infer_resp) };
+    let rcpt = if(rlen == 0usize) {
+        None
+    } else {
+        let mut rbuf = Vec::with_capacity(rlen);
+        for(0..rlen) { k => Vec::push(&mut rbuf, p[cur + k]) };
+        match(decode_inference_receipt(&rbuf)) {
+            Some(r) => Some(r),
+            None => return(None, @decode_p2p_infer_resp)
+        }
+    };
+    Some(P2pInferRespMsg {
+        req_id: req_id,
+        ok: ok,
+        surprisal_millibits: surprisal_millibits,
+        prompt_tokens: prompt_tokens,
+        completion_tokens: completion_tokens,
+        token_frames: frames,
+        receipt: rcpt,
+    })
+}
+
+// ---- MSG_P2P_PEERS (22): Seed/Relay Peer Discovery List ----
+
+pub struct P2pPeersMsg {
+    pub peer_addrs: Vec<String>,
+    pub peer_tickets: Vec<String>,
+}
+
+pub fn encode_p2p_peers(msg: &P2pPeersMsg) -> Vec<u8> {
+    let n = Vec::len(&msg.peer_addrs);
+    let m = Vec::len(&msg.peer_tickets);
+    let count = if(n < m) { n } else { m };
+    let capped = if(count > DAEMON_MAX_PEERS) { DAEMON_MAX_PEERS } else { count };
+    let mut p = Vec::with_capacity(4 + capped * 128);
+    push_u32_le_buf(&mut p, capped as u32);
+    for(0..capped) { i =>
+        push_len_str_p2p(&mut p, msg.peer_addrs[i].as_str());
+        push_len_str_p2p(&mut p, msg.peer_tickets[i].as_str())
+    };
+    wrap_frame(MSG_P2P_PEERS, &p)
+}
+
+pub fn decode_p2p_peers(frame: &Vec<u8>) -> Option<P2pPeersMsg> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_peers)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_PEERS)) {
+        None => return(None, @decode_p2p_peers),
+        Some(v) => v
+    };
+    let total = Vec::len(&p);
+    if(total < 4usize) { return(None, @decode_p2p_peers) };
+    let n = read_u32_le_buf(&p, 0) as usize;
+    if(n > DAEMON_MAX_PEERS) { return(None, @decode_p2p_peers) };
+    let mut cur = 4usize;
+    let mut addrs: Vec<String> = Vec::with_capacity(n);
+    let mut tickets: Vec<String> = Vec::with_capacity(n);
+    for(0..n) { _ =>
+        let (a, c1) = match(read_len_str_p2p(&p, cur, 128usize)) { Some(v) => v, None => return(None, @decode_p2p_peers) };
+        let (t, c2) = match(read_len_str_p2p(&p, c1, 2048usize)) { Some(v) => v, None => return(None, @decode_p2p_peers) };
+        Vec::push(&mut addrs, a);
+        Vec::push(&mut tickets, t);
+        cur = c2
+    };
+    if(cur != total) { return(None, @decode_p2p_peers) };
+    Some(P2pPeersMsg { peer_addrs: addrs, peer_tickets: tickets })
+}
+
+// ============================================================================
+// Live UDP P2P Framing & Fragmentation ("QP2P" single / "QFRG" <= 1120B chunks)
+// ============================================================================
+
+pub const UDP_FRAG_PAYLOAD_MAX: usize = 1100usize;
+pub const UDP_FRAG_HEADER_BYTES: usize = 20usize;
+pub const UDP_FRAG_MAX_CHUNKS: usize = 1024usize;
+pub const UDP_FRAG_MAX_INFLIGHT: usize = 32usize;
+
+fn push_u16_le_p2p(buf: &mut Vec<u8>, v: u16) {
+    Vec::push(buf, int_and(v, 0xffu16) as u8);
+    Vec::push(buf, int_and(int_shr(v, 8u16), 0xffu16) as u8)
+}
+
+fn read_u16_le_p2p(buf: &Vec<u8>, off: usize) -> u16 {
+    int_or(buf[off] as u16, int_shl(buf[off + 1] as u16, 8u16))
+}
+
+pub fn is_qp2p_packet(pkt: &Vec<u8>) -> Bool {
+    Vec::len(pkt) >= 4usize and { pkt[0] == 81u8 } and { pkt[1] == 80u8 } and { pkt[2] == 50u8 } and { pkt[3] == 80u8 }
+}
+
+pub fn is_qfrg_packet(pkt: &Vec<u8>) -> Bool {
+    Vec::len(pkt) >= 4usize and { pkt[0] == 81u8 } and { pkt[1] == 70u8 } and { pkt[2] == 82u8 } and { pkt[3] == 71u8 }
+}
+
+// Send a framed P2P message over UDP using "QP2P" (single datagram) or "QFRG" (MTU-safe chunks).
+pub fn p2p_udp_send_frame(udp: &UdpSocket, peer: SocketAddr, frame: &Vec<u8>) -> Bool / {Net} {
+    let flen = Vec::len(frame);
+    if(flen == 0usize or { flen > MAX_P2P_FRAME_BYTES }) {
+        return(false, @p2p_udp_send_frame)
+    };
+    if(flen <= UDP_FRAG_PAYLOAD_MAX) {
+        let mut pkt = Vec::with_capacity(4 + flen);
+        Vec::push(&mut pkt, 81u8); // Q
+        Vec::push(&mut pkt, 80u8); // P
+        Vec::push(&mut pkt, 50u8); // 2
+        Vec::push(&mut pkt, 80u8); // P
+        for(0..flen) { i => Vec::push(&mut pkt, frame[i]) };
+        match(UdpSocket::send_to(udp, Vec::as_slice(&pkt), peer)) {
+            Ok(_) => true,
+            Err(_) => false
+        }
+    } else {
+        let n_chunks = (flen + UDP_FRAG_PAYLOAD_MAX - 1usize) / UDP_FRAG_PAYLOAD_MAX;
+        if(n_chunks > UDP_FRAG_MAX_CHUNKS) {
+            return(false, @p2p_udp_send_frame)
+        };
+        let r32 = os_csprng_32();
+        let rv = Vec::from_array(r32);
+        let msg_id = read_u64_le_buf(&rv, 0);
+        let mut all_ok = true;
+        for(0..n_chunks) { ci =>
+            let start = ci * UDP_FRAG_PAYLOAD_MAX;
+            let end = if(start + UDP_FRAG_PAYLOAD_MAX > flen) { flen } else { start + UDP_FRAG_PAYLOAD_MAX };
+            let clen = end - start;
+            let mut pkt = Vec::with_capacity(UDP_FRAG_HEADER_BYTES + clen);
+            Vec::push(&mut pkt, 81u8); // Q
+            Vec::push(&mut pkt, 70u8); // F
+            Vec::push(&mut pkt, 82u8); // R
+            Vec::push(&mut pkt, 71u8); // G
+            push_u64_le_buf(&mut pkt, msg_id);
+            push_u16_le_p2p(&mut pkt, ci as u16);
+            push_u16_le_p2p(&mut pkt, n_chunks as u16);
+            push_u32_le_buf(&mut pkt, flen as u32);
+            for(start..end) { k => Vec::push(&mut pkt, frame[k]) };
+            match(UdpSocket::send_to(udp, Vec::as_slice(&pkt), peer)) {
+                Ok(_) => (),
+                Err(_) => all_ok = false
+            }
+        };
+        all_ok
+    }
+}
+
+pub struct UdpFragSlot {
+    pub peer_key: String,
+    pub msg_id: u64,
+    pub total_chunks: usize,
+    pub total_len: usize,
+    pub received_count: usize,
+    pub chunk_seen: Vec<u8>,
+    pub data: Vec<u8>,
+    pub created_ns: i64,
+}
+
+pub enum UdpReasmResult {
+    Incomplete,
+    Complete(Vec<u8>),
+    Malformed,
+    Oversized,
+}
+
+pub fn udp_frag_ingest(
+    slots: &mut Vec<UdpFragSlot>,
+    peer_key: &str,
+    pkt: &Vec<u8>,
+    now_ns: i64
+) -> UdpReasmResult {
+    // Evict stale slots (> 10s old)
+    let mut si = 0usize;
+    while({ si < Vec::len(slots) }) {
+        if(now_ns - slots[si].created_ns > 10000000000i64) {
+            Vec::swap_remove(slots, si);
+            ()
+        } else {
+            si = si + 1usize
+        }
+    };
+
+    if(is_qp2p_packet(pkt)) {
+        let plen = Vec::len(pkt);
+        if(plen <= 4usize) {
+            return(UdpReasmResult::Malformed, @udp_frag_ingest)
+        };
+        let flen = plen - 4usize;
+        if(flen > MAX_P2P_FRAME_BYTES) {
+            return(UdpReasmResult::Oversized, @udp_frag_ingest)
+        };
+        let mut frame = Vec::with_capacity(flen);
+        for(4usize..plen) { i => Vec::push(&mut frame, pkt[i]) };
+        return(UdpReasmResult::Complete(frame), @udp_frag_ingest)
+    };
+
+    if(not(is_qfrg_packet(pkt)) or { Vec::len(pkt) < UDP_FRAG_HEADER_BYTES }) {
+        return(UdpReasmResult::Malformed, @udp_frag_ingest)
+    };
+    let msg_id = read_u64_le_buf(pkt, 4);
+    let chunk_idx = read_u16_le_p2p(pkt, 12) as usize;
+    let total_chunks = read_u16_le_p2p(pkt, 14) as usize;
+    let total_len = read_u32_le_buf(pkt, 16) as usize;
+
+    if(total_len == 0usize or { total_len > MAX_P2P_FRAME_BYTES }) {
+        return(UdpReasmResult::Oversized, @udp_frag_ingest)
+    };
+    let expected_chunks = (total_len + UDP_FRAG_PAYLOAD_MAX - 1usize) / UDP_FRAG_PAYLOAD_MAX;
+    if(total_chunks == 0usize or { total_chunks > UDP_FRAG_MAX_CHUNKS }
+        or { total_chunks != expected_chunks } or { chunk_idx >= total_chunks }) {
+        return(UdpReasmResult::Malformed, @udp_frag_ingest)
+    };
+    let payload_len = Vec::len(pkt) - UDP_FRAG_HEADER_BYTES;
+    let expected_chunk_len = if(chunk_idx + 1usize == total_chunks) {
+        total_len - chunk_idx * UDP_FRAG_PAYLOAD_MAX
+    } else {
+        UDP_FRAG_PAYLOAD_MAX
+    };
+    if(payload_len != expected_chunk_len) {
+        return(UdpReasmResult::Malformed, @udp_frag_ingest)
+    };
+
+    // Locate or allocate slot
+    let mut found: Option<usize> = None;
+    for(0..Vec::len(slots)) { i =>
+        if(slots[i].msg_id == msg_id and { slots[i].peer_key.as_str() == peer_key }) {
+            found = Some(i)
+        };
+    };
+    let idx = match(found) {
+        Some(i) =>
+            if(slots[i].total_len != total_len or { slots[i].total_chunks != total_chunks }) {
+                return(UdpReasmResult::Malformed, @udp_frag_ingest)
+            };
+            i,
+        None =>
+            if(Vec::len(slots) >= UDP_FRAG_MAX_INFLIGHT) {
+                // Evict oldest slot
+                let mut oldest = 0usize;
+                for(1..Vec::len(slots)) { k =>
+                    if(slots[k].created_ns < slots[oldest].created_ns) { oldest = k };
+                };
+                Vec::swap_remove(slots, oldest);
+            };
+            Vec::push(slots, UdpFragSlot {
+                peer_key: String::from(peer_key),
+                msg_id: msg_id,
+                total_chunks: total_chunks,
+                total_len: total_len,
+                received_count: 0usize,
+                chunk_seen: Vec::filled(total_chunks, 0u8),
+                data: Vec::filled(total_len, 0u8),
+                created_ns: now_ns,
+            });
+            Vec::len(slots) - 1usize
+    };
+
+    let already_seen = {
+        let sref = &slots[idx];
+        sref.chunk_seen[chunk_idx] != 0u8
+    };
+    if(not(already_seen)) {
+        let off = chunk_idx * UDP_FRAG_PAYLOAD_MAX;
+        let sm = &mut slots[idx];
+        sm.chunk_seen[chunk_idx] = 1u8;
+        sm.received_count = sm.received_count + 1usize;
+        for(0..payload_len) { k =>
+            let byte_val = pkt[UDP_FRAG_HEADER_BYTES + k];
+            sm.data[off + k] = byte_val
+        };
+    };
+
+    if(slots[idx].received_count == slots[idx].total_chunks) {
+        match(Vec::swap_remove(slots, idx)) {
+            Some(done_slot) => UdpReasmResult::Complete(done_slot.data),
+            None => UdpReasmResult::Malformed
+        }
+    } else {
+        UdpReasmResult::Incomplete
+    }
+}
+
+// Synchronous client-side encrypted `/quod/infer/1` RPC over live UDP to a remote bonded provider!
+pub fn p2p_udp_remote_infer_rpc(
+    remote_addr: &str,
+    req_msg: &P2pInferReqMsg,
+    timeout_ms: u64
+) -> Option<P2pInferRespMsg> / {Net} {
+    let target = match(SocketAddr::parse(remote_addr)) {
+        Ok(sa) => sa,
+        Err(_) => return(None, @p2p_udp_remote_infer_rpc)
+    };
+    let sock = match(UdpSocket::bind("127.0.0.1:0")) {
+        Ok(u) => u,
+        Err(_) => return(None, @p2p_udp_remote_infer_rpc)
+    };
+    let _ = UdpSocket::set_read_timeout(&sock, Some(Duration::from_millis(timeout_ms)));
+    let _ = UdpSocket::set_write_timeout(&sock, Some(Duration::from_millis(2000u64)));
+
+    let frame = encode_p2p_infer_req(req_msg);
+    if(not(p2p_udp_send_frame(&sock, target, &frame))) {
+        return(None, @p2p_udp_remote_infer_rpc)
+    };
+
+    let mut slots: Vec<UdpFragSlot> = Vec::new();
+    for(0..256) { _ =>
+        match(UdpSocket::recv_from(&sock, 2048usize)) {
+            Ok((pkt, peer)) =>
+                let pkey = SocketAddr::to_string(peer);
+                match(udp_frag_ingest(&mut slots, pkey.as_str(), &pkt, 0i64)) {
+                    UdpReasmResult::Complete(resp_frame) =>
+                        match(decode_p2p_infer_resp(&resp_frame)) {
+                            Some(resp) =>
+                                if(ct_eq_32(&resp.req_id, &req_msg.req_id)) {
+                                    return(Some(resp), @p2p_udp_remote_infer_rpc)
+                                };,
+                            None => ()
+                        },
+                    _ => ()
+                },
+            Err(_) => return(None, @p2p_udp_remote_infer_rpc)
+        }
+    };
+    None
 }
