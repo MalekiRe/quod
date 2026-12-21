@@ -153,6 +153,13 @@ pub struct WalletRpcState {
     pub autolock_secs: u64,
     pub last_activity_ns: i64,
     pub keyring_active: Bool,
+    pub auto_provide_enabled: Bool,
+    pub auto_provide_model: String,
+    pub auto_provide_target_pct: u64,
+    pub auto_provide_lock_blocks: u64,
+    pub auto_provide_strategy: String,
+    pub auto_provide_por_blocks: u64,
+    pub auto_provide_last_tick_ns: i64,
     pub requests_handled: u64,
     pub p2p_datagrams_rx: u64,
 }
@@ -951,6 +958,13 @@ pub fn wallet_rpc_state_init(
         autolock_secs: autolock_secs,
         last_activity_ns: monotonic(),
         keyring_active: false,
+        auto_provide_enabled: false,
+        auto_provide_model: String::from("Qwen2.5-7B-Instruct-FP8-dynamic"),
+        auto_provide_target_pct: 50u64,
+        auto_provide_lock_blocks: 64u64,
+        auto_provide_strategy: String::from("Inactive"),
+        auto_provide_por_blocks: 0u64,
+        auto_provide_last_tick_ns: 0i64,
         requests_handled: 0u64,
         p2p_datagrams_rx: 0u64,
     };
@@ -976,7 +990,8 @@ fn try_keyring_autounlock(st: &mut WalletRpcState) / {FileRead, FileWrite, Clock
                     st.unlocked_wallet = Some(w);
                     st.unlocked_account = st.wallet_meta.account;
                     st.keyring_active = true;
-                    st.last_activity_ns = monotonic(),
+                    st.last_activity_ns = monotonic();
+                    rehydrate_wallet_provider_bonds(st),
                 None =>
                     let _ = keyring_clear_password(wpath.as_str());
             },
@@ -998,10 +1013,237 @@ pub fn wallet_rpc_check_idle_autolock(st: &mut WalletRpcState) -> Bool / {Clock}
         st.unlocked_wallet = None;
         let _ = keyring_clear_password(st.wallet_path.as_str());
         st.keyring_active = false;
+        st.auto_provide_enabled = false;
+        st.auto_provide_strategy = String::from("Paused (wallet locked)");
         true
     } else {
         false
     }
+}
+
+// Rehydrate any active on-chain bond UTXOs belonging to the unlocked wallet into `st.providers`
+// so existing self-bonds are immediately active in Provide, Chat, and `/v1/models` after restart!
+pub fn rehydrate_wallet_provider_bonds(st: &mut WalletRpcState) {
+    let (pk32, addr, lbl, iroh_id, kem_ek) = match(&st.unlocked_wallet) {
+        Some(w) => (
+            w.slh.pk,
+            wallet_address_bech32m(w, st.is_mainnet),
+            if(w.label.len() > 0usize) { w.label.clone() } else { String::from("Local Quod Node") },
+            w.iroh_node_id,
+            w.kem.ek.clone()
+        ),
+        None => return((), @rehydrate_wallet_provider_bonds)
+    };
+    let h = st.chain.active.height;
+    let mut bonded_sum = 0u128;
+    let mut max_unlock = 0u64;
+    for(0..st.chain.active.utxos.len()) { i =>
+        let u = &st.chain.active.utxos[i];
+        if(ct_eq_32(&u.out.owner_pk, &pk32) and { is_active_bond_utxo(&u.out, h) }) {
+            bonded_sum = match(checked_add_u128(bonded_sum, u.out.amount)) { Some(v) => v, None => bonded_sum };
+            if(u.out.unlock_height > max_unlock) { max_unlock = u.out.unlock_height };
+        };
+    };
+    if(bonded_sum == 0u128) {
+        return((), @rehydrate_wallet_provider_bonds)
+    };
+    let model_name = st.auto_provide_model.clone();
+    let model_id = if(model_name.as_str() == "TinyStories-8M") {
+        tinystories_8m_manifest_hash()
+    } else {
+        canonical_qwen25_7b_fp8_manifest_hash()
+    };
+    let mut updated = false;
+    for(0..st.providers.len()) { i =>
+        if(ct_eq_32(&st.providers[i].slh_pk, &pk32)) {
+            st.providers[i].bond_amount = bonded_sum;
+            st.providers[i].unlock_height = max_unlock;
+            st.providers[i].status = String::from("active");
+            updated = true
+        };
+    };
+    if(not(updated)) {
+        Vec::push(&mut st.providers, RpcProviderEntry {
+            name: lbl,
+            model: model_name,
+            model_id: model_id,
+            slh_pk: pk32,
+            iroh_node_id: iroh_id,
+            kem_ek: kem_ek,
+            sim_wallet: None,
+            address: addr,
+            bond_amount: bonded_sum,
+            unlock_height: max_unlock,
+            audits_passed: 0u64,
+            status: String::from("active"),
+        })
+    };
+}
+
+// Game-Theory-Optimal Auto-Provide Engine:
+//   1. Rehydrates any active on-chain bond UTXOs for the unlocked wallet.
+//   2. If liquid == 0 and bonded == 0: bootstraps via zero-capital Proof-of-Replication (PoR).
+//   3. If bonded == 0 OR bond unlock_height is within 24 blocks of expiry: automatically sizes
+//      a safe refundable self-bond (target_pct of liquid, preserving fee reserve) with
+//      lock_blocks >= 16 so audit windows are always covered (strict Nash equilibrium).
+//   4. Registers the active node in `st.providers` for honest serving on Chat + OpenAI `/v1`.
+pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) -> Bool / {Clock, FileWrite, FileChange, FileMetadata} {
+    if(not(st.auto_provide_enabled) or { st.unlocked_wallet.is_none() }) {
+        return(false, @wallet_rpc_auto_provide_tick)
+    };
+    let now_ns = monotonic();
+    if(not(force_now) and { (now_ns - st.auto_provide_last_tick_ns) < 15000000000i64 }) {
+        return(false, @wallet_rpc_auto_provide_tick)
+    };
+    st.auto_provide_last_tick_ns = now_ns;
+
+    rehydrate_wallet_provider_bonds(st);
+
+    let (pk32, addr, lbl, iroh_id, kem_ek) = match(&st.unlocked_wallet) {
+        Some(w) => (
+            w.slh.pk,
+            wallet_address_bech32m(w, st.is_mainnet),
+            if(w.label.len() > 0usize) { w.label.clone() } else { String::from("Local Quod Node") },
+            w.iroh_node_id,
+            w.kem.ek.clone()
+        ),
+        None => return(false, @wallet_rpc_auto_provide_tick)
+    };
+
+    let h = st.chain.active.height;
+    let spend_h = h + 1u64;
+    let mut liquid = 0u128;
+    let mut bonded = 0u128;
+    let mut max_unlock = 0u64;
+    for(0..st.chain.active.utxos.len()) { i =>
+        let u = &st.chain.active.utxos[i];
+        if(ct_eq_32(&u.out.owner_pk, &pk32)) {
+            if(is_active_bond_utxo(&u.out, h)) {
+                bonded = match(checked_add_u128(bonded, u.out.amount)) { Some(v) => v, None => bonded };
+                if(u.out.unlock_height > max_unlock) { max_unlock = u.out.unlock_height };
+            } else if(u.out.unlock_height <= spend_h) {
+                liquid = match(checked_add_u128(liquid, u.out.amount)) { Some(v) => v, None => liquid }
+            } else { () };
+        };
+    };
+
+    // Case A: Zero-capital bootstrap via Proof-of-Replication coinbase when liquid == 0 && bonded == 0
+    // Seals a real L=4 DRG+Expander PoR replica under the user's OWN wallet key, registers it,
+    // and atomically bonds the Block-1 PoR coinbase reward so a $0 node immediately becomes an active provider!
+    if(liquid == 0u128 and { bonded == 0u128 }) {
+        let sub = ledger_block_max_subsidy(&st.chain.active);
+        let lock_blks_cb = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
+        if(sub > 0u128) {
+            let user_rep = seal_sector(&Digest { bytes: pk32 }, &st.por_tree.model_id, 0u64, &st.por_model_data);
+            register_local_por_on_ledger(&mut st.chain.active, &pk32, &st.por_tree, &user_rep);
+            let cb_unlock = spend_h + lock_blks_cb;
+            let mut cb_outs: Vec<TxOut> = Vec::with_capacity(1);
+            Vec::push(&mut cb_outs, TxOut {
+                amount: sub,
+                owner_pk: pk32,
+                unlock_height: cb_unlock,
+                is_bond: true,
+                bond_workload_id: bytes32_zero(),
+            });
+            let cb_tx = Transaction {
+                version: TX_VERSION,
+                network_id: st.chain.active.network_id,
+                is_coinbase: true,
+                inputs: Vec::new(),
+                outputs: cb_outs,
+                burn: 0u128,
+                nonce: spend_h,
+            };
+            let ts = next_valid_block_ts(&st.chain.active);
+            let prev_eta = Digest { bytes: st.chain.active.beacon_eta };
+            let por = prove_por(&user_rep, &st.por_tree, &st.por_model_data, &prev_eta, 4u32);
+            let cp = encode_por_consensus_proof(4u32, &por);
+            let empty_spends: Vec<Transaction> = Vec::new();
+            let blk_opt = match(&st.unlocked_wallet) {
+                Some(uw) => ledger_produce_block(&mut st.chain.active, &uw.slh, Some(cb_tx), &empty_spends, CONSENSUS_KIND_POR, &cp, ts),
+                None => None
+            };
+            match(blk_opt) {
+                Some(blk) =>
+                    let cdir = chain_dir_path(st);
+                    let _ = save_chain_to_disk(cdir.as_str(), &st.chain.active);
+                    st.auto_provide_por_blocks = st.auto_provide_por_blocks + 1u64;
+                    bonded = sub;
+                    max_unlock = cb_unlock;
+                    Vec::push(&mut st.tx_log, RpcTxRecord {
+                        tx_id_hex: hex_32(&block_header_hash(&blk.header)),
+                        kind: String::from("por_reward"),
+                        from_address: String::from("coinbase_por"),
+                        to_address: addr.clone(),
+                        amount: sub,
+                        fee: 0u128,
+                        burn: 0u128,
+                        unlock_height: cb_unlock,
+                        block_height: blk.header.height,
+                        timestamp: blk.header.timestamp,
+                        memo: String::from("Auto-Provide $0 Proof-of-Replication bootstrap bond"),
+                    });
+                    rehydrate_wallet_provider_bonds(st),
+                None => ()
+            }
+        };
+    };
+
+    // Case B: Size & post optimal refundable bond if unbonded OR approaching unbonding safety window
+    let needs_bond = bonded == 0u128 or { max_unlock <= (st.chain.active.height + 24u64) };
+    if(needs_bond and { liquid > 0u128 }) {
+        let pct = if(st.auto_provide_target_pct < 10u64) { 10u64 } else if(st.auto_provide_target_pct > 80u64) { 80u64 } else { st.auto_provide_target_pct };
+        let reserve = if(liquid > (20u128 * ONE_QOD)) { 10u128 * ONE_QOD } else { liquid / 4u128 };
+        let spendable = if(liquid > reserve) { liquid - reserve } else { 0u128 };
+        let bond_amt = (spendable * (pct as u128)) / 100u128;
+        let lock_blks = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
+
+        if(bond_amt > 0u128) {
+            let tx_opt = match(&mut st.unlocked_wallet) {
+                Some(w) => wallet_build_self_bond_tx(w, &st.chain.active, bond_amt, lock_blks, 0u128),
+                None => None
+            };
+            match(tx_opt) {
+                Some(tx) =>
+                    let tid_hex = hex_32(&tx_id(&tx));
+                    let mut txs: Vec<Transaction> = Vec::with_capacity(1);
+                    Vec::push(&mut txs, tx);
+                    match(mine_local_block(st, &txs)) {
+                        Some(blk) =>
+                            let unlock_h = blk.header.height + lock_blks;
+                            bonded = match(checked_add_u128(bonded, bond_amt)) { Some(v) => v, None => bonded };
+                            if(unlock_h > max_unlock) { max_unlock = unlock_h };
+                            Vec::push(&mut st.tx_log, RpcTxRecord {
+                                tx_id_hex: tid_hex,
+                                kind: String::from("provider_bond"),
+                                from_address: addr.clone(),
+                                to_address: addr.clone(),
+                                amount: bond_amt,
+                                fee: 0u128,
+                                burn: 0u128,
+                                unlock_height: unlock_h,
+                                block_height: blk.header.height,
+                                timestamp: blk.header.timestamp,
+                                memo: String::from("Auto-Provide optimal bond for ") + st.auto_provide_model.as_str(),
+                            });
+                            rehydrate_wallet_provider_bonds(st),
+                        None => ()
+                    },
+                None => ()
+            }
+        };
+    };
+
+    let backend_tag = if(st.backend_url.len() > 0usize) { "Live GPU ready" } else { "Awaiting GPU backend" };
+    if(bonded > 0u128) {
+        st.auto_provide_strategy = String::from("Serving ") + st.auto_provide_model.as_str()
+            + " · Bonded " + format_quod_decimal(bonded).as_str() + " quods until #"
+            + u64_to_decimal_string(max_unlock).as_str() + " · " + backend_tag
+    } else {
+        st.auto_provide_strategy = String::from("Waiting for liquid balance or PoR bootstrap · ") + backend_tag
+    };
+    let _unused = (lbl, iroh_id, kem_ek);
+    true
 }
 
 fn switch_state_network(st: &mut WalletRpcState, new_net: &str) / {FileRead, FileWrite, FileChange, FileMetadata} {
@@ -1206,6 +1448,12 @@ fn build_status_json(st: &WalletRpcState) -> String {
         + ",\"backend_connected\":" + jbool(st.backend_url.len() > 0usize)
         + ",\"keyring_active\":" + jbool(st.keyring_active)
         + ",\"autolock_secs\":" + u64_to_decimal_string(st.autolock_secs).as_str()
+        + ",\"auto_provide\":{\"enabled\":" + jbool(st.auto_provide_enabled)
+            + ",\"model\":" + jstr(st.auto_provide_model.as_str()).as_str()
+            + ",\"target_pct\":" + u64_to_decimal_string(st.auto_provide_target_pct).as_str()
+            + ",\"lock_blocks\":" + u64_to_decimal_string(st.auto_provide_lock_blocks).as_str()
+            + ",\"por_blocks\":" + u64_to_decimal_string(st.auto_provide_por_blocks).as_str()
+            + ",\"strategy\":" + jstr(st.auto_provide_strategy.as_str()).as_str() + "}"
         + ",\"height\":" + u64_to_decimal_string(l.height).as_str()
         + ",\"epoch_id\":" + u64_to_decimal_string(epoch_id).as_str()
         + ",\"tip_hash\":" + jstr(hex_32(&l.tip_hash).as_str()).as_str()
@@ -1992,6 +2240,7 @@ fn handle_wallet_create_or_restore(
     st.unlocked_account = account;
 
     ensure_devnet_starter_grant(st, &pk32, addr.as_str());
+    rehydrate_wallet_provider_bonds(st);
 
     let bal_json = match(build_balances_json(st)) { Some(s) => s, None => String::from("{}") };
     let status_json = build_status_json(st);
@@ -2075,6 +2324,7 @@ fn handle_wallet_unlock(
     };
 
     ensure_devnet_starter_grant(st, &pk32, addr.as_str());
+    rehydrate_wallet_provider_bonds(st);
 
     let bal_json = match(build_balances_json(st)) { Some(s) => s, None => String::from("{}") };
     let status_json = build_status_json(st);
@@ -2096,7 +2346,49 @@ fn handle_wallet_lock(st: &mut WalletRpcState, stream: &mut TcpStream, deadline_
     st.unlocked_wallet = None;
     let _ = keyring_clear_password(st.wallet_path.as_str());
     st.keyring_active = false;
+    st.auto_provide_enabled = false;
+    st.auto_provide_strategy = String::from("Paused (wallet locked)");
     send_json(stream, 200u32, "{\"locked\":true,\"unlocked\":false,\"keyring_cleared\":true}", deadline_ns)
+}
+
+fn handle_provide_auto(
+    body: &Json,
+    st: &mut WalletRpcState,
+    stream: &mut TcpStream,
+    deadline_ns: i64
+) / {Net, Clock, FileWrite, FileChange, FileMetadata} {
+    if(st.unlocked_wallet.is_none()) {
+        send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns);
+        return((), @handle_provide_auto)
+    };
+    let enabled = json_get_bool(body, "enabled", true);
+    let model_in = json_get_str(body, "model", st.auto_provide_model.as_str());
+    if(model_in.as_str() == "TinyStories-8M") {
+        st.auto_provide_model = String::from("TinyStories-8M")
+    } else {
+        st.auto_provide_model = String::from("Qwen2.5-7B-Instruct-FP8-dynamic")
+    };
+    let pct_in = json_get_u64(body, "target_pct", st.auto_provide_target_pct);
+    if(pct_in >= 10u64 and { pct_in <= 80u64 }) {
+        st.auto_provide_target_pct = pct_in
+    };
+    let lock_in = json_get_u64(body, "lock_blocks", st.auto_provide_lock_blocks);
+    if(lock_in >= MIN_BOND_UNBOND_LOCK_BLOCKS and { lock_in <= 525600u64 }) {
+        st.auto_provide_lock_blocks = lock_in
+    };
+
+    st.auto_provide_enabled = enabled;
+    if(enabled) {
+        let _ = wallet_rpc_auto_provide_tick(st, true);
+    } else {
+        st.auto_provide_strategy = String::from("Stopped — existing bonds will mature cleanly to liquid balance")
+    };
+
+    let bal_json = match(build_balances_json(st)) { Some(s) => s, None => String::from("{}") };
+    let status_json = build_status_json(st);
+    let resp = String::from("{\"ok\":true,\"status\":") + status_json.as_str()
+        + ",\"balances\":" + bal_json.as_str() + "}";
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
 }
 
 fn handle_tx_send(
@@ -3093,6 +3385,8 @@ pub fn handle_http_client(
             handle_tx_send(&jbody, st, stream, deadline_ns)
         } else if(p == "/api/tx/bond") {
             handle_tx_bond(&jbody, st, stream, deadline_ns)
+        } else if(p == "/api/provide/auto") {
+            handle_provide_auto(&jbody, st, stream, deadline_ns)
         } else if(p == "/api/ai/chat") {
             handle_ai_chat(&jbody, st, stream, deadline_ns)
         } else if(p == "/api/api-key/rotate") {

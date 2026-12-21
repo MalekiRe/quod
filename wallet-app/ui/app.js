@@ -513,7 +513,48 @@
       : (status.network || "mainnet").toUpperCase();
     $("sandbox-notice").classList.toggle("hidden", !isSandbox);
     $("top-height-pill").textContent = `Block #${fmtInt(status.height)}`;
+    renderAutoProvide(status.auto_provide);
     updateBondUnlockPreview();
+  }
+
+  function renderAutoProvide(ap) {
+    if (!ap || !$("btn-toggle-auto-provide")) return;
+    const enabled = Boolean(ap.enabled);
+    const badge = $("ap-badge");
+    badge.textContent = enabled ? "Active · Optimal" : "Inactive";
+    badge.className = enabled ? "badge badge-emerald" : "badge badge-ink";
+    const btn = $("btn-toggle-auto-provide");
+    btn.textContent = enabled ? "Stop Auto-Provide" : "Start Auto-Provide";
+    btn.className = enabled ? "btn btn-secondary btn-full" : "btn btn-primary btn-full";
+    if (ap.model && $("ap-model")) $("ap-model").value = ap.model;
+    if (ap.target_pct && $("ap-pct")) $("ap-pct").value = String(ap.target_pct);
+    const bar = $("ap-strategy");
+    bar.textContent = ap.strategy || (enabled ? "Running optimal serving strategy." : "Inactive — click Start Auto-Provide to begin.");
+    bar.className = enabled ? "ap-strategy-bar ap-active" : "ap-strategy-bar";
+  }
+
+  async function handleToggleAutoProvide() {
+    const curEnabled = Boolean(state.status && state.status.auto_provide && state.status.auto_provide.enabled);
+    const wantEnabled = !curEnabled;
+    const btn = $("btn-toggle-auto-provide");
+    btn.disabled = true;
+    try {
+      const res = await api("POST", "/api/provide/auto", {
+        enabled: wantEnabled,
+        model: $("ap-model").value,
+        target_pct: parseInt($("ap-pct").value, 10),
+      });
+      state.status = res.status;
+      state.balances = res.balances;
+      renderTopbar(res.status);
+      renderOverview(res.balances);
+      refreshExplorer();
+      showToast(wantEnabled ? "Auto-Provide started." : "Auto-Provide stopped.", true);
+    } catch (err) {
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   function renderOverview(bal) {
@@ -556,6 +597,7 @@
       const kindTd = el("td");
       const labelMap = {
         devnet_grant: "Sandbox Grant",
+        por_reward: "PoR Reward",
         transfer: "Sent",
         provider_bond: "Provider Bond",
       };
@@ -968,6 +1010,9 @@ curl -sS ${base_url}/chat/completions \\
     $("form-send").addEventListener("submit", handleSendSubmit);
     $("form-bond").addEventListener("submit", handleBondSubmit);
     $("form-chat").addEventListener("submit", handleChatSubmit);
+    if ($("btn-toggle-auto-provide")) {
+      $("btn-toggle-auto-provide").addEventListener("click", handleToggleAutoProvide);
+    }
   }
 
   async function bootstrap() {
