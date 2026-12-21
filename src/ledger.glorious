@@ -50,6 +50,8 @@ pub const RETARGET_INTERVAL: u64          = 64u64;                              
 pub const TARGET_BLOCK_TIME_SECS: u64     = 60u64;                                // Target block spacing (60s)
 pub const RETARGET_TARGET_SPAN_SECS: u64  = 3840u64;                              // 60s * 64 = 3840s target retarget window
 pub const MAX_CONSENSUS_BLOCK_BYTES: usize = 900000usize;                         // 900 KiB consensus block cap (< 1 MiB P2P frame cap)
+pub const MAX_CONSENSUS_TX_BYTES: usize    = 800000usize;                         // 800 KiB consensus tx cap (fits in 900 KiB block with coinbase + header + outputs)
+pub const MAX_TX_INPUTS_WALLET: usize      = 96usize;                             // Wallet max inputs per tx (96 * 7896B + overhead < 800 KiB!)
 pub const MAX_CONSENSUS_TXS_PER_BLOCK: usize = 100usize;                          // Hard cap on transactions per block
 pub const MAX_POR_MODEL_BYTES: u64        = 1099511627776u64;                     // 1 TiB u64 overflow guard for total_bytes + CHUNK_SIZE - 1
 pub const MAX_WORKLOAD_CHUNK_BYTES: usize = 1024usize;                            // Max weight chunk bytes so 64 chunk proofs always fit < 131 KiB
@@ -1476,7 +1478,7 @@ pub fn validate_spend_tx(ledger: &Ledger, tx: &Transaction, spend_height: u64) -
     };
     let n_in = Vec::len(&tx.inputs);
     let n_out = Vec::len(&tx.outputs);
-    if(n_in == 0 or { n_out == 0 }) {
+    if(n_in == 0 or { n_out == 0 } or { estimate_tx_serialized_bytes(tx) > MAX_CONSENSUS_TX_BYTES }) {
         return(false, @validate_spend_tx)
     };
 
@@ -1873,11 +1875,43 @@ pub fn encode_por_consensus_proof(expected_num_challenges: u32, proof: &PorProof
     out
 }
 
+// [Astra H4] Retargeting stall prevention: smoothly relax effective PoR eligibility target
+// by doubling per empty 60-second slot (`empty_slots = (block_ts - prev_ts) / 60`), saturating
+// at `u64::MAX` after 64 empty slots so block production can NEVER permanently stall!
+pub fn por_eligibility_effective_target(base_target: u64, prev_ts: u64, block_ts: u64) -> u64 {
+    let max_u64 = 18446744073709551615u64;
+    if(base_target == max_u64) {
+        return(max_u64, @por_eligibility_effective_target)
+    };
+    if(block_ts <= prev_ts) {
+        return(base_target, @por_eligibility_effective_target)
+    };
+    let delta = block_ts - prev_ts;
+    if(delta <= TARGET_BLOCK_TIME_SECS) {
+        return(base_target, @por_eligibility_effective_target)
+    };
+    let empty_slots = delta / TARGET_BLOCK_TIME_SECS;
+    if(empty_slots <= 1u64) {
+        return(base_target, @por_eligibility_effective_target)
+    };
+    let shifts = empty_slots - 1u64;
+    if(shifts >= 64u64) {
+        return(max_u64, @por_eligibility_effective_target)
+    };
+    let shifted = int_shl(base_target as u128, shifts as u128);
+    if(shifted >= (max_u64 as u128)) {
+        max_u64
+    } else {
+        shifted as u64
+    }
+}
+
 pub fn verify_por_consensus_proof(
     ledger: &Ledger,
     prev_beacon_eta: &[u8; 32],
     proposer_pk: &[u8; 32],
     expected_height: u64,
+    block_ts: u64,
     proof_bytes: &Vec<u8>,
 ) -> Bool {
     let total = Vec::len(proof_bytes);
@@ -1961,17 +1995,24 @@ pub fn verify_por_consensus_proof(
         return(false, @verify_por_consensus_proof)
     };
 
-    // A-CRIT-4: Deterministic PoR eligibility check bound to `(prev_beacon_eta || replica_id || proof_hash)`!
+    // A-CRIT-4 & [Astra H4]: Deterministic PoR eligibility check bound to
+    // `(prev_beacon_eta || replica_id || proof_hash [|| block_ts / 60])` with empty-slot target relaxation!
+    let base_target = ledger.por_eligibility_target;
+    let prev_ts = if(ledger.height > 0u64) { ledger.last_timestamp } else { block_ts };
+    let effective_target = por_eligibility_effective_target(base_target, prev_ts, block_ts);
     let proof_hash = b3_hash(Vec::as_slice(proof_bytes));
-    let mut ebuf = Vec::with_capacity(120);
+    let mut ebuf = Vec::with_capacity(128);
     push_ascii_tag(&mut ebuf, "QUOD-POR-ELIG-V1");
     push_bytes32(&mut ebuf, prev_beacon_eta);
     push_bytes32(&mut ebuf, &exp_rid);
     push_bytes32(&mut ebuf, &proof_hash);
+    if(base_target < 18446744073709551615u64) {
+        push_u64_le_buf(&mut ebuf, block_ts / TARGET_BLOCK_TIME_SECS)
+    };
     let elig_h = b3_hash(Vec::as_slice(&ebuf));
     let elig_v = Vec::from_array(elig_h);
     let elig_score = read_u64_le_buf(&elig_v, 0);
-    elig_score <= ledger.por_eligibility_target
+    elig_score <= effective_target
 }
 
 // ---- 2. Block Consensus Proof: `CONSENSUS_KIND_BONDED_VRF` (2u8) ----
@@ -2147,7 +2188,7 @@ pub fn verify_block_consensus_proof(ledger: &Ledger, blk: &Block) -> Bool {
         return(false, @verify_block_consensus_proof)
     };
     if(blk.consensus_kind == CONSENSUS_KIND_POR) {
-        verify_por_consensus_proof(ledger, &ledger.beacon_eta, &blk.header.proposer_pk, blk.header.height, &blk.consensus_proof_bytes)
+        verify_por_consensus_proof(ledger, &ledger.beacon_eta, &blk.header.proposer_pk, blk.header.height, blk.header.timestamp, &blk.consensus_proof_bytes)
     } else if(blk.consensus_kind == CONSENSUS_KIND_BONDED_VRF) {
         verify_bonded_vrf_consensus_proof(ledger, &blk.header.proposer_pk, blk.header.height, &blk.consensus_proof_bytes)
     } else {
@@ -2932,18 +2973,21 @@ pub fn block_difficulty_weight(por_target: u64, consensus_kind: u8) -> u128 {
     }
 }
 
+pub fn estimate_tx_serialized_bytes(tx: &Transaction) -> usize {
+    let mut sz = 45usize;
+    for(0..Vec::len(&tx.inputs)) { k =>
+        let inp = &tx.inputs[k];
+        let slen = Vec::len(&inp.sig);
+        sz = sz + 40usize + slen
+    };
+    sz + Vec::len(&tx.outputs) * TXOUT_SERIALIZED_BYTES
+}
+
 pub fn estimate_block_serialized_bytes(blk: &Block) -> usize {
     // Header(212) + sig_len(4) + sig + kind(1) + cp_len(4) + cp + n_tx(4) + n_sl(4)
     let mut sz = 229usize + Vec::len(&blk.proposer_sig) + Vec::len(&blk.consensus_proof_bytes);
     for(0..Vec::len(&blk.txs)) { i =>
-        let tx = &blk.txs[i];
-        sz = sz + 45usize;
-        for(0..Vec::len(&tx.inputs)) { k =>
-            let inp = &tx.inputs[k];
-            let slen = Vec::len(&inp.sig);
-            sz = sz + 40usize + slen
-        };
-        sz = sz + Vec::len(&tx.outputs) * TXOUT_SERIALIZED_BYTES
+        sz = sz + estimate_tx_serialized_bytes(&blk.txs[i])
     };
     for(0..Vec::len(&blk.slashes)) { i =>
         let sl = &blk.slashes[i];
@@ -2972,7 +3016,12 @@ fn ledger_update_work_and_retarget(
     timestamp: u64,
     consensus_kind: u8,
 ) {
-    let w = block_difficulty_weight(ledger.por_eligibility_target, consensus_kind);
+    let eff_target = if(next_height > 1u64) {
+        por_eligibility_effective_target(ledger.por_eligibility_target, ledger.last_timestamp, timestamp)
+    } else {
+        ledger.por_eligibility_target
+    };
+    let w = block_difficulty_weight(eff_target, consensus_kind);
     ledger.cumulative_work = match(checked_add_u128(ledger.cumulative_work, w)) {
         Some(v) => v,
         None => u128_max()
@@ -3789,12 +3838,13 @@ fn cm_try_promote_best_valid_tip(cm: &mut ChainManager) -> Option<u64> {
     let mut best_tip = cm.active.tip_hash;
 
     for(1..Vec::len(&cm.all_blocks)) { i =>
-        let cand_h = cm.all_blocks[i].header.height;
         let cand_hash = cm.all_hashes[i];
-        // HIGH-4: Only evaluate maximal leaf tips (blocks with no children) that could beat active
-        let could_win = cand_h > best_height
-            or { cand_h == best_height and { best_height >= RETARGET_INTERVAL } and { not(ct_eq_32(&cand_hash, &best_tip)) } };
-        if(not(cm_has_children(cm, &cand_hash)) and { could_win }) {
+        // [Astra H3] Evaluate EVERY non-active maximal leaf tip by full canonical fork choice
+        // (cumulative_work primary, height secondary, first-seen tie-break) with NO height prefilter,
+        // so shorter higher-cumulative-work orphan branches are promoted identically to in-order arrival!
+        if(not(cm_has_children(cm, &cand_hash))
+            and { not(ct_eq_32(&cand_hash, &best_tip)) }
+            and { not(ct_eq_32(&cand_hash, &cm.active.tip_hash)) }) {
             let blk_copy = clone_block(&cm.all_blocks[i]);
             match(trace_lineage_to_genesis(cm, &blk_copy)) {
                 LineageTrace::ReachedGenesis(branch) =>
