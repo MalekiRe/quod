@@ -74,11 +74,14 @@ Quod solves both at once. The work that secures the chain is real AI computation
 ## Quickstart
 
 ```bash
-# Build GPU+CPU node (quod) and CPU-only verifier (quod-cpu)
+# Build GPU+CPU node (quod), CPU-only verifier (quod-cpu), and native desktop tray app (quod-desktop)
 glorious-build build --release
 
-# Launch persistent node, wallet GUI, explorer, and private AI chat
+# Launch persistent node (zero-seed Mainline DHT discovery, wallet GUI, explorer, and private AI chat)
 glorious-build run --release -p quod_cpu -- node
+
+# Launch native Pure-Glorious desktop wallet and taskbar tray app
+glorious-build run --release -p quod_desktop
 
 # Run 3-node local devnet and adversarial checks
 glorious-build run --release -p quod_cpu -- devnet
@@ -87,7 +90,7 @@ glorious-build run --release -p quod_cpu -- devnet
 cd proofs && lake build
 ```
 
-<sub>Run <code>target/bin/quod-cpu --help</code> for keygen, genesis verification, CPU-only proof auditing, governance, P2P, and GPU end-to-end suites.</sub>
+<sub>Run <code>target/bin/quod-cpu --help</code> for keygen, genesis verification, CPU-only proof auditing, governance, P2P, DHT, live testnet, and GPU end-to-end suites. See <a href="docs/OPERATORS.md">docs/OPERATORS.md</a> for production deployment.</sub>
 
 <br />
 
@@ -95,11 +98,13 @@ cd proofs && lake build
 
 | Path | Role |
 | :--- | :--- |
-| [`src/`](src/) | Pure-Glorious node, post-quantum crypto, PoR, Binius Spot-ZK, consensus & QUIC |
-| [`wallet-app/ui/`](wallet-app/ui/) | Static GUI wallet, 24-word recovery, `qod1...` addresses, explorer & AI chat |
-| [`adapters/`](adapters/) | Drop-in `vLLM` / `SGLang` sidecar adapter and parity tests |
+| [`src/`](src/) | Pure-Glorious node, post-quantum crypto, PoR, Binius Spot-ZK, consensus, QUIC & Mainline DHT |
+| [`pkg/quod-desktop/`](pkg/quod-desktop/) | Native Pure-Glorious desktop wallet, taskbar tray app & Linux keyring unlock |
+| [`wallet-app/ui/`](wallet-app/ui/) | Static web wallet, 24-word recovery, `qod1...` addresses, explorer & AI chat |
+| [`adapters/`](adapters/) | Drop-in `vLLM` / `SGLang` sidecar adapter, OpenAI-compatible proxy & parity tests |
+| [`deploy/`](deploy/) | Hardened `systemd` service units for headless nodes, relays & GPU providers |
 | [`genesis/`](genesis/) | Mainnet and fair-launch testnet genesis manifests |
-| [`docs/`](docs/) | Whitepaper, formal specification, and light/dark vector diagrams |
+| [`docs/`](docs/) | Whitepaper, formal specification, operator guide & light/dark vector diagrams |
 | [`proofs/`](proofs/) | Machine-checked Lean 4 economic and soundness proofs |
 
 <br />
