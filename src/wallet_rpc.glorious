@@ -30,7 +30,7 @@ use std::vec::{Vec};
 use hash::{
     b3_hash, b3_keyed, bytes32_zero, ct_eq_32, ct_eq_slice, hex_32,
     os_csprng_bytes, os_csprng_16, os_csprng_24, os_csprng_32, chmod_0600,
-    disable_core_dumps, write_file_atomic_0600,
+    disable_core_dumps, write_file_atomic_0600, fsync_parent_dir,
     zeroize_32, zeroize_vec, zeroize_string_mut,
 };
 use slh_dsa::{NETWORK_MAINNET, NETWORK_TESTNET, SLH_SIG_BYTES};
@@ -43,16 +43,18 @@ use mnemonic::{entropy_to_mnemonic_24, validate_mnemonic_24, is_valid_ascii_pass
 use keyring::{
     keyring_store_password_serial, keyring_load_password_with_serial,
     keyring_clear_serial, keyring_clear_password,
+    keyring_clear_serial_result, keyring_clear_password_result,
 };
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, MAX_BLOCK_TIME_DRIFT_SECS, MIN_BOND_UNBOND_LOCK_BLOCKS,
     COINBASE_MATURITY_BLOCKS, CONSENSUS_KIND_POR, TX_VERSION, MAX_CHAIN_BLOCKS,
-    MAX_CONSENSUS_BLOCK_BYTES, MAX_CONSENSUS_TXS_PER_BLOCK, TXOUT_SERIALIZED_BYTES, MAX_GOV_OP_BYTES,
+    MAX_CONSENSUS_BLOCK_BYTES, MAX_CONSENSUS_TXS_PER_BLOCK, MAX_CONSENSUS_TX_BYTES,
+    MAX_TX_INPUTS_WALLET, MAX_ONCHAIN_REG_ENTRIES, TXOUT_SERIALIZED_BYTES, MAX_GOV_OP_BYTES,
     ONCHAIN_MIN_CURATOR_BOND, ONCHAIN_WL_UNBOND_DELAY,
     ONCHAIN_WL_STATUS_ACTIVE, ONCHAIN_WL_STATUS_INVALIDATED, ONCHAIN_WL_STATUS_RETIRED,
     GOV_OP_PROPOSE_WORKLOAD, GOV_OP_CHALLENGE_WORKLOAD, GOV_OP_RETIRE_WORKLOAD, GOV_OP_REGISTER_POR_REPLICA,
     FRAUD_HASH_MISMATCH, FRAUD_LOW_RANK, FRAUD_SPARSITY, SLASH_REASON_SPOTZK,
-    GenesisConfig, Ledger, Block, Transaction, TxIn, TxOut, BalanceSummary, UtxoEntry,
+    GenesisConfig, Ledger, Block, Transaction, TxIn, TxOut, OutPoint, BalanceSummary, UtxoEntry,
     LedgerPorModel, LedgerPorReplica,
     SlashRecord, GovernanceOp, OnChainWorkload, OnChainVersionBit,
     ChainManager, ChainSubmitResult,
@@ -68,16 +70,17 @@ use ledger::{
     ledger_apply_gov_op, ledger_apply_slash_record, apply_validated_tx,
     verify_slash_record_evidence, compute_spotzk_evidence_hash,
     encode_spotzk_receipt_violation_evidence, encode_spotzk_r2_r3_conflict_evidence,
-    ledger_clone_state, validate_spend_tx, mempool_drain,
+    ledger_clone_state, validate_spend_tx, mempool_drain, mempool_spent_outpoints,
     ledger_compute_workload_id, MAX_SLASH_EVIDENCE_BYTES,
-    chain_manager_new, chain_submit_block, clone_genesis_config, clone_block,
+    chain_manager_new, chain_submit_block, cm_store_block_bounded, clone_genesis_config, clone_block,
     clone_tx, clone_gov_op, clone_slash_record,
     block_header_hash, tx_id, encode_por_consensus_proof,
     push_u32_le_buf, push_u64_le_buf, push_bytes32, read_u32_le_buf,
 };
 use storage::{
-    save_chain_to_disk, load_chain_from_disk, append_block_to_disk,
-    save_por_regs_to_disk, load_por_regs_from_disk,
+    save_chain_to_disk, save_chain_to_disk_force, load_chain_from_disk, load_chain_from_disk_with_por,
+    append_block_to_disk,
+    save_por_regs_to_disk, save_por_regs_v2_to_disk, load_por_regs_from_disk, load_por_regs_v2_from_disk,
     storage_reconstruct_wallet_txs_with_state, storage_append_block_wallet_txs,
     OutpointOwner, OnChainTxSummary,
     TX_KIND_COINBASE, TX_KIND_SEND, TX_KIND_RECEIVE, TX_KIND_BOND, TX_KIND_SELF,
@@ -89,7 +92,9 @@ use binius_cpu_verify::{
     cpu_bb_is_canonical, cpu_decode_fp8_proof, cpu_fp8_matmul_v4_verify,
 };
 use p2p::{
+    P2P_REMOTE_INFER_CLIENT_TIMEOUT_MS, P2P_REMOTE_INFER_BACKEND_TIMEOUT_MS,
     chain_mempool_add_tx_bounded, P2pHelloMsg, encode_p2p_hello,
+    sign_p2p_por_reg, encode_p2p_por_reg,
     P2pInferReqMsg, P2pInferRespMsg, p2p_udp_remote_infer_rpc,
 };
 use genesis_config::{
@@ -102,7 +107,8 @@ use genesis_config::{
 use wallet::{
     Wallet, wallet_generate, wallet_generate_from_mnemonic, wallet_sign_node_binding,
     wallet_address_bech32m, wallet_mlkem_fingerprint, wallet_zeroize,
-    wallet_save, wallet_load, wallet_build_signed_tx, wallet_build_self_bond_tx,
+    wallet_save, wallet_load, wallet_build_signed_tx, wallet_build_signed_tx_excluding,
+    wallet_build_self_bond_tx, wallet_build_self_bond_tx_excluding,
 };
 use sidecar::{
     SidecarState, SidecarResponse, sidecar_state_new, local_deterministic_backend,
@@ -122,6 +128,7 @@ extern "C" {
     fn openat(dirfd: i32, pathname: usize, flags: i32, mode: u32) -> i32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     fn pread(fd: i32, buf: usize, count: usize, offset: i64) -> i64;
+    fn write(fd: i32, buf: usize, count: usize) -> i64;
     fn fsync(fd: i32) -> i32;
     fn close(fd: i32) -> i32;
     fn __errno_location() -> usize;
@@ -201,29 +208,102 @@ fn hex_bytes_lower(bs: &Vec<u8>) -> String {
     match(String::from_utf8(out)) { Ok(s) => s, Err(_) => String::new() }
 }
 
-// [Astra H8] Guaranteed unique non-overwriting keystore backup (`<path>.bak.<ts>.<8-hex-random>`)
-// with verified rename + 0600 permissions + parent directory fsync!
-fn backup_existing_keystore_unique(src_path: &str) -> Bool / {FileMetadata, Clock} {
+// [Astra H8 & R2 H13] Exclusive no-clobber keystore backup (`<path>.bak.<ts>.<8-hex-random>`)
+// created via `openat(AT_FDCWD, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)`,
+// copying the original keystore bytes + `fsync(fd)` + `close(fd)` + `fsync_parent_dir`,
+// NEVER renaming away the original keystore before `wallet_save` succeeds!
+fn backup_existing_keystore_unique(src_path: &str) -> Bool / {Clock} {
+    let mut orig = match(posix_read_all_classified(src_path)) {
+        PosixReadResult::Bytes(v) =>
+            if(Vec::len(&v) == 0usize) {
+                return(false, @backup_existing_keystore_unique)
+            } else { v },
+        _ => return(false, @backup_existing_keystore_unique)
+    };
     let bak_ts = u64_to_decimal_string(now_unix_secs());
+    let mut fd = -1i32;
     let mut chosen = String::new();
     for(0..16) { _ =>
-        if(chosen.len() == 0usize) {
+        if(fd < 0i32) {
             let r4 = os_csprng_bytes(4usize);
             let rhex = hex_bytes_lower(&r4);
             let cand = String::from(src_path) + ".bak." + bak_ts.as_str() + "." + rhex.as_str();
-            if(not(path_exists(cand.as_str()))) {
-                chosen = cand
-            };
+            match(cstr_path_buf(cand.as_str())) {
+                Some(cbuf) =>
+                    // O_WRONLY(1) | O_CREAT(64) | O_EXCL(128) | O_CLOEXEC(524288) = 524481, mode 0600 = 384
+                    let mut open_tries = 0usize;
+                    let mut got_fd = -1i32;
+                    while({ got_fd < 0i32 and { open_tries < 16usize } }) {
+                        got_fd = unsafe {
+                            openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&cbuf))), 524481i32, 384u32)
+                        };
+                        if(got_fd < 0i32) {
+                            let err = unsafe { ptr_read<i64>(__errno_location(), 32) } as i32;
+                            if(err == 4i32) {
+                                open_tries = open_tries + 1usize
+                            } else {
+                                open_tries = 16usize
+                            }
+                        };
+                    };
+                    if(got_fd >= 0i32) {
+                        fd = got_fd;
+                        chosen = cand
+                    };,
+                None => ()
+            }
         };
     };
-    if(chosen.len() == 0usize) {
+    if(fd < 0i32 or { chosen.len() == 0usize }) {
+        zeroize_vec(&mut orig);
         return(false, @backup_existing_keystore_unique)
     };
-    if(not(rename_path(src_path, chosen.as_str()))) {
+    let total = Vec::len(&orig);
+    let mut off = 0usize;
+    let mut eintr_tries = 0usize;
+    let mut write_ok = true;
+    while({ off < total and { write_ok } }) {
+        let addr = ptr_address(ptr_const(Vec::as_mut_ptr(&orig))) + off;
+        let wr = unsafe { write(fd, addr, total - off) };
+        if(wr < 0i64) {
+            let err = unsafe { ptr_read<i64>(__errno_location(), 32) } as i32;
+            if(err == 4i32 and { eintr_tries < 64usize }) {
+                eintr_tries = eintr_tries + 1usize
+            } else {
+                write_ok = false
+            }
+        } else if(wr == 0i64) {
+            write_ok = false
+        } else {
+            off = off + (wr as usize)
+        }
+    };
+    zeroize_vec(&mut orig);
+    if(not(write_ok)) {
+        let _ = unsafe { close(fd) };
+        let _ = unlink_path(chosen.as_str());
+        return(false, @backup_existing_keystore_unique)
+    };
+    let mut sync_rc = -1i32;
+    let mut sync_tries = 0usize;
+    while({ sync_rc < 0i32 and { sync_tries < 16usize } }) {
+        sync_rc = unsafe { fsync(fd) };
+        if(sync_rc < 0i32) {
+            let err = unsafe { ptr_read<i64>(__errno_location(), 32) } as i32;
+            if(err == 4i32) {
+                sync_tries = sync_tries + 1usize
+            } else {
+                sync_tries = 16usize
+            }
+        };
+    };
+    let close_rc = unsafe { close(fd) };
+    if(sync_rc != 0i32 or { close_rc != 0i32 }) {
+        let _ = unlink_path(chosen.as_str());
         return(false, @backup_existing_keystore_unique)
     };
     let _ = chmod_0600(chosen.as_str());
-    fsync_parent_dir_of(chosen.as_str())
+    fsync_parent_dir(chosen.as_str())
 }
 
 // [Astra M14] Classify POSIX read failures into NotFound (ENOENT) vs IoError (EACCES/EMFILE/EIO/etc.)
@@ -359,6 +439,7 @@ pub struct BackendInferResult {
 pub struct RpcTxRecord {
     pub tx_id_hex: String,
     pub kind: String, // "devnet_grant", "transfer", "provider_bond"
+    pub status: String, // "confirmed", "genesis", "pending"
     pub from_address: String,
     pub to_address: String,
     pub amount: u128,
@@ -417,6 +498,7 @@ pub struct WalletRpcState {
     pub auto_provide_enabled: Bool,
     pub auto_provide_model: String,
     pub auto_provide_target_pct: u64,
+    pub auto_provide_target_pct_explicit: Bool,
     pub auto_provide_lock_blocks: u64,
     pub auto_provide_strategy: String,
     pub auto_provide_por_blocks: u64,
@@ -426,6 +508,7 @@ pub struct WalletRpcState {
     pub last_propose_tick_ns: i64,
     pub user_por_pk: [u8; 32],
     pub user_por_replica: Option<SealedReplica>,
+    pub por_signed_envelopes: Vec<([u8; 32], Vec<u8>)>,
     pub pending_gov_ops: Vec<GovernanceOp>,
     pub pending_slashes: Vec<SlashRecord>,
     pub p2p_outbox_blocks: Vec<Block>,
@@ -434,6 +517,7 @@ pub struct WalletRpcState {
     pub p2p_announce_por_needed: Bool,
     pub prov_adv_version: u64,
     pub storage_failed: Bool,
+    pub last_durable_height: u64,
     pub p2p_peers_connected: u64,
     pub p2p_bans_total: u64,
     pub p2p_dos_drops_total: u64,
@@ -1272,18 +1356,103 @@ fn apply_loaded_por_regs_to_ledger(
     };
 }
 
+// [R2 H5/H6] Upsert a durable signed `MSG_P2P_POR_REG` envelope keyed by exact `replica_id`.
+// Returns `true` if newly added or updated.
+pub fn wallet_rpc_upsert_por_signed_envelope(
+    st: &mut WalletRpcState,
+    replica_id: &[u8; 32],
+    frame_bytes: &Vec<u8>
+) -> Bool {
+    if(Vec::len(frame_bytes) == 0usize) {
+        return(false, @wallet_rpc_upsert_por_signed_envelope)
+    };
+    let n = Vec::len(&st.por_signed_envelopes);
+    for(0..n) { i =>
+        if(ct_eq_32(&st.por_signed_envelopes[i].0, replica_id)) {
+            return(false, @wallet_rpc_upsert_por_signed_envelope)
+        };
+    };
+    if(n >= MAX_ONCHAIN_REG_ENTRIES) {
+        return(false, @wallet_rpc_upsert_por_signed_envelope)
+    };
+    Vec::push(&mut st.por_signed_envelopes, (*replica_id, frame_bytes.clone()));
+    true
+}
+
+// [R2 H6] Look up exact signed `MSG_P2P_POR_REG` frame by `replica_id`.
+pub fn wallet_rpc_find_por_signed_envelope(
+    st: &WalletRpcState,
+    replica_id: &[u8; 32]
+) -> Option<Vec<u8>> {
+    for(0..Vec::len(&st.por_signed_envelopes)) { i =>
+        if(ct_eq_32(&st.por_signed_envelopes[i].0, replica_id)) {
+            return(Some(st.por_signed_envelopes[i].1.clone()), @wallet_rpc_find_por_signed_envelope)
+        };
+    };
+    None
+}
+
 pub fn persist_por_regs_checked(st: &mut WalletRpcState) -> Bool / {Console, FileWrite, FileChange, FileMetadata} {
     let cdir = chain_dir_path(st);
-    if(not(save_por_regs_to_disk(
+    if(not(save_por_regs_v2_to_disk(
         cdir.as_str(),
         &st.chain.active.registered_por_models,
-        &st.chain.active.registered_por_replicas
+        &st.chain.active.registered_por_replicas,
+        &st.por_signed_envelopes
     ))) {
-        eprintln(("[quod] CRITICAL: storage persistence failed (por_regs.bin): " + cdir.as_str()).as_str());
+        eprintln(("[quod] CRITICAL: storage persistence failed (por_regs.bin v2): " + cdir.as_str()).as_str());
         st.storage_failed = true;
         return(false, @persist_por_regs_checked)
     };
     true
+}
+
+fn clone_por_models_vec(src: &Vec<LedgerPorModel>) -> Vec<LedgerPorModel> {
+    let mut out: Vec<LedgerPorModel> = Vec::with_capacity(Vec::len(src));
+    for(0..Vec::len(src)) { i =>
+        let m = &src[i];
+        Vec::push(&mut out, LedgerPorModel {
+            model_id: m.model_id,
+            total_bytes: m.total_bytes,
+            total_chunks: m.total_chunks,
+            reg_height: m.reg_height,
+        })
+    };
+    out
+}
+
+fn clone_por_replicas_vec(src: &Vec<LedgerPorReplica>) -> Vec<LedgerPorReplica> {
+    let mut out: Vec<LedgerPorReplica> = Vec::with_capacity(Vec::len(src));
+    for(0..Vec::len(src)) { i =>
+        let r = &src[i];
+        let mut krs: Vec<[u8; 32]> = Vec::with_capacity(Vec::len(&r.key_roots));
+        for(0..Vec::len(&r.key_roots)) { k => Vec::push(&mut krs, r.key_roots[k]) };
+        Vec::push(&mut out, LedgerPorReplica {
+            provider_pk: r.provider_pk,
+            model_id: r.model_id,
+            shard_idx: r.shard_idx,
+            replica_id: r.replica_id,
+            replica_root: r.replica_root,
+            key_roots: krs,
+            reg_height: r.reg_height,
+        })
+    };
+    out
+}
+
+fn resolve_initial_network_str(meta: &WalletPublicMeta, default_net: &str, network_explicit: Bool) -> String / {Console} {
+    if(network_explicit) {
+        if(meta.exists and { meta.network.as_str() != default_net }) {
+            eprintln((String::from("[quod] WARNING: explicit --network ") + default_net
+                + " overrides wallet_meta.json network (" + meta.network.as_str()
+                + "); wallet unlock will report conflict if keystore belongs to another network").as_str())
+        };
+        String::from(default_net)
+    } else if(meta.exists and { meta.network.as_str() == "testnet" or { meta.network.as_str() == "mainnet" } }) {
+        meta.network.clone()
+    } else {
+        String::from(default_net)
+    }
 }
 
 pub fn wallet_rpc_state_init(
@@ -1301,18 +1470,7 @@ pub fn wallet_rpc_state_init(
     let default_net = if(network_arg == "testnet") { "testnet" } else { "mainnet" };
     let (meta, resolved_wpath) = load_wallet_public_meta(datadir, default_net);
     // [Astra M9] When `--network` was explicitly passed on CLI, NEVER let `wallet_meta.json` silently override it!
-    let net_str = if(network_explicit) {
-        if(meta.exists and { meta.network.as_str() != default_net }) {
-            eprintln((String::from("[quod] WARNING: explicit --network ") + default_net
-                + " overrides wallet_meta.json network (" + meta.network.as_str()
-                + "); wallet unlock will report conflict if keystore belongs to another network").as_str())
-        };
-        String::from(default_net)
-    } else if(meta.exists and { meta.network.as_str() == "testnet" or { meta.network.as_str() == "mainnet" } }) {
-        meta.network.clone()
-    } else {
-        String::from(default_net)
-    };
+    let net_str = resolve_initial_network_str(&meta, default_net, network_explicit);
     let is_mainnet = net_str.as_str() == "mainnet";
     let net_id = if(is_mainnet) { NETWORK_MAINNET } else { NETWORK_TESTNET };
 
@@ -1358,19 +1516,32 @@ pub fn wallet_rpc_state_init(
         String::from(datadir) + "/chain_" + net_str.as_str()
     };
 
-    // [Astra H2] Load durable `<chain_dir>/por_regs.bin` BEFORE disk replay; fail closed on None (I/O or corrupt)!
-    let (loaded_por_models, loaded_por_replicas) = match(load_por_regs_from_disk(cdir.as_str())) {
-        Some(pair) => pair,
+    // [Astra H2 & R2 H5/H6] Load durable `<chain_dir>/por_regs.bin` (v2 with signed envelopes)
+    // BEFORE disk replay; fail closed on None (I/O or corrupt)!
+    let (loaded_por_models, loaded_por_replicas, loaded_por_envelopes) = match(load_por_regs_v2_from_disk(cdir.as_str())) {
+        Some(triple) => triple,
         None =>
             eprintln(("[quod] FATAL: por_regs.bin is corrupt or unreadable (refusing to start): " + cdir.as_str()).as_str());
             wallet_zeroize(&mut proposer_wallet);
             return(None, @wallet_rpc_state_init)
     };
 
-    let expected_gen = ledger_new_genesis(&genesis_cfg);
-    let expected_gen_sr = ledger_state_root(&expected_gen);
+    // Prepare bootstrap genesis ledger & PoR registries BEFORE `load_chain_from_disk_with_por`
+    // so BOTH checkpoint-tail and full fallback replay receive all bootstrap PoR models & replicas!
+    let mut boot_gen = ledger_new_genesis(&genesis_cfg);
+    let expected_gen_sr = ledger_state_root(&boot_gen);
+    if(local_sandbox) {
+        register_local_por_on_ledger(&mut boot_gen, &proposer_wallet.slh.pk, &por_tree, &por_replica)
+    } else {
+        let mid = por_tree.model_id.bytes;
+        let _ = ledger_register_por_model(&mut boot_gen, &mid, por_tree.total_bytes, por_tree.total_chunks as u64);
+    };
+    apply_loaded_por_regs_to_ledger(&mut boot_gen, &loaded_por_models, &loaded_por_replicas);
+    let boot_models = clone_por_models_vec(&boot_gen.registered_por_models);
+    let boot_replicas = clone_por_replicas_vec(&boot_gen.registered_por_replicas);
+
     let had_existing_chain = chain_dir_has_existing_data(cdir.as_str());
-    let ledger = match(load_chain_from_disk(cdir.as_str())) {
+    let ledger = match(load_chain_from_disk_with_por(cdir.as_str(), &boot_gen, &boot_models, &boot_replicas)) {
         Some(loaded) =>
             if(loaded.network_id == effective_net_id and { loaded.blocks.len() > 0usize } and { ct_eq_32(&loaded.blocks[0].header.state_root, &expected_gen_sr) }) {
                 loaded
@@ -1387,7 +1558,7 @@ pub fn wallet_rpc_state_init(
                 wallet_zeroize(&mut proposer_wallet);
                 return(None, @wallet_rpc_state_init)
             } else {
-                expected_gen
+                ledger_new_genesis(&genesis_cfg)
             }
     };
     let mut chain = chain_manager_new(clone_genesis_config(&genesis_cfg));
@@ -1397,7 +1568,7 @@ pub fn wallet_rpc_state_init(
         let mid = por_tree.model_id.bytes;
         let _ = ledger_register_por_model(&mut chain.active, &mid, por_tree.total_bytes, por_tree.total_chunks as u64);
     };
-    // [Astra H2 & M1] Checked canonical replay into ChainManager with durable PoR bootstrap registrations
+    // [Astra H2 & R2 H5] Checked canonical replay into ChainManager with durable PoR bootstrap registrations
     // applied onto the replay genesis ledger BEFORE replaying blocks from disk!
     if(ledger.height > 0u64) {
         ledger_copy_registries(&mut chain.active, &ledger);
@@ -1429,13 +1600,18 @@ pub fn wallet_rpc_state_init(
             wallet_zeroize(&mut proposer_wallet);
             return(None, @wallet_rpc_state_init)
         };
-        if(not(save_por_regs_to_disk(cdir.as_str(), &chain.active.registered_por_models, &chain.active.registered_por_replicas))) {
+        if(not(save_por_regs_v2_to_disk(
+            cdir.as_str(),
+            &chain.active.registered_por_models,
+            &chain.active.registered_por_replicas,
+            &loaded_por_envelopes
+        ))) {
             eprintln(("[quod] CRITICAL: storage persistence failed initializing por_regs.bin: " + cdir.as_str()).as_str());
             wallet_zeroize(&mut proposer_wallet);
             return(None, @wallet_rpc_state_init)
         };
     };
-
+    let init_durable_height = ledger.height;
     let mut tok_rand = os_csprng_32();
     let token = hex_32(&tok_rand);
     zeroize_32(&mut tok_rand);
@@ -1503,6 +1679,7 @@ pub fn wallet_rpc_state_init(
         auto_provide_enabled: false,
         auto_provide_model: String::from("TinyStories-8M"),
         auto_provide_target_pct: 50u64,
+        auto_provide_target_pct_explicit: false,
         auto_provide_lock_blocks: 64u64,
         auto_provide_strategy: String::from("Inactive"),
         auto_provide_por_blocks: 0u64,
@@ -1512,6 +1689,7 @@ pub fn wallet_rpc_state_init(
         last_propose_tick_ns: 0i64,
         user_por_pk: bytes32_zero(),
         user_por_replica: None,
+        por_signed_envelopes: loaded_por_envelopes,
         pending_gov_ops: Vec::new(),
         pending_slashes: Vec::new(),
         p2p_outbox_blocks: Vec::new(),
@@ -1520,6 +1698,7 @@ pub fn wallet_rpc_state_init(
         p2p_announce_por_needed: false,
         prov_adv_version: 0u64,
         storage_failed: false,
+        last_durable_height: init_durable_height,
         p2p_peers_connected: 0u64,
         p2p_bans_total: 0u64,
         p2p_dos_drops_total: 0u64,
@@ -1575,8 +1754,10 @@ fn try_keyring_autounlock(st: &mut WalletRpcState) / {Console, FileRead, FileWri
                     rehydrate_wallet_provider_bonds(st);
                     reconstruct_wallet_tx_log(st),
                 None =>
-                    let _ = keyring_clear_serial(kser, wpath.as_str());
-                    st.keyring_serial = 0i32
+                    match(keyring_clear_serial_result(kser, wpath.as_str())) {
+                        Ok(_) => st.keyring_serial = 0i32,
+                        Err(_) => st.keyring_serial = kser
+                    }
             },
         None => ()
     }
@@ -1594,9 +1775,12 @@ pub fn wallet_rpc_check_idle_autolock(st: &mut WalletRpcState) -> Bool / {Clock}
             None => ()
         };
         st.unlocked_wallet = None;
-        let _ = keyring_clear_serial(st.keyring_serial, st.wallet_path.as_str());
-        st.keyring_serial = 0i32;
-        st.keyring_active = false;
+        match(keyring_clear_serial_result(st.keyring_serial, st.wallet_path.as_str())) {
+            Ok(_) =>
+                st.keyring_serial = 0i32;
+                st.keyring_active = false,
+            Err(_) => ()
+        };
         st.auto_provide_enabled = false;
         st.auto_provide_strategy = String::from("Paused (wallet locked)");
         true
@@ -1644,14 +1828,20 @@ pub fn rehydrate_wallet_provider_bonds(st: &mut WalletRpcState) {
     let mut updated = false;
     for(0..st.providers.len()) { i =>
         if(ct_eq_32(&st.providers[i].slh_pk, &pk32)) {
+            // [R2 M9] Preserve manually configured provider model when `auto_provide_enabled == false`!
+            let (eff_model, eff_model_id) = if(st.auto_provide_enabled or { st.providers[i].model.len() == 0usize }) {
+                (model_name.clone(), model_id)
+            } else {
+                (st.providers[i].model.clone(), st.providers[i].model_id)
+            };
             // [Astra M10] Update model + model_id on existing provider entry AND bump prov_adv_version!
-            let changed = st.providers[i].model.as_str() != model_name.as_str()
-                or { not(ct_eq_32(&st.providers[i].model_id, &model_id)) }
+            let changed = st.providers[i].model.as_str() != eff_model.as_str()
+                or { not(ct_eq_32(&st.providers[i].model_id, &eff_model_id)) }
                 or { st.providers[i].bond_amount != bonded_sum }
                 or { st.providers[i].unlock_height != max_unlock }
                 or { st.providers[i].status.as_str() != "active" };
-            st.providers[i].model = model_name.clone();
-            st.providers[i].model_id = model_id;
+            st.providers[i].model = eff_model;
+            st.providers[i].model_id = eff_model_id;
             st.providers[i].bond_amount = bonded_sum;
             st.providers[i].unlock_height = max_unlock;
             st.providers[i].status = String::from("active");
@@ -1738,7 +1928,10 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
         let sub = ledger_block_max_subsidy(&st.chain.active);
         let lock_blks_cb = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
         if(sub > 0u128) {
-            ensure_user_por_replica(st, &pk32);
+            // [R2 H11/H12] Propagate PoR persistence failure immediately — NEVER continue into PoR block production!
+            if(not(ensure_user_por_replica(st, &pk32)) or { st.storage_failed }) {
+                return(false, @wallet_rpc_auto_provide_tick)
+            };
             let cb_unlock = spend_h + lock_blks_cb;
             let mut cb_bond_amt = sub / 10000u128; // 0.01% minimal starter bond
             if(cb_bond_amt == 0u128) { cb_bond_amt = 1u128 };
@@ -1805,6 +1998,7 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
                         Vec::push(&mut st.tx_log, RpcTxRecord {
                             tx_id_hex: hex_32(&tx_id(&blk.txs[0])),
                             kind: String::from("por_reward"),
+                            status: String::from("confirmed"),
                             from_address: String::from("coinbase_por"),
                             to_address: addr.clone(),
                             amount: sub,
@@ -1861,11 +2055,31 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
             peer_bonds[j] = key
         };
 
-        let safe_cap = liquid / 20u128; // never auto-lock more than 5% of liquid balance
+        // [R2 M10] Honor user-configured `st.auto_provide_target_pct` clamped into [1, 20]% when explicitly set;
+        // keep the 0.01% solo starter when no peers exist and `target_pct` is default!
+        let (safe_cap, explicit_target) = if(st.auto_provide_target_pct_explicit) {
+            let eff_pct = if(st.auto_provide_target_pct < 1u64) {
+                1u64
+            } else if(st.auto_provide_target_pct > 20u64) {
+                20u64
+            } else {
+                st.auto_provide_target_pct
+            };
+            let pct_u = eff_pct as u128;
+            let cap_val = (liquid / 100u128) * pct_u + ((liquid % 100u128) * pct_u) / 100u128;
+            (cap_val, true)
+        } else {
+            (liquid / 20u128, false)
+        };
         let mut bond_amt = if(pn > 0usize) {
             let med = peer_bonds[pn / 2usize];
             sizing_reason = String::from("matched ") + u64_to_decimal_string(pn as u64).as_str() + " peer(s)";
             if(safe_cap > 0u128 and { med > safe_cap }) { safe_cap } else { med }
+        } else if(explicit_target) {
+            sizing_reason = u64_to_decimal_string(
+                if(st.auto_provide_target_pct < 1u64) { 1u64 } else if(st.auto_provide_target_pct > 20u64) { 20u64 } else { st.auto_provide_target_pct }
+            ) + "% target bond";
+            if(safe_cap > 0u128) { safe_cap } else { 1u128 }
         } else {
             sizing_reason = String::from("0.01% starter (no peers yet)");
             let tiny = liquid / 10000u128; // 0.01%
@@ -1877,8 +2091,10 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
         let lock_blks = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
 
         if(bond_amt > 0u128) {
+            // [R2 M7] Exclude already-queued mempool outpoints so back-to-back txs never double-spend!
+            let excluded_ops = mempool_spent_outpoints(&st.chain.mempool);
             let tx_opt = match(&mut st.unlocked_wallet) {
-                Some(w) => wallet_build_self_bond_tx(w, &st.chain.active, bond_amt, lock_blks, 0u128),
+                Some(w) => wallet_build_self_bond_tx_excluding(w, &st.chain.active, bond_amt, lock_blks, 0u128, &excluded_ops),
                 None => None
             };
             match(tx_opt) {
@@ -1895,6 +2111,7 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
                                 Vec::push(&mut st.tx_log, RpcTxRecord {
                                     tx_id_hex: tid_hex,
                                     kind: String::from("provider_bond"),
+                                    status: String::from("confirmed"),
                                     from_address: addr.clone(),
                                     to_address: addr.clone(),
                                     amount: bond_amt,
@@ -1933,13 +2150,41 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
 }
 
 // Seal & cache the user's OWN wallet PoR replica (NEVER uses placeholder proposer_wallet!),
-// durably persist `por_regs.bin` ([Astra H2]), AND emit canonical `GOV_OP_REGISTER_POR_REPLICA`!
-pub fn ensure_user_por_replica(st: &mut WalletRpcState, pk32: &[u8; 32]) / {Console, FileWrite, FileChange, FileMetadata} {
+// sign & store durable `MSG_P2P_POR_REG` envelope, durably persist `por_regs.bin` v2 ([Astra H2 & R2 H5/H6/H11/H12]),
+// AND emit canonical `GOV_OP_REGISTER_POR_REPLICA` ONLY AFTER persistence succeeds!
+pub fn ensure_user_por_replica(st: &mut WalletRpcState, pk32: &[u8; 32]) -> Bool / {Console, FileWrite, FileChange, FileMetadata} {
+    if(st.storage_failed) {
+        return(false, @ensure_user_por_replica)
+    };
     let need_seal = st.user_por_replica.is_none() or { not(ct_eq_32(&st.user_por_pk, pk32)) };
     if(need_seal) {
         let rep = seal_sector(&Digest { bytes: *pk32 }, &st.por_tree.model_id, 0u64, &st.por_model_data);
         register_local_por_on_ledger(&mut st.chain.active, pk32, &st.por_tree, &rep);
-        let _ = persist_por_regs_checked(st);
+        // [R2 H5/H6] Sign and store durable `MSG_P2P_POR_REG` envelope keyed by exact `replica_id`!
+        let env_opt = match(&st.unlocked_wallet) {
+            Some(uw) =>
+                if(ct_eq_32(&uw.slh.pk, pk32)) {
+                    let mut found_env: Option<([u8; 32], Vec<u8>)> = None;
+                    for(0..Vec::len(&st.chain.active.registered_por_replicas)) { i =>
+                        let r = &st.chain.active.registered_por_replicas[i];
+                        if(ct_eq_32(&r.provider_pk, pk32) and { ct_eq_32(&r.replica_id, &rep.replica_id.bytes) }) {
+                            let signed = sign_p2p_por_reg(&uw.slh.sk, st.chain.active.network_id, r);
+                            found_env = Some((r.replica_id, encode_p2p_por_reg(&signed)))
+                        };
+                    };
+                    found_env
+                } else { None },
+            None => None
+        };
+        match(&env_opt) {
+            Some((rid, fbytes)) =>
+                let _ = wallet_rpc_upsert_por_signed_envelope(st, rid, fbytes);,
+            None => ()
+        };
+        // [R2 H11/H12] Propagate PoR persistence failure immediately — do NOT queue announcements!
+        if(not(persist_por_regs_checked(st))) {
+            return(false, @ensure_user_por_replica)
+        };
         let mid = st.por_tree.model_id.bytes;
         let rep_ref = &rep;
         let rroot = rep_ref.replica_tree.model_id.bytes;
@@ -1965,7 +2210,8 @@ pub fn ensure_user_por_replica(st: &mut WalletRpcState, pk32: &[u8; 32]) / {Cons
                 let _ = wallet_rpc_queue_gov_op(st, &gop);
                 Vec::push(&mut st.p2p_outbox_gov_ops, gop),
             None => ()
-        }
+        };
+        true
     } else {
         let prev_n_rep = Vec::len(&st.chain.active.registered_por_replicas);
         let prev_n_mod = Vec::len(&st.chain.active.registered_por_models);
@@ -1975,24 +2221,24 @@ pub fn ensure_user_por_replica(st: &mut WalletRpcState, pk32: &[u8; 32]) / {Cons
         };
         if(Vec::len(&st.chain.active.registered_por_replicas) != prev_n_rep
             or { Vec::len(&st.chain.active.registered_por_models) != prev_n_mod }) {
-            let _ = persist_por_regs_checked(st);
-        };
+            persist_por_regs_checked(st)
+        } else {
+            true
+        }
     }
 }
 
-// [Astra H7] Record a locally produced block in ChainManager and durably persist in O(1).
-// Returns `false`, logs CRITICAL, and latches `st.storage_failed = true` if persistence fails!
+// [Astra H7 & R2 H11/H12] Record a locally produced block in ChainManager (bounded!) and durably persist.
+// On failed `append_block_to_disk`, falls back to `save_chain_to_disk_force` (NEVER same-tip shortcut!).
+// Updates `st.last_durable_height` ONLY on success; latches `st.storage_failed = true` on failure!
 pub fn record_produced_block(st: &mut WalletRpcState, blk: &Block) -> Bool / {Console, FileWrite, FileChange, FileMetadata} {
     let bh = block_header_hash(&blk.header);
-    if(st.chain.all_blocks.len() < MAX_CHAIN_BLOCKS) {
-        Vec::push(&mut st.chain.all_blocks, clone_block(blk));
-        Vec::push(&mut st.chain.all_hashes, bh)
-    };
+    let _ = cm_store_block_bounded(&mut st.chain, clone_block(blk), bh);
     let cdir = chain_dir_path(st);
     let ok = if(append_block_to_disk(cdir.as_str(), blk, &st.chain.active)) {
         true
     } else {
-        save_chain_to_disk(cdir.as_str(), &st.chain.active)
+        save_chain_to_disk_force(cdir.as_str(), &st.chain.active)
     };
     if(not(ok)) {
         eprintln(("[quod] CRITICAL: storage persistence failed for block #"
@@ -2001,6 +2247,8 @@ pub fn record_produced_block(st: &mut WalletRpcState, blk: &Block) -> Bool / {Co
         st.storage_failed = true;
         return(false, @record_produced_block)
     };
+    st.last_durable_height = st.chain.active.height;
+    wallet_rpc_reconcile_pending_gov_ops(st);
     true
 }
 
@@ -2032,6 +2280,7 @@ fn summary_to_rpc_tx_record(
     RpcTxRecord {
         tx_id_hex: tid_hex,
         kind: kind_s,
+        status: if(s.block_height == 0u64) { String::from("genesis") } else { String::from("confirmed") },
         from_address: from_s,
         to_address: to_s,
         amount: s.amount,
@@ -2154,6 +2403,57 @@ pub fn wallet_rpc_queue_gov_op(st: &mut WalletRpcState, op: &GovernanceOp) -> Bo
     true
 }
 
+// [R2 M5] Reconcile `st.pending_gov_ops` on every canonical block apply & reorg,
+// removing ops already confirmed or no longer valid against the new tip!
+pub fn wallet_rpc_reconcile_pending_gov_ops(st: &mut WalletRpcState) {
+    let n = st.pending_gov_ops.len();
+    if(n == 0usize) {
+        return((), @wallet_rpc_reconcile_pending_gov_ops)
+    };
+    let next_h = st.chain.active.height + 1u64;
+    let mut scratch = ledger_clone_state(&st.chain.active);
+    for(0..st.chain.mempool.txs.len()) { ti =>
+        let mtx = &st.chain.mempool.txs[ti];
+        if(validate_spend_tx(&scratch, mtx, next_h)) {
+            let mut tmp = ledger_clone_state(&scratch);
+            if(apply_validated_tx(&mut tmp, mtx)) {
+                scratch = tmp
+            };
+        };
+    };
+    let mut kept: Vec<GovernanceOp> = Vec::with_capacity(n);
+    for(0..n) { i =>
+        let op = &st.pending_gov_ops[i];
+        let mut test_s = ledger_clone_state(&scratch);
+        if(ledger_apply_gov_op(&mut test_s, op, next_h)) {
+            scratch = test_s;
+            Vec::push(&mut kept, clone_gov_op(op))
+        };
+    };
+    st.pending_gov_ops = kept
+}
+
+fn tx_has_unlisted_curator_bond(ledger: &Ledger, tx: &Transaction) -> Bool {
+    let z32 = bytes32_zero();
+    for(0..Vec::len(&tx.outputs)) { oi =>
+        let o = &tx.outputs[oi];
+        if(o.is_bond and { not(ct_eq_32(&o.bond_workload_id, &z32)) }) {
+            let mut is_active = false;
+            for(0..Vec::len(&ledger.onchain_workloads)) { wi =>
+                let w = &ledger.onchain_workloads[wi];
+                if(ct_eq_32(&w.workload_id, &o.bond_workload_id)
+                    and { w.status == ONCHAIN_WL_STATUS_ACTIVE }) {
+                    is_active = true
+                };
+            };
+            if(not(is_active)) {
+                return(true, @tx_has_unlisted_curator_bond)
+            };
+        };
+    };
+    false
+}
+
 fn tx_paired_propose_gov_idx(tx: &Transaction, gov_ops: &Vec<GovernanceOp>, gov_used: &Vec<Bool>) -> Option<usize> {
     let z32 = bytes32_zero();
     for(0..Vec::len(&tx.outputs)) { oi =>
@@ -2192,8 +2492,7 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
         Some(w) => (w.slh.pk, wallet_address_bech32m(w, st.is_mainnet)),
         None => return(None, @wallet_rpc_proposer_tick)
     };
-    ensure_user_por_replica(st, &pk32);
-    if(st.storage_failed) {
+    if(not(ensure_user_por_replica(st, &pk32)) or { st.storage_failed }) {
         return(None, @wallet_rpc_proposer_tick)
     };
 
@@ -2332,7 +2631,11 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
                     };
                 } else { () },
             None =>
-                if(Vec::len(&valid_txs) >= max_spend_txs or { est_block_bytes + tx_sz > MAX_CONSENSUS_BLOCK_BYTES }) {
+                // [R2 H10] Defer ANY curator bond tx for a workload NOT yet active on-chain unless its
+                // matching `GOV_OP_PROPOSE_WORKLOAD` is ALSO included in the exact same block!
+                if(tx_has_unlisted_curator_bond(&g_scratch, tx)) {
+                    Vec::push(&mut overflow_txs, clone_tx(tx))
+                } else if(Vec::len(&valid_txs) >= max_spend_txs or { est_block_bytes + tx_sz > MAX_CONSENSUS_BLOCK_BYTES }) {
                     Vec::push(&mut overflow_txs, clone_tx(tx))
                 } else if(validate_spend_tx(&g_scratch, tx, next_h)) {
                     let mut test_s = ledger_clone_state(&g_scratch);
@@ -2509,23 +2812,28 @@ fn switch_state_network(st: &mut WalletRpcState, new_net: &str) -> Bool / {Conso
     new_prop_wallet.network_id = eff_net_id;
     let cdir = st.datadir.clone() + "/chain_sandbox_" + new_net_str.as_str();
 
-    // [Astra H2] Load durable `<chain_dir>/por_regs.bin` BEFORE disk replay; fail closed on None!
-    let (loaded_por_models, loaded_por_replicas) = match(load_por_regs_from_disk(cdir.as_str())) {
-        Some(pair) => pair,
+    // [Astra H2 & R2 H5/H6] Load durable `<chain_dir>/por_regs.bin` v2 BEFORE disk replay; fail closed on None!
+    let (loaded_por_models, loaded_por_replicas, loaded_por_envelopes) = match(load_por_regs_v2_from_disk(cdir.as_str())) {
+        Some(triple) => triple,
         None =>
             eprintln(("[quod] FATAL: por_regs.bin is corrupt or unreadable on network switch: " + cdir.as_str()).as_str());
             wallet_zeroize(&mut new_prop_wallet);
             return(false, @switch_state_network)
     };
 
-    let expected_gen_sr = ledger_state_root(&ledger_new_genesis(&new_genesis_cfg));
+    let mut boot_gen = ledger_new_genesis(&new_genesis_cfg);
+    let expected_gen_sr = ledger_state_root(&boot_gen);
+    register_local_por_on_ledger(&mut boot_gen, &new_prop_wallet.slh.pk, &st.por_tree, &new_por_replica);
+    apply_loaded_por_regs_to_ledger(&mut boot_gen, &loaded_por_models, &loaded_por_replicas);
+    let boot_models = clone_por_models_vec(&boot_gen.registered_por_models);
+    let boot_replicas = clone_por_replicas_vec(&boot_gen.registered_por_replicas);
 
     let mut new_chain = chain_manager_new(clone_genesis_config(&new_genesis_cfg));
     register_local_por_on_ledger(&mut new_chain.active, &new_prop_wallet.slh.pk, &st.por_tree, &new_por_replica);
     apply_loaded_por_regs_to_ledger(&mut new_chain.active, &loaded_por_models, &loaded_por_replicas);
 
     let had_existing = chain_dir_has_existing_data(cdir.as_str());
-    match(load_chain_from_disk(cdir.as_str())) {
+    match(load_chain_from_disk_with_por(cdir.as_str(), &boot_gen, &boot_models, &boot_replicas)) {
         Some(loaded) =>
             if(loaded.network_id == eff_net_id and { loaded.blocks.len() > 0usize } and { ct_eq_32(&loaded.blocks[0].header.state_root, &expected_gen_sr) }) {
                 if(loaded.height > 0u64) {
@@ -2549,35 +2857,42 @@ fn switch_state_network(st: &mut WalletRpcState, new_net: &str) -> Bool / {Conso
                     };
                 };
             } else {
-                // M9: Preserve mismatched chain dir instead of silently overwriting it!
+                // [R2 M4] Preserve mismatched chain dir — ABORT network switch if backup rename fails!
                 let bak = cdir.clone() + ".corrupt." + u64_to_decimal_string(now_unix_secs()).as_str();
                 eprintln(("[quod] WARNING: existing chain dir mismatched genesis; preserving at " + bak.as_str()).as_str());
-                if(rename_path(cdir.as_str(), bak.as_str())) {
-                    if(not(save_chain_to_disk(cdir.as_str(), &new_chain.active))
-                        or { not(save_por_regs_to_disk(cdir.as_str(), &new_chain.active.registered_por_models, &new_chain.active.registered_por_replicas)) }) {
-                        eprintln(("[quod] CRITICAL: storage persistence failed on network switch: " + cdir.as_str()).as_str());
-                        st.storage_failed = true;
-                        wallet_zeroize(&mut new_prop_wallet);
-                        return(false, @switch_state_network)
-                    };
+                if(not(rename_path(cdir.as_str(), bak.as_str()))) {
+                    eprintln(("[quod] CRITICAL: failed to preserve mismatched chain dir (aborting network switch): " + cdir.as_str()).as_str());
+                    wallet_zeroize(&mut new_prop_wallet);
+                    return(false, @switch_state_network)
+                };
+                if(not(save_chain_to_disk_force(cdir.as_str(), &new_chain.active))
+                    or { not(save_por_regs_v2_to_disk(cdir.as_str(), &new_chain.active.registered_por_models, &new_chain.active.registered_por_replicas, &loaded_por_envelopes)) }) {
+                    eprintln(("[quod] CRITICAL: storage persistence failed on network switch: " + cdir.as_str()).as_str());
+                    st.storage_failed = true;
+                    wallet_zeroize(&mut new_prop_wallet);
+                    return(false, @switch_state_network)
                 };
             },
         None =>
             if(had_existing) {
+                // [R2 M4] Preserve unreadable chain dir — ABORT network switch if backup rename fails!
                 let bak = cdir.clone() + ".corrupt." + u64_to_decimal_string(now_unix_secs()).as_str();
                 eprintln(("[quod] WARNING: existing chain dir unreadable; preserving at " + bak.as_str()).as_str());
-                if(rename_path(cdir.as_str(), bak.as_str())) {
-                    if(not(save_chain_to_disk(cdir.as_str(), &new_chain.active))
-                        or { not(save_por_regs_to_disk(cdir.as_str(), &new_chain.active.registered_por_models, &new_chain.active.registered_por_replicas)) }) {
-                        eprintln(("[quod] CRITICAL: storage persistence failed on network switch: " + cdir.as_str()).as_str());
-                        st.storage_failed = true;
-                        wallet_zeroize(&mut new_prop_wallet);
-                        return(false, @switch_state_network)
-                    };
+                if(not(rename_path(cdir.as_str(), bak.as_str()))) {
+                    eprintln(("[quod] CRITICAL: failed to preserve unreadable chain dir (aborting network switch): " + cdir.as_str()).as_str());
+                    wallet_zeroize(&mut new_prop_wallet);
+                    return(false, @switch_state_network)
+                };
+                if(not(save_chain_to_disk_force(cdir.as_str(), &new_chain.active))
+                    or { not(save_por_regs_v2_to_disk(cdir.as_str(), &new_chain.active.registered_por_models, &new_chain.active.registered_por_replicas, &loaded_por_envelopes)) }) {
+                    eprintln(("[quod] CRITICAL: storage persistence failed on network switch: " + cdir.as_str()).as_str());
+                    st.storage_failed = true;
+                    wallet_zeroize(&mut new_prop_wallet);
+                    return(false, @switch_state_network)
                 };
             } else {
-                if(not(save_chain_to_disk(cdir.as_str(), &new_chain.active))
-                    or { not(save_por_regs_to_disk(cdir.as_str(), &new_chain.active.registered_por_models, &new_chain.active.registered_por_replicas)) }) {
+                if(not(save_chain_to_disk_force(cdir.as_str(), &new_chain.active))
+                    or { not(save_por_regs_v2_to_disk(cdir.as_str(), &new_chain.active.registered_por_models, &new_chain.active.registered_por_replicas, &loaded_por_envelopes)) }) {
                     eprintln(("[quod] CRITICAL: storage persistence failed on network switch: " + cdir.as_str()).as_str());
                     st.storage_failed = true;
                     wallet_zeroize(&mut new_prop_wallet);
@@ -2597,8 +2912,10 @@ fn switch_state_network(st: &mut WalletRpcState, new_net: &str) -> Bool / {Conso
     st.por_replica = new_por_replica;
     st.user_por_replica = None;
     st.user_por_pk = bytes32_zero();
+    st.por_signed_envelopes = loaded_por_envelopes;
     st.genesis_cfg = new_genesis_cfg;
     st.chain = new_chain;
+    st.last_durable_height = st.chain.active.height;
     st.providers = make_genesis_providers(want_main, st.network_id);
     st.tx_log = Vec::new();
     st.tx_log_known_outs = Vec::new();
@@ -2709,6 +3026,7 @@ fn ensure_devnet_starter_grant(st: &mut WalletRpcState, recipient_pk: &[u8; 32],
                             Vec::push(&mut st.tx_log, RpcTxRecord {
                                 tx_id_hex: t1_id,
                                 kind: String::from("devnet_grant"),
+                                status: String::from("confirmed"),
                                 from_address: String::from("quod_devnet_faucet"),
                                 to_address: String::from(recipient_addr),
                                 amount: DEVNET_STARTER_LIQUID + DEVNET_STARTER_LOCKED,
@@ -2753,11 +3071,18 @@ fn build_status_json(st: &WalletRpcState) -> String {
         if(st.providers[i].status.as_str() == "active") { active_provs = active_provs + 1usize };
     };
     let unlocked = st.unlocked_wallet.is_some();
+    // [R2 M13] Suppress incompatible locked wallet metadata address when `meta.network != st.network`!
     let w_addr_json = match(&st.unlocked_wallet) {
         Some(w) => jstr(wallet_address_bech32m(w, st.is_mainnet).as_str()),
-        None => if(st.wallet_meta.address.len() > 0usize) { jstr(st.wallet_meta.address.as_str()) } else { String::from("null") }
+        None =>
+            if(st.wallet_meta.address.len() > 0usize and { st.wallet_meta.network.as_str() == st.network.as_str() }) {
+                jstr(st.wallet_meta.address.as_str())
+            } else {
+                String::from("null")
+            }
     };
-    let w_label_json = if(st.wallet_meta.label.len() > 0usize) {
+    let w_label_json = if(st.wallet_meta.label.len() > 0usize
+        and { unlocked or { st.wallet_meta.network.as_str() == st.network.as_str() } }) {
         jstr(st.wallet_meta.label.as_str())
     } else {
         String::from("null")
@@ -2829,9 +3154,21 @@ fn build_status_json(st: &WalletRpcState) -> String {
 }
 
 fn build_tx_rec_json(r: &RpcTxRecord) -> String {
+    let st_val = if(r.status.as_str() == "pending"
+        or { r.status.as_str() == "confirmed" }
+        or { r.status.as_str() == "genesis" }) {
+        r.status.as_str()
+    } else if(r.block_height > 0u64) {
+        "confirmed"
+    } else if(r.kind.as_str() == "genesis") {
+        "genesis"
+    } else {
+        "pending"
+    };
     String::from("{")
         + "\"tx_id\":" + jstr(r.tx_id_hex.as_str()).as_str()
         + ",\"kind\":" + jstr(r.kind.as_str()).as_str()
+        + ",\"status\":" + jstr(st_val).as_str()
         + ",\"from_address\":" + jstr(r.from_address.as_str()).as_str()
         + ",\"to_address\":" + jstr(r.to_address.as_str()).as_str()
         + ",\"amount\":" + jstr(format_quod_decimal(r.amount).as_str()).as_str()
@@ -2896,10 +3233,94 @@ fn build_provider_json(p: &RpcProviderEntry) -> String {
         + "}"
 }
 
+fn mempool_tx_to_wallet_pending_record(
+    st: &WalletRpcState,
+    tx: &Transaction,
+    owner_pk: &[u8; 32],
+    my_addr: &String
+) -> Option<RpcTxRecord> {
+    let tid_hex = hex_32(&tx_id(tx));
+    let l = &st.chain.active;
+    let mut from_owner = false;
+    let mut sender_pk = bytes32_zero();
+    for(0..Vec::len(&tx.inputs)) { ii =>
+        let inp = &tx.inputs[ii];
+        for(0..Vec::len(&l.utxos)) { ui =>
+            let u = &l.utxos[ui];
+            if(ct_eq_32(&u.txid, &inp.prev_txid) and { u.vout == inp.prev_vout }) {
+                if(ct_eq_32(&u.out.owner_pk, owner_pk)) {
+                    from_owner = true
+                } else {
+                    sender_pk = u.out.owner_pk
+                }
+            };
+        };
+    };
+    let mut to_other_sum = 0u128;
+    let mut to_other_pk = bytes32_zero();
+    let mut to_owner_bond_sum = 0u128;
+    let mut to_owner_bond_unlock = 0u64;
+    let mut to_owner_liq_sum = 0u128;
+    for(0..Vec::len(&tx.outputs)) { oi =>
+        let o = &tx.outputs[oi];
+        if(ct_eq_32(&o.owner_pk, owner_pk)) {
+            if(o.is_bond) {
+                to_owner_bond_sum = match(checked_add_u128(to_owner_bond_sum, o.amount)) { Some(v) => v, None => to_owner_bond_sum };
+                if(o.unlock_height > to_owner_bond_unlock) { to_owner_bond_unlock = o.unlock_height };
+            } else {
+                to_owner_liq_sum = match(checked_add_u128(to_owner_liq_sum, o.amount)) { Some(v) => v, None => to_owner_liq_sum };
+            }
+        } else {
+            to_other_sum = match(checked_add_u128(to_other_sum, o.amount)) { Some(v) => v, None => to_other_sum };
+            to_other_pk = o.owner_pk
+        }
+    };
+    if(not(from_owner) and { to_owner_bond_sum == 0u128 } and { to_owner_liq_sum == 0u128 }) {
+        return(None, @mempool_tx_to_wallet_pending_record)
+    };
+    // Preserve memo / timestamp if already recorded in `st.tx_log` when submitted locally
+    let mut memo_s = String::from("Pending in mempool");
+    let mut ts_val = l.last_timestamp;
+    for(0..st.tx_log.len()) { k =>
+        if(st.tx_log[k].tx_id_hex.as_str() == tid_hex.as_str()) {
+            if(st.tx_log[k].memo.len() > 0usize) { memo_s = st.tx_log[k].memo.clone() };
+            if(st.tx_log[k].timestamp > 0u64) { ts_val = st.tx_log[k].timestamp };
+        };
+    };
+    let (kind_s, from_s, to_s, amt_v, unl_v) = if(from_owner and { to_owner_bond_sum > 0u128 }) {
+        (String::from("provider_bond"), my_addr.clone(), my_addr.clone(), to_owner_bond_sum, to_owner_bond_unlock)
+    } else if(from_owner and { to_other_sum > 0u128 }) {
+        (String::from("transfer"), my_addr.clone(), encode_quod_address(&to_other_pk, st.is_mainnet), to_other_sum, 0u64)
+    } else if(from_owner) {
+        (String::from("self_transfer"), my_addr.clone(), my_addr.clone(), to_owner_liq_sum, 0u64)
+    } else {
+        (String::from("receive"), encode_quod_address(&sender_pk, st.is_mainnet), my_addr.clone(), to_owner_liq_sum + to_owner_bond_sum, to_owner_bond_unlock)
+    };
+    Some(RpcTxRecord {
+        tx_id_hex: tid_hex,
+        kind: kind_s,
+        status: String::from("pending"),
+        from_address: from_s,
+        to_address: to_s,
+        amount: amt_v,
+        fee: tx.burn,
+        burn: tx.burn,
+        unlock_height: unl_v,
+        block_height: 0u64,
+        timestamp: ts_val,
+        memo: memo_s,
+    })
+}
+
 fn build_balances_json(st: &WalletRpcState) -> Option<String> {
     let w = match(&st.unlocked_wallet) {
         Some(wal) => wal,
         None => return(None, @build_balances_json)
+    };
+    // [R2 M13] Defensive guard: never display balances/address for a wallet belonging to a different network!
+    let w_is_main = w.network_id != NETWORK_TESTNET and { w.network_id != GENESIS_TESTNET_NETWORK_ID };
+    if(w_is_main != st.is_mainnet) {
+        return(None, @build_balances_json)
     };
     let l = &st.chain.active;
     let addr = wallet_address_bech32m(w, st.is_mainnet);
@@ -2927,19 +3348,48 @@ fn build_balances_json(st: &WalletRpcState) -> Option<String> {
     };
     utxos_json.push_str("]");
 
+    // [R2 M14] Reconcile pending mempool txs for this wallet alongside confirmed/genesis on-chain txs!
     let mut hist_json = String::from("[");
     let mut first_h = true;
-    let ntx = st.tx_log.len();
     let mut emitted = 0usize;
+    let mut emitted_tids: Vec<String> = Vec::new();
+    // 1. Emit active pending mempool txs involving this wallet first (newest pending at top)
+    let nmp = Vec::len(&st.chain.mempool.txs);
+    let mut mi = nmp;
+    while({ mi > 0usize and { emitted < 50usize } }) {
+        mi = mi - 1usize;
+        match(mempool_tx_to_wallet_pending_record(st, &st.chain.mempool.txs[mi], &w.slh.pk, &addr)) {
+            Some(prec) =>
+                if(not(first_h)) { hist_json.push_str(",") };
+                first_h = false;
+                hist_json.push_str(build_tx_rec_json(&prec).as_str());
+                Vec::push(&mut emitted_tids, prec.tx_id_hex);
+                emitted = emitted + 1usize,
+            None => ()
+        }
+    };
+    // 2. Emit confirmed & genesis on-chain txs from `st.tx_log` (skipping stale/duplicate pending entries!)
+    let ntx = st.tx_log.len();
     let mut idx = ntx;
     while({ idx > 0usize and { emitted < 50usize } }) {
         idx = idx - 1usize;
         let rec = &st.tx_log[idx];
-        if(rec.from_address.as_str() == addr.as_str() or { rec.to_address.as_str() == addr.as_str() }) {
-            if(not(first_h)) { hist_json.push_str(",") };
-            first_h = false;
-            hist_json.push_str(build_tx_rec_json(rec).as_str());
-            emitted = emitted + 1usize
+        let is_confirmed_or_genesis = rec.status.as_str() == "confirmed"
+            or { rec.status.as_str() == "genesis" }
+            or { rec.block_height > 0u64 };
+        if(is_confirmed_or_genesis
+            and { rec.from_address.as_str() == addr.as_str() or { rec.to_address.as_str() == addr.as_str() } }) {
+            let mut dup = false;
+            for(0..Vec::len(&emitted_tids)) { ek =>
+                if(emitted_tids[ek].as_str() == rec.tx_id_hex.as_str()) { dup = true };
+            };
+            if(not(dup)) {
+                if(not(first_h)) { hist_json.push_str(",") };
+                first_h = false;
+                hist_json.push_str(build_tx_rec_json(rec).as_str());
+                Vec::push(&mut emitted_tids, rec.tx_id_hex.clone());
+                emitted = emitted + 1usize
+            };
         };
     };
     hist_json.push_str("]");
@@ -3068,6 +3518,7 @@ struct HttpRequest {
     path: String,
     query: String,
     host: String,
+    connection: String,
     x_quod_token: String,
     x_quod_rpc_cookie: String,
     x_quod_challenge: String,
@@ -3120,15 +3571,17 @@ fn write_bounded_with_deadline(
     true
 }
 
-fn send_http_response_extra(
+fn send_http_response_with_conn(
     stream: &mut TcpStream,
     status: u32,
     content_type: &str,
     extra_headers: &str,
     body: &[u8],
+    keep_alive: Bool,
     _unused_deadline_ns: i64
-) / {Net, Clock} {
+) -> Bool / {Net, Clock} {
     let write_deadline_ns = monotonic() + HTTP_REQUEST_DEADLINE_NS;
+    let conn_hdr = if(keep_alive) { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" };
     let hdr = String::from("HTTP/1.1 ") + u64_to_decimal_string(status as u64).as_str()
         + " " + reason_phrase(status) + "\r\n"
         + "X-Content-Type-Options: nosniff\r\n"
@@ -3139,10 +3592,26 @@ fn send_http_response_extra(
         + "Content-Type: " + content_type + "\r\n"
         + extra_headers
         + "Content-Length: " + u64_to_decimal_string(body.len() as u64).as_str() + "\r\n"
-        + "Connection: close\r\n\r\n";
-    if(write_bounded_with_deadline(stream, hdr.as_bytes(), write_deadline_ns) and { body.len() > 0usize }) {
-        let _ = write_bounded_with_deadline(stream, body, write_deadline_ns);
+        + conn_hdr;
+    if(not(write_bounded_with_deadline(stream, hdr.as_bytes(), write_deadline_ns))) {
+        return(false, @send_http_response_with_conn)
     };
+    if(body.len() > 0usize) {
+        write_bounded_with_deadline(stream, body, write_deadline_ns)
+    } else {
+        true
+    }
+}
+
+fn send_http_response_extra(
+    stream: &mut TcpStream,
+    status: u32,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+    deadline_ns: i64
+) / {Net, Clock} {
+    let _ = send_http_response_with_conn(stream, status, content_type, extra_headers, body, false, deadline_ns);
 }
 
 fn send_http_response(
@@ -3178,58 +3647,67 @@ fn send_json_error(stream: &mut TcpStream, status: u32, msg: &str, deadline_ns: 
     send_json(stream, status, body.as_str(), deadline_ns)
 }
 
-// Returns Ok(HttpRequest) or Err(status_code).
+// Returns Ok((HttpRequest, leftover_bytes)) or Err(status_code) (0u32 = clean EOF before any bytes).
 // Enforces hard wall-clock total request deadline (3000 ms) + 500 ms socket timeouts against Slowloris,
 // and strictly validates Host (required, non-duplicate), Content-Length (non-duplicate, overflow-safe),
 // and rejects ANY Transfer-Encoding header.
-fn read_bounded_http_request(stream: &mut TcpStream, deadline_ns: i64) -> Result<HttpRequest, u32> / {Net, Clock} {
+fn read_bounded_http_request_with_prefill(
+    stream: &mut TcpStream,
+    deadline_ns: i64,
+    prefill: &Vec<u8>
+) -> Result<(HttpRequest, Vec<u8>), u32> / {Net, Clock} {
     let _ = TcpStream::set_read_timeout(stream, Some(Duration::from_millis(HTTP_IO_TIMEOUT_MS)));
     let _ = TcpStream::set_write_timeout(stream, Some(Duration::from_millis(HTTP_IO_TIMEOUT_MS)));
 
     let mut raw: Vec<u8> = Vec::with_capacity(4096);
+    for(0..Vec::len(prefill)) { pi => Vec::push(&mut raw, prefill[pi]) };
     let sep = "\r\n\r\n".as_bytes();
-    let mut hdr_end: Option<usize> = None;
+    let mut hdr_end: Option<usize> = find_bytes_sub(&raw, sep);
 
     while({ hdr_end.is_none() }) {
         if(monotonic() > deadline_ns) {
-            return(Err(408u32), @read_bounded_http_request)
+            return(Err(408u32), @read_bounded_http_request_with_prefill)
         };
         if(raw.len() > MAX_HTTP_HEADER_BYTES) {
-            return(Err(413u32), @read_bounded_http_request)
+            return(Err(413u32), @read_bounded_http_request_with_prefill)
         };
         let chunk = match(TcpStream::read(stream, 4096usize)) {
             Ok(c) => c,
             Err(_) =>
                 if(monotonic() > deadline_ns) {
-                    return(Err(408u32), @read_bounded_http_request)
+                    return(Err(408u32), @read_bounded_http_request_with_prefill)
                 } else {
-                    return(Err(400u32), @read_bounded_http_request)
+                    return(Err(400u32), @read_bounded_http_request_with_prefill)
                 }
         };
         if(monotonic() > deadline_ns) {
-            return(Err(408u32), @read_bounded_http_request)
+            return(Err(408u32), @read_bounded_http_request_with_prefill)
         };
         if(chunk.len() == 0usize) {
-            return(Err(400u32), @read_bounded_http_request)
+            if(raw.len() == 0usize) {
+                return(Err(0u32), @read_bounded_http_request_with_prefill)
+            } else {
+                return(Err(400u32), @read_bounded_http_request_with_prefill)
+            }
         };
         if(raw.len() + chunk.len() > MAX_HTTP_TOTAL_BYTES) {
-            return(Err(413u32), @read_bounded_http_request)
+            return(Err(413u32), @read_bounded_http_request_with_prefill)
         };
         for(0..chunk.len()) { i => Vec::push(&mut raw, chunk[i]) };
         hdr_end = find_bytes_sub(&raw, sep)
     };
 
-    let he = match(hdr_end) { Some(p) => p, None => return(Err(400u32), @read_bounded_http_request) };
+    let he = match(hdr_end) { Some(p) => p, None => return(Err(400u32), @read_bounded_http_request_with_prefill) };
     let hdr_str = vec_slice_to_string(&raw, 0usize, he);
     let lines = hdr_str.as_str().split("\r\n");
     if(lines.len() == 0usize) {
-        return(Err(400u32), @read_bounded_http_request)
+        return(Err(400u32), @read_bounded_http_request_with_prefill)
     };
 
     // Parse request line: METHOD TARGET HTTP/1.x
     let req_parts = lines[0].split(" ");
     if(req_parts.len() < 2usize) {
-        return(Err(400u32), @read_bounded_http_request)
+        return(Err(400u32), @read_bounded_http_request_with_prefill)
     };
     let method = String::from(req_parts[0]);
     let target = req_parts[1];
@@ -3242,6 +3720,7 @@ fn read_bounded_http_request(stream: &mut TcpStream, deadline_ns: i64) -> Result
     let mut cl_seen = false;
     let mut host = String::new();
     let mut host_seen = false;
+    let mut connection = String::new();
     let mut x_token = String::new();
     let mut x_rpc_cookie = String::new();
     let mut x_challenge = String::new();
@@ -3257,25 +3736,27 @@ fn read_bounded_http_request(stream: &mut TcpStream, deadline_ns: i64) -> Result
                 let v = trim_ascii(line.slice(c + 1usize, line.len()));
                 if(k.as_str() == "host") {
                     if(host_seen) {
-                        return(Err(400u32), @read_bounded_http_request)
+                        return(Err(400u32), @read_bounded_http_request_with_prefill)
                     };
                     host_seen = true;
                     host = v.clone()
+                } else if(k.as_str() == "connection") {
+                    connection = ascii_lower_string(v.as_str())
                 } else if(k.as_str() == "transfer-encoding") {
                     // Reject ANY Transfer-Encoding header (eliminates CL/TE request smuggling!)
-                    return(Err(400u32), @read_bounded_http_request)
+                    return(Err(400u32), @read_bounded_http_request_with_prefill)
                 } else if(k.as_str() == "content-length") {
                     if(cl_seen) {
-                        return(Err(400u32), @read_bounded_http_request)
+                        return(Err(400u32), @read_bounded_http_request_with_prefill)
                     };
                     cl_seen = true;
                     match(parse_u64_ascii(v.as_str())) {
                         Some(cl) =>
                             if(cl > (MAX_HTTP_TOTAL_BYTES as u64)) {
-                                return(Err(413u32), @read_bounded_http_request)
+                                return(Err(413u32), @read_bounded_http_request_with_prefill)
                             };
                             content_len = cl as usize,
-                        None => return(Err(400u32), @read_bounded_http_request)
+                        None => return(Err(400u32), @read_bounded_http_request_with_prefill)
                     }
                 } else if(k.as_str() == "x-quod-token") {
                     x_token = v.clone()
@@ -3295,16 +3776,16 @@ fn read_bounded_http_request(stream: &mut TcpStream, deadline_ns: i64) -> Result
     };
 
     if(not(host_seen) or { host.len() == 0usize }) {
-        return(Err(400u32), @read_bounded_http_request)
+        return(Err(400u32), @read_bounded_http_request_with_prefill)
     };
 
     let body_start = he + 4usize;
     if(body_start + content_len > MAX_HTTP_TOTAL_BYTES) {
-        return(Err(413u32), @read_bounded_http_request)
+        return(Err(413u32), @read_bounded_http_request_with_prefill)
     };
     while({ raw.len() < body_start + content_len }) {
         if(monotonic() > deadline_ns) {
-            return(Err(408u32), @read_bounded_http_request)
+            return(Err(408u32), @read_bounded_http_request_with_prefill)
         };
         let want = (body_start + content_len) - raw.len();
         let ask = if(want > 8192usize) { 8192usize } else { want };
@@ -3312,28 +3793,34 @@ fn read_bounded_http_request(stream: &mut TcpStream, deadline_ns: i64) -> Result
             Ok(c) => c,
             Err(_) =>
                 if(monotonic() > deadline_ns) {
-                    return(Err(408u32), @read_bounded_http_request)
+                    return(Err(408u32), @read_bounded_http_request_with_prefill)
                 } else {
-                    return(Err(400u32), @read_bounded_http_request)
+                    return(Err(400u32), @read_bounded_http_request_with_prefill)
                 }
         };
         if(monotonic() > deadline_ns) {
-            return(Err(408u32), @read_bounded_http_request)
+            return(Err(408u32), @read_bounded_http_request_with_prefill)
         };
         if(chunk.len() == 0usize) {
-            return(Err(400u32), @read_bounded_http_request)
+            return(Err(400u32), @read_bounded_http_request_with_prefill)
         };
         for(0..chunk.len()) { i => Vec::push(&mut raw, chunk[i]) }
     };
 
     let mut body = Vec::with_capacity(content_len);
     for(0..content_len) { i => Vec::push(&mut body, raw[body_start + i]) };
+    let consumed = body_start + content_len;
+    let mut leftover = Vec::new();
+    if(raw.len() > consumed) {
+        for(consumed..raw.len()) { i => Vec::push(&mut leftover, raw[i]) };
+    };
 
-    Ok(HttpRequest {
+    Ok((HttpRequest {
         method: method,
         path: path,
         query: query,
         host: host,
+        connection: connection,
         x_quod_token: x_token,
         x_quod_rpc_cookie: x_rpc_cookie,
         x_quod_challenge: x_challenge,
@@ -3341,7 +3828,7 @@ fn read_bounded_http_request(stream: &mut TcpStream, deadline_ns: i64) -> Result
         origin: origin,
         sec_fetch_site: sec_fetch_site,
         body: body,
-    })
+    }, leftover))
 }
 
 fn is_valid_challenge_hex(s: &str) -> Bool {
@@ -3629,9 +4116,9 @@ fn handle_wallet_create_or_restore(
         return((), @handle_wallet_create_or_restore)
     };
 
-    // [Astra H8] On `force_overwrite`, create a guaranteed unique non-overwriting backup
-    // `<path>.bak.<ts>.<8-hex-random>` with verified rename + 0600 + parent dir fsync BEFORE
-    // clearing previous wallet state or writing the replacement keystore! Abort with HTTP 500 on failure!
+    // [Astra H8 & R2 H13] On `force_overwrite`, create an exclusive no-clobber backup
+    // `<path>.bak.<ts>.<8-hex-random>` via `openat(O_WRONLY | O_CREAT | O_EXCL, 0600)` + copy +
+    // `fsync` + `fsync_parent_dir` WITHOUT renaming away the original keystore!
     if(already_exists and { force_overwrite }) {
         if(path_exists(target_wpath.as_str())) {
             if(not(backup_existing_keystore_unique(target_wpath.as_str()))) {
@@ -3651,21 +4138,69 @@ fn handle_wallet_create_or_restore(
         };
     };
 
-    // [Astra M11] Zeroize previous wallet, revoke previous kernel keyring serial, and reset
-    // Auto-Provide + wallet tx log state cleanly before installing the new wallet!
+    // [R2 M12] If an active remembered credential exists in kernel keyring, revoke it BEFORE
+    // committing wallet replacement; retain `st.keyring_serial` and abort on real revocation error!
+    if(st.keyring_active or { st.keyring_serial > 0i32 }) {
+        match(keyring_clear_serial_result(st.keyring_serial, cur_wpath.as_str())) {
+            Ok(_) =>
+                if(cur_wpath.as_str() != target_wpath.as_str()) {
+                    match(keyring_clear_password_result(target_wpath.as_str())) {
+                        Ok(_) =>
+                            st.keyring_serial = 0i32;
+                            st.keyring_active = false,
+                        Err(_) =>
+                            zeroize_string_mut(&mut password);
+                            wallet_zeroize(&mut w);
+                            send_json_error(stream, 500u32, "Failed to revoke active keyring credential for target wallet; aborting replacement", deadline_ns);
+                            return((), @handle_wallet_create_or_restore)
+                    }
+                } else {
+                    st.keyring_serial = 0i32;
+                    st.keyring_active = false
+                },
+            Err(_) =>
+                zeroize_string_mut(&mut password);
+                wallet_zeroize(&mut w);
+                send_json_error(stream, 500u32, "Failed to revoke active keyring credential; aborting wallet replacement", deadline_ns);
+                return((), @handle_wallet_create_or_restore)
+        }
+    } else {
+        let _ = keyring_clear_password_result(cur_wpath.as_str());
+        if(cur_wpath.as_str() != target_wpath.as_str()) {
+            let _ = keyring_clear_password_result(target_wpath.as_str());
+        };
+    };
+
+    // [R2 H13] Atomically save the new keystore FIRST (tmp + fsync + rename + parent-fsync).
+    // ONLY AFTER `wallet_save` succeeds, swap/reset runtime wallet state! If `wallet_save` fails,
+    // both the original keystore AND the live runtime wallet state remain 100% intact!
+    let save_ok = wallet_save(target_wpath.as_str(), &w, password.as_str());
+    zeroize_string_mut(&mut password);
+    if(not(save_ok)) {
+        wallet_zeroize(&mut w);
+        send_json_error(stream, 500u32, "Failed to persist encrypted 0600 keystore", deadline_ns);
+        return((), @handle_wallet_create_or_restore)
+    };
+
+    // [Astra M11 & R2 M11] Zeroize previous wallet, remove former local non-sim provider entries,
+    // bump `st.prov_adv_version`, and reset Auto-Provide + wallet tx log state cleanly!
     match(&mut st.unlocked_wallet) {
         Some(prev) => wallet_zeroize(prev),
         None => ()
     };
     st.unlocked_wallet = None;
-    let _ = keyring_clear_serial(st.keyring_serial, cur_wpath.as_str());
-    if(cur_wpath.as_str() != target_wpath.as_str()) {
-        let _ = keyring_clear_password(target_wpath.as_str());
+    let mut pi = 0usize;
+    while({ pi < st.providers.len() }) {
+        if(st.providers[pi].remote_addr.len() == 0usize and { st.providers[pi].sim_wallet.is_none() }) {
+            Vec::swap_remove(&mut st.providers, pi);
+            ()
+        } else {
+            pi = pi + 1usize
+        }
     };
-    st.keyring_serial = 0i32;
-    st.keyring_active = false;
     st.auto_provide_enabled = false;
     st.auto_provide_model = String::new();
+    st.auto_provide_target_pct_explicit = false;
     st.auto_provide_strategy = String::from("Inactive");
     st.auto_provide_last_tick_ns = 0i64;
     st.user_por_pk = bytes32_zero();
@@ -3676,14 +4211,6 @@ fn handle_wallet_create_or_restore(
     st.tx_log_synced_pk = bytes32_zero();
     st.tx_log_initialized = false;
     st.prov_adv_version = st.prov_adv_version + 1u64;
-
-    let save_ok = wallet_save(target_wpath.as_str(), &w, password.as_str());
-    zeroize_string_mut(&mut password);
-    if(not(save_ok)) {
-        wallet_zeroize(&mut w);
-        send_json_error(stream, 500u32, "Failed to persist encrypted 0600 keystore", deadline_ns);
-        return((), @handle_wallet_create_or_restore)
-    };
     st.wallet_path = target_wpath;
     st.failed_unlock_attempts = 0u32;
     st.unlock_cooldown_until_ns = 0i64;
@@ -3769,9 +4296,12 @@ fn finish_wallet_unlock(
                 st.keyring_active = false
         }
     } else {
-        let _ = keyring_clear_serial(st.keyring_serial, wpath);
-        st.keyring_serial = 0i32;
-        st.keyring_active = false
+        match(keyring_clear_serial_result(st.keyring_serial, wpath)) {
+            Ok(_) =>
+                st.keyring_serial = 0i32;
+                st.keyring_active = false,
+            Err(_) => ()
+        }
     };
 
     ensure_devnet_starter_grant(st, &pk32, addr.as_str());
@@ -3849,9 +4379,14 @@ fn handle_wallet_lock(st: &mut WalletRpcState, stream: &mut TcpStream, deadline_
         None => ()
     };
     st.unlocked_wallet = None;
-    let cleared = keyring_clear_serial(st.keyring_serial, st.wallet_path.as_str());
-    st.keyring_serial = 0i32;
-    st.keyring_active = false;
+    // [R2 M12] Retain `st.keyring_serial` if kernel revocation returns a real error (not `-ENOKEY`)!
+    let cleared = match(keyring_clear_serial_result(st.keyring_serial, st.wallet_path.as_str())) {
+        Ok(was_cleared) =>
+            st.keyring_serial = 0i32;
+            st.keyring_active = false;
+            was_cleared,
+        Err(_) => false
+    };
     st.auto_provide_enabled = false;
     st.auto_provide_strategy = String::from("Paused (wallet locked)");
     let body = String::from("{\"locked\":true,\"unlocked\":false,\"keyring_cleared\":") + jbool(cleared) + "}";
@@ -3880,9 +4415,13 @@ fn handle_provide_auto(
     if(st.auto_provide_model.as_str() != prev_model.as_str()) {
         st.prov_adv_version = st.prov_adv_version + 1u64
     };
-    let pct_in = json_get_u64(body, "target_pct", st.auto_provide_target_pct);
-    if(pct_in >= 10u64 and { pct_in <= 80u64 }) {
-        st.auto_provide_target_pct = pct_in
+    // [R2 M10] Clamp explicitly user-supplied `target_pct` into [1, 20]% and honor it in sizing!
+    match(json_get_u64_strict(body, "target_pct")) {
+        Some(pct_raw) =>
+            let clamped = if(pct_raw < 1u64) { 1u64 } else if(pct_raw > 20u64) { 20u64 } else { pct_raw };
+            st.auto_provide_target_pct = clamped;
+            st.auto_provide_target_pct_explicit = true,
+        None => ()
     };
     let lock_in = json_get_u64(body, "lock_blocks", st.auto_provide_lock_blocks);
     if(lock_in >= MIN_BOND_UNBOND_LOCK_BLOCKS and { lock_in <= 525600u64 }) {
@@ -3956,10 +4495,12 @@ fn handle_tx_send(
             send_json_error(stream, 400u32, "Block height overflow", deadline_ns);
             return((), @handle_tx_send)
     };
+    // [R2 M7] Exclude already-spent mempool outpoints so back-to-back sends never double-spend!
+    let excluded_ops = mempool_spent_outpoints(&st.chain.mempool);
     let (from_addr, tx_opt) = match(&mut st.unlocked_wallet) {
         Some(w) =>
             let fa = wallet_address_bech32m(w, st.is_mainnet);
-            let t = wallet_build_signed_tx(w, &st.chain.active, &dest_pk, amount, next_h, false, burn);
+            let t = wallet_build_signed_tx_excluding(w, &st.chain.active, &dest_pk, amount, next_h, false, burn, &excluded_ops);
             (fa, t),
         None => (String::new(), None)
     };
@@ -3984,6 +4525,7 @@ fn handle_tx_send(
         let rec = RpcTxRecord {
             tx_id_hex: tid_hex,
             kind: String::from("transfer"),
+            status: String::from("confirmed"),
             from_address: from_addr,
             to_address: canon_to,
             amount: amount,
@@ -4014,6 +4556,7 @@ fn handle_tx_send(
         let rec = RpcTxRecord {
             tx_id_hex: tid_hex,
             kind: String::from("transfer"),
+            status: String::from("pending"),
             from_address: from_addr,
             to_address: canon_to,
             amount: amount,
@@ -4105,10 +4648,12 @@ fn handle_tx_bond(
     };
 
     let burn = fee;
+    // [R2 M7] Exclude already-spent mempool outpoints so back-to-back bonds never double-spend!
+    let excluded_ops = mempool_spent_outpoints(&st.chain.mempool);
     let (from_addr, tx_opt, pk32, iroh_id, kem_ek_pub) = match(&mut st.unlocked_wallet) {
         Some(w) =>
             let fa = wallet_address_bech32m(w, st.is_mainnet);
-            let t = wallet_build_self_bond_tx(w, &st.chain.active, amount, lock_blocks, burn);
+            let t = wallet_build_self_bond_tx_excluding(w, &st.chain.active, amount, lock_blocks, burn, &excluded_ops);
             (fa, t, w.slh.pk, w.iroh_node_id, w.kem.ek.clone()),
         None => (String::new(), None, bytes32_zero(), bytes32_zero(), Vec::new())
     };
@@ -4188,6 +4733,7 @@ fn handle_tx_bond(
     let rec = RpcTxRecord {
         tx_id_hex: tid_hex,
         kind: String::from("provider_bond"),
+        status: if(is_pending) { String::from("pending") } else { String::from("confirmed") },
         from_address: from_addr.clone(),
         to_address: from_addr,
         amount: amount,
@@ -4460,6 +5006,14 @@ fn run_local_provider_pq_inference(
     req: &sidecar::PqInferRequest,
     backend_timeout_ms: u64
 ) -> Option<(SidecarResponse, u64, u64, u64, String, u64, u64, Bool)> / {Net} {
+    if(pidx >= st.providers.len()) {
+        return(None, @run_local_provider_pq_inference)
+    };
+    // [R2 H16] Enforce authoritative provider `model_id` binding: reject mismatched/stale requests!
+    let auth_model_id = st.providers[pidx].model_id;
+    if(not(ct_eq_32(model_id, &auth_model_id)) or { not(ct_eq_32(&req.model_id, &auth_model_id)) }) {
+        return(None, @run_local_provider_pq_inference)
+    };
     let height = st.chain.active.height;
     let model_name = st.providers[pidx].model.clone();
     let backend_url = st.backend_url.clone();
@@ -4468,9 +5022,10 @@ fn run_local_provider_pq_inference(
     let sid_hex = hex_32(&req.session_id);
 
     // 1. Decrypt request strictly inside provider's ML-KEM-768 + XChaCha20-Poly1305 session
+    //    bound to authoritative `prov.model_id`!
     let mut dec_sess = if(has_sim) {
         match(&st.providers[pidx].sim_wallet) {
-            Some(sw) => match(sidecar_begin_pq_session(&mut st.sidecar_state, sw, model_id, req)) {
+            Some(sw) => match(sidecar_begin_pq_session(&mut st.sidecar_state, sw, &auth_model_id, req)) {
                 Some(s) => s,
                 None => return(None, @run_local_provider_pq_inference)
             },
@@ -4480,7 +5035,7 @@ fn run_local_provider_pq_inference(
         match(&st.unlocked_wallet) {
             Some(uw) =>
                 if(ct_eq_32(&uw.slh.pk, prov_slh_pk)) {
-                    match(sidecar_begin_pq_session(&mut st.sidecar_state, uw, model_id, req)) {
+                    match(sidecar_begin_pq_session(&mut st.sidecar_state, uw, &auth_model_id, req)) {
                         Some(s) => s,
                         None => return(None, @run_local_provider_pq_inference)
                     }
@@ -4529,7 +5084,7 @@ fn run_local_provider_pq_inference(
         }
     } else if(st.local_sandbox) {
         let cfg = local_deterministic_backend(model_name.as_str(), max_tokens);
-        let toks = sidecar::run_backend_generate_tokens(&cfg, model_id, &dec_sess.prompt_plain);
+        let toks = sidecar::run_backend_generate_tokens(&cfg, &auth_model_id, &dec_sess.prompt_plain);
         c_toks = toks.len() as u64;
         toks
     } else {
@@ -4613,7 +5168,10 @@ fn run_provider_pq_inference_full(
                 client_pk: req.client_pk,
             },
         };
-        let resp = match(p2p_udp_remote_infer_rpc(remote_addr.as_str(), &hello_frame, &rpc_req, 8000u64)) {
+        // [R2 M16] 35s client remote inference deadline (10s above provider's 25s backend execution timeout!)
+        let resp = match(p2p_udp_remote_infer_rpc(
+            remote_addr.as_str(), &hello_frame, &rpc_req, P2P_REMOTE_INFER_CLIENT_TIMEOUT_MS
+        )) {
             Some(r) => r,
             None => return(None, @run_provider_pq_inference_full)
         };
@@ -4663,6 +5221,12 @@ pub fn handle_p2p_inbound_infer_req(
         Some(i) => i,
         None => return(fail_resp, @handle_p2p_inbound_infer_req)
     };
+    // [R2 H16] Reject stale or mismatched model_id requests before executing local provider!
+    let auth_model_id = st.providers[pidx].model_id;
+    if(not(ct_eq_32(&req_msg.model_id, &auth_model_id))
+        or { not(ct_eq_32(&req_msg.pq_req.model_id, &auth_model_id)) }) {
+        return(fail_resp, @handle_p2p_inbound_infer_req)
+    };
     // Strictly validate inbound temperature & classify mode (prevents JSON injection & T=0 spoofing!)
     let (canon_temp, is_zero) = match(validate_temperature_str(req_msg.temperature.as_str())) {
         Some(pair) => pair,
@@ -4680,10 +5244,10 @@ pub fn handle_p2p_inbound_infer_req(
     };
 
     let max_toks = if(req_msg.max_tokens == 0u32) { 64u32 } else if(req_msg.max_tokens > 512u32) { 512u32 } else { req_msg.max_tokens };
-    // Enforce 30s timeout on remote-triggered backend forwarding!
+    // [R2 M16] 25s provider backend execution timeout (reserving 10s for transport & response delivery inside client's 35s deadline!)
     match(run_local_provider_pq_inference(
-        st, pidx, &req_msg.model_id, &local_pk, max_toks,
-        effective_mode, canon_temp.as_str(), &req_msg.pq_req, 30000u64
+        st, pidx, &auth_model_id, &local_pk, max_toks,
+        effective_mode, canon_temp.as_str(), &req_msg.pq_req, P2P_REMOTE_INFER_BACKEND_TIMEOUT_MS
     )) {
         Some((sc_resp, surp, p_toks, c_toks, trace_id, audit_tl, audit_tp, has_audit_t)) =>
             let beacon_hex = hex_32(&st.chain.active.beacon_eta);
@@ -4713,6 +5277,16 @@ fn is_provider_selectable(st: &WalletRpcState, idx: usize) -> Bool {
     let p = &st.providers[idx];
     if(p.status.as_str() != "active") {
         return(false, @is_provider_selectable)
+    };
+    // [R2 M11] Local non-sim providers MUST match the currently unlocked wallet's SLH-DSA pk!
+    if(p.remote_addr.len() == 0usize and { p.sim_wallet.is_none() }) {
+        let owns_local = match(&st.unlocked_wallet) {
+            Some(uw) => ct_eq_32(&uw.slh.pk, &p.slh_pk),
+            None => false
+        };
+        if(not(owns_local)) {
+            return(false, @is_provider_selectable)
+        };
     };
     if(st.local_sandbox) {
         p.bond_amount > 0u128
@@ -5723,6 +6297,21 @@ fn run_spot_zk_audit_inner(
         reason = String::from("verifiable QSZK fraud evidence submitted")
     };
 
+    // [R2 M15] Refuse to report a vacuous audit pass when NO matching session trace, supplied Binius
+    // proof, OR QSZK fraud evidence was actually verified — NEVER increment `audits_passed_total`!
+    if(not(proof_checked) and { not(trace_checked) } and { qszk_ev_opt.is_none() }) {
+        return(String::from("{")
+            + "\"ok\":false"
+            + ",\"not_auditable\":true"
+            + ",\"error\":\"no_verifiable_session_or_proof\""
+            + ",\"passed\":false"
+            + ",\"epoch_id\":" + u64_to_decimal_string(target_epoch).as_str()
+            + ",\"audits_passed_total\":" + u64_to_decimal_string(st.audits_passed_total).as_str()
+            + ",\"audits_failed_total\":" + u64_to_decimal_string(st.audits_failed_total).as_str()
+            + ",\"audits_slashed_total\":" + u64_to_decimal_string(st.audits_slashed_total).as_str()
+            + "}", @run_spot_zk_audit_inner)
+    };
+
     if(binius_ok) {
         st.audits_passed_total = st.audits_passed_total + 1u64;
         match(rec_idx_opt) {
@@ -5843,13 +6432,28 @@ fn handle_audit_run(
 // On-Chain Governance RPC Endpoints (`/api/gov/workloads`, `/propose`, `/challenge`)
 // ============================================================================
 
+fn outpoint_is_excluded(excluded: &Vec<OutPoint>, txid: &[u8; 32], vout: u32) -> Bool {
+    for(0..Vec::len(excluded)) { i =>
+        if(excluded[i].vout == vout and { ct_eq_32(&excluded[i].txid, txid) }) {
+            return(true, @outpoint_is_excluded)
+        };
+    };
+    false
+}
+
+// [R2 M6 & M7] Hardened curator bond tx builder:
+//   - Excludes already-spent mempool outpoints (`excluded_outpoints`)
+//   - Selects largest-spendable-UTXO-first (prevents dust fragmentation)
+//   - Enforces `MAX_TX_INPUTS_WALLET` (96) input cap
+//   - Enforces BOTH pre-sign and post-sign `MAX_CONSENSUS_TX_BYTES` (800 KiB) cap!
 fn build_curator_bond_tx(
     w: &mut Wallet,
     ledger: &Ledger,
     workload_id: &[u8; 32],
     bond_amount: u128,
     lock_blocks: u64,
-    burn: u128
+    burn: u128,
+    excluded_outpoints: &Vec<OutPoint>
 ) -> Option<Transaction> {
     if(bond_amount == 0u128 or { ledger.height == 18446744073709551615u64 }) {
         return(None, @build_curator_bond_tx)
@@ -5870,26 +6474,59 @@ fn build_curator_bond_tx(
         None => return(None, @build_curator_bond_tx)
     };
     let owned = ledger_utxos_for_owner(ledger, &w.slh.pk);
-    let mut ins: Vec<TxIn> = Vec::new();
-    let mut gathered = 0u128;
+    // Keep top `MAX_TX_INPUTS_WALLET` (96) largest spendable, non-excluded UTXOs (descending by amount)
+    let mut best_idxs: Vec<usize> = Vec::with_capacity(MAX_TX_INPUTS_WALLET);
     for(0..Vec::len(&owned)) { i =>
-        if(gathered < needed) {
-            let e = &owned[i];
-            if(ledger_utxo_is_spendable(ledger, &e.out, next_h)) {
-                let ng = match(checked_add_u128(gathered, e.out.amount)) {
-                    Some(v) => v,
-                    None => return(None, @build_curator_bond_tx)
+        let e = &owned[i];
+        if(ledger_utxo_is_spendable(ledger, &e.out, next_h)
+            and { not(outpoint_is_excluded(excluded_outpoints, &e.txid, e.vout)) }) {
+            let amt = e.out.amount;
+            let blen = Vec::len(&best_idxs);
+            let mut ins_pos = blen;
+            for(0..blen) { j =>
+                if(ins_pos == blen and { amt > owned[best_idxs[j]].out.amount }) {
+                    ins_pos = j
                 };
-                Vec::push(&mut ins, TxIn {
-                    prev_txid: e.txid,
-                    prev_vout: e.vout,
-                    sig: Vec::new(),
-                });
-                gathered = ng
+            };
+            if(ins_pos < MAX_TX_INPUTS_WALLET) {
+                if(blen < MAX_TX_INPUTS_WALLET) {
+                    Vec::push(&mut best_idxs, i);
+                    let mut k = blen;
+                    while({ k > ins_pos }) {
+                        best_idxs[k] = best_idxs[k - 1usize];
+                        k = k - 1usize
+                    };
+                    best_idxs[ins_pos] = i
+                } else {
+                    let mut k = MAX_TX_INPUTS_WALLET - 1usize;
+                    while({ k > ins_pos }) {
+                        best_idxs[k] = best_idxs[k - 1usize];
+                        k = k - 1usize
+                    };
+                    best_idxs[ins_pos] = i
+                }
             };
         };
     };
-    if(gathered < needed or { Vec::len(&ins) == 0usize }) {
+
+    let mut ins: Vec<TxIn> = Vec::new();
+    let mut gathered = 0u128;
+    for(0..Vec::len(&best_idxs)) { j =>
+        if(gathered < needed and { Vec::len(&ins) < MAX_TX_INPUTS_WALLET }) {
+            let e = &owned[best_idxs[j]];
+            let ng = match(checked_add_u128(gathered, e.out.amount)) {
+                Some(v) => v,
+                None => return(None, @build_curator_bond_tx)
+            };
+            Vec::push(&mut ins, TxIn {
+                prev_txid: e.txid,
+                prev_vout: e.vout,
+                sig: Vec::new(),
+            });
+            gathered = ng
+        };
+    };
+    if(gathered < needed or { Vec::len(&ins) == 0usize } or { Vec::len(&ins) > MAX_TX_INPUTS_WALLET }) {
         return(None, @build_curator_bond_tx)
     };
     let mut outs: Vec<TxOut> = Vec::new();
@@ -5910,6 +6547,14 @@ fn build_curator_bond_tx(
             bond_workload_id: bytes32_zero(),
         })
     };
+    // Pre-sign serialized size check before advancing nonce or spending SLH-DSA signing effort!
+    let est_signed_bytes = 45usize
+        + Vec::len(&ins) * (40usize + SLH_SIG_BYTES)
+        + Vec::len(&outs) * TXOUT_SERIALIZED_BYTES;
+    if(est_signed_bytes > MAX_CONSENSUS_TX_BYTES) {
+        return(None, @build_curator_bond_tx)
+    };
+
     let tx_nonce = w.nonce_counter;
     w.nonce_counter = w.nonce_counter + 1u64;
     let opt = os_csprng_16();
@@ -5923,6 +6568,9 @@ fn build_curator_bond_tx(
         nonce: tx_nonce,
     };
     sign_transaction_all_inputs(&mut tx, &w.slh, &opt);
+    if(estimate_tx_serialized_bytes(&tx) > MAX_CONSENSUS_TX_BYTES) {
+        return(None, @build_curator_bond_tx)
+    };
     Some(tx)
 }
 
@@ -6053,13 +6701,14 @@ fn handle_gov_propose(
     let next_h = st.chain.active.height + 1u64;
     let opt_r = os_csprng_16();
 
-    // Check if dedicated curator bond UTXO already exists; otherwise build & sign one!
+    // Check if dedicated curator bond UTXO already exists; otherwise build & sign one excluding mempool-spent UTXOs!
+    let excluded_ops = mempool_spent_outpoints(&st.chain.mempool);
     let (curator_pk, bond_tx_opt, gov_op_opt) = match(&mut st.unlocked_wallet) {
         Some(uw) =>
             let pk = uw.slh.pk;
             let (elig, _) = ledger_curator_bond_for_workload(&st.chain.active, &pk, &wid, next_h, ONCHAIN_WL_UNBOND_DELAY);
             let btx = if(elig < bond_amt) {
-                build_curator_bond_tx(uw, &st.chain.active, &wid, bond_amt, lock_blocks, fee)
+                build_curator_bond_tx(uw, &st.chain.active, &wid, bond_amt, lock_blocks, fee, &excluded_ops)
             } else {
                 None
             };
@@ -6371,154 +7020,181 @@ fn build_prometheus_metrics(st: &WalletRpcState) -> String {
 }
 
 // ---- Main HTTP Request Dispatcher (Called per Accepted Loopback TcpStream) ----
+// [R2 H14] Supports up to 2 sequential HTTP/1.1 requests on the SAME TCP connection when
+// Request #1 is `GET /api/status` with `Connection: keep-alive` + valid `X-Quod-Challenge`,
+// returning `Connection: keep-alive` + exact `Content-Length` on Response #1 and immediately
+// serving Request #2 on the exact same `TcpStream` (with `Connection: close` on Response #2)!
 
 pub fn handle_http_client(
     stream: &mut TcpStream,
     st: &mut WalletRpcState
 ) / {Console, Net, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
-    st.requests_handled = st.requests_handled + 1u64;
-    let deadline_ns = monotonic() + HTTP_REQUEST_DEADLINE_NS;
-    let mut req = match(read_bounded_http_request(stream, deadline_ns)) {
-        Ok(r) => r,
-        Err(code) =>
-            let msg = if(code == 413u32) {
-                "Request exceeds 256 KiB bound"
-            } else if(code == 408u32) {
-                "HTTP request deadline exceeded"
-            } else {
-                "Malformed HTTP request"
-            };
-            send_json_error(stream, code, msg, monotonic() + 500000000i64);
-            return((), @handle_http_client)
-    };
+    let mut prefill: Vec<u8> = Vec::new();
+    let mut keep_running = true;
+    let mut req_idx = 0usize;
 
-    // Strict Anti-DNS-Rebinding Host check enforced on EVERY endpoint (static UI + API)!
-    if(not(check_host_loopback(req.host.as_str(), st.bound_port))) {
-        zeroize_vec(&mut req.body);
-        send_json_error(stream, 403u32, "Invalid or non-loopback Host header rejected (DNS rebinding protection)", deadline_ns);
-        return((), @handle_http_client)
-    };
-
-    let m = req.method.as_str();
-    let p = req.path.as_str();
-
-    if(m == "GET") {
-        if(p == "/v1/models") {
-            if(check_openai_bearer_auth(&req, st, stream, deadline_ns)) {
-                handle_openai_models(st, stream, deadline_ns)
-            };
-        } else if(p == "/api/status") {
-            let body = build_status_json(st);
-            let mut extra_hdrs = String::new();
-            // H7: Verify `X-Quod-Rpc-Cookie` when supplied (preserve 403 on wrong cookie & `X-Quod-Cookie-Verified: 1`).
-            if(req.x_quod_rpc_cookie.len() > 0usize) {
-                if(check_rpc_cookie_matches(&req, st)) {
-                    extra_hdrs.push_str("X-Quod-Cookie-Verified: 1\r\n")
-                } else {
-                    send_json_error(stream, 403u32, "Invalid X-Quod-Rpc-Cookie authentication header", deadline_ns);
+    while({ keep_running and { req_idx < 2usize } }) {
+        let deadline_ns = monotonic() + HTTP_REQUEST_DEADLINE_NS;
+        let (mut req, leftover) = match(read_bounded_http_request_with_prefill(stream, deadline_ns, &prefill)) {
+            Ok(pair) => pair,
+            Err(code) =>
+                if(code == 0u32 and { req_idx > 0usize }) {
+                    // Client closed cleanly after Request #1 Keep-Alive response
                     return((), @handle_http_client)
-                }
+                };
+                if(req_idx == 0usize) {
+                    st.requests_handled = st.requests_handled + 1u64
+                };
+                let msg = if(code == 413u32) {
+                    "Request exceeds 256 KiB bound"
+                } else if(code == 408u32) {
+                    "HTTP request deadline exceeded"
+                } else {
+                    "Malformed HTTP request"
+                };
+                send_json_error(stream, code, msg, monotonic() + 500000000i64);
+                return((), @handle_http_client)
+        };
+        prefill = leftover;
+        st.requests_handled = st.requests_handled + 1u64;
+        keep_running = false;
+
+        // Strict Anti-DNS-Rebinding Host check enforced on EVERY endpoint (static UI + API)!
+        if(not(check_host_loopback(req.host.as_str(), st.bound_port))) {
+            zeroize_vec(&mut req.body);
+            send_json_error(stream, 403u32, "Invalid or non-loopback Host header rejected (DNS rebinding protection)", deadline_ns);
+            return((), @handle_http_client)
+        };
+
+        let m = req.method.as_str();
+        let p = req.path.as_str();
+
+        if(m == "GET") {
+            if(p == "/v1/models") {
+                if(check_openai_bearer_auth(&req, st, stream, deadline_ns)) {
+                    handle_openai_models(st, stream, deadline_ns)
+                };
+            } else if(p == "/api/status") {
+                let body = build_status_json(st);
+                let mut extra_hdrs = String::new();
+                // H7: Verify `X-Quod-Rpc-Cookie` when supplied (preserve 403 on wrong cookie & `X-Quod-Cookie-Verified: 1`).
+                if(req.x_quod_rpc_cookie.len() > 0usize) {
+                    if(check_rpc_cookie_matches(&req, st)) {
+                        extra_hdrs.push_str("X-Quod-Cookie-Verified: 1\r\n")
+                    } else {
+                        send_json_error(stream, 403u32, "Invalid X-Quod-Rpc-Cookie authentication header", deadline_ns);
+                        return((), @handle_http_client)
+                    }
+                };
+                // [Research #1 & R2 H14] Challenge-Response MAC on `GET /api/status` without requiring `X-Quod-Rpc-Cookie`,
+                // so `quod-desktop` proves server cookie possession BEFORE ever sending cookie or password on the same connection!
+                let valid_chal = is_valid_challenge_hex(req.x_quod_challenge.as_str());
+                if(valid_chal) {
+                    let cookie_key = b3_hash(st.rpc_cookie.as_bytes());
+                    let msg = String::from("QUOD-RPC-CHALLENGE-V1:") + req.x_quod_challenge.as_str();
+                    let mac = b3_keyed(&cookie_key, msg.as_bytes());
+                    extra_hdrs.push_str("X-Quod-Challenge-Mac: ");
+                    extra_hdrs.push_str(hex_32(&mac).as_str());
+                    extra_hdrs.push_str("\r\n")
+                };
+                let allow_ka = req_idx == 0usize
+                    and { valid_chal }
+                    and { req.connection.as_str() == "keep-alive" };
+                let sent_ok = send_http_response_with_conn(
+                    stream, 200u32, "application/json; charset=utf-8",
+                    extra_hdrs.as_str(), body.as_bytes(), allow_ka, deadline_ns
+                );
+                if(allow_ka and { sent_ok }) {
+                    keep_running = true
+                };
+            } else if(p == "/api/explorer") {
+                let body = build_explorer_json(st);
+                send_json(stream, 200u32, body.as_str(), deadline_ns)
+            } else if(p == "/api/gov/workloads") {
+                let body = build_gov_workloads_json(st);
+                send_json(stream, 200u32, body.as_str(), deadline_ns)
+            } else if(p == "/metrics") {
+                let body = build_prometheus_metrics(st);
+                send_http_response(stream, 200u32, "text/plain; version=0.0.4; charset=utf-8", body.as_bytes(), deadline_ns)
+            } else if(p == "/api/address/validate") {
+                handle_address_validate(req.query.as_str(), stream, deadline_ns)
+            } else if(p == "/api/wallet/balances") {
+                if(check_csrf_and_origin(&req, st, stream, deadline_ns)) {
+                    match(build_balances_json(st)) {
+                        Some(b) => send_json(stream, 200u32, b.as_str(), deadline_ns),
+                        None => send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns)
+                    }
+                };
+            } else if(p == "/api/api-key") {
+                if(check_csrf_and_origin(&req, st, stream, deadline_ns)) {
+                    handle_api_key_get(st, stream, deadline_ns)
+                };
+            } else {
+                handle_static_get(p, st, stream, deadline_ns)
+            }
+        } else if(m == "POST") {
+            let is_sensitive_path = p == "/api/wallet/unlock"
+                or { p == "/api/wallet/create" }
+                or { p == "/api/wallet/restore" }
+                or { p.starts_with("/api/keyring/") };
+            if(p == "/v1/chat/completions") {
+                if(not(check_openai_bearer_auth(&req, st, stream, deadline_ns))) {
+                    return((), @handle_http_client)
+                };
+                let jbody = match(parse_json_body(&req.body)) {
+                    Ok(j) => j,
+                    Err(e) =>
+                        send_openai_error(stream, 400u32, "invalid_request_error", "invalid_json", e.as_str(), deadline_ns);
+                        return((), @handle_http_client)
+                };
+                handle_openai_chat_completions(&jbody, st, stream, deadline_ns);
+                return((), @handle_http_client)
             };
-            // [Research #1] Challenge-Response MAC on `GET /api/status` without requiring `X-Quod-Rpc-Cookie`,
-            // so `quod-desktop` proves server cookie possession BEFORE ever sending cookie or password!
-            if(is_valid_challenge_hex(req.x_quod_challenge.as_str())) {
-                let cookie_key = b3_hash(st.rpc_cookie.as_bytes());
-                let msg = String::from("QUOD-RPC-CHALLENGE-V1:") + req.x_quod_challenge.as_str();
-                let mac = b3_keyed(&cookie_key, msg.as_bytes());
-                extra_hdrs.push_str("X-Quod-Challenge-Mac: ");
-                extra_hdrs.push_str(hex_32(&mac).as_str());
-                extra_hdrs.push_str("\r\n")
-            };
-            send_http_response_extra(
-                stream, 200u32, "application/json; charset=utf-8",
-                extra_hdrs.as_str(), body.as_bytes(), deadline_ns
-            )
-        } else if(p == "/api/explorer") {
-            let body = build_explorer_json(st);
-            send_json(stream, 200u32, body.as_str(), deadline_ns)
-        } else if(p == "/api/gov/workloads") {
-            let body = build_gov_workloads_json(st);
-            send_json(stream, 200u32, body.as_str(), deadline_ns)
-        } else if(p == "/metrics") {
-            let body = build_prometheus_metrics(st);
-            send_http_response(stream, 200u32, "text/plain; version=0.0.4; charset=utf-8", body.as_bytes(), deadline_ns)
-        } else if(p == "/api/address/validate") {
-            handle_address_validate(req.query.as_str(), stream, deadline_ns)
-        } else if(p == "/api/wallet/balances") {
-            if(check_csrf_and_origin(&req, st, stream, deadline_ns)) {
-                match(build_balances_json(st)) {
-                    Some(b) => send_json(stream, 200u32, b.as_str(), deadline_ns),
-                    None => send_json_error(stream, 401u32, "Wallet is locked; unlock with your keystore password first", deadline_ns)
-                }
-            };
-        } else if(p == "/api/api-key") {
-            if(check_csrf_and_origin(&req, st, stream, deadline_ns)) {
-                handle_api_key_get(st, stream, deadline_ns)
-            };
-        } else {
-            handle_static_get(p, st, stream, deadline_ns)
-        }
-    } else if(m == "POST") {
-        let is_sensitive_path = p == "/api/wallet/unlock"
-            or { p == "/api/wallet/create" }
-            or { p == "/api/wallet/restore" }
-            or { p.starts_with("/api/keyring/") };
-        if(p == "/v1/chat/completions") {
-            if(not(check_openai_bearer_auth(&req, st, stream, deadline_ns))) {
+            if(not(check_csrf_and_origin(&req, st, stream, deadline_ns))) {
+                if(is_sensitive_path) { zeroize_vec(&mut req.body) };
                 return((), @handle_http_client)
             };
             let jbody = match(parse_json_body(&req.body)) {
                 Ok(j) => j,
                 Err(e) =>
-                    send_openai_error(stream, 400u32, "invalid_request_error", "invalid_json", e.as_str(), deadline_ns);
+                    if(is_sensitive_path) { zeroize_vec(&mut req.body) };
+                    send_json_error(stream, 400u32, e.as_str(), deadline_ns);
                     return((), @handle_http_client)
             };
-            handle_openai_chat_completions(&jbody, st, stream, deadline_ns);
-            return((), @handle_http_client)
-        };
-        if(not(check_csrf_and_origin(&req, st, stream, deadline_ns))) {
+            if(p == "/api/wallet/generate") {
+                handle_wallet_generate(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/wallet/create") {
+                handle_wallet_create_or_restore(&jbody, st, false, stream, deadline_ns)
+            } else if(p == "/api/wallet/restore") {
+                handle_wallet_create_or_restore(&jbody, st, true, stream, deadline_ns)
+            } else if(p == "/api/wallet/unlock") {
+                handle_wallet_unlock(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/wallet/lock") {
+                handle_wallet_lock(st, stream, deadline_ns)
+            } else if(p == "/api/tx/send") {
+                handle_tx_send(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/tx/bond") {
+                handle_tx_bond(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/provide/auto") {
+                handle_provide_auto(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/ai/chat") {
+                handle_ai_chat(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/audit/run") {
+                handle_audit_run(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/gov/propose") {
+                handle_gov_propose(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/gov/challenge") {
+                handle_gov_challenge(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/api-key/rotate") {
+                handle_api_key_rotate(st, stream, deadline_ns)
+            } else {
+                send_json_error(stream, 404u32, "Unknown API endpoint", deadline_ns)
+            };
             if(is_sensitive_path) { zeroize_vec(&mut req.body) };
-            return((), @handle_http_client)
-        };
-        let jbody = match(parse_json_body(&req.body)) {
-            Ok(j) => j,
-            Err(e) =>
-                if(is_sensitive_path) { zeroize_vec(&mut req.body) };
-                send_json_error(stream, 400u32, e.as_str(), deadline_ns);
-                return((), @handle_http_client)
-        };
-        if(p == "/api/wallet/generate") {
-            handle_wallet_generate(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/wallet/create") {
-            handle_wallet_create_or_restore(&jbody, st, false, stream, deadline_ns)
-        } else if(p == "/api/wallet/restore") {
-            handle_wallet_create_or_restore(&jbody, st, true, stream, deadline_ns)
-        } else if(p == "/api/wallet/unlock") {
-            handle_wallet_unlock(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/wallet/lock") {
-            handle_wallet_lock(st, stream, deadline_ns)
-        } else if(p == "/api/tx/send") {
-            handle_tx_send(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/tx/bond") {
-            handle_tx_bond(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/provide/auto") {
-            handle_provide_auto(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/ai/chat") {
-            handle_ai_chat(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/audit/run") {
-            handle_audit_run(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/gov/propose") {
-            handle_gov_propose(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/gov/challenge") {
-            handle_gov_challenge(&jbody, st, stream, deadline_ns)
-        } else if(p == "/api/api-key/rotate") {
-            handle_api_key_rotate(st, stream, deadline_ns)
         } else {
-            send_json_error(stream, 404u32, "Unknown API endpoint", deadline_ns)
+            send_json_error(stream, 405u32, "Method not allowed", deadline_ns)
         };
-        if(is_sensitive_path) { zeroize_vec(&mut req.body) };
-    } else {
-        send_json_error(stream, 405u32, "Method not allowed", deadline_ns)
+        req_idx = req_idx + 1usize
     }
 }
 
@@ -6528,9 +7204,12 @@ pub fn wallet_rpc_shutdown(st: &mut WalletRpcState) / {Console, FileWrite, FileC
         None => ()
     };
     st.unlocked_wallet = None;
-    let _ = keyring_clear_serial(st.keyring_serial, st.wallet_path.as_str());
-    st.keyring_serial = 0i32;
-    st.keyring_active = false;
+    match(keyring_clear_serial_result(st.keyring_serial, st.wallet_path.as_str())) {
+        Ok(_) =>
+            st.keyring_serial = 0i32;
+            st.keyring_active = false,
+        Err(_) => ()
+    };
     zeroize_string_mut(&mut st.api_key);
     zeroize_string_mut(&mut st.session_token);
     zeroize_string_mut(&mut st.rpc_cookie);
@@ -6543,8 +7222,15 @@ pub fn wallet_rpc_shutdown(st: &mut WalletRpcState) / {Console, FileWrite, FileC
     if(not(save_chain_to_disk(cdir.as_str(), &st.chain.active))) {
         eprintln(("[quod] CRITICAL: storage persistence failed saving chain during shutdown: " + cdir.as_str()).as_str());
         st.storage_failed = true
+    } else {
+        st.last_durable_height = st.chain.active.height
     };
-    if(not(save_por_regs_to_disk(cdir.as_str(), &st.chain.active.registered_por_models, &st.chain.active.registered_por_replicas))) {
+    if(not(save_por_regs_v2_to_disk(
+        cdir.as_str(),
+        &st.chain.active.registered_por_models,
+        &st.chain.active.registered_por_replicas,
+        &st.por_signed_envelopes
+    ))) {
         eprintln(("[quod] CRITICAL: storage persistence failed saving por_regs.bin during shutdown: " + cdir.as_str()).as_str());
         st.storage_failed = true
     };
