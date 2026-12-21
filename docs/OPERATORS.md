@@ -58,6 +58,8 @@ quod-cpu node \
 - Pass `--bootstrap <iroh1:...>` to dial a specific seed node ticket on startup.
 - For local development without live peers or GPU hardware, pass `--sandbox` (loopback test faucet + deterministic test provider).
 
+> **Upgrade Note (Canonical Beacon Chaining):** Quod v1.0 enforces canonical `consensus_proof_hash` epoch-beacon chaining starting from genesis Block `#1`. If upgrading an existing pre-v1.0 devnet node, stop the daemon and wipe the old `<datadir>/chain_*` directory before restarting so the chain syncs cleanly from genesis.
+
 ---
 
 ## 3. Native Desktop & Taskbar Tray App (`quod-desktop`)

@@ -42,7 +42,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from adapters.quod_vllm_hook import blake3_hex  # noqa: E402
 from adapters.quod_vllm_proxy import (  # noqa: E402
+    AuditTraceStore,
     QuodVllmProxyConfig,
+    TraceImmutableError,
     _decode_hex_32,
     _fetch_node_beacon,
     create_proxy_server,
@@ -545,20 +547,23 @@ def main() -> None:
         assert_eq(trace_hook["hidden_out_hash"], hook_hout, "ingested hidden_out_hash matched")
         assert_eq(trace_hook["trace_source"], "worker_forward_hook", "trace_source updated to worker_forward_hook")
 
-        # Staged payload was popped immediately: another request with same session_id does NOT see stale staged payload
-        res_hook_2 = _post_json(
+        # Staged payload was popped immediately AND finalized session rejects conflicting overwrite (HTTP 409)
+        assert_true(sid_hook not in cfg.traces._ingested, "staged hook payload popped immediately after merge")
+        st_hook_2, _ = _post_json_status(
             f"{base}/v1/chat/completions",
             {
-                "messages": [{"role": "user", "content": "Second request must not see popped hook"}],
+                "messages": [{"role": "user", "content": "Second request must not overwrite finalized hook session"}],
                 "temperature": 0.8,
                 "beacon_hex": beacon_hex,
                 "session_id_hex": sid_hook,
             },
         )
-        assert_true(
-            res_hook_2["quod_sampling"]["com_r_heads"] != hook_com_r,
-            "staged hook payload popped immediately after merge (no leak onto later requests)",
+        assert_eq(st_hook_2, 409, "conflicting prompt on already-finalized session_id rejected with HTTP 409")
+        trace_hook_after = _post_json(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid_hook, "layer": 7, "token_pos": 3},
         )
+        assert_eq(trace_hook_after["com_r_heads"], hook_com_r, "original finalized hook com_r_heads preserved after conflicting replay")
         print("  [PASS] 5. Exact (layer, pos) 404 + pre-staged hook merge/pop + post-response 409 immutability verified")
 
         # 6. [H-8] Bearer auth enforcement on /v1/audit-trace/ingest + auto 0600 token file
@@ -1138,8 +1143,136 @@ def main() -> None:
             srv_ovm.server_close()
         print("  [PASS] 17. Explicit --model ALWAYS overrides incoming model field before upstream (Fable B M4)")
 
+        # 18. [Astra #23] Finalized-session immutability in AuditTraceStore.record() + audit_trace_id exact lookup!
+        store18 = AuditTraceStore(maxlen=16)
+        sid18 = blake3_hex(b"ASTRA-23-SESSION")
+        tid18_a = blake3_hex(b"ASTRA-23-TRACE-A")
+        tid18_b = blake3_hex(b"ASTRA-23-TRACE-B")
+        entry18_a = {
+            "session_id": sid18,
+            "audit_trace_id": tid18_a,
+            "beacon_hex": beacon_hex,
+            "model": "Qwen2.5-7B-Instruct-FP8",
+            "n_layers": 28,
+            "hidden_dim": 3584,
+            "inter_dim": 18944,
+            "prompt_tokens": 8,
+            "token_count": 32,
+            "surprisal_millibits": 64000,
+            "target_layer": 3,
+            "target_token_pos": 7,
+            "com_r_heads": blake3_hex(b"ASTRA-23-CR-A"),
+            "com_kv": blake3_hex(b"ASTRA-23-CK-A"),
+            "layer_commit": blake3_hex(b"ASTRA-23-LC-A"),
+            "hidden_in_hash": blake3_hex(b"ASTRA-23-HI-A"),
+            "qkv_hash": blake3_hex(b"ASTRA-23-HQ-A"),
+            "ffn_hash": blake3_hex(b"ASTRA-23-HF-A"),
+            "hidden_out_hash": blake3_hex(b"ASTRA-23-HO-A"),
+            "activation_summary": {},
+            "layer_traces": [
+                {
+                    "layer": 3,
+                    "token_pos": 7,
+                    "layer_commit": blake3_hex(b"ASTRA-23-LC-A"),
+                    "hidden_in_hash": blake3_hex(b"ASTRA-23-HI-A"),
+                    "qkv_hash": blake3_hex(b"ASTRA-23-HQ-A"),
+                    "ffn_hash": blake3_hex(b"ASTRA-23-HF-A"),
+                    "hidden_out_hash": blake3_hex(b"ASTRA-23-HO-A"),
+                    "source": "proxy_io_logprob_commit",
+                }
+            ],
+            "trace_source": "proxy_io_logprob_commit",
+        }
+        ret1 = store18.record(entry18_a, credited=True)
+        assert_eq(store18.count(), 1, "first record stores 1 entry")
+        assert_eq(ret1["audit_trace_id"], tid18_a, "first record returns stored entry")
+
+        # Idempotent replay with matching audit_trace_id returns existing entry WITHOUT appending a second entry
+        entry18_dup = dict(entry18_a)
+        entry18_dup["com_r_heads"] = blake3_hex(b"ASTRA-23-SHOULD-NOT-REPLACE")
+        ret2 = store18.record(entry18_dup, credited=True)
+        assert_eq(store18.count(), 1, "idempotent replay does NOT append a second entry")
+        assert_eq(ret2["com_r_heads"], entry18_a["com_r_heads"], "idempotent replay returns original existing entry")
+
+        # Conflicting audit_trace_id for same session_id raises TraceImmutableError without appending
+        entry18_conflict = dict(entry18_a)
+        entry18_conflict["audit_trace_id"] = tid18_b
+        conflict_rejected = False
+        try:
+            store18.record(entry18_conflict, credited=True)
+        except TraceImmutableError:
+            conflict_rejected = True
+        assert_true(conflict_rejected, "conflicting overwrite on finalized session_id raises TraceImmutableError")
+        assert_eq(store18.count(), 1, "conflicting overwrite does NOT append to ring")
+
+        # Optional audit_trace_id exact matching in AuditTraceStore.lookup()
+        lk_ok = store18.lookup(sid18, layer=3, token_pos=7, audit_trace_id=tid18_a)
+        assert_true(lk_ok is not None and lk_ok.get("ok") is True, "lookup with matching audit_trace_id succeeds")
+        lk_bad = store18.lookup(sid18, layer=3, token_pos=7, audit_trace_id=tid18_b)
+        assert_eq(lk_bad, None, "lookup with mismatched audit_trace_id returns None")
+
+        # HTTP E2E check: identical replay does not grow cached_traces; conflicting replay -> 409; audit_trace_id filter works
+        sid18_http = blake3_hex(b"ASTRA-23-HTTP-SESSION")
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r_h0:
+            cnt_before = json.loads(r_h0.read().decode("utf-8"))["cached_traces"]
+        res18_1 = _post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Astra 23 immutable prompt"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid18_http,
+            },
+        )
+        tid18_http = res18_1["quod_sampling"]["audit_trace_id"]
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r_h1:
+            cnt_after_1 = json.loads(r_h1.read().decode("utf-8"))["cached_traces"]
+        assert_eq(cnt_after_1, cnt_before + 1, "first HTTP request increments cached_traces by 1")
+
+        res18_2 = _post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Astra 23 immutable prompt"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid18_http,
+            },
+        )
+        assert_eq(res18_2["quod_sampling"]["audit_trace_id"], tid18_http, "idempotent HTTP replay returns same audit_trace_id")
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r_h2:
+            cnt_after_2 = json.loads(r_h2.read().decode("utf-8"))["cached_traces"]
+        assert_eq(cnt_after_2, cnt_after_1, "idempotent HTTP replay does NOT duplicate ring entry")
+
+        st18_conf, _ = _post_json_status(
+            f"{base}/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Astra 23 DIFFERENT conflicting prompt"}],
+                "temperature": 0.8,
+                "beacon_hex": beacon_hex,
+                "session_id_hex": sid18_http,
+            },
+        )
+        assert_eq(st18_conf, 409, "conflicting HTTP prompt for finalized session_id returns 409")
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r_h3:
+            cnt_after_3 = json.loads(r_h3.read().decode("utf-8"))["cached_traces"]
+        assert_eq(cnt_after_3, cnt_after_1, "conflicting HTTP replay does NOT append to ring")
+
+        st18_lk_ok, body18_lk_ok = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid18_http, "audit_trace_id": tid18_http},
+        )
+        assert_eq(st18_lk_ok, 200, "POST /v1/audit-trace with matching audit_trace_id returns 200")
+        assert_eq(body18_lk_ok.get("audit_trace_id"), tid18_http, "matched audit_trace_id returned")
+
+        st18_lk_bad, _ = _post_json_status(
+            f"{base}/v1/audit-trace",
+            {"session_id": sid18_http, "audit_trace_id": blake3_hex(b"WRONG-TRACE-ID")},
+        )
+        assert_eq(st18_lk_bad, 404, "POST /v1/audit-trace with mismatched audit_trace_id returns 404")
+        print("  [PASS] 18. Finalized-session immutability in AuditTraceStore.record() + optional audit_trace_id exact lookup (Astra #23)")
+
         print("============================================================================")
-        print("  ALL 17 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 18 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()
