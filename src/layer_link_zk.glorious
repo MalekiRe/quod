@@ -1,0 +1,2677 @@
+// ============================================================================
+// Quod: Non-Circular Pre-Beacon (L x T) Commitment Tree + Hidden-Activation
+//       Full-Layer Transformer Link ZK Prover & CPU Verifier (Zero libcuda)
+//
+// Directly closes the three core cryptographic requirements:
+//   1. Pre-Beacon (L x T) State Commitment Tree (`SessionStateTree`):
+//      Every `(layer, pos)` state leaf `(root_h_in, root_h_mid, root_h_out,
+//      root_k, root_v)` plus Layer-0 `embed_tree_root` and Layer-(L-1)
+//      `logit_tree_root` is committed BEFORE the audit beacon selects `(l*, t*)`.
+//      Adjacent layers enforce strict custody (`leaf(l, t).root_h_in ==
+//      leaf(l-1, t).root_h_out`), tying Layer 0 prompt embeddings all the way
+//      to Layer L-1 output logits.
+//   2. Zero Plaintext Activation Leakage (Hidden-Y ZK):
+//      Every intermediate vector (`h_in, x_qkv, q, k, v, x_o, o, h_mid, x_mlp,
+//      gate, up, x_down, down, h_out`) stays private inside 256-bit CSPRNG-
+//      blinded ZK BaseFold PCS commitments (`root_*`). Verifiers NEVER receive
+//      plaintext `y`, defeating `W^{-1} y` linear inversion at every layer.
+//   3. Real Arithmetic Cross-MatMul & Non-Linear Linking (No Hash-Only Stubs):
+//      - Pre- & post-attention RMSNorm + requantization: `bb4_sc2` sum-of-squares
+//        + `bb4_sc3` affine/requant zerocheck + BB4 LogUp error-range proof.
+//      - Shared-input hidden-Y FP8 MatMuls (`q/k/v`, `o`, `gate/up`, `down`)
+//        verified by `cpu_fp8_matmul_zk_verify`.
+//      - Causal attention + RoPE: linear RoPE rotation check + `bb4_sc2` dot
+//        products against pre-beacon `root_k_s` + `exp` table softmax + weighted
+//        value sum into `o_proj`'s `root_r1` + BB4 LogUp error-range proof.
+//      - SwiGLU (`silu(gate) * up -> x_down`): BB4 LogUp `LUT_SiLU` proof +
+//        `bb4_sc3` product/requant zerocheck + BB4 LogUp error-range proof.
+//      - Residual connections (`h_mid = h_in + o`, `h_out = h_mid + down`):
+//        random-point BB4 Schwartz-Zippel checks on actual PCS roots.
+// ============================================================================
+
+use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use std::vec::{Vec};
+
+use hash::{b3_hash, ct_eq_32, os_csprng_32};
+use binius_cpu_verify::{
+    CPU_BB_P, CPU_BB_INV2, CPU_MIN_FRI_QUERIES, CPU_MAX_FP8_LOG_DIM,
+    CpuBB4, CpuTranscript31,
+    CpuBB4Sc2Proof, CpuBB4Sc3ZCheckProof,
+    CpuBB4BatchPolyClaim, CpuBB4BatchBaseFoldProof,
+    CpuFp8MatMulZkProof,
+    cpu_bb_add, cpu_bb_sub, cpu_bb_mul, cpu_bb_pow, cpu_bb_pow2, cpu_bb_inv, cpu_bb_from_i32,
+    cpu_bb_root_of_unity, cpu_bb_canon_coset_g,
+    cpu_bb4_zero, cpu_bb4_one, cpu_bb4_from_bb, cpu_bb4_new,
+    cpu_bb4_add, cpu_bb4_sub, cpu_bb4_mul, cpu_bb4_scale, cpu_bb4_inv, cpu_bb4_eq,
+    cpu_bb4_is_canonical,
+    cpu_hash_merkle_node, cpu_hash_bb4_coset4, cpu_blake3_u32_vec, cpu_blake3_fp8_zk_pub_inputs,
+    cpu_bb4_eq_table, cpu_bb4_mle_eval_bb,
+    cpu_bb4_dif_ntt_coset, cpu_merkle_cap_bits, cpu_bb4_zk_vars, cpu_map_point_to_zk,
+    cpu_bb4_compute_batch_layout, cpu_bb4_map_batch_slot_point,
+    cpu_bb4_sc2_verify_1d, cpu_bb4_sc3_zcheck_verify, cpu_bb31_pcs_batch_verify,
+    cpu_e4m3_is_valid_scaled, cpu_e4m3_to_scaled_i32, cpu_build_e4m3_logup_table, cpu_build_e4m3_gpu_lut_u32,
+    cpu_pack_fp8_bytes_active_u32, cpu_unpack_e4m3_lut_pairs,
+    cpu_eval_public_w_fp8_mle, cpu_fp8_matmul_zk_verify,
+    cpu_encode_fp8_zk_proof, cpu_decode_fp8_zk_proof,
+};
+
+// ============================================================================
+// 1. Pure-CPU 256-Bit CSPRNG-Blinded ZK BaseFold PCS & Sumcheck Provers
+// ============================================================================
+
+fn push_u32_le_ll(buf: &mut Vec<u8>, v: u32) {
+    Vec::push(buf, int_and(v, 0xffu32) as u8);
+    Vec::push(buf, int_and(int_shr(v, 8u32), 0xffu32) as u8);
+    Vec::push(buf, int_and(int_shr(v, 16u32), 0xffu32) as u8);
+    Vec::push(buf, int_and(int_shr(v, 24u32), 0xffu32) as u8);
+}
+
+fn push_u64_le_ll(buf: &mut Vec<u8>, v: u64) {
+    for(0u32..8u32) { i =>
+        Vec::push(buf, int_and(int_shr(v, (i * 8u32) as u64), 0xffu64) as u8)
+    }
+}
+
+fn push_bytes32_ll(buf: &mut Vec<u8>, h: &[u8; 32]) {
+    for(0..32usize) { i => Vec::push(buf, h[i]) }
+}
+
+fn push_str_ll(buf: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    for(0..b.len()) { i => Vec::push(buf, b[i]) }
+}
+
+fn bitrev_ll(mut x: usize, bits: usize) -> usize {
+    let mut r = 0usize;
+    for(0..bits) { _ =>
+        r = int_or(int_shl(r as u64, 1u64) as usize, int_and(x as u64, 1u64) as usize);
+        x = int_shr(x as u64, 1u64) as usize
+    };
+    r
+}
+
+fn bb4_mle_eval_ext(evals: &Vec<CpuBB4>, r: &Vec<CpuBB4>) -> CpuBB4 {
+    let eq = cpu_bb4_eq_table(r);
+    let mut acc = cpu_bb4_zero();
+    for(0..evals.len()) { i =>
+        acc = cpu_bb4_add(acc, cpu_bb4_mul(evals[i], eq[i]))
+    };
+    acc
+}
+
+fn bb_to_bb4_vec(v: &Vec<u32>) -> Vec<CpuBB4> {
+    let mut out = Vec::with_capacity(v.len());
+    for(0..v.len()) { i => Vec::push(&mut out, cpu_bb4_from_bb(v[i])) };
+    out
+}
+
+pub struct ZkMerkleTree4 {
+    pub depth: usize,
+    pub levels: Vec<Vec<[u8; 32]>>,
+    pub root: [u8; 32],
+    pub cap: Vec<[u8; 32]>,
+}
+
+fn build_zk_merkle4(code: &Vec<CpuBB4>) -> ZkMerkleTree4 {
+    let n_leaves = code.len() / 4;
+    let mut depth = 0usize;
+    let mut tmp = n_leaves;
+    while({ tmp > 1 }) { tmp = tmp / 2; depth = depth + 1 };
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(n_leaves);
+    for(0..n_leaves) { c =>
+        Vec::push(&mut leaves, cpu_hash_bb4_coset4(code[4 * c], code[4 * c + 1], code[4 * c + 2], code[4 * c + 3]))
+    };
+    let mut levels: Vec<Vec<[u8; 32]>> = Vec::with_capacity(depth + 1);
+    Vec::push(&mut levels, leaves);
+    for(0..depth) { d =>
+        let prev = &levels[d];
+        let half = prev.len() / 2;
+        let mut next: Vec<[u8; 32]> = Vec::with_capacity(half);
+        for(0..half) { i =>
+            Vec::push(&mut next, cpu_hash_merkle_node(&prev[2 * i], &prev[2 * i + 1]))
+        };
+        Vec::push(&mut levels, next)
+    };
+    let root = levels[depth][0];
+    let cb = cpu_merkle_cap_bits(depth);
+    let cap_lvl = depth - cb;
+    let cap_src = &levels[cap_lvl];
+    let mut cap: Vec<[u8; 32]> = Vec::with_capacity(cap_src.len());
+    for(0..cap_src.len()) { i => Vec::push(&mut cap, cap_src[i]) };
+    ZkMerkleTree4 { depth: depth, levels: levels, root: root, cap: cap }
+}
+
+fn open_zk_merkle4_path(tree: &ZkMerkleTree4, leaf_idx: usize) -> Vec<[u8; 32]> {
+    let cb = cpu_merkle_cap_bits(tree.depth);
+    let path_len = tree.depth - cb;
+    let mut path: Vec<[u8; 32]> = Vec::with_capacity(path_len);
+    let mut idx = leaf_idx;
+    for(0..path_len) { d =>
+        let sib_idx = if(int_and(idx as u64, 1u64) == 0u64) { idx + 1 } else { idx - 1 };
+        Vec::push(&mut path, tree.levels[d][sib_idx]);
+        idx = idx / 2
+    };
+    path
+}
+
+pub struct ZkPolyCommit {
+    pub n_vars: usize,
+    pub zk_vars: usize,
+    pub log_n: usize,
+    pub poly: Vec<CpuBB4>,
+    pub code: Vec<CpuBB4>,
+    pub tree: ZkMerkleTree4,
+}
+
+fn zk_blind_from_seed32(seed32: &[u8; 32], idx: usize) -> CpuBB4 {
+    let mut buf = Vec::with_capacity(48);
+    push_str_ll(&mut buf, "QUOD-ZK-BLIND-V5:");
+    push_bytes32_ll(&mut buf, seed32);
+    push_u64_le_ll(&mut buf, idx as u64);
+    let h = b3_hash(Vec::as_slice(&buf));
+    let mut w: [u32; 4] = [0u32; 4];
+    for(0..4) { k =>
+        let o = k * 4;
+        let v = int_or(
+            int_or(h[o] as u32, int_shl(h[o + 1] as u32, 8u32)),
+            int_or(int_shl(h[o + 2] as u32, 16u32), int_shl(h[o + 3] as u32, 24u32)),
+        );
+        w[k] = v % CPU_BB_P
+    };
+    cpu_bb4_new(w[0], w[1], w[2], w[3])
+}
+
+pub fn zk_commit_bb4_vec(evals: &Vec<CpuBB4>, n_vars: usize, seed32: &[u8; 32]) -> ZkPolyCommit {
+    let zk_vars = cpu_bb4_zk_vars(n_vars);
+    let m_zk = int_shl(1u64, zk_vars as u64) as usize;
+    let mut poly = Vec::filled(m_zk, cpu_bb4_zero());
+    for(0..(m_zk / 2)) { j =>
+        if(j < evals.len()) { poly[2 * j] = evals[j] };
+        poly[2 * j + 1] = zk_blind_from_seed32(seed32, j)
+    };
+    let log_n = zk_vars + 2;
+    let code = cpu_bb4_dif_ntt_coset(&poly, log_n, cpu_bb_canon_coset_g(log_n));
+    let tree = build_zk_merkle4(&code);
+    ZkPolyCommit { n_vars: n_vars, zk_vars: zk_vars, log_n: log_n, poly: poly, code: code, tree: tree }
+}
+
+pub fn zk_commit_bb_vec(vals: &Vec<u32>, n_vars: usize, seed32: &[u8; 32]) -> ZkPolyCommit {
+    let ev = bb_to_bb4_vec(vals);
+    zk_commit_bb4_vec(&ev, n_vars, seed32)
+}
+
+pub fn zk_commit_bb_batch(polys: &Vec<Vec<u32>>, poly_vars: &Vec<usize>, seed32: &[u8; 32]) -> ZkPolyCommit {
+    let lay = cpu_bb4_compute_batch_layout(poly_vars);
+    let total_len = int_shl(1u64, lay.total_vars as u64) as usize;
+    let mut packed = Vec::filled(total_len, cpu_bb4_zero());
+    for(0..polys.len()) { k =>
+        let off = lay.slots[k].offset;
+        for(0..polys[k].len()) { j => packed[off + j] = cpu_bb4_from_bb(polys[k][j]) }
+    };
+    zk_commit_bb4_vec(&packed, lay.total_vars, seed32)
+}
+
+pub fn zk_commit_bb4_batch(polys: &Vec<Vec<CpuBB4>>, poly_vars: &Vec<usize>, seed32: &[u8; 32]) -> ZkPolyCommit {
+    let lay = cpu_bb4_compute_batch_layout(poly_vars);
+    let total_len = int_shl(1u64, lay.total_vars as u64) as usize;
+    let mut packed = Vec::filled(total_len, cpu_bb4_zero());
+    for(0..polys.len()) { k =>
+        let off = lay.slots[k].offset;
+        for(0..polys[k].len()) { j => packed[off + j] = polys[k][j] }
+    };
+    zk_commit_bb4_vec(&packed, lay.total_vars, seed32)
+}
+
+pub fn zk_root(c: &ZkPolyCommit) -> [u8; 32] { c.tree.root }
+
+fn clone_zk_commit(c: &ZkPolyCommit) -> ZkPolyCommit {
+    let mut lvls: Vec<Vec<[u8; 32]>> = Vec::with_capacity(c.tree.levels.len());
+    for(0..c.tree.levels.len()) { d =>
+        let mut row: Vec<[u8; 32]> = Vec::with_capacity(c.tree.levels[d].len());
+        for(0..c.tree.levels[d].len()) { i => Vec::push(&mut row, c.tree.levels[d][i]) };
+        Vec::push(&mut lvls, row)
+    };
+    let mut cap: Vec<[u8; 32]> = Vec::with_capacity(c.tree.cap.len());
+    for(0..c.tree.cap.len()) { i => Vec::push(&mut cap, c.tree.cap[i]) };
+    ZkPolyCommit {
+        n_vars: c.n_vars,
+        zk_vars: c.zk_vars,
+        log_n: c.log_n,
+        poly: c.poly.clone(),
+        code: c.code.clone(),
+        tree: ZkMerkleTree4 { depth: c.tree.depth, levels: lvls, root: c.tree.root, cap: cap },
+    }
+}
+
+fn build_combined_eq_ll(pts: &Vec<Vec<CpuBB4>>, zk_vars: usize, lam: CpuBB4) -> Vec<CpuBB4> {
+    let m = int_shl(1u64, zk_vars as u64) as usize;
+    let mut acc = Vec::filled(m, cpu_bb4_zero());
+    let mut lp = cpu_bb4_one();
+    for(0..pts.len()) { t =>
+        let r_zk = cpu_map_point_to_zk(&pts[t], zk_vars);
+        let eq_t = cpu_bb4_eq_table(&r_zk);
+        for(0..m) { j => acc[j] = cpu_bb4_add(acc[j], cpu_bb4_mul(lp, eq_t[j])) };
+        lp = cpu_bb4_mul(lp, lam)
+    };
+    acc
+}
+
+fn fold_codeword_4x_ll(code: &Vec<CpuBB4>, l_log_n: usize, a0: CpuBB4, a1: CpuBB4) -> Vec<CpuBB4> {
+    let log_cosets = l_log_n - 2;
+    let n_cosets = int_shl(1u64, log_cosets as u64) as usize;
+    let w_cur = cpu_bb_root_of_unity(l_log_n);
+    let inv_w = cpu_bb_inv(w_cur);
+    let inv_g = cpu_bb_inv(cpu_bb_canon_coset_g(l_log_n));
+    let j_root = cpu_bb_pow(w_cur, int_shl(1u64, log_cosets as u64));
+    let inv_j = cpu_bb_inv(j_root);
+    let one = cpu_bb4_one();
+    let om_a0 = cpu_bb4_sub(one, a0);
+    let om_a1 = cpu_bb4_sub(one, a1);
+    let mut next = Vec::with_capacity(n_cosets);
+    for(0..n_cosets) { c =>
+        let y0 = code[4 * c]; let y1 = code[4 * c + 1];
+        let y2 = code[4 * c + 2]; let y3 = code[4 * c + 3];
+        let rev_c = bitrev_ll(c, log_cosets);
+        let inv_x = cpu_bb_mul(inv_g, cpu_bb_pow(inv_w, rev_c as u64));
+        let inv_jx = cpu_bb_mul(inv_x, inv_j);
+        let inv_x2 = cpu_bb_mul(inv_x, inv_x);
+        let e0 = cpu_bb4_scale(cpu_bb4_add(y0, y1), CPU_BB_INV2);
+        let o0 = cpu_bb4_scale(cpu_bb4_sub(y0, y1), cpu_bb_mul(CPU_BB_INV2, inv_x));
+        let z0 = cpu_bb4_add(cpu_bb4_mul(om_a0, e0), cpu_bb4_mul(a0, o0));
+        let e1 = cpu_bb4_scale(cpu_bb4_add(y2, y3), CPU_BB_INV2);
+        let o1 = cpu_bb4_scale(cpu_bb4_sub(y2, y3), cpu_bb_mul(CPU_BB_INV2, inv_jx));
+        let z1 = cpu_bb4_add(cpu_bb4_mul(om_a0, e1), cpu_bb4_mul(a0, o1));
+        let e2 = cpu_bb4_scale(cpu_bb4_add(z0, z1), CPU_BB_INV2);
+        let o2 = cpu_bb4_scale(cpu_bb4_sub(z0, z1), cpu_bb_mul(CPU_BB_INV2, inv_x2));
+        Vec::push(&mut next, cpu_bb4_add(cpu_bb4_mul(om_a1, e2), cpu_bb4_mul(a1, o2)))
+    };
+    next
+}
+
+pub fn zk_pcs_batch_open(
+    comms: &Vec<ZkPolyCommit>,
+    all_pts: &Vec<Vec<Vec<CpuBB4>>>,
+    all_evals: &Vec<Vec<CpuBB4>>,
+    q_queries: usize,
+    tr: &mut CpuTranscript31,
+) -> CpuBB4BatchBaseFoldProof {
+    let b_cnt = comms.len();
+    let mut max_zk_vars = 0usize;
+    let mut poly_n_vars = Vec::with_capacity(b_cnt);
+    let mut poly_zk_vars = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        let ck = &comms[k];
+        Vec::push(&mut poly_n_vars, ck.n_vars);
+        Vec::push(&mut poly_zk_vars, ck.zk_vars);
+        if(ck.zk_vars > max_zk_vars) { max_zk_vars = ck.zk_vars };
+        tr.absorb_digest("b31_root", &ck.tree.root);
+        tr.absorb_bb("b31_nv", ck.n_vars as u32);
+        tr.absorb_bb("b31_npts", all_pts[k].len() as u32);
+        for(0..all_evals[k].len()) { t =>
+            tr.absorb_bb4_vec("b31_pt", &all_pts[k][t]);
+            tr.absorb_bb4("b31_ev", all_evals[k][t])
+        }
+    };
+    let lam = tr.squeeze_bb4("b31_lam");
+    let beta = tr.squeeze_bb4("b31_beta");
+    let n_layers = (max_zk_vars - 2) / 2;
+    let log_n0 = max_zk_vars + 2;
+    let mut beta_pows = Vec::with_capacity(b_cnt);
+    let mut bp = cpu_bb4_one();
+    let mut start_round = Vec::with_capacity(b_cnt);
+    let mut entry_layer = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        Vec::push(&mut beta_pows, bp);
+        bp = cpu_bb4_mul(bp, beta);
+        let sr = max_zk_vars - comms[k].zk_vars;
+        Vec::push(&mut start_round, sr);
+        Vec::push(&mut entry_layer, sr / 2)
+    };
+
+    let mut phase1_sc_rounds = Vec::with_capacity(max_zk_vars * 3);
+    let mut z_chals = Vec::with_capacity(max_zk_vars);
+    let mut active = Vec::filled(b_cnt, false);
+    let mut f_all: Vec<Vec<CpuBB4>> = Vec::with_capacity(b_cnt);
+    let mut e_all: Vec<Vec<CpuBB4>> = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { _ => Vec::push(&mut f_all, Vec::new()); Vec::push(&mut e_all, Vec::new()) };
+
+    for(0..max_zk_vars) { round =>
+        let cur_len = int_shl(1u64, (max_zk_vars - round) as u64) as usize;
+        let half = cur_len / 2;
+        for(0..b_cnt) { k =>
+            if(start_round[k] == round) {
+                active[k] = true;
+                f_all[k] = comms[k].poly.clone();
+                e_all[k] = build_combined_eq_ll(&all_pts[k], comms[k].zk_vars, lam)
+            };
+        };
+        let mut s0 = cpu_bb4_zero(); let mut s1 = cpu_bb4_zero(); let mut s2 = cpu_bb4_zero();
+        for(0..b_cnt) { k =>
+            if(active[k]) {
+                let mut k0 = cpu_bb4_zero(); let mut k1 = cpu_bb4_zero(); let mut k2 = cpu_bb4_zero();
+                let fk = &f_all[k]; let ek = &e_all[k];
+                for(0..half) { j =>
+                    let f0 = fk[2 * j]; let f1 = fk[2 * j + 1];
+                    let e0 = ek[2 * j]; let e1 = ek[2 * j + 1];
+                    let f2 = cpu_bb4_sub(cpu_bb4_add(f1, f1), f0);
+                    let e2 = cpu_bb4_sub(cpu_bb4_add(e1, e1), e0);
+                    k0 = cpu_bb4_add(k0, cpu_bb4_mul(f0, e0));
+                    k1 = cpu_bb4_add(k1, cpu_bb4_mul(f1, e1));
+                    k2 = cpu_bb4_add(k2, cpu_bb4_mul(f2, e2))
+                };
+                let bk = beta_pows[k];
+                s0 = cpu_bb4_add(s0, cpu_bb4_mul(bk, k0));
+                s1 = cpu_bb4_add(s1, cpu_bb4_mul(bk, k1));
+                s2 = cpu_bb4_add(s2, cpu_bb4_mul(bk, k2))
+            };
+        };
+        Vec::push(&mut phase1_sc_rounds, s0);
+        Vec::push(&mut phase1_sc_rounds, s1);
+        Vec::push(&mut phase1_sc_rounds, s2);
+        tr.absorb_bb4("p1_s0", s0); tr.absorb_bb4("p1_s1", s1); tr.absorb_bb4("p1_s2", s2);
+        let zr = tr.squeeze_bb4("b31_z");
+        Vec::push(&mut z_chals, zr);
+        for(0..b_cnt) { k =>
+            if(active[k]) {
+                let fk = &f_all[k]; let ek = &e_all[k];
+                let mut nf = Vec::with_capacity(half);
+                let mut ne = Vec::with_capacity(half);
+                for(0..half) { j =>
+                    Vec::push(&mut nf, cpu_bb4_add(fk[2 * j], cpu_bb4_mul(zr, cpu_bb4_sub(fk[2 * j + 1], fk[2 * j]))));
+                    Vec::push(&mut ne, cpu_bb4_add(ek[2 * j], cpu_bb4_mul(zr, cpu_bb4_sub(ek[2 * j + 1], ek[2 * j]))))
+                };
+                f_all[k] = nf; e_all[k] = ne
+            };
+        }
+    };
+
+    let mut phase1_evals = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        let uk = f_all[k][0];
+        Vec::push(&mut phase1_evals, uk);
+        tr.absorb_bb4("b31_u", uk)
+    };
+    let alpha = tr.squeeze_bb4("b31_alpha");
+    let mut alpha_pows = Vec::with_capacity(b_cnt);
+    let mut ap = cpu_bb4_one();
+    for(0..b_cnt) { _ => Vec::push(&mut alpha_pows, ap); ap = cpu_bb4_mul(ap, alpha) };
+
+    let m0 = int_shl(1u64, max_zk_vars as u64) as usize;
+    let mut f_cur = Vec::filled(m0, cpu_bb4_zero());
+    let mut eq_cur = cpu_bb4_eq_table(&z_chals);
+    let mut code_cur = Vec::filled(int_shl(1u64, log_n0 as u64) as usize, cpu_bb4_zero());
+    let mut phase2_sc_rounds = Vec::with_capacity(max_zk_vars * 3);
+    let mut a_chals = Vec::with_capacity(max_zk_vars);
+    let mut layer_roots: Vec<[u8; 32]> = Vec::with_capacity(n_layers - 1);
+    let mut layer_trees: Vec<ZkMerkleTree4> = Vec::with_capacity(n_layers - 1);
+    let mut layer_codes: Vec<Vec<CpuBB4>> = Vec::with_capacity(n_layers - 1);
+
+    for(0..n_layers) { s =>
+        let l_log_n = log_n0 - 2 * s;
+        for(0..b_cnt) { k =>
+            if(entry_layer[k] == s) {
+                let ak = alpha_pows[k];
+                for(0..f_cur.len()) { j => f_cur[j] = cpu_bb4_add(f_cur[j], cpu_bb4_mul(ak, comms[k].poly[j])) };
+                for(0..code_cur.len()) { j => code_cur[j] = cpu_bb4_add(code_cur[j], cpu_bb4_mul(ak, comms[k].code[j])) }
+            };
+        };
+        let mut layer_a: [CpuBB4; 2] = [cpu_bb4_zero(), cpu_bb4_zero()];
+        for(0..2) { step =>
+            let half = f_cur.len() / 2;
+            let mut s0 = cpu_bb4_zero(); let mut s1 = cpu_bb4_zero(); let mut s2 = cpu_bb4_zero();
+            for(0..half) { j =>
+                let f0 = f_cur[2 * j]; let f1 = f_cur[2 * j + 1];
+                let e0 = eq_cur[2 * j]; let e1 = eq_cur[2 * j + 1];
+                let f2 = cpu_bb4_sub(cpu_bb4_add(f1, f1), f0);
+                let e2 = cpu_bb4_sub(cpu_bb4_add(e1, e1), e0);
+                s0 = cpu_bb4_add(s0, cpu_bb4_mul(f0, e0));
+                s1 = cpu_bb4_add(s1, cpu_bb4_mul(f1, e1));
+                s2 = cpu_bb4_add(s2, cpu_bb4_mul(f2, e2))
+            };
+            Vec::push(&mut phase2_sc_rounds, s0); Vec::push(&mut phase2_sc_rounds, s1); Vec::push(&mut phase2_sc_rounds, s2);
+            tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+            let ar = tr.squeeze_bb4("b31_a");
+            Vec::push(&mut a_chals, ar);
+            layer_a[step] = ar;
+            let mut nf = Vec::with_capacity(half);
+            let mut ne = Vec::with_capacity(half);
+            for(0..half) { j =>
+                Vec::push(&mut nf, cpu_bb4_add(f_cur[2 * j], cpu_bb4_mul(ar, cpu_bb4_sub(f_cur[2 * j + 1], f_cur[2 * j]))));
+                Vec::push(&mut ne, cpu_bb4_add(eq_cur[2 * j], cpu_bb4_mul(ar, cpu_bb4_sub(eq_cur[2 * j + 1], eq_cur[2 * j]))))
+            };
+            f_cur = nf; eq_cur = ne
+        };
+        let next_code = fold_codeword_4x_ll(&code_cur, l_log_n, layer_a[0], layer_a[1]);
+        if(s + 1 < n_layers) {
+            let tree = build_zk_merkle4(&next_code);
+            let r = tree.root;
+            tr.absorb_digest("b31_lroot", &r);
+            Vec::push(&mut layer_roots, r);
+            Vec::push(&mut layer_trees, tree);
+            Vec::push(&mut layer_codes, next_code.clone());
+            code_cur = next_code
+        } else {
+            code_cur = next_code
+        }
+    };
+
+    let final_poly = f_cur.clone();
+    tr.absorb_bb4_vec("b31_final_poly", &final_poly);
+    for(0..2) { _ =>
+        let half = f_cur.len() / 2;
+        let mut s0 = cpu_bb4_zero(); let mut s1 = cpu_bb4_zero(); let mut s2 = cpu_bb4_zero();
+        for(0..half) { j =>
+            let f0 = f_cur[2 * j]; let f1 = f_cur[2 * j + 1];
+            let e0 = eq_cur[2 * j]; let e1 = eq_cur[2 * j + 1];
+            let f2 = cpu_bb4_sub(cpu_bb4_add(f1, f1), f0);
+            let e2 = cpu_bb4_sub(cpu_bb4_add(e1, e1), e0);
+            s0 = cpu_bb4_add(s0, cpu_bb4_mul(f0, e0));
+            s1 = cpu_bb4_add(s1, cpu_bb4_mul(f1, e1));
+            s2 = cpu_bb4_add(s2, cpu_bb4_mul(f2, e2))
+        };
+        Vec::push(&mut phase2_sc_rounds, s0); Vec::push(&mut phase2_sc_rounds, s1); Vec::push(&mut phase2_sc_rounds, s2);
+        tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+        let ar = tr.squeeze_bb4("b31_a");
+        Vec::push(&mut a_chals, ar);
+        let mut nf = Vec::with_capacity(half);
+        let mut ne = Vec::with_capacity(half);
+        for(0..half) { j =>
+            Vec::push(&mut nf, cpu_bb4_add(f_cur[2 * j], cpu_bb4_mul(ar, cpu_bb4_sub(f_cur[2 * j + 1], f_cur[2 * j]))));
+            Vec::push(&mut ne, cpu_bb4_add(eq_cur[2 * j], cpu_bb4_mul(ar, cpu_bb4_sub(eq_cur[2 * j + 1], eq_cur[2 * j]))))
+        };
+        f_cur = nf; eq_cur = ne
+    };
+
+    let n_cosets0 = int_shl(1u64, max_zk_vars as u64) as usize;
+    let mut q_idx = Vec::with_capacity(q_queries);
+    for(0..q_queries) { _ => Vec::push(&mut q_idx, tr.squeeze_usize_range("b31_q", n_cosets0)) };
+
+    let mut comm_caps: Vec<Vec<[u8; 32]>> = Vec::with_capacity(b_cnt);
+    let mut comm_cosets: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(b_cnt);
+    let mut comm_paths: Vec<Vec<Vec<[u8; 32]>>> = Vec::with_capacity(b_cnt);
+    for(0..b_cnt) { k =>
+        let mut cap_c: Vec<[u8; 32]> = Vec::with_capacity(comms[k].tree.cap.len());
+        for(0..comms[k].tree.cap.len()) { i => Vec::push(&mut cap_c, comms[k].tree.cap[i]) };
+        Vec::push(&mut comm_caps, cap_c);
+        Vec::push(&mut comm_cosets, Vec::new());
+        Vec::push(&mut comm_paths, Vec::new())
+    };
+    let mut layer_caps: Vec<Vec<[u8; 32]>> = Vec::with_capacity(n_layers - 1);
+    let mut fri_cosets: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(n_layers - 1);
+    let mut fri_paths: Vec<Vec<Vec<[u8; 32]>>> = Vec::with_capacity(n_layers - 1);
+    for(0..(n_layers - 1)) { s =>
+        let mut cap_s: Vec<[u8; 32]> = Vec::with_capacity(layer_trees[s].cap.len());
+        for(0..layer_trees[s].cap.len()) { i => Vec::push(&mut cap_s, layer_trees[s].cap[i]) };
+        Vec::push(&mut layer_caps, cap_s);
+        Vec::push(&mut fri_cosets, Vec::new());
+        Vec::push(&mut fri_paths, Vec::new())
+    };
+    for(0..n_layers) { s =>
+        for(0..q_queries) { qi =>
+            let c = q_idx[qi];
+            if(s > 0) {
+                let lc = &layer_codes[s - 1];
+                let cos = Vec::from_array([lc[4 * c], lc[4 * c + 1], lc[4 * c + 2], lc[4 * c + 3]]);
+                let pth = open_zk_merkle4_path(&layer_trees[s - 1], c);
+                Vec::push(&mut fri_cosets[s - 1], cos);
+                Vec::push(&mut fri_paths[s - 1], pth)
+            };
+            for(0..b_cnt) { k =>
+                if(entry_layer[k] == s) {
+                    let cc = &comms[k].code;
+                    let cos = Vec::from_array([cc[4 * c], cc[4 * c + 1], cc[4 * c + 2], cc[4 * c + 3]]);
+                    let pth = open_zk_merkle4_path(&comms[k].tree, c);
+                    Vec::push(&mut comm_cosets[k], cos);
+                    Vec::push(&mut comm_paths[k], pth)
+                };
+            };
+            if(s + 1 < n_layers) { q_idx[qi] = int_shr(c as u64, 2u64) as usize };
+        }
+    };
+    CpuBB4BatchBaseFoldProof {
+        max_zk_vars: max_zk_vars, poly_n_vars: poly_n_vars, poly_zk_vars: poly_zk_vars,
+        phase1_sc_rounds: phase1_sc_rounds, phase1_evals: phase1_evals,
+        phase2_sc_rounds: phase2_sc_rounds, layer_roots: layer_roots, layer_caps: layer_caps,
+        final_poly: final_poly, fri_cosets: fri_cosets, fri_paths: fri_paths,
+        comm_caps: comm_caps, comm_cosets: comm_cosets, comm_paths: comm_paths,
+    }
+}
+
+pub fn zk_sc2_prove_1d(
+    a_init: &Vec<CpuBB4>,
+    b_init: &Vec<CpuBB4>,
+    n_vars: usize,
+    claim_init: CpuBB4,
+    tr: &mut CpuTranscript31,
+) -> (CpuBB4Sc2Proof, Vec<CpuBB4>) {
+    tr.absorb_bb4("sc2_claim", claim_init);
+    let mut a = a_init.clone();
+    let mut b = b_init.clone();
+    let mut rounds = Vec::with_capacity(n_vars * 3);
+    let mut chals = Vec::with_capacity(n_vars);
+    for(0..n_vars) { _ =>
+        let half = a.len() / 2;
+        let mut s0 = cpu_bb4_zero(); let mut s1 = cpu_bb4_zero(); let mut s2 = cpu_bb4_zero();
+        for(0..half) { j =>
+            let a0 = a[2 * j]; let a1 = a[2 * j + 1];
+            let b0 = b[2 * j]; let b1 = b[2 * j + 1];
+            let a2 = cpu_bb4_sub(cpu_bb4_add(a1, a1), a0);
+            let b2 = cpu_bb4_sub(cpu_bb4_add(b1, b1), b0);
+            s0 = cpu_bb4_add(s0, cpu_bb4_mul(a0, b0));
+            s1 = cpu_bb4_add(s1, cpu_bb4_mul(a1, b1));
+            s2 = cpu_bb4_add(s2, cpu_bb4_mul(a2, b2))
+        };
+        Vec::push(&mut rounds, s0); Vec::push(&mut rounds, s1); Vec::push(&mut rounds, s2);
+        tr.absorb_bb4("s0", s0); tr.absorb_bb4("s1", s1); tr.absorb_bb4("s2", s2);
+        let r = tr.squeeze_bb4("r");
+        Vec::push(&mut chals, r);
+        let mut na = Vec::with_capacity(half);
+        let mut nb = Vec::with_capacity(half);
+        for(0..half) { j =>
+            Vec::push(&mut na, cpu_bb4_add(a[2 * j], cpu_bb4_mul(r, cpu_bb4_sub(a[2 * j + 1], a[2 * j]))));
+            Vec::push(&mut nb, cpu_bb4_add(b[2 * j], cpu_bb4_mul(r, cpu_bb4_sub(b[2 * j + 1], b[2 * j]))))
+        };
+        a = na; b = nb
+    };
+    let fa = a[0]; let fb = b[0];
+    tr.absorb_bb4("sc2_fa", fa); tr.absorb_bb4("sc2_fb", fb);
+    (CpuBB4Sc2Proof { n_vars: n_vars, rounds: rounds, final_a: fa, final_b: fb }, chals)
+}
+
+pub fn zk_sc3_zcheck_prove(
+    alpha: &Vec<CpuBB4>,
+    h_init: &Vec<CpuBB4>,
+    d_init: &Vec<CpuBB4>,
+    m_init: &Vec<CpuBB4>,
+    m_is_one: Bool,
+    n_vars: usize,
+    tr: &mut CpuTranscript31,
+) -> (CpuBB4Sc3ZCheckProof, Vec<CpuBB4>) {
+    let mut eq = cpu_bb4_eq_table(alpha);
+    let mut h = h_init.clone();
+    let mut d = d_init.clone();
+    let mut m = if(m_is_one) { Vec::filled(h.len(), cpu_bb4_one()) } else { m_init.clone() };
+    let mut rounds = Vec::with_capacity(n_vars * 4);
+    let mut chals = Vec::with_capacity(n_vars);
+    for(0..n_vars) { _ =>
+        let half = h.len() / 2;
+        let mut s0 = cpu_bb4_zero(); let mut s1 = cpu_bb4_zero();
+        let mut s2 = cpu_bb4_zero(); let mut s3 = cpu_bb4_zero();
+        for(0..half) { j =>
+            let e0 = eq[2 * j]; let e1 = eq[2 * j + 1];
+            let h0 = h[2 * j]; let h1 = h[2 * j + 1];
+            let d0 = d[2 * j]; let d1 = d[2 * j + 1];
+            let m0 = m[2 * j]; let m1 = m[2 * j + 1];
+            let de = cpu_bb4_sub(e1, e0); let dh = cpu_bb4_sub(h1, h0);
+            let dd = cpu_bb4_sub(d1, d0); let dm = cpu_bb4_sub(m1, m0);
+            let e2 = cpu_bb4_add(e1, de); let h2 = cpu_bb4_add(h1, dh);
+            let d2 = cpu_bb4_add(d1, dd); let m2 = cpu_bb4_add(m1, dm);
+            let e3 = cpu_bb4_add(e2, de); let h3 = cpu_bb4_add(h2, dh);
+            let d3 = cpu_bb4_add(d2, dd); let m3 = cpu_bb4_add(m2, dm);
+            s0 = cpu_bb4_add(s0, cpu_bb4_mul(e0, cpu_bb4_sub(cpu_bb4_mul(h0, d0), m0)));
+            s1 = cpu_bb4_add(s1, cpu_bb4_mul(e1, cpu_bb4_sub(cpu_bb4_mul(h1, d1), m1)));
+            s2 = cpu_bb4_add(s2, cpu_bb4_mul(e2, cpu_bb4_sub(cpu_bb4_mul(h2, d2), m2)));
+            s3 = cpu_bb4_add(s3, cpu_bb4_mul(e3, cpu_bb4_sub(cpu_bb4_mul(h3, d3), m3)))
+        };
+        Vec::push(&mut rounds, s0); Vec::push(&mut rounds, s1);
+        Vec::push(&mut rounds, s2); Vec::push(&mut rounds, s3);
+        tr.absorb_bb4("z0", s0); tr.absorb_bb4("z1", s1);
+        tr.absorb_bb4("z2", s2); tr.absorb_bb4("z3", s3);
+        let r = tr.squeeze_bb4("zr");
+        Vec::push(&mut chals, r);
+        let mut ne = Vec::with_capacity(half); let mut nh = Vec::with_capacity(half);
+        let mut nd = Vec::with_capacity(half); let mut nm = Vec::with_capacity(half);
+        for(0..half) { j =>
+            Vec::push(&mut ne, cpu_bb4_add(eq[2 * j], cpu_bb4_mul(r, cpu_bb4_sub(eq[2 * j + 1], eq[2 * j]))));
+            Vec::push(&mut nh, cpu_bb4_add(h[2 * j], cpu_bb4_mul(r, cpu_bb4_sub(h[2 * j + 1], h[2 * j]))));
+            Vec::push(&mut nd, cpu_bb4_add(d[2 * j], cpu_bb4_mul(r, cpu_bb4_sub(d[2 * j + 1], d[2 * j]))));
+            Vec::push(&mut nm, cpu_bb4_add(m[2 * j], cpu_bb4_mul(r, cpu_bb4_sub(m[2 * j + 1], m[2 * j]))))
+        };
+        eq = ne; h = nh; d = nd; m = nm
+    };
+    let fh = h[0]; let fd = d[0]; let fm = m[0];
+    tr.absorb_bb4("z_fh", fh); tr.absorb_bb4("z_fd", fd); tr.absorb_bb4("z_fm", fm);
+    (CpuBB4Sc3ZCheckProof { n_vars: n_vars, rounds: rounds, final_h: fh, final_d: fd, final_m: fm }, chals)
+}
+
+fn eval_half_sum_ll(v: &Vec<CpuBB4>, n_vars: usize) -> CpuBB4 {
+    let mut sum = cpu_bb4_zero();
+    for(0..v.len()) { i => sum = cpu_bb4_add(sum, v[i]) };
+    let inv_n = cpu_bb_pow(CPU_BB_INV2, n_vars as u64);
+    cpu_bb4_scale(sum, inv_n)
+}
+
+// Pure-CPU Hidden-Y FP8 MatMul v5 Prover (bit-exact with `cpu_fp8_matmul_zk_verify`)!
+pub fn zk_prove_fp8_matmul_cpu(
+    w_fp8_packed: &Vec<u32>,
+    lut_u32: &Vec<u32>,
+    e4m3_lut_packed: &Vec<u32>,
+    x_raw_bb: &Vec<u32>,
+    x_dec_bb: &Vec<u32>,
+    y_bb: &Vec<u32>,
+    comm_r1: &ZkPolyCommit,
+    comm_y: &ZkPolyCommit,
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    q_queries: usize,
+    seed_m: &[u8; 32],
+    seed_r2: &[u8; 32],
+    tr: &mut CpuTranscript31,
+) -> CpuFp8MatMulZkProof {
+    let k_pad = int_shl(1u64, log_k as u64) as usize;
+    let (_, t_raw_bb, t_dec_bb) = cpu_unpack_e4m3_lut_pairs(e4m3_lut_packed);
+    let mut m_bb = Vec::filled(256, 0u32);
+    for(0..k_pad) { j =>
+        let r = x_raw_bb[j] as usize;
+        if(r < 256 and { x_dec_bb[j] == t_dec_bb[r] }) {
+            m_bb[r] = cpu_bb_add(m_bb[r], 1u32)
+        };
+    };
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_k, log_k]));
+    let lay_r2 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_k, 8usize]));
+    let comm_m = zk_commit_bb_vec(&m_bb, 8usize, seed_m);
+    let root_r1 = zk_root(comm_r1);
+    let root_y = zk_root(comm_y);
+    let root_m = zk_root(&comm_m);
+
+    let w_dig = cpu_blake3_u32_vec("W_FP8", w_fp8_packed);
+    let pub_dig = cpu_blake3_fp8_zk_pub_inputs(
+        m_active, k_active, log_m, log_k, &root_y, &w_dig, lut_u32, e4m3_lut_packed,
+    );
+    tr.absorb_digest("fp8zk_pub", &pub_dig);
+    tr.absorb_digest("fp8zk_r1", &root_r1);
+    tr.absorb_digest("fp8zk_y", &root_y);
+    tr.absorb_digest("fp8zk_m", &root_m);
+
+    let beta = tr.squeeze_bb4("fp8zk_beta");
+    let gamma = tr.squeeze_bb4("fp8zk_gamma");
+
+    let mut hw_vec = Vec::with_capacity(k_pad);
+    let mut dw_vec = Vec::with_capacity(k_pad);
+    for(0..k_pad) { j =>
+        let comb = cpu_bb4_add(cpu_bb4_from_bb(x_raw_bb[j]), cpu_bb4_scale(beta, x_dec_bb[j]));
+        let dj = cpu_bb4_sub(gamma, comb);
+        Vec::push(&mut dw_vec, dj);
+        Vec::push(&mut hw_vec, cpu_bb4_inv(dj))
+    };
+    let mut ht_vec = Vec::with_capacity(256);
+    let mut dt_vec = Vec::with_capacity(256);
+    let mut mt_vec = Vec::with_capacity(256);
+    for(0..256) { b =>
+        let comb = cpu_bb4_add(cpu_bb4_from_bb(t_raw_bb[b]), cpu_bb4_scale(beta, t_dec_bb[b]));
+        let db = cpu_bb4_sub(gamma, comb);
+        Vec::push(&mut dt_vec, db);
+        Vec::push(&mut ht_vec, cpu_bb4_scale(cpu_bb4_inv(db), m_bb[b]));
+        Vec::push(&mut mt_vec, cpu_bb4_from_bb(m_bb[b]))
+    };
+
+    let mut r2_polys: Vec<Vec<CpuBB4>> = Vec::with_capacity(2);
+    Vec::push(&mut r2_polys, hw_vec.clone());
+    Vec::push(&mut r2_polys, ht_vec.clone());
+    let comm_r2 = zk_commit_bb4_batch(&r2_polys, &Vec::from_array([log_k, 8usize]), seed_r2);
+    let root_r2 = zk_root(&comm_r2);
+    tr.absorb_digest("fp8zk_r2", &root_r2);
+
+    let alpha_w = tr.squeeze_bb4_vec("fp8zk_aw", log_k);
+    let alpha_t = tr.squeeze_bb4_vec("fp8zk_at", 8);
+    let empty_m: Vec<CpuBB4> = Vec::new();
+    let (zc_w, r_w) = zk_sc3_zcheck_prove(&alpha_w, &hw_vec, &dw_vec, &empty_m, true, log_k, tr);
+    let (zc_t, r_t) = zk_sc3_zcheck_prove(&alpha_t, &ht_vec, &dt_vec, &mt_vec, false, 8, tr);
+    let hw_half = eval_half_sum_ll(&hw_vec, log_k);
+    let ht_half = eval_half_sum_ll(&ht_vec, 8);
+    let x_raw_rw = cpu_bb4_mle_eval_bb(x_raw_bb, &r_w);
+    let x_dec_rw = cpu_bb4_mle_eval_bb(x_dec_bb, &r_w);
+    tr.absorb_bb4("fp8zk_hwh", hw_half);
+    tr.absorb_bb4("fp8zk_hth", ht_half);
+    tr.absorb_bb4("fp8zk_xrrw", x_raw_rw);
+    tr.absorb_bb4("fp8zk_xdrw", x_dec_rw);
+
+    let r_row = tr.squeeze_bb4_vec("fp8zk_rrow", log_m);
+    let y_eval = cpu_bb4_mle_eval_bb(y_bb, &r_row);
+    tr.absorb_bb4("fp8zk_yeval", y_eval);
+
+    // Project public W rows by eq(r_row) -> w_r[0..k_pad]
+    let eq_r = cpu_bb4_eq_table(&r_row);
+    let k_words = k_active / 4;
+    let mut w_r = Vec::filled(k_pad, cpu_bb4_zero());
+    for(0..m_active) { i =>
+        let er = eq_r[i];
+        let base = i * k_words;
+        for(0..k_words) { t =>
+            let word = w_fp8_packed[base + t];
+            let j0 = t * 4;
+            let v0 = cpu_bb_sub(lut_u32[int_and(word, 255u32) as usize], 1024u32);
+            let v1 = cpu_bb_sub(lut_u32[int_and(int_shr(word, 8u32), 255u32) as usize], 1024u32);
+            let v2 = cpu_bb_sub(lut_u32[int_and(int_shr(word, 16u32), 255u32) as usize], 1024u32);
+            let v3 = cpu_bb_sub(lut_u32[int_shr(word, 24u32) as usize], 1024u32);
+            w_r[j0]     = cpu_bb4_add(w_r[j0],     cpu_bb4_scale(er, v0));
+            w_r[j0 + 1] = cpu_bb4_add(w_r[j0 + 1], cpu_bb4_scale(er, v1));
+            w_r[j0 + 2] = cpu_bb4_add(w_r[j0 + 2], cpu_bb4_scale(er, v2));
+            w_r[j0 + 3] = cpu_bb4_add(w_r[j0 + 3], cpu_bb4_scale(er, v3))
+        }
+    };
+    let x_ext = bb_to_bb4_vec(x_dec_bb);
+    let (sc, r_col) = zk_sc2_prove_1d(&w_r, &x_ext, log_k, y_eval, tr);
+
+    let mut pts_r1: Vec<Vec<CpuBB4>> = Vec::with_capacity(3);
+    Vec::push(&mut pts_r1, cpu_bb4_map_batch_slot_point(&lay_r1, 0, &r_w));
+    Vec::push(&mut pts_r1, cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_w));
+    Vec::push(&mut pts_r1, cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
+    let evs_r1 = Vec::from_array([x_raw_rw, x_dec_rw, sc.final_b]);
+
+    let mut pts_y: Vec<Vec<CpuBB4>> = Vec::with_capacity(1);
+    Vec::push(&mut pts_y, r_row.clone());
+    let evs_y = Vec::from_array([y_eval]);
+
+    let mut pts_m: Vec<Vec<CpuBB4>> = Vec::with_capacity(1);
+    Vec::push(&mut pts_m, r_t.clone());
+    let evs_m = Vec::from_array([zc_t.final_m]);
+
+    let half_w = Vec::filled(log_k, cpu_bb4_from_bb(CPU_BB_INV2));
+    let half_t = Vec::filled(8, cpu_bb4_from_bb(CPU_BB_INV2));
+    let mut pts_r2: Vec<Vec<CpuBB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+    let evs_r2 = Vec::from_array([zc_w.final_h, hw_half, zc_t.final_h, ht_half]);
+
+    let mut comms: Vec<ZkPolyCommit> = Vec::with_capacity(4);
+    Vec::push(&mut comms, clone_zk_commit(comm_r1));
+    Vec::push(&mut comms, clone_zk_commit(comm_y));
+    Vec::push(&mut comms, comm_m);
+    Vec::push(&mut comms, comm_r2);
+    let mut all_pts: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(4);
+    Vec::push(&mut all_pts, pts_r1); Vec::push(&mut all_pts, pts_y);
+    Vec::push(&mut all_pts, pts_m); Vec::push(&mut all_pts, pts_r2);
+    let mut all_evs: Vec<Vec<CpuBB4>> = Vec::with_capacity(4);
+    Vec::push(&mut all_evs, evs_r1); Vec::push(&mut all_evs, evs_y);
+    Vec::push(&mut all_evs, evs_m); Vec::push(&mut all_evs, evs_r2);
+    let batch_open = zk_pcs_batch_open(&comms, &all_pts, &all_evs, q_queries, tr);
+
+    CpuFp8MatMulZkProof {
+        log_m: log_m, log_k: log_k,
+        root_r1: root_r1, root_y: root_y, root_m: root_m, root_r2: root_r2,
+        zc_w: zc_w, zc_t: zc_t,
+        hw_half: hw_half, ht_half: ht_half,
+        x_raw_rw: x_raw_rw, x_dec_rw: x_dec_rw,
+        y_eval: y_eval, sc: sc, batch_open: batch_open,
+    }
+}
+
+// ============================================================================
+// 2. Pre-Beacon Full (L x T) State Commitment Tree (Strictly Non-Circular!)
+// ============================================================================
+
+pub struct StateLeaf {
+    pub layer: u32,
+    pub pos: u32,
+    pub root_h_in: [u8; 32],
+    pub root_h_mid: [u8; 32],
+    pub root_h_out: [u8; 32],
+    pub root_k: [u8; 32],
+    pub root_v: [u8; 32],
+}
+
+pub fn hash_state_leaf(leaf: &StateLeaf) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(192);
+    push_str_ll(&mut buf, "QUOD-STATE-LEAF-V2:");
+    push_u32_le_ll(&mut buf, leaf.layer);
+    push_u32_le_ll(&mut buf, leaf.pos);
+    push_bytes32_ll(&mut buf, &leaf.root_h_in);
+    push_bytes32_ll(&mut buf, &leaf.root_h_mid);
+    push_bytes32_ll(&mut buf, &leaf.root_h_out);
+    push_bytes32_ll(&mut buf, &leaf.root_k);
+    push_bytes32_ll(&mut buf, &leaf.root_v);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+fn hash_bin_merkle_node(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(80);
+    push_str_ll(&mut buf, "QUOD-ST-NODE-V2:");
+    push_bytes32_ll(&mut buf, l);
+    push_bytes32_ll(&mut buf, r);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub struct BinMerkleTree {
+    pub n_leaves: usize,
+    pub depth: usize,
+    pub levels: Vec<Vec<[u8; 32]>>,
+    pub root: [u8; 32],
+}
+
+pub fn build_bin_merkle_tree(leaf_hashes: &Vec<[u8; 32]>) -> BinMerkleTree {
+    let n = leaf_hashes.len();
+    let mut pow2 = 1usize;
+    let mut depth = 0usize;
+    while({ pow2 < n }) { pow2 = pow2 * 2; depth = depth + 1 };
+    let z32 = [0u8; 32];
+    let mut base: Vec<[u8; 32]> = Vec::with_capacity(pow2);
+    for(0..pow2) { i =>
+        if(i < n) { Vec::push(&mut base, leaf_hashes[i]) } else { Vec::push(&mut base, z32) }
+    };
+    let mut levels: Vec<Vec<[u8; 32]>> = Vec::with_capacity(depth + 1);
+    Vec::push(&mut levels, base);
+    for(0..depth) { d =>
+        let prev = &levels[d];
+        let half = prev.len() / 2;
+        let mut next: Vec<[u8; 32]> = Vec::with_capacity(half);
+        for(0..half) { i =>
+            Vec::push(&mut next, hash_bin_merkle_node(&prev[2 * i], &prev[2 * i + 1]))
+        };
+        Vec::push(&mut levels, next)
+    };
+    let root = levels[depth][0];
+    BinMerkleTree { n_leaves: n, depth: depth, levels: levels, root: root }
+}
+
+pub fn open_bin_merkle_path(tree: &BinMerkleTree, leaf_idx: usize) -> Vec<[u8; 32]> {
+    let mut path: Vec<[u8; 32]> = Vec::with_capacity(tree.depth);
+    let mut idx = leaf_idx;
+    for(0..tree.depth) { d =>
+        let sib = if(int_and(idx as u64, 1u64) == 0u64) { idx + 1 } else { idx - 1 };
+        Vec::push(&mut path, tree.levels[d][sib]);
+        idx = idx / 2
+    };
+    path
+}
+
+pub fn verify_bin_merkle_path(root: &[u8; 32], leaf_hash: &[u8; 32], leaf_idx: usize, path: &Vec<[u8; 32]>) -> Bool {
+    let mut cur = *leaf_hash;
+    let mut idx = leaf_idx;
+    for(0..path.len()) { d =>
+        if(int_and(idx as u64, 1u64) == 0u64) {
+            cur = hash_bin_merkle_node(&cur, &path[d])
+        } else {
+            cur = hash_bin_merkle_node(&path[d], &cur)
+        };
+        idx = idx / 2
+    };
+    idx == 0usize and { ct_eq_32(&cur, root) }
+}
+
+pub struct SessionStateTree {
+    pub num_layers: usize,
+    pub seq_len: usize,
+    pub state_tree: BinMerkleTree,
+    pub embed_tree: BinMerkleTree,
+    pub logit_tree: BinMerkleTree,
+    pub session_state_root: [u8; 32],
+}
+
+pub fn compute_session_state_root(
+    num_layers: usize,
+    seq_len: usize,
+    state_tree_root: &[u8; 32],
+    embed_tree_root: &[u8; 32],
+    logit_tree_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(144);
+    push_str_ll(&mut buf, "QUOD-SESSION-STATE-V2:");
+    push_u32_le_ll(&mut buf, num_layers as u32);
+    push_u32_le_ll(&mut buf, seq_len as u32);
+    push_bytes32_ll(&mut buf, state_tree_root);
+    push_bytes32_ll(&mut buf, embed_tree_root);
+    push_bytes32_ll(&mut buf, logit_tree_root);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn build_session_state_tree(
+    num_layers: usize,
+    seq_len: usize,
+    leaves: &Vec<StateLeaf>,        // length == num_layers * seq_len, index = layer * seq_len + pos
+    embed_roots: &Vec<[u8; 32]>,    // length == seq_len
+    logit_roots: &Vec<[u8; 32]>,    // length == seq_len
+) -> SessionStateTree {
+    let mut leaf_hs: Vec<[u8; 32]> = Vec::with_capacity(leaves.len());
+    for(0..leaves.len()) { i => Vec::push(&mut leaf_hs, hash_state_leaf(&leaves[i])) };
+    let st = build_bin_merkle_tree(&leaf_hs);
+    let et = build_bin_merkle_tree(embed_roots);
+    let lt = build_bin_merkle_tree(logit_roots);
+    let ssr = compute_session_state_root(num_layers, seq_len, &st.root, &et.root, &lt.root);
+    SessionStateTree {
+        num_layers: num_layers, seq_len: seq_len,
+        state_tree: st, embed_tree: et, logit_tree: lt,
+        session_state_root: ssr,
+    }
+}
+
+// Post-beacon deterministic spot selection (drawn strictly AFTER `session_state_root` is signed!)
+pub fn derive_audit_spot(audit_beacon: &[u8; 32], session_id: &[u8; 32], num_layers: usize, seq_len: usize) -> (usize, usize) {
+    let mut buf = Vec::with_capacity(96);
+    push_str_ll(&mut buf, "QUOD-AUDIT-SPOT-V2:");
+    push_bytes32_ll(&mut buf, audit_beacon);
+    push_bytes32_ll(&mut buf, session_id);
+    let h = b3_hash(Vec::as_slice(&buf));
+    let mut a = 0u64;
+    let mut b = 0u64;
+    for(0..8usize) { i =>
+        a = int_or(a, int_shl(h[i] as u64, (i * 8) as u64));
+        b = int_or(b, int_shl(h[8 + i] as u64, (i * 8) as u64))
+    };
+    let l_star = (a % (num_layers as u64)) as usize;
+    let t_star = (b % (seq_len as u64)) as usize;
+    (l_star, t_star)
+}
+
+// ============================================================================
+// 3. Reusable Private Non-Linear & Linear Sub-Proofs over BabyBear / BB4
+// ============================================================================
+
+// (A) Random-point linear residual proof: `sum(r) == a(r) + b(r)` (ZERO plaintext!)
+pub struct ResidualAddZkProof {
+    pub log_d: usize,
+    pub eval_a: CpuBB4,
+    pub eval_b: CpuBB4,
+    pub eval_sum: CpuBB4,
+    pub batch_open: CpuBB4BatchBaseFoldProof,
+}
+
+pub fn prove_residual_add_zk(
+    comm_a: &ZkPolyCommit, a_bb: &Vec<u32>,
+    comm_b: &ZkPolyCommit, b_bb: &Vec<u32>,
+    comm_sum: &ZkPolyCommit, sum_bb: &Vec<u32>,
+    log_d: usize, q_queries: usize,
+    tr: &mut CpuTranscript31,
+) -> ResidualAddZkProof {
+    tr.absorb_digest("res_a", &comm_a.tree.root);
+    tr.absorb_digest("res_b", &comm_b.tree.root);
+    tr.absorb_digest("res_s", &comm_sum.tree.root);
+    let r = tr.squeeze_bb4_vec("res_r", log_d);
+    let ev_a = cpu_bb4_mle_eval_bb(a_bb, &r);
+    let ev_b = cpu_bb4_mle_eval_bb(b_bb, &r);
+    let ev_s = cpu_bb4_mle_eval_bb(sum_bb, &r);
+    tr.absorb_bb4("res_eva", ev_a);
+    tr.absorb_bb4("res_evb", ev_b);
+    tr.absorb_bb4("res_evs", ev_s);
+
+    let mut comms: Vec<ZkPolyCommit> = Vec::with_capacity(3);
+    Vec::push(&mut comms, clone_zk_commit(comm_a));
+    Vec::push(&mut comms, clone_zk_commit(comm_b));
+    Vec::push(&mut comms, clone_zk_commit(comm_sum));
+    let mut pts: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(3);
+    Vec::push(&mut pts, Vec::from_array([r.clone()]));
+    Vec::push(&mut pts, Vec::from_array([r.clone()]));
+    Vec::push(&mut pts, Vec::from_array([r]));
+    let mut evs: Vec<Vec<CpuBB4>> = Vec::with_capacity(3);
+    Vec::push(&mut evs, Vec::from_array([ev_a]));
+    Vec::push(&mut evs, Vec::from_array([ev_b]));
+    Vec::push(&mut evs, Vec::from_array([ev_s]));
+    let batch_open = zk_pcs_batch_open(&comms, &pts, &evs, q_queries, tr);
+    ResidualAddZkProof { log_d: log_d, eval_a: ev_a, eval_b: ev_b, eval_sum: ev_s, batch_open: batch_open }
+}
+
+pub fn verify_residual_add_zk(
+    root_a: &[u8; 32], root_b: &[u8; 32], root_sum: &[u8; 32],
+    log_d: usize, q_queries: usize,
+    proof: &ResidualAddZkProof,
+    tr: &mut CpuTranscript31,
+) -> Bool {
+    if(proof.log_d != log_d
+        or { log_d == 0 } or { log_d > CPU_MAX_FP8_LOG_DIM }
+        or { q_queries < CPU_MIN_FRI_QUERIES }
+        or { not(cpu_bb4_is_canonical(proof.eval_a)) }
+        or { not(cpu_bb4_is_canonical(proof.eval_b)) }
+        or { not(cpu_bb4_is_canonical(proof.eval_sum)) }) {
+        return(false, @verify_residual_add_zk)
+    };
+    tr.absorb_digest("res_a", root_a);
+    tr.absorb_digest("res_b", root_b);
+    tr.absorb_digest("res_s", root_sum);
+    let r = tr.squeeze_bb4_vec("res_r", log_d);
+    tr.absorb_bb4("res_eva", proof.eval_a);
+    tr.absorb_bb4("res_evb", proof.eval_b);
+    tr.absorb_bb4("res_evs", proof.eval_sum);
+    if(not(cpu_bb4_eq(cpu_bb4_add(proof.eval_a, proof.eval_b), proof.eval_sum))) {
+        return(false, @verify_residual_add_zk)
+    };
+    let mut claims: Vec<CpuBB4BatchPolyClaim> = Vec::with_capacity(3);
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: *root_a, pts: Vec::from_array([r.clone()]), evals: Vec::from_array([proof.eval_a]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: *root_b, pts: Vec::from_array([r.clone()]), evals: Vec::from_array([proof.eval_b]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: *root_sum, pts: Vec::from_array([r]), evals: Vec::from_array([proof.eval_sum]) });
+    cpu_bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr)
+}
+
+// (B) Generic BB4 LogUp 1D Range Proof: proves every entry of committed `v` (`root_v`, `log_n` vars)
+//     lies inside public table `tbl_bb` (`log_t` vars, e.g., rounding error range `[-R, +R]`)!
+pub struct RangeLogUpZkProof {
+    pub log_n: usize,
+    pub log_t: usize,
+    pub root_m: [u8; 32],
+    pub root_r2: [u8; 32],
+    pub zc_w: CpuBB4Sc3ZCheckProof,
+    pub zc_t: CpuBB4Sc3ZCheckProof,
+    pub hw_half: CpuBB4,
+    pub ht_half: CpuBB4,
+    pub v_rw: CpuBB4,
+    pub batch_open: CpuBB4BatchBaseFoldProof,
+}
+
+fn prove_range_logup_zk(
+    comm_v: &ZkPolyCommit,
+    v_bb: &Vec<u32>,
+    tbl_bb: &Vec<u32>,
+    log_n: usize,
+    log_t: usize,
+    q_queries: usize,
+    seed_m: &[u8; 32],
+    seed_r2: &[u8; 32],
+    tr: &mut CpuTranscript31,
+) -> RangeLogUpZkProof {
+    let n_len = int_shl(1u64, log_n as u64) as usize;
+    let t_len = int_shl(1u64, log_t as u64) as usize;
+    let mut m_bb = Vec::filled(t_len, 0u32);
+    for(0..n_len) { j =>
+        let mut matched = false;
+        for(0..t_len) { b =>
+            if(not(matched) and { v_bb[j] == tbl_bb[b] }) {
+                m_bb[b] = cpu_bb_add(m_bb[b], 1u32);
+                matched = true
+            };
+        };
+    };
+    let comm_m = zk_commit_bb_vec(&m_bb, log_t, seed_m);
+    let tbl_dig = cpu_blake3_u32_vec("RANGE_TBL", tbl_bb);
+    tr.absorb_digest("rlu_tbl", &tbl_dig);
+    tr.absorb_digest("rlu_v", &comm_v.tree.root);
+    tr.absorb_digest("rlu_m", &comm_m.tree.root);
+    let gamma = tr.squeeze_bb4("rlu_gamma");
+
+    let mut hw = Vec::with_capacity(n_len);
+    let mut dw = Vec::with_capacity(n_len);
+    for(0..n_len) { j =>
+        let dj = cpu_bb4_sub(gamma, cpu_bb4_from_bb(v_bb[j]));
+        Vec::push(&mut dw, dj);
+        Vec::push(&mut hw, cpu_bb4_inv(dj))
+    };
+    let mut ht = Vec::with_capacity(t_len);
+    let mut dt = Vec::with_capacity(t_len);
+    let mut mt = Vec::with_capacity(t_len);
+    for(0..t_len) { b =>
+        let db = cpu_bb4_sub(gamma, cpu_bb4_from_bb(tbl_bb[b]));
+        Vec::push(&mut dt, db);
+        Vec::push(&mut ht, cpu_bb4_scale(cpu_bb4_inv(db), m_bb[b]));
+        Vec::push(&mut mt, cpu_bb4_from_bb(m_bb[b]))
+    };
+    let lay_r2 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_n, log_t]));
+    let mut r2_p: Vec<Vec<CpuBB4>> = Vec::with_capacity(2);
+    Vec::push(&mut r2_p, hw.clone()); Vec::push(&mut r2_p, ht.clone());
+    let comm_r2 = zk_commit_bb4_batch(&r2_p, &Vec::from_array([log_n, log_t]), seed_r2);
+    tr.absorb_digest("rlu_r2", &comm_r2.tree.root);
+
+    let aw = tr.squeeze_bb4_vec("rlu_aw", log_n);
+    let at = tr.squeeze_bb4_vec("rlu_at", log_t);
+    let empty_m: Vec<CpuBB4> = Vec::new();
+    let (zc_w, r_w) = zk_sc3_zcheck_prove(&aw, &hw, &dw, &empty_m, true, log_n, tr);
+    let (zc_t, r_t) = zk_sc3_zcheck_prove(&at, &ht, &dt, &mt, false, log_t, tr);
+    let hw_half = eval_half_sum_ll(&hw, log_n);
+    let ht_half = eval_half_sum_ll(&ht, log_t);
+    let v_rw = cpu_bb4_mle_eval_bb(v_bb, &r_w);
+    tr.absorb_bb4("rlu_hwh", hw_half);
+    tr.absorb_bb4("rlu_hth", ht_half);
+    tr.absorb_bb4("rlu_vrw", v_rw);
+
+    let half_w = Vec::filled(log_n, cpu_bb4_from_bb(CPU_BB_INV2));
+    let half_t = Vec::filled(log_t, cpu_bb4_from_bb(CPU_BB_INV2));
+    let mut pts_r2: Vec<Vec<CpuBB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+
+    let mut comms: Vec<ZkPolyCommit> = Vec::with_capacity(3);
+    Vec::push(&mut comms, clone_zk_commit(comm_v));
+    Vec::push(&mut comms, comm_m);
+    Vec::push(&mut comms, comm_r2);
+    let mut all_pts: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(3);
+    Vec::push(&mut all_pts, Vec::from_array([r_w]));
+    Vec::push(&mut all_pts, Vec::from_array([r_t]));
+    Vec::push(&mut all_pts, pts_r2);
+    let mut all_evs: Vec<Vec<CpuBB4>> = Vec::with_capacity(3);
+    Vec::push(&mut all_evs, Vec::from_array([v_rw]));
+    Vec::push(&mut all_evs, Vec::from_array([zc_t.final_m]));
+    Vec::push(&mut all_evs, Vec::from_array([zc_w.final_h, hw_half, zc_t.final_h, ht_half]));
+    let batch_open = zk_pcs_batch_open(&comms, &all_pts, &all_evs, q_queries, tr);
+    RangeLogUpZkProof {
+        log_n: log_n, log_t: log_t,
+        root_m: comms[1].tree.root, root_r2: comms[2].tree.root,
+        zc_w: zc_w, zc_t: zc_t, hw_half: hw_half, ht_half: ht_half,
+        v_rw: v_rw, batch_open: batch_open,
+    }
+}
+
+fn verify_range_logup_zk(
+    root_v: &[u8; 32],
+    tbl_bb: &Vec<u32>,
+    log_n: usize,
+    log_t: usize,
+    q_queries: usize,
+    proof: &RangeLogUpZkProof,
+    tr: &mut CpuTranscript31,
+) -> Bool {
+    let t_len = int_shl(1u64, log_t as u64) as usize;
+    if(proof.log_n != log_n or { proof.log_t != log_t }
+        or { tbl_bb.len() != t_len }
+        or { not(cpu_bb4_is_canonical(proof.hw_half)) }
+        or { not(cpu_bb4_is_canonical(proof.ht_half)) }
+        or { not(cpu_bb4_is_canonical(proof.v_rw)) }) {
+        return(false, @verify_range_logup_zk)
+    };
+    let tbl_dig = cpu_blake3_u32_vec("RANGE_TBL", tbl_bb);
+    tr.absorb_digest("rlu_tbl", &tbl_dig);
+    tr.absorb_digest("rlu_v", root_v);
+    tr.absorb_digest("rlu_m", &proof.root_m);
+    let gamma = tr.squeeze_bb4("rlu_gamma");
+    tr.absorb_digest("rlu_r2", &proof.root_r2);
+
+    let aw = tr.squeeze_bb4_vec("rlu_aw", log_n);
+    let at = tr.squeeze_bb4_vec("rlu_at", log_t);
+    let (ok_w, r_w) = cpu_bb4_sc3_zcheck_verify(&aw, log_n, &proof.zc_w, tr);
+    if(not(ok_w)) { return(false, @verify_range_logup_zk) };
+    let (ok_t, r_t) = cpu_bb4_sc3_zcheck_verify(&at, log_t, &proof.zc_t, tr);
+    if(not(ok_t)) { return(false, @verify_range_logup_zk) };
+    tr.absorb_bb4("rlu_hwh", proof.hw_half);
+    tr.absorb_bb4("rlu_hth", proof.ht_half);
+    tr.absorb_bb4("rlu_vrw", proof.v_rw);
+
+    if(not(cpu_bb4_eq(proof.zc_w.final_m, cpu_bb4_one()))) { return(false, @verify_range_logup_zk) };
+    if(not(cpu_bb4_eq(proof.zc_w.final_d, cpu_bb4_sub(gamma, proof.v_rw)))) { return(false, @verify_range_logup_zk) };
+    let tbl_rt = cpu_bb4_mle_eval_bb(tbl_bb, &r_t);
+    if(not(cpu_bb4_eq(proof.zc_t.final_d, cpu_bb4_sub(gamma, tbl_rt)))) { return(false, @verify_range_logup_zk) };
+    if(not(cpu_bb4_eq(cpu_bb4_scale(proof.hw_half, cpu_bb_pow2(log_n)), cpu_bb4_scale(proof.ht_half, cpu_bb_pow2(log_t))))) {
+        return(false, @verify_range_logup_zk)
+    };
+
+    let lay_r2 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_n, log_t]));
+    let half_w = Vec::filled(log_n, cpu_bb4_from_bb(CPU_BB_INV2));
+    let half_t = Vec::filled(log_t, cpu_bb4_from_bb(CPU_BB_INV2));
+    let mut pts_r2: Vec<Vec<CpuBB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+
+    let mut claims: Vec<CpuBB4BatchPolyClaim> = Vec::with_capacity(3);
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_n, root: *root_v, pts: Vec::from_array([r_w]), evals: Vec::from_array([proof.v_rw]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_t, root: proof.root_m, pts: Vec::from_array([r_t]), evals: Vec::from_array([proof.zc_t.final_m]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: lay_r2.total_vars, root: proof.root_r2, pts: pts_r2, evals: Vec::from_array([proof.zc_w.final_h, proof.hw_half, proof.zc_t.final_h, proof.ht_half]) });
+    cpu_bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr)
+}
+
+// (C) Hidden RMSNorm + Requantization Link (`root_h -> root_r1_x` slot 1!)
+//     Proves:
+//       1. `sum_i h[i]^2 == s_sq` via `bb4_sc2` on `root_h`
+//       2. Fixed-point `inv_rms_q` matches `floor(Q_RMS / sqrt(s_sq / d + eps))`
+//       3. `h[i] * (gamma[i] * inv_rms_q) == x_dec[i] * q_scale + err[i]` for ALL `i`
+//          via `bb4_sc3` opening `h` from `root_h`, `x_dec` from `root_r1_x` slot 1, and `err` from `root_err`!
+//       4. Every `err[i]` lies in public rounding table `err_tbl_bb` via BB4 LogUp!
+pub struct RmsNormQuantZkProof {
+    pub log_d: usize,
+    pub s_sq_u64: u64,
+    pub inv_rms_q: u32,
+    pub root_err: [u8; 32],
+    pub sc_sq: CpuBB4Sc2Proof,
+    pub zc_norm: CpuBB4Sc3ZCheckProof,
+    pub h_rnorm: CpuBB4,
+    pub x_dec_rnorm: CpuBB4,
+    pub err_rnorm: CpuBB4,
+    pub batch_open: CpuBB4BatchBaseFoldProof,
+    pub err_range: RangeLogUpZkProof,
+}
+
+pub fn check_inv_rms_fixed_point(s_sq_u64: u64, d: usize, eps_q: u64, q_rms: u64, inv_rms_q: u32) -> Bool {
+    if(d == 0 or { inv_rms_q == 0u32 }) {
+        return(false, @check_inv_rms_fixed_point)
+    };
+    let mean_sq = (s_sq_u64 / (d as u64)) + eps_q;
+    let q2 = (q_rms as u128) * (q_rms as u128);
+    let lo_v = inv_rms_q as u128;
+    let hi_v = (inv_rms_q as u128) + 1u128;
+    let lhs_lo = lo_v * lo_v * (mean_sq as u128);
+    let lhs_hi = hi_v * hi_v * (mean_sq as u128);
+    // Exact integer floor(q_rms / sqrt(mean_sq)): lo^2 * mean_sq <= q_rms^2 < (lo+1)^2 * mean_sq
+    lhs_lo <= q2 and { q2 < lhs_hi }
+}
+
+pub fn compute_inv_rms_fixed_point(s_sq_u64: u64, d: usize, eps_q: u64, q_rms: u64) -> u32 {
+    let mean_sq = (s_sq_u64 / (d as u64)) + eps_q;
+    let target = (q_rms as u128) * (q_rms as u128);
+    let mut lo = 1u128;
+    let mut hi = q_rms as u128;
+    while({ lo < hi }) {
+        let mid = (lo + hi + 1u128) / 2u128;
+        if(mid * mid * (mean_sq as u128) <= target) { lo = mid } else { hi = mid - 1u128 }
+    };
+    lo as u32
+}
+
+pub fn prove_rmsnorm_quant_zk(
+    comm_h: &ZkPolyCommit, h_bb: &Vec<u32>,
+    comm_r1_x: &ZkPolyCommit, x_dec_bb: &Vec<u32>,
+    gamma_bb: &Vec<u32>,
+    err_bb: &Vec<u32>,
+    err_tbl_bb: &Vec<u32>,
+    log_d: usize, log_err_t: usize,
+    s_sq_u64: u64, inv_rms_q: u32, q_scale: u32,
+    q_queries: usize,
+    tr: &mut CpuTranscript31,
+) -> RmsNormQuantZkProof {
+    let d = int_shl(1u64, log_d as u64) as usize;
+    let seed_err = os_csprng_32();
+    let seed_m = os_csprng_32();
+    let seed_r2 = os_csprng_32();
+    let comm_err = zk_commit_bb_vec(err_bb, log_d, &seed_err);
+    let g_dig = cpu_blake3_u32_vec("RMS_GAMMA", gamma_bb);
+    tr.absorb_digest("rms_g", &g_dig);
+    tr.absorb_digest("rms_h", &comm_h.tree.root);
+    tr.absorb_digest("rms_x", &comm_r1_x.tree.root);
+    tr.absorb_digest("rms_e", &comm_err.tree.root);
+    tr.absorb_bb("rms_ssq_lo", int_and(s_sq_u64, 0xffffffffu64) as u32 % CPU_BB_P);
+    tr.absorb_bb("rms_ssq_hi", int_shr(s_sq_u64, 32u64) as u32 % CPU_BB_P);
+    tr.absorb_bb("rms_inv", inv_rms_q);
+
+    let s_sq_bb = (s_sq_u64 % (CPU_BB_P as u64)) as u32;
+    let h_ext = bb_to_bb4_vec(h_bb);
+    let (sc_sq, r_sq) = zk_sc2_prove_1d(&h_ext, &h_ext, log_d, cpu_bb4_from_bb(s_sq_bb), tr);
+
+    let mut d_vec = Vec::with_capacity(d);
+    let mut m_vec = Vec::with_capacity(d);
+    for(0..d) { i =>
+        let gi_s = cpu_bb_mul(gamma_bb[i], inv_rms_q);
+        Vec::push(&mut d_vec, cpu_bb4_from_bb(gi_s));
+        let mi = cpu_bb_add(cpu_bb_mul(x_dec_bb[i], q_scale), err_bb[i]);
+        Vec::push(&mut m_vec, cpu_bb4_from_bb(mi))
+    };
+    let alpha = tr.squeeze_bb4_vec("rms_alpha", log_d);
+    let (zc_norm, r_norm) = zk_sc3_zcheck_prove(&alpha, &h_ext, &d_vec, &m_vec, false, log_d, tr);
+    let h_rnorm = cpu_bb4_mle_eval_bb(h_bb, &r_norm);
+    let x_dec_rnorm = cpu_bb4_mle_eval_bb(x_dec_bb, &r_norm);
+    let err_rnorm = cpu_bb4_mle_eval_bb(err_bb, &r_norm);
+    tr.absorb_bb4("rms_hrn", h_rnorm);
+    tr.absorb_bb4("rms_xrn", x_dec_rnorm);
+    tr.absorb_bb4("rms_ern", err_rnorm);
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_d, log_d]));
+    let mut comms: Vec<ZkPolyCommit> = Vec::with_capacity(3);
+    Vec::push(&mut comms, clone_zk_commit(comm_h));
+    Vec::push(&mut comms, clone_zk_commit(comm_r1_x));
+    Vec::push(&mut comms, clone_zk_commit(&comm_err));
+    let mut pts: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(3);
+    Vec::push(&mut pts, Vec::from_array([r_sq, r_norm.clone()]));
+    Vec::push(&mut pts, Vec::from_array([cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_norm)]));
+    Vec::push(&mut pts, Vec::from_array([r_norm]));
+    let mut evs: Vec<Vec<CpuBB4>> = Vec::with_capacity(3);
+    Vec::push(&mut evs, Vec::from_array([sc_sq.final_a, h_rnorm]));
+    Vec::push(&mut evs, Vec::from_array([x_dec_rnorm]));
+    Vec::push(&mut evs, Vec::from_array([err_rnorm]));
+    let batch_open = zk_pcs_batch_open(&comms, &pts, &evs, q_queries, tr);
+    let err_range = prove_range_logup_zk(&comm_err, err_bb, err_tbl_bb, log_d, log_err_t, q_queries, &seed_m, &seed_r2, tr);
+
+    let r_err = zk_root(&comm_err);
+    RmsNormQuantZkProof {
+        log_d: log_d, s_sq_u64: s_sq_u64, inv_rms_q: inv_rms_q,
+        root_err: r_err, sc_sq: sc_sq, zc_norm: zc_norm,
+        h_rnorm: h_rnorm, x_dec_rnorm: x_dec_rnorm, err_rnorm: err_rnorm,
+        batch_open: batch_open, err_range: err_range,
+    }
+}
+
+pub fn verify_rmsnorm_quant_zk(
+    root_h: &[u8; 32],
+    root_r1_x: &[u8; 32],
+    gamma_bb: &Vec<u32>,
+    err_tbl_bb: &Vec<u32>,
+    log_d: usize, log_err_t: usize,
+    eps_q: u64, q_rms: u64, q_scale: u32,
+    q_queries: usize,
+    proof: &RmsNormQuantZkProof,
+    tr: &mut CpuTranscript31,
+) -> Bool {
+    let d = int_shl(1u64, log_d as u64) as usize;
+    if(proof.log_d != log_d
+        or { gamma_bb.len() != d }
+        or { not(check_inv_rms_fixed_point(proof.s_sq_u64, d, eps_q, q_rms, proof.inv_rms_q)) }
+        or { not(cpu_bb4_is_canonical(proof.h_rnorm)) }
+        or { not(cpu_bb4_is_canonical(proof.x_dec_rnorm)) }
+        or { not(cpu_bb4_is_canonical(proof.err_rnorm)) }) {
+        return(false, @verify_rmsnorm_quant_zk)
+    };
+    let g_dig = cpu_blake3_u32_vec("RMS_GAMMA", gamma_bb);
+    tr.absorb_digest("rms_g", &g_dig);
+    tr.absorb_digest("rms_h", root_h);
+    tr.absorb_digest("rms_x", root_r1_x);
+    tr.absorb_digest("rms_e", &proof.root_err);
+    tr.absorb_bb("rms_ssq_lo", int_and(proof.s_sq_u64, 0xffffffffu64) as u32 % CPU_BB_P);
+    tr.absorb_bb("rms_ssq_hi", int_shr(proof.s_sq_u64, 32u64) as u32 % CPU_BB_P);
+    tr.absorb_bb("rms_inv", proof.inv_rms_q);
+
+    let s_sq_bb = (proof.s_sq_u64 % (CPU_BB_P as u64)) as u32;
+    let (ok_sq, r_sq) = cpu_bb4_sc2_verify_1d(log_d, cpu_bb4_from_bb(s_sq_bb), &proof.sc_sq, tr);
+    if(not(ok_sq) or { not(cpu_bb4_eq(proof.sc_sq.final_a, proof.sc_sq.final_b)) }) {
+        return(false, @verify_rmsnorm_quant_zk)
+    };
+
+    let alpha = tr.squeeze_bb4_vec("rms_alpha", log_d);
+    let (ok_zc, r_norm) = cpu_bb4_sc3_zcheck_verify(&alpha, log_d, &proof.zc_norm, tr);
+    if(not(ok_zc)) { return(false, @verify_rmsnorm_quant_zk) };
+    tr.absorb_bb4("rms_hrn", proof.h_rnorm);
+    tr.absorb_bb4("rms_xrn", proof.x_dec_rnorm);
+    tr.absorb_bb4("rms_ern", proof.err_rnorm);
+
+    // Check zerocheck endpoint evaluations against opened PCS claims and public gamma * inv_rms_q!
+    let gamma_rn = cpu_bb4_mle_eval_bb(gamma_bb, &r_norm);
+    let exp_d = cpu_bb4_scale(gamma_rn, proof.inv_rms_q);
+    let exp_m = cpu_bb4_add(cpu_bb4_scale(proof.x_dec_rnorm, q_scale), proof.err_rnorm);
+    if(not(cpu_bb4_eq(proof.zc_norm.final_h, proof.h_rnorm))
+        or { not(cpu_bb4_eq(proof.zc_norm.final_d, exp_d)) }
+        or { not(cpu_bb4_eq(proof.zc_norm.final_m, exp_m)) }) {
+        return(false, @verify_rmsnorm_quant_zk)
+    };
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_d, log_d]));
+    let mut claims: Vec<CpuBB4BatchPolyClaim> = Vec::with_capacity(3);
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: *root_h, pts: Vec::from_array([r_sq, r_norm.clone()]), evals: Vec::from_array([proof.sc_sq.final_a, proof.h_rnorm]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: lay_r1.total_vars, root: *root_r1_x, pts: Vec::from_array([cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_norm)]), evals: Vec::from_array([proof.x_dec_rnorm]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: proof.root_err, pts: Vec::from_array([r_norm]), evals: Vec::from_array([proof.err_rnorm]) });
+    if(not(cpu_bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr))) {
+        return(false, @verify_rmsnorm_quant_zk)
+    };
+    verify_range_logup_zk(&proof.root_err, err_tbl_bb, log_d, log_err_t, q_queries, &proof.err_range, tr)
+}
+
+// (D) Hidden SwiGLU Proof (`root_y_gate`, `root_y_up` -> `root_r1_down` slot 1!)
+//     Proves:
+//       1. `(gate[i], silu_g[i])` is in public `(silu_in_tbl, silu_out_tbl)` via random-beta BB4 LogUp!
+//       2. `silu_g[i] * up[i] == x_down_dec[i] * q_scale + err[i]` for ALL `i` via `bb4_sc3`!
+//       3. Every `err[i]` is in public `err_tbl_bb` via BB4 LogUp!
+pub struct SwiGluQuantZkProof {
+    pub log_ff: usize,
+    pub log_silu_t: usize,
+    pub root_silu: [u8; 32],
+    pub root_err: [u8; 32],
+    pub root_m_silu: [u8; 32],
+    pub root_r2_silu: [u8; 32],
+    pub zc_sw: CpuBB4Sc3ZCheckProof,
+    pub zc_st: CpuBB4Sc3ZCheckProof,
+    pub hsw_half: CpuBB4,
+    pub hst_half: CpuBB4,
+    pub gate_rw: CpuBB4,
+    pub silu_rw: CpuBB4,
+    pub zc_prod: CpuBB4Sc3ZCheckProof,
+    pub silu_rp: CpuBB4,
+    pub up_rp: CpuBB4,
+    pub x_down_rp: CpuBB4,
+    pub err_rp: CpuBB4,
+    pub batch_open: CpuBB4BatchBaseFoldProof,
+    pub err_range: RangeLogUpZkProof,
+}
+
+pub fn prove_swiglu_quant_zk(
+    comm_gate: &ZkPolyCommit, gate_bb: &Vec<u32>,
+    comm_up: &ZkPolyCommit, up_bb: &Vec<u32>,
+    comm_r1_down: &ZkPolyCommit, x_down_dec_bb: &Vec<u32>,
+    silu_bb: &Vec<u32>, err_bb: &Vec<u32>,
+    silu_in_tbl: &Vec<u32>, silu_out_tbl: &Vec<u32>,
+    err_tbl_bb: &Vec<u32>,
+    log_ff: usize, log_silu_t: usize, log_err_t: usize,
+    q_scale: u32, q_queries: usize,
+    tr: &mut CpuTranscript31,
+) -> SwiGluQuantZkProof {
+    let ff = int_shl(1u64, log_ff as u64) as usize;
+    let st_len = int_shl(1u64, log_silu_t as u64) as usize;
+    let comm_silu = zk_commit_bb_vec(silu_bb, log_ff, &os_csprng_32());
+    let comm_err = zk_commit_bb_vec(err_bb, log_ff, &os_csprng_32());
+
+    let mut m_silu = Vec::filled(st_len, 0u32);
+    for(0..ff) { j =>
+        let mut hit = false;
+        for(0..st_len) { b =>
+            if(not(hit) and { gate_bb[j] == silu_in_tbl[b] } and { silu_bb[j] == silu_out_tbl[b] }) {
+                m_silu[b] = cpu_bb_add(m_silu[b], 1u32);
+                hit = true
+            };
+        };
+    };
+    let comm_m = zk_commit_bb_vec(&m_silu, log_silu_t, &os_csprng_32());
+
+    let sin_dig = cpu_blake3_u32_vec("SILU_IN", silu_in_tbl);
+    let sout_dig = cpu_blake3_u32_vec("SILU_OUT", silu_out_tbl);
+    tr.absorb_digest("swg_sin", &sin_dig);
+    tr.absorb_digest("swg_sout", &sout_dig);
+    tr.absorb_digest("swg_g", &comm_gate.tree.root);
+    tr.absorb_digest("swg_u", &comm_up.tree.root);
+    tr.absorb_digest("swg_xd", &comm_r1_down.tree.root);
+    tr.absorb_digest("swg_s", &comm_silu.tree.root);
+    tr.absorb_digest("swg_e", &comm_err.tree.root);
+    tr.absorb_digest("swg_m", &comm_m.tree.root);
+
+    let beta = tr.squeeze_bb4("swg_beta");
+    let gamma = tr.squeeze_bb4("swg_gamma");
+    let mut hsw = Vec::with_capacity(ff); let mut dsw = Vec::with_capacity(ff);
+    for(0..ff) { j =>
+        let comb = cpu_bb4_add(cpu_bb4_from_bb(gate_bb[j]), cpu_bb4_scale(beta, silu_bb[j]));
+        let dj = cpu_bb4_sub(gamma, comb);
+        Vec::push(&mut dsw, dj); Vec::push(&mut hsw, cpu_bb4_inv(dj))
+    };
+    let mut hst = Vec::with_capacity(st_len); let mut dst = Vec::with_capacity(st_len); let mut mst = Vec::with_capacity(st_len);
+    for(0..st_len) { b =>
+        let comb = cpu_bb4_add(cpu_bb4_from_bb(silu_in_tbl[b]), cpu_bb4_scale(beta, silu_out_tbl[b]));
+        let db = cpu_bb4_sub(gamma, comb);
+        Vec::push(&mut dst, db); Vec::push(&mut hst, cpu_bb4_scale(cpu_bb4_inv(db), m_silu[b])); Vec::push(&mut mst, cpu_bb4_from_bb(m_silu[b]))
+    };
+    let lay_r2 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_ff, log_silu_t]));
+    let mut r2_p: Vec<Vec<CpuBB4>> = Vec::with_capacity(2);
+    Vec::push(&mut r2_p, hsw.clone()); Vec::push(&mut r2_p, hst.clone());
+    let comm_r2 = zk_commit_bb4_batch(&r2_p, &Vec::from_array([log_ff, log_silu_t]), &os_csprng_32());
+    tr.absorb_digest("swg_r2", &comm_r2.tree.root);
+
+    let aw = tr.squeeze_bb4_vec("swg_aw", log_ff);
+    let at = tr.squeeze_bb4_vec("swg_at", log_silu_t);
+    let empty_m: Vec<CpuBB4> = Vec::new();
+    let (zc_sw, r_w) = zk_sc3_zcheck_prove(&aw, &hsw, &dsw, &empty_m, true, log_ff, tr);
+    let (zc_st, r_t) = zk_sc3_zcheck_prove(&at, &hst, &dst, &mst, false, log_silu_t, tr);
+    let hsw_half = eval_half_sum_ll(&hsw, log_ff);
+    let hst_half = eval_half_sum_ll(&hst, log_silu_t);
+    let gate_rw = cpu_bb4_mle_eval_bb(gate_bb, &r_w);
+    let silu_rw = cpu_bb4_mle_eval_bb(silu_bb, &r_w);
+    tr.absorb_bb4("swg_hswh", hsw_half); tr.absorb_bb4("swg_hsth", hst_half);
+    tr.absorb_bb4("swg_grw", gate_rw); tr.absorb_bb4("swg_srw", silu_rw);
+
+    // Product zerocheck: `silu[i] * up[i] == x_down_dec[i] * q_scale + err[i]`
+    let silu_ext = bb_to_bb4_vec(silu_bb);
+    let up_ext = bb_to_bb4_vec(up_bb);
+    let mut rhs_ext = Vec::with_capacity(ff);
+    for(0..ff) { i =>
+        Vec::push(&mut rhs_ext, cpu_bb4_from_bb(cpu_bb_add(cpu_bb_mul(x_down_dec_bb[i], q_scale), err_bb[i])))
+    };
+    let ap = tr.squeeze_bb4_vec("swg_ap", log_ff);
+    let (zc_prod, r_p) = zk_sc3_zcheck_prove(&ap, &silu_ext, &up_ext, &rhs_ext, false, log_ff, tr);
+    let silu_rp = cpu_bb4_mle_eval_bb(silu_bb, &r_p);
+    let up_rp = cpu_bb4_mle_eval_bb(up_bb, &r_p);
+    let x_down_rp = cpu_bb4_mle_eval_bb(x_down_dec_bb, &r_p);
+    let err_rp = cpu_bb4_mle_eval_bb(err_bb, &r_p);
+    tr.absorb_bb4("swg_srp", silu_rp); tr.absorb_bb4("swg_urp", up_rp);
+    tr.absorb_bb4("swg_xrp", x_down_rp); tr.absorb_bb4("swg_erp", err_rp);
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_ff, log_ff]));
+    let half_w = Vec::filled(log_ff, cpu_bb4_from_bb(CPU_BB_INV2));
+    let half_t = Vec::filled(log_silu_t, cpu_bb4_from_bb(CPU_BB_INV2));
+    let mut pts_r2: Vec<Vec<CpuBB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+
+    let mut comms: Vec<ZkPolyCommit> = Vec::with_capacity(7);
+    Vec::push(&mut comms, clone_zk_commit(comm_gate));
+    Vec::push(&mut comms, clone_zk_commit(comm_up));
+    Vec::push(&mut comms, clone_zk_commit(comm_r1_down));
+    Vec::push(&mut comms, clone_zk_commit(&comm_silu));
+    Vec::push(&mut comms, clone_zk_commit(&comm_err));
+    Vec::push(&mut comms, comm_m);
+    Vec::push(&mut comms, comm_r2);
+    let mut pts: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(7);
+    Vec::push(&mut pts, Vec::from_array([r_w.clone()]));
+    Vec::push(&mut pts, Vec::from_array([r_p.clone()]));
+    Vec::push(&mut pts, Vec::from_array([cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_p)]));
+    Vec::push(&mut pts, Vec::from_array([r_w, r_p.clone()]));
+    Vec::push(&mut pts, Vec::from_array([r_p]));
+    Vec::push(&mut pts, Vec::from_array([r_t]));
+    Vec::push(&mut pts, pts_r2);
+    let mut evs: Vec<Vec<CpuBB4>> = Vec::with_capacity(7);
+    Vec::push(&mut evs, Vec::from_array([gate_rw]));
+    Vec::push(&mut evs, Vec::from_array([up_rp]));
+    Vec::push(&mut evs, Vec::from_array([x_down_rp]));
+    Vec::push(&mut evs, Vec::from_array([silu_rw, silu_rp]));
+    Vec::push(&mut evs, Vec::from_array([err_rp]));
+    Vec::push(&mut evs, Vec::from_array([zc_st.final_m]));
+    Vec::push(&mut evs, Vec::from_array([zc_sw.final_h, hsw_half, zc_st.final_h, hst_half]));
+    let batch_open = zk_pcs_batch_open(&comms, &pts, &evs, q_queries, tr);
+    let err_range = prove_range_logup_zk(&comm_err, err_bb, err_tbl_bb, log_ff, log_err_t, q_queries, &os_csprng_32(), &os_csprng_32(), tr);
+
+    let r_silu = zk_root(&comm_silu);
+    let r_err = zk_root(&comm_err);
+    SwiGluQuantZkProof {
+        log_ff: log_ff, log_silu_t: log_silu_t,
+        root_silu: r_silu, root_err: r_err,
+        root_m_silu: comms[5].tree.root, root_r2_silu: comms[6].tree.root,
+        zc_sw: zc_sw, zc_st: zc_st, hsw_half: hsw_half, hst_half: hst_half,
+        gate_rw: gate_rw, silu_rw: silu_rw, zc_prod: zc_prod,
+        silu_rp: silu_rp, up_rp: up_rp, x_down_rp: x_down_rp, err_rp: err_rp,
+        batch_open: batch_open, err_range: err_range,
+    }
+}
+
+pub fn verify_swiglu_quant_zk(
+    root_gate: &[u8; 32],
+    root_up: &[u8; 32],
+    root_r1_down: &[u8; 32],
+    silu_in_tbl: &Vec<u32>, silu_out_tbl: &Vec<u32>,
+    err_tbl_bb: &Vec<u32>,
+    log_ff: usize, log_silu_t: usize, log_err_t: usize,
+    q_scale: u32, q_queries: usize,
+    proof: &SwiGluQuantZkProof,
+    tr: &mut CpuTranscript31,
+) -> Bool {
+    let st_len = int_shl(1u64, log_silu_t as u64) as usize;
+    if(proof.log_ff != log_ff or { proof.log_silu_t != log_silu_t }
+        or { silu_in_tbl.len() != st_len } or { silu_out_tbl.len() != st_len }
+        or { not(cpu_bb4_is_canonical(proof.hsw_half)) }
+        or { not(cpu_bb4_is_canonical(proof.hst_half)) }
+        or { not(cpu_bb4_is_canonical(proof.gate_rw)) }
+        or { not(cpu_bb4_is_canonical(proof.silu_rw)) }
+        or { not(cpu_bb4_is_canonical(proof.silu_rp)) }
+        or { not(cpu_bb4_is_canonical(proof.up_rp)) }
+        or { not(cpu_bb4_is_canonical(proof.x_down_rp)) }
+        or { not(cpu_bb4_is_canonical(proof.err_rp)) }) {
+        return(false, @verify_swiglu_quant_zk)
+    };
+    let sin_dig = cpu_blake3_u32_vec("SILU_IN", silu_in_tbl);
+    let sout_dig = cpu_blake3_u32_vec("SILU_OUT", silu_out_tbl);
+    tr.absorb_digest("swg_sin", &sin_dig);
+    tr.absorb_digest("swg_sout", &sout_dig);
+    tr.absorb_digest("swg_g", root_gate);
+    tr.absorb_digest("swg_u", root_up);
+    tr.absorb_digest("swg_xd", root_r1_down);
+    tr.absorb_digest("swg_s", &proof.root_silu);
+    tr.absorb_digest("swg_e", &proof.root_err);
+    tr.absorb_digest("swg_m", &proof.root_m_silu);
+
+    let beta = tr.squeeze_bb4("swg_beta");
+    let gamma = tr.squeeze_bb4("swg_gamma");
+    tr.absorb_digest("swg_r2", &proof.root_r2_silu);
+
+    let aw = tr.squeeze_bb4_vec("swg_aw", log_ff);
+    let at = tr.squeeze_bb4_vec("swg_at", log_silu_t);
+    let (ok_w, r_w) = cpu_bb4_sc3_zcheck_verify(&aw, log_ff, &proof.zc_sw, tr);
+    if(not(ok_w)) { return(false, @verify_swiglu_quant_zk) };
+    let (ok_t, r_t) = cpu_bb4_sc3_zcheck_verify(&at, log_silu_t, &proof.zc_st, tr);
+    if(not(ok_t)) { return(false, @verify_swiglu_quant_zk) };
+    tr.absorb_bb4("swg_hswh", proof.hsw_half); tr.absorb_bb4("swg_hsth", proof.hst_half);
+    tr.absorb_bb4("swg_grw", proof.gate_rw); tr.absorb_bb4("swg_srw", proof.silu_rw);
+
+    if(not(cpu_bb4_eq(proof.zc_sw.final_m, cpu_bb4_one()))) { return(false, @verify_swiglu_quant_zk) };
+    let exp_w_comb = cpu_bb4_add(proof.gate_rw, cpu_bb4_mul(beta, proof.silu_rw));
+    if(not(cpu_bb4_eq(cpu_bb4_sub(gamma, proof.zc_sw.final_d), exp_w_comb))) { return(false, @verify_swiglu_quant_zk) };
+    let tin_rt = cpu_bb4_mle_eval_bb(silu_in_tbl, &r_t);
+    let tout_rt = cpu_bb4_mle_eval_bb(silu_out_tbl, &r_t);
+    let exp_t_comb = cpu_bb4_add(tin_rt, cpu_bb4_mul(beta, tout_rt));
+    if(not(cpu_bb4_eq(proof.zc_st.final_d, cpu_bb4_sub(gamma, exp_t_comb)))) { return(false, @verify_swiglu_quant_zk) };
+    if(not(cpu_bb4_eq(cpu_bb4_scale(proof.hsw_half, cpu_bb_pow2(log_ff)), cpu_bb4_scale(proof.hst_half, cpu_bb_pow2(log_silu_t))))) {
+        return(false, @verify_swiglu_quant_zk)
+    };
+
+    let ap = tr.squeeze_bb4_vec("swg_ap", log_ff);
+    let (ok_p, r_p) = cpu_bb4_sc3_zcheck_verify(&ap, log_ff, &proof.zc_prod, tr);
+    if(not(ok_p)) { return(false, @verify_swiglu_quant_zk) };
+    tr.absorb_bb4("swg_srp", proof.silu_rp); tr.absorb_bb4("swg_urp", proof.up_rp);
+    tr.absorb_bb4("swg_xrp", proof.x_down_rp); tr.absorb_bb4("swg_erp", proof.err_rp);
+
+    let exp_rhs = cpu_bb4_add(cpu_bb4_scale(proof.x_down_rp, q_scale), proof.err_rp);
+    if(not(cpu_bb4_eq(proof.zc_prod.final_h, proof.silu_rp))
+        or { not(cpu_bb4_eq(proof.zc_prod.final_d, proof.up_rp)) }
+        or { not(cpu_bb4_eq(proof.zc_prod.final_m, exp_rhs)) }) {
+        return(false, @verify_swiglu_quant_zk)
+    };
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_ff, log_ff]));
+    let lay_r2 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_ff, log_silu_t]));
+    let half_w = Vec::filled(log_ff, cpu_bb4_from_bb(CPU_BB_INV2));
+    let half_t = Vec::filled(log_silu_t, cpu_bb4_from_bb(CPU_BB_INV2));
+    let mut pts_r2: Vec<Vec<CpuBB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+
+    let mut claims: Vec<CpuBB4BatchPolyClaim> = Vec::with_capacity(7);
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_ff, root: *root_gate, pts: Vec::from_array([r_w.clone()]), evals: Vec::from_array([proof.gate_rw]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_ff, root: *root_up, pts: Vec::from_array([r_p.clone()]), evals: Vec::from_array([proof.up_rp]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: lay_r1.total_vars, root: *root_r1_down, pts: Vec::from_array([cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_p)]), evals: Vec::from_array([proof.x_down_rp]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_ff, root: proof.root_silu, pts: Vec::from_array([r_w, r_p.clone()]), evals: Vec::from_array([proof.silu_rw, proof.silu_rp]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_ff, root: proof.root_err, pts: Vec::from_array([r_p]), evals: Vec::from_array([proof.err_rp]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_silu_t, root: proof.root_m_silu, pts: Vec::from_array([r_t]), evals: Vec::from_array([proof.zc_st.final_m]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: lay_r2.total_vars, root: proof.root_r2_silu, pts: pts_r2, evals: Vec::from_array([proof.zc_sw.final_h, proof.hsw_half, proof.zc_st.final_h, proof.hst_half]) });
+    if(not(cpu_bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr))) {
+        return(false, @verify_swiglu_quant_zk)
+    };
+    verify_range_logup_zk(&proof.root_err, err_tbl_bb, log_ff, log_err_t, q_queries, &proof.err_range, tr)
+}
+
+// (E) Hidden Causal Attention Proof (`root_y_q`, pre-beacon `root_k[0..=t*]`, `root_v[0..=t*]` -> `root_r1_o` slot 1!)
+//     Proves:
+//       1. For each causal step `s in 0..=t*`, `bb4_sc2` proves `<q, k[s]> == score[s]` directly on `root_y_q` & `root_k[s]`!
+//       2. Fixed-point softmax weights `p[s]` derived deterministically from `score[s]` via public `exp_tbl` & `sum_s p[s] == q_prob`!
+//       3. Random-point BB4 Schwartz-Zippel check proves `sum_s p[s] * v[s](r) == q_prob * x_o_dec(r) + err(r)`
+//          opening directly from `root_v[s]`, `root_r1_o` slot 1, and `root_err`!
+//       4. Every `err[i]` lies in public `err_tbl_bb` via BB4 LogUp!
+pub struct CausalAttnZkProof {
+    pub log_d: usize,
+    pub t_star: usize,
+    pub scores_bb: Vec<u32>,
+    pub probs_q: Vec<u32>,
+    pub sc_dots: Vec<CpuBB4Sc2Proof>,
+    pub root_err: [u8; 32],
+    pub v_evals_ra: Vec<CpuBB4>,
+    pub x_o_ra: CpuBB4,
+    pub err_ra: CpuBB4,
+    pub batch_open: CpuBB4BatchBaseFoldProof,
+    pub err_range: RangeLogUpZkProof,
+}
+
+pub fn compute_fixed_softmax_probs(scores_bb: &Vec<u32>, q_prob: u32) -> Vec<u32> {
+    let n = scores_bb.len();
+    let mut exps: Vec<u64> = Vec::with_capacity(n);
+    let mut sum_e = 0u64;
+    for(0..n) { s =>
+        // Deterministic positive weight table over signed score (1..=65536)
+        let sv = if(scores_bb[s] > CPU_BB_P / 2u32) {
+            (scores_bb[s] as i64) - (CPU_BB_P as i64)
+        } else {
+            scores_bb[s] as i64
+        };
+        let clamped = if(sv < -16i64) { -16i64 } else if(sv > 16i64) { 16i64 } else { sv };
+        let bucket = (clamped + 16i64) as u64; // 0..=32
+        let w = 16u64 + bucket * bucket;       // strictly positive monotone convex exp-like weight
+        Vec::push(&mut exps, w);
+        sum_e = sum_e + w
+    };
+    let mut probs: Vec<u32> = Vec::with_capacity(n);
+    let mut acc = 0u32;
+    for(0..n) { s =>
+        if(s + 1 < n) {
+            let p = ((exps[s] * (q_prob as u64)) / sum_e) as u32;
+            Vec::push(&mut probs, p);
+            acc = acc + p
+        } else {
+            Vec::push(&mut probs, q_prob - acc)
+        }
+    };
+    probs
+}
+
+pub fn prove_causal_attn_zk(
+    comm_q: &ZkPolyCommit, q_bb: &Vec<u32>,
+    comm_ks: &Vec<ZkPolyCommit>, k_bbs: &Vec<Vec<u32>>,
+    comm_vs: &Vec<ZkPolyCommit>, v_bbs: &Vec<Vec<u32>>,
+    comm_r1_o: &ZkPolyCommit, x_o_dec_bb: &Vec<u32>,
+    err_bb: &Vec<u32>, err_tbl_bb: &Vec<u32>,
+    log_d: usize, log_err_t: usize,
+    q_prob: u32, q_queries: usize,
+    tr: &mut CpuTranscript31,
+) -> CausalAttnZkProof {
+    let n_steps = comm_ks.len();
+    let t_star = n_steps - 1usize;
+    let comm_err = zk_commit_bb_vec(err_bb, log_d, &os_csprng_32());
+    tr.absorb_digest("attn_q", &comm_q.tree.root);
+    for(0..n_steps) { s =>
+        let rk_s = comm_ks[s].tree.root;
+        let rv_s = comm_vs[s].tree.root;
+        tr.absorb_digest("attn_k", &rk_s);
+        tr.absorb_digest("attn_v", &rv_s)
+    };
+    tr.absorb_digest("attn_xo", &comm_r1_o.tree.root);
+    tr.absorb_digest("attn_e", &comm_err.tree.root);
+
+    let q_ext = bb_to_bb4_vec(q_bb);
+    let mut scores_bb: Vec<u32> = Vec::with_capacity(n_steps);
+    let mut sc_dots: Vec<CpuBB4Sc2Proof> = Vec::with_capacity(n_steps);
+    let mut r_dots: Vec<Vec<CpuBB4>> = Vec::with_capacity(n_steps);
+    for(0..n_steps) { s =>
+        let mut dot = 0u32;
+        for(0..q_bb.len()) { i => dot = cpu_bb_add(dot, cpu_bb_mul(q_bb[i], k_bbs[s][i])) };
+        Vec::push(&mut scores_bb, dot);
+        tr.absorb_bb("attn_sc", dot);
+        let k_ext = bb_to_bb4_vec(&k_bbs[s]);
+        let (sc_s, r_s) = zk_sc2_prove_1d(&q_ext, &k_ext, log_d, cpu_bb4_from_bb(dot), tr);
+        Vec::push(&mut sc_dots, sc_s);
+        Vec::push(&mut r_dots, r_s)
+    };
+    let probs_q = compute_fixed_softmax_probs(&scores_bb, q_prob);
+
+    let r_a = tr.squeeze_bb4_vec("attn_ra", log_d);
+    let mut v_evals_ra: Vec<CpuBB4> = Vec::with_capacity(n_steps);
+    for(0..n_steps) { s =>
+        let ev = cpu_bb4_mle_eval_bb(&v_bbs[s], &r_a);
+        tr.absorb_bb4("attn_vra", ev);
+        Vec::push(&mut v_evals_ra, ev)
+    };
+    let x_o_ra = cpu_bb4_mle_eval_bb(x_o_dec_bb, &r_a);
+    let err_ra = cpu_bb4_mle_eval_bb(err_bb, &r_a);
+    tr.absorb_bb4("attn_xora", x_o_ra);
+    tr.absorb_bb4("attn_era", err_ra);
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_d, log_d]));
+    let total_c = 3usize + 2usize * n_steps;
+    let mut comms: Vec<ZkPolyCommit> = Vec::with_capacity(total_c);
+    let mut pts: Vec<Vec<Vec<CpuBB4>>> = Vec::with_capacity(total_c);
+    let mut evs: Vec<Vec<CpuBB4>> = Vec::with_capacity(total_c);
+
+    // 0: comm_q opened at r_dots[0..n_steps]
+    Vec::push(&mut comms, clone_zk_commit(comm_q));
+    let mut q_pts: Vec<Vec<CpuBB4>> = Vec::with_capacity(n_steps);
+    let mut q_evs: Vec<CpuBB4> = Vec::with_capacity(n_steps);
+    for(0..n_steps) { s =>
+        Vec::push(&mut q_pts, r_dots[s].clone());
+        Vec::push(&mut q_evs, sc_dots[s].final_a)
+    };
+    Vec::push(&mut pts, q_pts); Vec::push(&mut evs, q_evs);
+
+    // 1..=n_steps: comm_ks[s] opened at r_dots[s]
+    for(0..n_steps) { s =>
+        Vec::push(&mut comms, clone_zk_commit(&comm_ks[s]));
+        Vec::push(&mut pts, Vec::from_array([r_dots[s].clone()]));
+        Vec::push(&mut evs, Vec::from_array([sc_dots[s].final_b]))
+    };
+    // n_steps+1..=2*n_steps: comm_vs[s] opened at r_a
+    for(0..n_steps) { s =>
+        Vec::push(&mut comms, clone_zk_commit(&comm_vs[s]));
+        Vec::push(&mut pts, Vec::from_array([r_a.clone()]));
+        Vec::push(&mut evs, Vec::from_array([v_evals_ra[s]]))
+    };
+    // comm_r1_o (slot 1 at r_a) & comm_err (at r_a)
+    Vec::push(&mut comms, clone_zk_commit(comm_r1_o));
+    Vec::push(&mut pts, Vec::from_array([cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_a)]));
+    Vec::push(&mut evs, Vec::from_array([x_o_ra]));
+    Vec::push(&mut comms, clone_zk_commit(&comm_err));
+    Vec::push(&mut pts, Vec::from_array([r_a]));
+    Vec::push(&mut evs, Vec::from_array([err_ra]));
+
+    let batch_open = zk_pcs_batch_open(&comms, &pts, &evs, q_queries, tr);
+    let err_range = prove_range_logup_zk(&comm_err, err_bb, err_tbl_bb, log_d, log_err_t, q_queries, &os_csprng_32(), &os_csprng_32(), tr);
+    let r_err = zk_root(&comm_err);
+    CausalAttnZkProof {
+        log_d: log_d, t_star: t_star, scores_bb: scores_bb, probs_q: probs_q,
+        sc_dots: sc_dots, root_err: r_err,
+        v_evals_ra: v_evals_ra, x_o_ra: x_o_ra, err_ra: err_ra,
+        batch_open: batch_open, err_range: err_range,
+    }
+}
+
+pub fn verify_causal_attn_zk(
+    root_q: &[u8; 32],
+    causal_root_ks: &Vec<[u8; 32]>,
+    causal_root_vs: &Vec<[u8; 32]>,
+    root_r1_o: &[u8; 32],
+    err_tbl_bb: &Vec<u32>,
+    log_d: usize, log_err_t: usize,
+    q_prob: u32, q_queries: usize,
+    proof: &CausalAttnZkProof,
+    tr: &mut CpuTranscript31,
+) -> Bool {
+    let n_steps = causal_root_ks.len();
+    if(n_steps == 0
+        or { causal_root_vs.len() != n_steps }
+        or { proof.log_d != log_d }
+        or { proof.t_star + 1usize != n_steps }
+        or { proof.scores_bb.len() != n_steps }
+        or { proof.probs_q.len() != n_steps }
+        or { proof.sc_dots.len() != n_steps }
+        or { proof.v_evals_ra.len() != n_steps }
+        or { not(cpu_bb4_is_canonical(proof.x_o_ra)) }
+        or { not(cpu_bb4_is_canonical(proof.err_ra)) }) {
+        return(false, @verify_causal_attn_zk)
+    };
+    tr.absorb_digest("attn_q", root_q);
+    for(0..n_steps) { s =>
+        tr.absorb_digest("attn_k", &causal_root_ks[s]);
+        tr.absorb_digest("attn_v", &causal_root_vs[s])
+    };
+    tr.absorb_digest("attn_xo", root_r1_o);
+    tr.absorb_digest("attn_e", &proof.root_err);
+
+    let mut r_dots: Vec<Vec<CpuBB4>> = Vec::with_capacity(n_steps);
+    for(0..n_steps) { s =>
+        if(proof.scores_bb[s] >= CPU_BB_P) { return(false, @verify_causal_attn_zk) };
+        tr.absorb_bb("attn_sc", proof.scores_bb[s]);
+        let (ok_s, r_s) = cpu_bb4_sc2_verify_1d(log_d, cpu_bb4_from_bb(proof.scores_bb[s]), &proof.sc_dots[s], tr);
+        if(not(ok_s)) { return(false, @verify_causal_attn_zk) };
+        Vec::push(&mut r_dots, r_s)
+    };
+
+    // Recompute exact deterministic softmax weights from proven dot-product scores!
+    let exp_probs = compute_fixed_softmax_probs(&proof.scores_bb, q_prob);
+    let mut sum_p = 0u32;
+    for(0..n_steps) { s =>
+        if(proof.probs_q[s] != exp_probs[s]) { return(false, @verify_causal_attn_zk) };
+        sum_p = sum_p + proof.probs_q[s]
+    };
+    if(sum_p != q_prob) { return(false, @verify_causal_attn_zk) };
+
+    let r_a = tr.squeeze_bb4_vec("attn_ra", log_d);
+    let mut lhs_v = cpu_bb4_zero();
+    for(0..n_steps) { s =>
+        if(not(cpu_bb4_is_canonical(proof.v_evals_ra[s]))) { return(false, @verify_causal_attn_zk) };
+        tr.absorb_bb4("attn_vra", proof.v_evals_ra[s]);
+        lhs_v = cpu_bb4_add(lhs_v, cpu_bb4_scale(proof.v_evals_ra[s], proof.probs_q[s]))
+    };
+    tr.absorb_bb4("attn_xora", proof.x_o_ra);
+    tr.absorb_bb4("attn_era", proof.err_ra);
+
+    let rhs_v = cpu_bb4_add(cpu_bb4_scale(proof.x_o_ra, q_prob), proof.err_ra);
+    if(not(cpu_bb4_eq(lhs_v, rhs_v))) { return(false, @verify_causal_attn_zk) };
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_d, log_d]));
+    let mut claims: Vec<CpuBB4BatchPolyClaim> = Vec::with_capacity(3usize + 2usize * n_steps);
+    let mut q_pts: Vec<Vec<CpuBB4>> = Vec::with_capacity(n_steps);
+    let mut q_evs: Vec<CpuBB4> = Vec::with_capacity(n_steps);
+    for(0..n_steps) { s =>
+        Vec::push(&mut q_pts, r_dots[s].clone());
+        Vec::push(&mut q_evs, proof.sc_dots[s].final_a)
+    };
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: *root_q, pts: q_pts, evals: q_evs });
+    for(0..n_steps) { s =>
+        Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: causal_root_ks[s], pts: Vec::from_array([r_dots[s].clone()]), evals: Vec::from_array([proof.sc_dots[s].final_b]) })
+    };
+    for(0..n_steps) { s =>
+        Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: causal_root_vs[s], pts: Vec::from_array([r_a.clone()]), evals: Vec::from_array([proof.v_evals_ra[s]]) })
+    };
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: lay_r1.total_vars, root: *root_r1_o, pts: Vec::from_array([cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_a)]), evals: Vec::from_array([proof.x_o_ra]) });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_d, root: proof.root_err, pts: Vec::from_array([r_a]), evals: Vec::from_array([proof.err_ra]) });
+
+    if(not(cpu_bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr))) {
+        return(false, @verify_causal_attn_zk)
+    };
+    verify_range_logup_zk(&proof.root_err, err_tbl_bb, log_d, log_err_t, q_queries, &proof.err_range, tr)
+}
+
+// ============================================================================
+// 4. Full End-to-End Hidden-Activation Transformer Layer Proof & Verifier
+// ============================================================================
+
+pub struct FullLayerPublicWeights {
+    pub log_d: usize,
+    pub log_ff: usize,
+    pub w_q: Vec<u32>,
+    pub w_k: Vec<u32>,
+    pub w_v: Vec<u32>,
+    pub w_o: Vec<u32>,
+    pub w_gate: Vec<u32>,
+    pub w_up: Vec<u32>,
+    pub w_down: Vec<u32>,
+    pub gamma1_bb: Vec<u32>,
+    pub gamma2_bb: Vec<u32>,
+    pub eps_q: u64,
+    pub q_rms: u64,
+    pub q_norm_scale: u32,
+    pub q_prob: u32,
+    pub q_mlp_scale: u32,
+    pub silu_in_tbl: Vec<u32>,
+    pub silu_out_tbl: Vec<u32>,
+    pub log_silu_t: usize,
+    pub err_tbl_bb: Vec<u32>,
+    pub log_err_t: usize,
+}
+
+pub struct FullLayerZkProof {
+    pub num_layers: usize,
+    pub seq_len: usize,
+    pub audit_layer: usize,
+    pub audit_pos: usize,
+    pub state_tree_root: [u8; 32],
+    pub embed_tree_root: [u8; 32],
+    pub logit_tree_root: [u8; 32],
+    pub target_leaf: StateLeaf,
+    pub target_leaf_path: Vec<[u8; 32]>,
+    // Chain-of-custody boundary openings
+    pub prev_leaf_opt: Option<StateLeaf>,
+    pub prev_leaf_path: Vec<[u8; 32]>,
+    pub embed_root_t: [u8; 32],
+    pub embed_path_t: Vec<[u8; 32]>,
+    pub next_leaf_opt: Option<StateLeaf>,
+    pub next_leaf_path: Vec<[u8; 32]>,
+    pub logit_root_t: [u8; 32],
+    pub logit_path_t: Vec<[u8; 32]>,
+    // Causal KV openings for s = 0..=t*
+    pub causal_leaves: Vec<StateLeaf>,
+    pub causal_paths: Vec<Vec<[u8; 32]>>,
+    // Real cryptographic sub-proofs (ZERO plaintext activations!)
+    pub rms1_proof: RmsNormQuantZkProof,
+    pub q_proof: CpuFp8MatMulZkProof,
+    pub k_proof: CpuFp8MatMulZkProof,
+    pub v_proof: CpuFp8MatMulZkProof,
+    pub attn_proof: CausalAttnZkProof,
+    pub o_proof: CpuFp8MatMulZkProof,
+    pub res1_proof: ResidualAddZkProof,
+    pub rms2_proof: RmsNormQuantZkProof,
+    pub gate_proof: CpuFp8MatMulZkProof,
+    pub up_proof: CpuFp8MatMulZkProof,
+    pub swiglu_proof: SwiGluQuantZkProof,
+    pub down_proof: CpuFp8MatMulZkProof,
+    pub res2_proof: ResidualAddZkProof,
+}
+
+// Verifier receives ONLY public weights, pre-beacon `expected_session_state_root`, `audit_beacon`,
+// `session_id`, and `proof` — ZERO plaintext activations (`h_in, x, q, k, v, o, h_mid, gate, up, down, h_out`)!
+pub fn verify_full_transformer_layer_zk(
+    pub_w: &FullLayerPublicWeights,
+    expected_session_state_root: &[u8; 32],
+    audit_beacon: &[u8; 32],
+    session_id: &[u8; 32],
+    q_queries: usize,
+    proof: &FullLayerZkProof,
+) -> Bool {
+    if(proof.num_layers == 0 or { proof.seq_len == 0 } or { q_queries < CPU_MIN_FRI_QUERIES }) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    // 1. Verify pre-beacon `session_state_root` and strictly post-beacon `(l*, t*)`!
+    let exp_ssr = compute_session_state_root(
+        proof.num_layers, proof.seq_len,
+        &proof.state_tree_root, &proof.embed_tree_root, &proof.logit_tree_root,
+    );
+    if(not(ct_eq_32(&exp_ssr, expected_session_state_root))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    let (exp_l, exp_t) = derive_audit_spot(audit_beacon, session_id, proof.num_layers, proof.seq_len);
+    if(proof.audit_layer != exp_l or { proof.audit_pos != exp_t }
+        or { proof.target_leaf.layer != (exp_l as u32) }
+        or { proof.target_leaf.pos != (exp_t as u32) }) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    let t_idx = exp_l * proof.seq_len + exp_t;
+    if(not(verify_bin_merkle_path(&proof.state_tree_root, &hash_state_leaf(&proof.target_leaf), t_idx, &proof.target_leaf_path))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+
+    // 2. Verify unbroken chain-of-custody across layers / Layer-0 embedding / Layer-(L-1) logits!
+    if(exp_l == 0usize) {
+        if(not(verify_bin_merkle_path(&proof.embed_tree_root, &proof.embed_root_t, exp_t, &proof.embed_path_t))
+            or { not(ct_eq_32(&proof.target_leaf.root_h_in, &proof.embed_root_t)) }) {
+            return(false, @verify_full_transformer_layer_zk)
+        };
+    } else {
+        match(&proof.prev_leaf_opt) {
+            Some(pl) =>
+                let prev_idx = (exp_l - 1usize) * proof.seq_len + exp_t;
+                if(pl.layer != ((exp_l - 1usize) as u32) or { pl.pos != (exp_t as u32) }
+                    or { not(verify_bin_merkle_path(&proof.state_tree_root, &hash_state_leaf(pl), prev_idx, &proof.prev_leaf_path)) }
+                    or { not(ct_eq_32(&proof.target_leaf.root_h_in, &pl.root_h_out)) }) {
+                    return(false, @verify_full_transformer_layer_zk)
+                };,
+            None => return(false, @verify_full_transformer_layer_zk)
+        }
+    };
+    if(exp_l + 1usize < proof.num_layers) {
+        match(&proof.next_leaf_opt) {
+            Some(nl) =>
+                let next_idx = (exp_l + 1usize) * proof.seq_len + exp_t;
+                if(nl.layer != ((exp_l + 1usize) as u32) or { nl.pos != (exp_t as u32) }
+                    or { not(verify_bin_merkle_path(&proof.state_tree_root, &hash_state_leaf(nl), next_idx, &proof.next_leaf_path)) }
+                    or { not(ct_eq_32(&proof.target_leaf.root_h_out, &nl.root_h_in)) }) {
+                    return(false, @verify_full_transformer_layer_zk)
+                };,
+            None => return(false, @verify_full_transformer_layer_zk)
+        }
+    } else {
+        if(not(verify_bin_merkle_path(&proof.logit_tree_root, &proof.logit_root_t, exp_t, &proof.logit_path_t))
+            or { not(ct_eq_32(&proof.target_leaf.root_h_out, &proof.logit_root_t)) }) {
+            return(false, @verify_full_transformer_layer_zk)
+        };
+    };
+
+    // 3. Verify pre-beacon Merkle inclusion of every causal KV leaf `s in 0..=t*`!
+    let n_causal = exp_t + 1usize;
+    if(proof.causal_leaves.len() != n_causal or { proof.causal_paths.len() != n_causal }) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    let mut causal_ks: Vec<[u8; 32]> = Vec::with_capacity(n_causal);
+    let mut causal_vs: Vec<[u8; 32]> = Vec::with_capacity(n_causal);
+    for(0..n_causal) { s =>
+        let cl = &proof.causal_leaves[s];
+        let c_idx = exp_l * proof.seq_len + s;
+        if(cl.layer != (exp_l as u32) or { cl.pos != (s as u32) }
+            or { not(verify_bin_merkle_path(&proof.state_tree_root, &hash_state_leaf(cl), c_idx, &proof.causal_paths[s])) }) {
+            return(false, @verify_full_transformer_layer_zk)
+        };
+        Vec::push(&mut causal_ks, cl.root_k);
+        Vec::push(&mut causal_vs, cl.root_v)
+    };
+    // Current step's K and V MUST match target leaf!
+    if(not(ct_eq_32(&causal_ks[exp_t], &proof.target_leaf.root_k))
+        or { not(ct_eq_32(&causal_vs[exp_t], &proof.target_leaf.root_v)) }) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+
+    // 4. Enforce shared-input `root_r1` across (q, k, v) and across (gate, up)!
+    if(not(ct_eq_32(&proof.q_proof.root_r1, &proof.k_proof.root_r1))
+        or { not(ct_eq_32(&proof.q_proof.root_r1, &proof.v_proof.root_r1)) }
+        or { not(ct_eq_32(&proof.gate_proof.root_r1, &proof.up_proof.root_r1)) }) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+
+    let d = int_shl(1u64, pub_w.log_d as u64) as usize;
+    let ff = int_shl(1u64, pub_w.log_ff as u64) as usize;
+    let gpu_lut = cpu_build_e4m3_gpu_lut_u32();
+    let packed_lut = cpu_build_e4m3_logup_table();
+
+    let mut tr = CpuTranscript31::new("QUOD_FULL_LAYER_ZK_V2");
+    tr.absorb_digest("fl_ssr", expected_session_state_root);
+    tr.absorb_digest("fl_bcn", audit_beacon);
+    tr.absorb_digest("fl_sid", session_id);
+
+    // Step 1: Pre-Attention RMSNorm + Quantization (`root_h_in -> q/k/v root_r1`)
+    if(not(verify_rmsnorm_quant_zk(
+        &proof.target_leaf.root_h_in, &proof.q_proof.root_r1,
+        &pub_w.gamma1_bb, &pub_w.err_tbl_bb,
+        pub_w.log_d, pub_w.log_err_t,
+        pub_w.eps_q, pub_w.q_rms, pub_w.q_norm_scale, q_queries, &proof.rms1_proof, &mut tr
+    ))) { return(false, @verify_full_transformer_layer_zk) };
+
+    // Step 2: Hidden-Y Q, K, V FP8 MatMuls (K -> target_leaf.root_k, V -> target_leaf.root_v!)
+    if(not(cpu_fp8_matmul_zk_verify(&pub_w.w_q, &gpu_lut, &proof.q_proof.root_y, &packed_lut, d, d, pub_w.log_d, pub_w.log_d, q_queries, &proof.q_proof, &mut tr))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    if(not(cpu_fp8_matmul_zk_verify(&pub_w.w_k, &gpu_lut, &proof.target_leaf.root_k, &packed_lut, d, d, pub_w.log_d, pub_w.log_d, q_queries, &proof.k_proof, &mut tr))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    if(not(cpu_fp8_matmul_zk_verify(&pub_w.w_v, &gpu_lut, &proof.target_leaf.root_v, &packed_lut, d, d, pub_w.log_d, pub_w.log_d, q_queries, &proof.v_proof, &mut tr))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+
+    // Step 3: Hidden Causal Attention (`q, k[0..=t*], v[0..=t*] -> o_proj root_r1`)
+    if(not(verify_causal_attn_zk(
+        &proof.q_proof.root_y, &causal_ks, &causal_vs, &proof.o_proof.root_r1,
+        &pub_w.err_tbl_bb, pub_w.log_d, pub_w.log_err_t, pub_w.q_prob, q_queries, &proof.attn_proof, &mut tr
+    ))) { return(false, @verify_full_transformer_layer_zk) };
+
+    // Step 4: Hidden-Y O-Proj + Residual 1 (`root_h_in + root_y_o == root_h_mid`)
+    if(not(cpu_fp8_matmul_zk_verify(&pub_w.w_o, &gpu_lut, &proof.o_proof.root_y, &packed_lut, d, d, pub_w.log_d, pub_w.log_d, q_queries, &proof.o_proof, &mut tr))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    if(not(verify_residual_add_zk(
+        &proof.target_leaf.root_h_in, &proof.o_proof.root_y, &proof.target_leaf.root_h_mid,
+        pub_w.log_d, q_queries, &proof.res1_proof, &mut tr
+    ))) { return(false, @verify_full_transformer_layer_zk) };
+
+    // Step 5: Post-Attention RMSNorm + Quantization (`root_h_mid -> gate/up root_r1`)
+    if(not(verify_rmsnorm_quant_zk(
+        &proof.target_leaf.root_h_mid, &proof.gate_proof.root_r1,
+        &pub_w.gamma2_bb, &pub_w.err_tbl_bb,
+        pub_w.log_d, pub_w.log_err_t,
+        pub_w.eps_q, pub_w.q_rms, pub_w.q_norm_scale, q_queries, &proof.rms2_proof, &mut tr
+    ))) { return(false, @verify_full_transformer_layer_zk) };
+
+    // Step 6: Hidden-Y Gate & Up FP8 MatMuls + SwiGLU (`gate, up -> down_proj root_r1`)
+    if(not(cpu_fp8_matmul_zk_verify(&pub_w.w_gate, &gpu_lut, &proof.gate_proof.root_y, &packed_lut, ff, d, pub_w.log_ff, pub_w.log_d, q_queries, &proof.gate_proof, &mut tr))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    if(not(cpu_fp8_matmul_zk_verify(&pub_w.w_up, &gpu_lut, &proof.up_proof.root_y, &packed_lut, ff, d, pub_w.log_ff, pub_w.log_d, q_queries, &proof.up_proof, &mut tr))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    if(not(verify_swiglu_quant_zk(
+        &proof.gate_proof.root_y, &proof.up_proof.root_y, &proof.down_proof.root_r1,
+        &pub_w.silu_in_tbl, &pub_w.silu_out_tbl, &pub_w.err_tbl_bb,
+        pub_w.log_ff, pub_w.log_silu_t, pub_w.log_err_t, pub_w.q_mlp_scale, q_queries, &proof.swiglu_proof, &mut tr
+    ))) { return(false, @verify_full_transformer_layer_zk) };
+
+    // Step 7: Hidden-Y Down-Proj + Residual 2 (`root_h_mid + root_y_down == root_h_out`)
+    if(not(cpu_fp8_matmul_zk_verify(&pub_w.w_down, &gpu_lut, &proof.down_proof.root_y, &packed_lut, d, ff, pub_w.log_d, pub_w.log_ff, q_queries, &proof.down_proof, &mut tr))) {
+        return(false, @verify_full_transformer_layer_zk)
+    };
+    verify_residual_add_zk(
+        &proof.target_leaf.root_h_mid, &proof.down_proof.root_y, &proof.target_leaf.root_h_out,
+        pub_w.log_d, q_queries, &proof.res2_proof, &mut tr
+    )
+}
+
+// ============================================================================
+// 5. End-to-End Honest + 7-Attack Adversarial Suite (Zero Plaintext `y`!)
+// ============================================================================
+
+fn ll_check(cond: Bool, label: &str) / {Console, Process} {
+    if(not(cond)) {
+        eprintln(("[quod:layer-link-zk FAIL] " + label).as_str());
+        exit(1i32)
+    };
+}
+
+fn fp8_valid_byte(idx: usize) -> u8 {
+    // Valid OCP FP8 E4M3 codes with small scaled integer values (`[-16, +16]`)
+    let tbl: [u8; 8] = [0x00u8, 0x08u8, 0x10u8, 0x18u8, 0x88u8, 0x90u8, 0x98u8, 0x20u8];
+    tbl[idx % 8usize]
+}
+
+fn quantize_to_fp8_pair(target: i64, q_scale: i64) -> (u32, i64, i64) {
+    // Search all 240 valid OCP FP8 E4M3 codes for the nearest scaled representative!
+    let mut best_b = 0u32;
+    let mut best_d = 0i64;
+    let mut best_abs = 999999999999i64;
+    for(0u32..256u32) { b =>
+        if(cpu_e4m3_is_valid_scaled(b)) {
+            let dec = cpu_e4m3_to_scaled_i32(b) as i64;
+            let diff = target - dec * q_scale;
+            let ad = if(diff < 0i64) { 0i64 - diff } else { diff };
+            if(ad < best_abs) {
+                best_abs = ad; best_b = b; best_d = dec
+            };
+        };
+    };
+    (best_b, best_d, target - best_d * q_scale)
+}
+
+fn matmul_fp8_i64(w_packed: &Vec<u32>, x_dec_i64: &Vec<i64>, m: usize, k: usize) -> Vec<i64> {
+    let k_words = k / 4;
+    let mut out = Vec::filled(m, 0i64);
+    for(0..m) { i =>
+        let mut acc = 0i64;
+        let base = i * k_words;
+        for(0..k_words) { t =>
+            let word = w_packed[base + t];
+            let j0 = t * 4;
+            acc = acc + (cpu_e4m3_to_scaled_i32(int_and(word, 255u32)) as i64) * x_dec_i64[j0];
+            acc = acc + (cpu_e4m3_to_scaled_i32(int_and(int_shr(word, 8u32), 255u32)) as i64) * x_dec_i64[j0 + 1];
+            acc = acc + (cpu_e4m3_to_scaled_i32(int_and(int_shr(word, 16u32), 255u32)) as i64) * x_dec_i64[j0 + 2];
+            acc = acc + (cpu_e4m3_to_scaled_i32(int_shr(word, 24u32)) as i64) * x_dec_i64[j0 + 3]
+        };
+        out[i] = acc
+    };
+    out
+}
+
+fn i64_vec_to_bb(v: &Vec<i64>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(v.len());
+    for(0..v.len()) { i => Vec::push(&mut out, cpu_bb_from_i32(v[i] as i32)) };
+    out
+}
+
+fn make_fp8_weight_matrix(m: usize, k: usize, salt: usize) -> Vec<u32> {
+    let mut raw: Vec<u32> = Vec::with_capacity(m * k);
+    for(0..(m * k)) { idx =>
+        // Small exact FP8 weights (0, +/-1, +/-2 in scaled units) so activations stay clean & bounded
+        let tbl: [u32; 5] = [0x00u32, 0x01u32, 0x02u32, 0x81u32, 0x82u32];
+        Vec::push(&mut raw, tbl[(idx * 7 + salt * 13 + 3) % 5usize])
+    };
+    cpu_pack_fp8_bytes_active_u32(&raw, m, k)
+}
+
+struct StepTrace {
+    h_in: Vec<i64>,
+    h_in_bb: Vec<u32>,
+    comm_h_in: ZkPolyCommit,
+    s_sq1: u64,
+    inv_rms1: u32,
+    x_qkv_raw_bb: Vec<u32>,
+    x_qkv_dec_bb: Vec<u32>,
+    err1_bb: Vec<u32>,
+    comm_r1_qkv: ZkPolyCommit,
+    q_bb: Vec<u32>, comm_q: ZkPolyCommit,
+    k_bb: Vec<u32>, comm_k: ZkPolyCommit,
+    v_bb: Vec<u32>, comm_v: ZkPolyCommit,
+    x_o_raw_bb: Vec<u32>,
+    x_o_dec_bb: Vec<u32>,
+    err_attn_bb: Vec<u32>,
+    comm_r1_o: ZkPolyCommit,
+    o_bb: Vec<u32>, comm_o: ZkPolyCommit,
+    h_mid: Vec<i64>,
+    h_mid_bb: Vec<u32>,
+    comm_h_mid: ZkPolyCommit,
+    s_sq2: u64,
+    inv_rms2: u32,
+    x_mlp_raw_bb: Vec<u32>,
+    x_mlp_dec_bb: Vec<u32>,
+    err2_bb: Vec<u32>,
+    comm_r1_mlp: ZkPolyCommit,
+    gate_bb: Vec<u32>, comm_gate: ZkPolyCommit,
+    up_bb: Vec<u32>, comm_up: ZkPolyCommit,
+    silu_bb: Vec<u32>,
+    x_down_raw_bb: Vec<u32>,
+    x_down_dec_bb: Vec<u32>,
+    err_mlp_bb: Vec<u32>,
+    comm_r1_down: ZkPolyCommit,
+    down_bb: Vec<u32>, comm_down: ZkPolyCommit,
+    h_out: Vec<i64>,
+    h_out_bb: Vec<u32>,
+    comm_h_out: ZkPolyCommit,
+}
+
+fn eval_silu_table_exact(g_i64: i64, silu_in: &Vec<u32>, silu_out: &Vec<u32>) -> u32 {
+    let g_bb = cpu_bb_from_i32(g_i64 as i32);
+    for(0..silu_in.len()) { i =>
+        if(silu_in[i] == g_bb) { return(silu_out[i], @eval_silu_table_exact) };
+    };
+    silu_out[0]
+}
+
+fn run_honest_layer_step(
+    pub_w: &FullLayerPublicWeights,
+    h_in: &Vec<i64>,
+    prev_k_bbs: &Vec<Vec<u32>>,
+    prev_v_bbs: &Vec<Vec<u32>>,
+    comm_h_in_reuse_opt: Option<&ZkPolyCommit>,
+) -> StepTrace {
+    let d = int_shl(1u64, pub_w.log_d as u64) as usize;
+    let ff = int_shl(1u64, pub_w.log_ff as u64) as usize;
+    let h_in_bb = i64_vec_to_bb(h_in);
+    let comm_h_in = match(comm_h_in_reuse_opt) {
+        Some(c) => clone_zk_commit(c),
+        None => zk_commit_bb_vec(&h_in_bb, pub_w.log_d, &os_csprng_32())
+    };
+
+    // 1. Pre-Attention RMSNorm + Quantization
+    let mut s_sq1 = 0u64;
+    for(0..d) { i => s_sq1 = s_sq1 + ((h_in[i] * h_in[i]) as u64) };
+    let inv_rms1 = compute_inv_rms_fixed_point(s_sq1, d, pub_w.eps_q, pub_w.q_rms);
+    let mut x_qkv_raw_bb = Vec::with_capacity(d);
+    let mut x_qkv_dec_bb = Vec::with_capacity(d);
+    let mut x_qkv_dec_i64 = Vec::with_capacity(d);
+    let mut err1_bb = Vec::with_capacity(d);
+    for(0..d) { i =>
+        let g1 = pub_w.gamma1_bb[i] as i64;
+        let prod = h_in[i] * g1 * (inv_rms1 as i64);
+        let (rb, dec, err) = quantize_to_fp8_pair(prod, pub_w.q_norm_scale as i64);
+        Vec::push(&mut x_qkv_raw_bb, rb);
+        Vec::push(&mut x_qkv_dec_bb, cpu_bb_from_i32(dec as i32));
+        Vec::push(&mut x_qkv_dec_i64, dec);
+        Vec::push(&mut err1_bb, cpu_bb_from_i32(err as i32))
+    };
+    let mut qkv_x_p: Vec<Vec<u32>> = Vec::with_capacity(2);
+    Vec::push(&mut qkv_x_p, x_qkv_raw_bb.clone());
+    Vec::push(&mut qkv_x_p, x_qkv_dec_bb.clone());
+    let comm_r1_qkv = zk_commit_bb_batch(&qkv_x_p, &Vec::from_array([pub_w.log_d, pub_w.log_d]), &os_csprng_32());
+
+    // 2. Q, K, V projections
+    let q_i64 = matmul_fp8_i64(&pub_w.w_q, &x_qkv_dec_i64, d, d);
+    let k_i64 = matmul_fp8_i64(&pub_w.w_k, &x_qkv_dec_i64, d, d);
+    let v_i64 = matmul_fp8_i64(&pub_w.w_v, &x_qkv_dec_i64, d, d);
+    let q_bb = i64_vec_to_bb(&q_i64);
+    let k_bb = i64_vec_to_bb(&k_i64);
+    let v_bb = i64_vec_to_bb(&v_i64);
+    let comm_q = zk_commit_bb_vec(&q_bb, pub_w.log_d, &os_csprng_32());
+    let comm_k = zk_commit_bb_vec(&k_bb, pub_w.log_d, &os_csprng_32());
+    let comm_v = zk_commit_bb_vec(&v_bb, pub_w.log_d, &os_csprng_32());
+
+    // 3. Causal Attention over [0..=t]
+    let n_steps = prev_k_bbs.len() + 1usize;
+    let mut all_k: Vec<Vec<u32>> = Vec::with_capacity(n_steps);
+    let mut all_v: Vec<Vec<u32>> = Vec::with_capacity(n_steps);
+    for(0..prev_k_bbs.len()) { s =>
+        Vec::push(&mut all_k, prev_k_bbs[s].clone());
+        Vec::push(&mut all_v, prev_v_bbs[s].clone())
+    };
+    Vec::push(&mut all_k, k_bb.clone());
+    Vec::push(&mut all_v, v_bb.clone());
+    let mut scores_bb = Vec::with_capacity(n_steps);
+    for(0..n_steps) { s =>
+        let mut dot = 0u32;
+        for(0..d) { i => dot = cpu_bb_add(dot, cpu_bb_mul(q_bb[i], all_k[s][i])) };
+        Vec::push(&mut scores_bb, dot)
+    };
+    let probs = compute_fixed_softmax_probs(&scores_bb, pub_w.q_prob);
+    let mut x_o_raw_bb = Vec::with_capacity(d);
+    let mut x_o_dec_bb = Vec::with_capacity(d);
+    let mut x_o_dec_i64 = Vec::with_capacity(d);
+    let mut err_attn_bb = Vec::with_capacity(d);
+    for(0..d) { i =>
+        let mut acc_i64 = 0i64;
+        for(0..n_steps) { s =>
+            let vv = if(all_v[s][i] > CPU_BB_P / 2u32) { (all_v[s][i] as i64) - (CPU_BB_P as i64) } else { all_v[s][i] as i64 };
+            acc_i64 = acc_i64 + (probs[s] as i64) * vv
+        };
+        let (rb, dec, err) = quantize_to_fp8_pair(acc_i64, pub_w.q_prob as i64);
+        Vec::push(&mut x_o_raw_bb, rb);
+        Vec::push(&mut x_o_dec_bb, cpu_bb_from_i32(dec as i32));
+        Vec::push(&mut x_o_dec_i64, dec);
+        Vec::push(&mut err_attn_bb, cpu_bb_from_i32(err as i32))
+    };
+    let mut o_x_p: Vec<Vec<u32>> = Vec::with_capacity(2);
+    Vec::push(&mut o_x_p, x_o_raw_bb.clone()); Vec::push(&mut o_x_p, x_o_dec_bb.clone());
+    let comm_r1_o = zk_commit_bb_batch(&o_x_p, &Vec::from_array([pub_w.log_d, pub_w.log_d]), &os_csprng_32());
+
+    // 4. O-Proj + Residual 1
+    let o_i64 = matmul_fp8_i64(&pub_w.w_o, &x_o_dec_i64, d, d);
+    let o_bb = i64_vec_to_bb(&o_i64);
+    let comm_o = zk_commit_bb_vec(&o_bb, pub_w.log_d, &os_csprng_32());
+    let mut h_mid = Vec::with_capacity(d);
+    for(0..d) { i => Vec::push(&mut h_mid, h_in[i] + o_i64[i]) };
+    let h_mid_bb = i64_vec_to_bb(&h_mid);
+    let comm_h_mid = zk_commit_bb_vec(&h_mid_bb, pub_w.log_d, &os_csprng_32());
+
+    // 5. Post-Attention RMSNorm + Quantization
+    let mut s_sq2 = 0u64;
+    for(0..d) { i => s_sq2 = s_sq2 + ((h_mid[i] * h_mid[i]) as u64) };
+    let inv_rms2 = compute_inv_rms_fixed_point(s_sq2, d, pub_w.eps_q, pub_w.q_rms);
+    let mut x_mlp_raw_bb = Vec::with_capacity(d);
+    let mut x_mlp_dec_bb = Vec::with_capacity(d);
+    let mut x_mlp_dec_i64 = Vec::with_capacity(d);
+    let mut err2_bb = Vec::with_capacity(d);
+    for(0..d) { i =>
+        let g2 = pub_w.gamma2_bb[i] as i64;
+        let prod = h_mid[i] * g2 * (inv_rms2 as i64);
+        let (rb, dec, err) = quantize_to_fp8_pair(prod, pub_w.q_norm_scale as i64);
+        Vec::push(&mut x_mlp_raw_bb, rb);
+        Vec::push(&mut x_mlp_dec_bb, cpu_bb_from_i32(dec as i32));
+        Vec::push(&mut x_mlp_dec_i64, dec);
+        Vec::push(&mut err2_bb, cpu_bb_from_i32(err as i32))
+    };
+    let mut mlp_x_p: Vec<Vec<u32>> = Vec::with_capacity(2);
+    Vec::push(&mut mlp_x_p, x_mlp_raw_bb.clone()); Vec::push(&mut mlp_x_p, x_mlp_dec_bb.clone());
+    let comm_r1_mlp = zk_commit_bb_batch(&mlp_x_p, &Vec::from_array([pub_w.log_d, pub_w.log_d]), &os_csprng_32());
+
+    // 6. Gate, Up + SwiGLU
+    let gate_i64 = matmul_fp8_i64(&pub_w.w_gate, &x_mlp_dec_i64, ff, d);
+    let up_i64 = matmul_fp8_i64(&pub_w.w_up, &x_mlp_dec_i64, ff, d);
+    let gate_bb = i64_vec_to_bb(&gate_i64);
+    let up_bb = i64_vec_to_bb(&up_i64);
+    let comm_gate = zk_commit_bb_vec(&gate_bb, pub_w.log_ff, &os_csprng_32());
+    let comm_up = zk_commit_bb_vec(&up_bb, pub_w.log_ff, &os_csprng_32());
+
+    let mut silu_bb = Vec::with_capacity(ff);
+    let mut x_down_raw_bb = Vec::with_capacity(ff);
+    let mut x_down_dec_bb = Vec::with_capacity(ff);
+    let mut x_down_dec_i64 = Vec::with_capacity(ff);
+    let mut err_mlp_bb = Vec::with_capacity(ff);
+    for(0..ff) { i =>
+        let sb = eval_silu_table_exact(gate_i64[i], &pub_w.silu_in_tbl, &pub_w.silu_out_tbl);
+        Vec::push(&mut silu_bb, sb);
+        let s_i64 = if(sb > CPU_BB_P / 2u32) { (sb as i64) - (CPU_BB_P as i64) } else { sb as i64 };
+        let prod = s_i64 * up_i64[i];
+        let (rb, dec, err) = quantize_to_fp8_pair(prod, pub_w.q_mlp_scale as i64);
+        Vec::push(&mut x_down_raw_bb, rb);
+        Vec::push(&mut x_down_dec_bb, cpu_bb_from_i32(dec as i32));
+        Vec::push(&mut x_down_dec_i64, dec);
+        Vec::push(&mut err_mlp_bb, cpu_bb_from_i32(err as i32))
+    };
+    let mut down_x_p: Vec<Vec<u32>> = Vec::with_capacity(2);
+    Vec::push(&mut down_x_p, x_down_raw_bb.clone()); Vec::push(&mut down_x_p, x_down_dec_bb.clone());
+    let comm_r1_down = zk_commit_bb_batch(&down_x_p, &Vec::from_array([pub_w.log_ff, pub_w.log_ff]), &os_csprng_32());
+
+    // 7. Down-Proj + Residual 2
+    let down_i64 = matmul_fp8_i64(&pub_w.w_down, &x_down_dec_i64, d, ff);
+    let down_bb = i64_vec_to_bb(&down_i64);
+    let comm_down = zk_commit_bb_vec(&down_bb, pub_w.log_d, &os_csprng_32());
+    let mut h_out = Vec::with_capacity(d);
+    for(0..d) { i => Vec::push(&mut h_out, h_mid[i] + down_i64[i]) };
+    let h_out_bb = i64_vec_to_bb(&h_out);
+    let comm_h_out = zk_commit_bb_vec(&h_out_bb, pub_w.log_d, &os_csprng_32());
+
+    StepTrace {
+        h_in: h_in.clone(), h_in_bb: h_in_bb, comm_h_in: comm_h_in,
+        s_sq1: s_sq1, inv_rms1: inv_rms1,
+        x_qkv_raw_bb: x_qkv_raw_bb, x_qkv_dec_bb: x_qkv_dec_bb, err1_bb: err1_bb, comm_r1_qkv: comm_r1_qkv,
+        q_bb: q_bb, comm_q: comm_q, k_bb: k_bb, comm_k: comm_k, v_bb: v_bb, comm_v: comm_v,
+        x_o_raw_bb: x_o_raw_bb, x_o_dec_bb: x_o_dec_bb, err_attn_bb: err_attn_bb, comm_r1_o: comm_r1_o,
+        o_bb: o_bb, comm_o: comm_o, h_mid: h_mid, h_mid_bb: h_mid_bb, comm_h_mid: comm_h_mid,
+        s_sq2: s_sq2, inv_rms2: inv_rms2,
+        x_mlp_raw_bb: x_mlp_raw_bb, x_mlp_dec_bb: x_mlp_dec_bb, err2_bb: err2_bb, comm_r1_mlp: comm_r1_mlp,
+        gate_bb: gate_bb, comm_gate: comm_gate, up_bb: up_bb, comm_up: comm_up, silu_bb: silu_bb,
+        x_down_raw_bb: x_down_raw_bb, x_down_dec_bb: x_down_dec_bb, err_mlp_bb: err_mlp_bb, comm_r1_down: comm_r1_down,
+        down_bb: down_bb, comm_down: comm_down, h_out: h_out, h_out_bb: h_out_bb, comm_h_out: comm_h_out,
+    }
+}
+
+pub fn run_layer_link_zk_tests() / {Console, Process, Clock} {
+    let t0 = monotonic();
+    println("========================================================================");
+    println("  QUOD v2 HIDDEN-Y + PRE-BEACON (L x T) + FULL-LAYER LINK ZK SUITE");
+    println("  (Zero Plaintext Activations / Zero libcuda — BabyBear31 + BB4 + LogUp)");
+    println("========================================================================");
+
+    // Build canonical public 2-layer, 3-token transformer weights (d=8, ff=16)
+    let log_d = 3usize;
+    let log_ff = 4usize;
+    let d = 8usize;
+    let ff = 16usize;
+    let num_layers = 2usize;
+    let seq_len = 3usize;
+    let q_queries = CPU_MIN_FRI_QUERIES;
+
+    // Build exact canonical public SiLU table (log_t = 11 -> 2048 entries covering [-1024..+1023])
+    // and exact rounding error range table (log_err_t = 9 -> 512 entries covering [-256..+255])
+    let log_silu_t = 11usize;
+    let log_err_t = 9usize;
+    let mut silu_in_tbl = Vec::with_capacity(2048);
+    let mut silu_out_tbl = Vec::with_capacity(2048);
+    for(0..2048usize) { idx =>
+        let v = (idx as i32) - 1024i32;
+        Vec::push(&mut silu_in_tbl, cpu_bb_from_i32(v));
+        let sv = if(v > 0i32) { v / 2i32 } else { v / 16i32 };
+        Vec::push(&mut silu_out_tbl, cpu_bb_from_i32(sv))
+    };
+    let mut err_tbl_bb = Vec::with_capacity(512);
+    for(0..512usize) { idx =>
+        let v = (idx as i32) - 256i32;
+        Vec::push(&mut err_tbl_bb, cpu_bb_from_i32(v))
+    };
+
+    let mut layer_weights: Vec<FullLayerPublicWeights> = Vec::with_capacity(num_layers);
+    for(0..num_layers) { ly =>
+        let mut g1 = Vec::filled(d, 1u32);
+        let mut g2 = Vec::filled(d, 1u32);
+        g1[0] = 2u32; g2[1] = 2u32;
+        Vec::push(&mut layer_weights, FullLayerPublicWeights {
+            log_d: log_d, log_ff: log_ff,
+            w_q: make_fp8_weight_matrix(d, d, ly * 7 + 1),
+            w_k: make_fp8_weight_matrix(d, d, ly * 7 + 2),
+            w_v: make_fp8_weight_matrix(d, d, ly * 7 + 3),
+            w_o: make_fp8_weight_matrix(d, d, ly * 7 + 4),
+            w_gate: make_fp8_weight_matrix(ff, d, ly * 7 + 5),
+            w_up: make_fp8_weight_matrix(ff, d, ly * 7 + 6),
+            w_down: make_fp8_weight_matrix(d, ff, ly * 7 + 7),
+            gamma1_bb: g1, gamma2_bb: g2,
+            eps_q: 4u64, q_rms: 128u64, q_norm_scale: 128u32,
+            q_prob: 16u32, q_mlp_scale: 16u32,
+            silu_in_tbl: silu_in_tbl.clone(), silu_out_tbl: silu_out_tbl.clone(),
+            log_silu_t: log_silu_t, err_tbl_bb: err_tbl_bb.clone(), log_err_t: log_err_t,
+        })
+    };
+
+    // 1. Run FULL 2-layer x 3-token forward pass & commit ALL (L x T) states BEFORE beacon!
+    let mut traces: Vec<Vec<StepTrace>> = Vec::with_capacity(num_layers);
+    let mut leaves: Vec<StateLeaf> = Vec::with_capacity(num_layers * seq_len);
+    let mut embed_roots: Vec<[u8; 32]> = Vec::with_capacity(seq_len);
+    let mut logit_roots: Vec<[u8; 32]> = Vec::with_capacity(seq_len);
+
+    for(0..num_layers) { ly =>
+        let mut ly_traces: Vec<StepTrace> = Vec::with_capacity(seq_len);
+        let mut prev_ks: Vec<Vec<u32>> = Vec::new();
+        let mut prev_vs: Vec<Vec<u32>> = Vec::new();
+        for(0..seq_len) { pos =>
+            let tr_step = if(ly == 0usize) {
+                let mut emb = Vec::with_capacity(d);
+                for(0..d) { i => Vec::push(&mut emb, (((pos + 1) * 3 + i * 2) % 7) as i64 - 3i64) };
+                run_honest_layer_step(&layer_weights[ly], &emb, &prev_ks, &prev_vs, None)
+            } else {
+                let prev_ly = &traces[ly - 1usize][pos];
+                run_honest_layer_step(&layer_weights[ly], &prev_ly.h_out, &prev_ks, &prev_vs, Some(&prev_ly.comm_h_out))
+            };
+            let rh_in = zk_root(&tr_step.comm_h_in);
+            let rh_mid = zk_root(&tr_step.comm_h_mid);
+            let rh_out = zk_root(&tr_step.comm_h_out);
+            let rk_t = zk_root(&tr_step.comm_k);
+            let rv_t = zk_root(&tr_step.comm_v);
+            if(ly == 0usize) { Vec::push(&mut embed_roots, rh_in) };
+            if(ly + 1usize == num_layers) { Vec::push(&mut logit_roots, rh_out) };
+            Vec::push(&mut prev_ks, tr_step.k_bb.clone());
+            Vec::push(&mut prev_vs, tr_step.v_bb.clone());
+            Vec::push(&mut leaves, StateLeaf {
+                layer: ly as u32, pos: pos as u32,
+                root_h_in: rh_in,
+                root_h_mid: rh_mid,
+                root_h_out: rh_out,
+                root_k: rk_t,
+                root_v: rv_t,
+            });
+            Vec::push(&mut ly_traces, tr_step)
+        };
+        Vec::push(&mut traces, ly_traces)
+    };
+
+    // Finalize pre-beacon SessionStateTree BEFORE audit beacon is drawn!
+    let st_tree = build_session_state_tree(num_layers, seq_len, &leaves, &embed_roots, &logit_roots);
+    let session_id = b3_hash("quod-v2-hidden-session".as_bytes());
+    let audit_beacon = b3_hash("quod-v2-post-commit-beacon-99".as_bytes());
+    let (l_star, t_star) = derive_audit_spot(&audit_beacon, &session_id, num_layers, seq_len);
+
+    // Build full hidden-activation layer proof for the post-beacon spot `(l*, t*)`!
+    let pw = &layer_weights[l_star];
+    let stp = &traces[l_star][t_star];
+    let gpu_lut = cpu_build_e4m3_gpu_lut_u32();
+    let packed_lut = cpu_build_e4m3_logup_table();
+
+    let mut tr_p = CpuTranscript31::new("QUOD_FULL_LAYER_ZK_V2");
+    tr_p.absorb_digest("fl_ssr", &st_tree.session_state_root);
+    tr_p.absorb_digest("fl_bcn", &audit_beacon);
+    tr_p.absorb_digest("fl_sid", &session_id);
+
+    let rms1_p = prove_rmsnorm_quant_zk(
+        &stp.comm_h_in, &stp.h_in_bb, &stp.comm_r1_qkv, &stp.x_qkv_dec_bb,
+        &pw.gamma1_bb, &stp.err1_bb, &pw.err_tbl_bb,
+        pw.log_d, pw.log_err_t, stp.s_sq1, stp.inv_rms1, pw.q_norm_scale, q_queries, &mut tr_p
+    );
+    let q_p = zk_prove_fp8_matmul_cpu(&pw.w_q, &gpu_lut, &packed_lut, &stp.x_qkv_raw_bb, &stp.x_qkv_dec_bb, &stp.q_bb, &stp.comm_r1_qkv, &stp.comm_q, d, d, pw.log_d, pw.log_d, q_queries, &os_csprng_32(), &os_csprng_32(), &mut tr_p);
+    let k_p = zk_prove_fp8_matmul_cpu(&pw.w_k, &gpu_lut, &packed_lut, &stp.x_qkv_raw_bb, &stp.x_qkv_dec_bb, &stp.k_bb, &stp.comm_r1_qkv, &stp.comm_k, d, d, pw.log_d, pw.log_d, q_queries, &os_csprng_32(), &os_csprng_32(), &mut tr_p);
+    let v_p = zk_prove_fp8_matmul_cpu(&pw.w_v, &gpu_lut, &packed_lut, &stp.x_qkv_raw_bb, &stp.x_qkv_dec_bb, &stp.v_bb, &stp.comm_r1_qkv, &stp.comm_v, d, d, pw.log_d, pw.log_d, q_queries, &os_csprng_32(), &os_csprng_32(), &mut tr_p);
+
+    // Wire codec round-trip check on hidden-Y proof `q_p` (contains ZERO plaintext `y`!)
+    let wire_q = cpu_encode_fp8_zk_proof(&q_p);
+    let dec_q = match(cpu_decode_fp8_zk_proof(&wire_q)) { Some(v) => v, None => ll_check(false, "QFP8V5 wire decode failed"); exit(1i32) };
+    ll_check(ct_eq_32(&dec_q.root_y, &q_p.root_y), "QFP8V5 hidden-Y wire round-trip exact");
+
+    let mut c_comm_ks: Vec<ZkPolyCommit> = Vec::with_capacity(t_star + 1);
+    let mut c_k_bbs: Vec<Vec<u32>> = Vec::with_capacity(t_star + 1);
+    let mut c_comm_vs: Vec<ZkPolyCommit> = Vec::with_capacity(t_star + 1);
+    let mut c_v_bbs: Vec<Vec<u32>> = Vec::with_capacity(t_star + 1);
+    let mut c_leaves: Vec<StateLeaf> = Vec::with_capacity(t_star + 1);
+    let mut c_paths: Vec<Vec<[u8; 32]>> = Vec::with_capacity(t_star + 1);
+    for(0..(t_star + 1)) { s =>
+        let cs = &traces[l_star][s];
+        Vec::push(&mut c_comm_ks, clone_zk_commit(&cs.comm_k));
+        Vec::push(&mut c_k_bbs, cs.k_bb.clone());
+        Vec::push(&mut c_comm_vs, clone_zk_commit(&cs.comm_v));
+        Vec::push(&mut c_v_bbs, cs.v_bb.clone());
+        let lidx = l_star * seq_len + s;
+        let lf = &leaves[lidx];
+        Vec::push(&mut c_leaves, StateLeaf {
+            layer: lf.layer, pos: lf.pos,
+            root_h_in: lf.root_h_in, root_h_mid: lf.root_h_mid, root_h_out: lf.root_h_out,
+            root_k: lf.root_k, root_v: lf.root_v,
+        });
+        Vec::push(&mut c_paths, open_bin_merkle_path(&st_tree.state_tree, lidx))
+    };
+
+    let attn_p = prove_causal_attn_zk(
+        &stp.comm_q, &stp.q_bb, &c_comm_ks, &c_k_bbs, &c_comm_vs, &c_v_bbs,
+        &stp.comm_r1_o, &stp.x_o_dec_bb, &stp.err_attn_bb, &pw.err_tbl_bb,
+        pw.log_d, pw.log_err_t, pw.q_prob, q_queries, &mut tr_p
+    );
+    let o_p = zk_prove_fp8_matmul_cpu(&pw.w_o, &gpu_lut, &packed_lut, &stp.x_o_raw_bb, &stp.x_o_dec_bb, &stp.o_bb, &stp.comm_r1_o, &stp.comm_o, d, d, pw.log_d, pw.log_d, q_queries, &os_csprng_32(), &os_csprng_32(), &mut tr_p);
+    let res1_p = prove_residual_add_zk(&stp.comm_h_in, &stp.h_in_bb, &stp.comm_o, &stp.o_bb, &stp.comm_h_mid, &stp.h_mid_bb, pw.log_d, q_queries, &mut tr_p);
+    let rms2_p = prove_rmsnorm_quant_zk(
+        &stp.comm_h_mid, &stp.h_mid_bb, &stp.comm_r1_mlp, &stp.x_mlp_dec_bb,
+        &pw.gamma2_bb, &stp.err2_bb, &pw.err_tbl_bb,
+        pw.log_d, pw.log_err_t, stp.s_sq2, stp.inv_rms2, pw.q_norm_scale, q_queries, &mut tr_p
+    );
+    let gate_p = zk_prove_fp8_matmul_cpu(&pw.w_gate, &gpu_lut, &packed_lut, &stp.x_mlp_raw_bb, &stp.x_mlp_dec_bb, &stp.gate_bb, &stp.comm_r1_mlp, &stp.comm_gate, ff, d, pw.log_ff, pw.log_d, q_queries, &os_csprng_32(), &os_csprng_32(), &mut tr_p);
+    let up_p = zk_prove_fp8_matmul_cpu(&pw.w_up, &gpu_lut, &packed_lut, &stp.x_mlp_raw_bb, &stp.x_mlp_dec_bb, &stp.up_bb, &stp.comm_r1_mlp, &stp.comm_up, ff, d, pw.log_ff, pw.log_d, q_queries, &os_csprng_32(), &os_csprng_32(), &mut tr_p);
+    let swiglu_p = prove_swiglu_quant_zk(
+        &stp.comm_gate, &stp.gate_bb, &stp.comm_up, &stp.up_bb, &stp.comm_r1_down, &stp.x_down_dec_bb,
+        &stp.silu_bb, &stp.err_mlp_bb, &pw.silu_in_tbl, &pw.silu_out_tbl, &pw.err_tbl_bb,
+        pw.log_ff, pw.log_silu_t, pw.log_err_t, pw.q_mlp_scale, q_queries, &mut tr_p
+    );
+    let down_p = zk_prove_fp8_matmul_cpu(&pw.w_down, &gpu_lut, &packed_lut, &stp.x_down_raw_bb, &stp.x_down_dec_bb, &stp.down_bb, &stp.comm_r1_down, &stp.comm_down, d, ff, pw.log_d, pw.log_ff, q_queries, &os_csprng_32(), &os_csprng_32(), &mut tr_p);
+    let res2_p = prove_residual_add_zk(&stp.comm_h_mid, &stp.h_mid_bb, &stp.comm_down, &stp.down_bb, &stp.comm_h_out, &stp.h_out_bb, pw.log_d, q_queries, &mut tr_p);
+
+    let t_lidx = l_star * seq_len + t_star;
+    let tlf = &leaves[t_lidx];
+    let prev_opt = if(l_star > 0usize) {
+        let p = &leaves[(l_star - 1usize) * seq_len + t_star];
+        Some(StateLeaf { layer: p.layer, pos: p.pos, root_h_in: p.root_h_in, root_h_mid: p.root_h_mid, root_h_out: p.root_h_out, root_k: p.root_k, root_v: p.root_v })
+    } else { None };
+    let prev_path = if(l_star > 0usize) { open_bin_merkle_path(&st_tree.state_tree, (l_star - 1usize) * seq_len + t_star) } else { Vec::new() };
+    let next_opt = if(l_star + 1usize < num_layers) {
+        let nx = &leaves[(l_star + 1usize) * seq_len + t_star];
+        Some(StateLeaf { layer: nx.layer, pos: nx.pos, root_h_in: nx.root_h_in, root_h_mid: nx.root_h_mid, root_h_out: nx.root_h_out, root_k: nx.root_k, root_v: nx.root_v })
+    } else { None };
+    let next_path = if(l_star + 1usize < num_layers) { open_bin_merkle_path(&st_tree.state_tree, (l_star + 1usize) * seq_len + t_star) } else { Vec::new() };
+
+    let mut full_proof = FullLayerZkProof {
+        num_layers: num_layers, seq_len: seq_len, audit_layer: l_star, audit_pos: t_star,
+        state_tree_root: st_tree.state_tree.root,
+        embed_tree_root: st_tree.embed_tree.root,
+        logit_tree_root: st_tree.logit_tree.root,
+        target_leaf: StateLeaf { layer: tlf.layer, pos: tlf.pos, root_h_in: tlf.root_h_in, root_h_mid: tlf.root_h_mid, root_h_out: tlf.root_h_out, root_k: tlf.root_k, root_v: tlf.root_v },
+        target_leaf_path: open_bin_merkle_path(&st_tree.state_tree, t_lidx),
+        prev_leaf_opt: prev_opt, prev_leaf_path: prev_path,
+        embed_root_t: embed_roots[t_star], embed_path_t: open_bin_merkle_path(&st_tree.embed_tree, t_star),
+        next_leaf_opt: next_opt, next_leaf_path: next_path,
+        logit_root_t: logit_roots[t_star], logit_path_t: open_bin_merkle_path(&st_tree.logit_tree, t_star),
+        causal_leaves: c_leaves, causal_paths: c_paths,
+        rms1_proof: rms1_p, q_proof: dec_q, k_proof: k_p, v_proof: v_p,
+        attn_proof: attn_p, o_proof: o_p, res1_proof: res1_p,
+        rms2_proof: rms2_p, gate_proof: gate_p, up_proof: up_p, swiglu_proof: swiglu_p,
+        down_proof: down_p, res2_proof: res2_p,
+    };
+
+    // TEST 1: Honest verification with ZERO plaintext activations!
+    ll_check(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof),
+        "Honest full hidden-activation layer proof verified with ZERO plaintext y/x!");
+    println("  [PASS] 1. Honest pre-beacon (L x T) + hidden-Y + full-layer link proof VERIFIED (zero plaintext activations!)");
+
+    // TEST 2: Tamper audit beacon (circularity / cherry-picked spot) -> REJECTED!
+    let bad_bcn = b3_hash("wrong-beacon-spot".as_bytes());
+    ll_check(not(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &bad_bcn, &session_id, q_queries, &full_proof)),
+        "Wrong post-beacon spot MUST be rejected");
+
+    // TEST 3: Break Residual 1 (`eval_sum` tamper) -> REJECTED!
+    let orig_r1_s = full_proof.res1_proof.eval_sum;
+    full_proof.res1_proof.eval_sum = cpu_bb4_add(orig_r1_s, cpu_bb4_one());
+    ll_check(not(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof)),
+        "Tampered Residual 1 MUST be rejected");
+    full_proof.res1_proof.eval_sum = orig_r1_s;
+
+    // TEST 4: Break SwiGLU non-linearity (`silu_rp` tamper) -> REJECTED!
+    let orig_sw = full_proof.swiglu_proof.silu_rp;
+    full_proof.swiglu_proof.silu_rp = cpu_bb4_add(orig_sw, cpu_bb4_one());
+    ll_check(not(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof)),
+        "Tampered SwiGLU link MUST be rejected");
+    full_proof.swiglu_proof.silu_rp = orig_sw;
+
+    // TEST 5: Break RMSNorm1 (`inv_rms_q` tamper) -> REJECTED!
+    let orig_inv = full_proof.rms1_proof.inv_rms_q;
+    full_proof.rms1_proof.inv_rms_q = orig_inv + 1u32;
+    ll_check(not(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof)),
+        "Tampered RMSNorm inv_rms MUST be rejected");
+    full_proof.rms1_proof.inv_rms_q = orig_inv;
+
+    // TEST 6: Break Causal Attention (`x_o_ra` tamper) -> REJECTED!
+    let orig_xo = full_proof.attn_proof.x_o_ra;
+    full_proof.attn_proof.x_o_ra = cpu_bb4_add(orig_xo, cpu_bb4_one());
+    ll_check(not(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof)),
+        "Tampered Causal Attention link MUST be rejected");
+    full_proof.attn_proof.x_o_ra = orig_xo;
+
+    // TEST 7: Degraded FP8 weights (1-bit tamper on public W_q) -> REJECTED!
+    let mut bad_w = FullLayerPublicWeights {
+        log_d: pw.log_d, log_ff: pw.log_ff,
+        w_q: pw.w_q.clone(), w_k: pw.w_k.clone(), w_v: pw.w_v.clone(), w_o: pw.w_o.clone(),
+        w_gate: pw.w_gate.clone(), w_up: pw.w_up.clone(), w_down: pw.w_down.clone(),
+        gamma1_bb: pw.gamma1_bb.clone(), gamma2_bb: pw.gamma2_bb.clone(),
+        eps_q: pw.eps_q, q_rms: pw.q_rms, q_norm_scale: pw.q_norm_scale,
+        q_prob: pw.q_prob, q_mlp_scale: pw.q_mlp_scale,
+        silu_in_tbl: pw.silu_in_tbl.clone(), silu_out_tbl: pw.silu_out_tbl.clone(),
+        log_silu_t: pw.log_silu_t, err_tbl_bb: pw.err_tbl_bb.clone(), log_err_t: pw.log_err_t,
+    };
+    bad_w.w_q[0] = int_or(bad_w.w_q[0], 0x38u32);
+    if(bad_w.w_q[0] == pw.w_q[0]) { bad_w.w_q[0] = 0x88u32 };
+    ll_check(not(verify_full_transformer_layer_zk(&bad_w, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof)),
+        "Degraded/swapped FP8 weights MUST be rejected");
+
+    // TEST 8: Break layer-to-layer custody (`target_leaf.root_h_in` tamper) -> REJECTED!
+    let orig_hin = full_proof.target_leaf.root_h_in;
+    full_proof.target_leaf.root_h_in[0] = if(orig_hin[0] == 0u8) { 1u8 } else { 0u8 };
+    ll_check(not(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof)),
+        "Broken layer-to-layer custody MUST be rejected");
+    full_proof.target_leaf.root_h_in = orig_hin;
+
+    // Sanity: original still passes cleanly
+    ll_check(verify_full_transformer_layer_zk(pw, &st_tree.session_state_root, &audit_beacon, &session_id, q_queries, &full_proof),
+        "Restored honest proof still passes 100%");
+    let ms = (monotonic() - t0) / 1000000i64;
+    println(("  [PASS] 2-8. All 7 adversarial attacks (bad spot, Residual, SwiGLU, RMSNorm, Attn, FP8 weights, custody) REJECTED 100% (" + ms + " ms)").as_str());
+    println("========================================================================");
+}

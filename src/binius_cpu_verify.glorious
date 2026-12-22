@@ -402,6 +402,33 @@ pub fn cpu_blake3_u32_vec(tag: &str, v: &Vec<u32>) -> [u8; 32] {
     b3_hash(Vec::as_slice(&buf))
 }
 
+// [v5 Hidden-Y ZK] Public input digest binding ONLY the blinded ZK PCS root `expected_root_y`
+// (NEVER plaintext `y_bb` — completely defeats `W^{-1} y` activation recovery!)
+pub fn cpu_blake3_fp8_zk_pub_inputs(
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    expected_root_y: &[u8; 32],
+    w_pub_digest: &[u8; 32],
+    lut_u32: &Vec<u32>,
+    e4m3_lut_packed: &Vec<u32>,
+) -> [u8; 32] {
+    let gl_dig = cpu_blake3_u32_vec("FP8_GLUT", lut_u32);
+    let pl_dig = cpu_blake3_u32_vec("FP8_PLUT", e4m3_lut_packed);
+    let mut buf = Vec::with_capacity(192);
+    push_str_cpu(&mut buf, "BINIUS-V5-FP8-ZK-PUB:");
+    push_u64_le_cpu(&mut buf, m_active as u64);
+    push_u64_le_cpu(&mut buf, k_active as u64);
+    push_u64_le_cpu(&mut buf, log_m as u64);
+    push_u64_le_cpu(&mut buf, log_k as u64);
+    push_digest32_cpu(&mut buf, expected_root_y);
+    push_digest32_cpu(&mut buf, w_pub_digest);
+    push_digest32_cpu(&mut buf, &gl_dig);
+    push_digest32_cpu(&mut buf, &pl_dig);
+    b3_hash(Vec::as_slice(&buf))
+}
+
 // Exact match to multidtype::blake3_fp8_pub_inputs
 pub fn cpu_blake3_fp8_pub_inputs(
     m_active: usize,
@@ -1989,6 +2016,170 @@ pub fn cpu_fp8_matmul_v4_verify(
 }
 
 // ============================================================================
+// 7b. Hidden-Y Zero-Knowledge FP8 E4M3 v5 MatMul Verifier
+//     - `y` is NEVER revealed in plaintext to the verifier (defeats `W^{-1} y`
+//       linear inversion at every layer, including Layer 0 token recovery!).
+//     - `root_y` is a standalone blinded ZK BaseFold commitment (`log_m` vars)
+//       that binds directly into pre-beacon `(L x T)` state trees and layer-link
+//       proofs (block accumulation, RMSNorm, attention, SwiGLU, residual adds).
+//     - Zero-padding of `Y` for `i >= m_active` is enforced automatically by
+//       `cpu_eval_public_w_fp8_mle` having zero rows for `i >= m_active`!
+// ============================================================================
+
+pub struct CpuFp8MatMulZkProof {
+    pub log_m: usize,
+    pub log_k: usize,
+    pub root_r1: [u8; 32],
+    pub root_y: [u8; 32],
+    pub root_m: [u8; 32],
+    pub root_r2: [u8; 32],
+    pub zc_w: CpuBB4Sc3ZCheckProof,
+    pub zc_t: CpuBB4Sc3ZCheckProof,
+    pub hw_half: CpuBB4,
+    pub ht_half: CpuBB4,
+    pub x_raw_rw: CpuBB4,
+    pub x_dec_rw: CpuBB4,
+    pub y_eval: CpuBB4,
+    pub sc: CpuBB4Sc2Proof,
+    pub batch_open: CpuBB4BatchBaseFoldProof,
+}
+
+pub fn cpu_fp8_matmul_zk_verify(
+    w_fp8_packed_pub: &Vec<u32>,
+    lut_u32: &Vec<u32>,
+    expected_root_y: &[u8; 32],
+    e4m3_lut_packed: &Vec<u32>,
+    m_active: usize,
+    k_active: usize,
+    log_m: usize,
+    log_k: usize,
+    q_queries: usize,
+    proof: &CpuFp8MatMulZkProof,
+    tr: &mut CpuTranscript31,
+) -> Bool {
+    if(proof.log_m != log_m
+        or { proof.log_k != log_k }
+        or { log_m == 0 }
+        or { log_m > CPU_MAX_FP8_LOG_DIM }
+        or { log_k < 3 }
+        or { log_k > CPU_MAX_FP8_LOG_DIM }
+        or { m_active == 0 }
+        or { k_active == 0 }
+        or { (k_active % 8) != 0 }
+        or { q_queries < CPU_MIN_FRI_QUERIES }
+        or { lut_u32.len() != 256 }
+        or { e4m3_lut_packed.len() != 256 }
+        or { not(ct_eq_32(&proof.root_y, expected_root_y)) }) {
+        return(false, @cpu_fp8_matmul_zk_verify)
+    };
+    let m_pad = int_shl(1u64, log_m as u64) as usize;
+    let k_pad = int_shl(1u64, log_k as u64) as usize;
+    if(m_active > m_pad
+        or { k_active > k_pad }
+        or { w_fp8_packed_pub.len() != m_active * (k_active / 4) }
+        or { not(cpu_bb4_is_canonical(proof.hw_half)) }
+        or { not(cpu_bb4_is_canonical(proof.ht_half)) }
+        or { not(cpu_bb4_is_canonical(proof.x_raw_rw)) }
+        or { not(cpu_bb4_is_canonical(proof.x_dec_rw)) }
+        or { not(cpu_bb4_is_canonical(proof.y_eval)) }) {
+        return(false, @cpu_fp8_matmul_zk_verify)
+    };
+    for(0..256) { b =>
+        if(lut_u32[b] >= 2048u32) { return(false, @cpu_fp8_matmul_zk_verify) };
+    };
+    let (lut_ok, t_raw_bb, t_dec_bb) = cpu_unpack_e4m3_lut_pairs(e4m3_lut_packed);
+    if(not(lut_ok)) { return(false, @cpu_fp8_matmul_zk_verify) };
+
+    let lay_r1 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_k, log_k]));
+    let lay_r2 = cpu_bb4_compute_batch_layout(&Vec::from_array([log_k, 8usize]));
+    if(lay_r1.total_vars > CPU_MAX_PCS_NVARS
+        or { log_m > CPU_MAX_PCS_NVARS }
+        or { lay_r2.total_vars > CPU_MAX_PCS_NVARS }) {
+        return(false, @cpu_fp8_matmul_zk_verify)
+    };
+
+    // Bind ONLY blinded `expected_root_y` + public weights/dims/LUTs — ZERO plaintext `y`!
+    let w_dig = cpu_blake3_u32_vec("W_FP8", w_fp8_packed_pub);
+    let pub_dig = cpu_blake3_fp8_zk_pub_inputs(
+        m_active, k_active, log_m, log_k, expected_root_y, &w_dig, lut_u32, e4m3_lut_packed,
+    );
+    tr.absorb_digest("fp8zk_pub", &pub_dig);
+
+    tr.absorb_digest("fp8zk_r1", &proof.root_r1);
+    tr.absorb_digest("fp8zk_y", &proof.root_y);
+    tr.absorb_digest("fp8zk_m", &proof.root_m);
+    let beta = tr.squeeze_bb4("fp8zk_beta");
+    let gamma = tr.squeeze_bb4("fp8zk_gamma");
+    tr.absorb_digest("fp8zk_r2", &proof.root_r2);
+
+    let alpha_w = tr.squeeze_bb4_vec("fp8zk_aw", log_k);
+    let alpha_t = tr.squeeze_bb4_vec("fp8zk_at", 8);
+    let (ok_w, r_w) = cpu_bb4_sc3_zcheck_verify(&alpha_w, log_k, &proof.zc_w, tr);
+    if(not(ok_w) or { r_w.len() != log_k }) { return(false, @cpu_fp8_matmul_zk_verify) };
+    let (ok_t, r_t) = cpu_bb4_sc3_zcheck_verify(&alpha_t, 8, &proof.zc_t, tr);
+    if(not(ok_t) or { r_t.len() != 8 }) { return(false, @cpu_fp8_matmul_zk_verify) };
+    tr.absorb_bb4("fp8zk_hwh", proof.hw_half);
+    tr.absorb_bb4("fp8zk_hth", proof.ht_half);
+    tr.absorb_bb4("fp8zk_xrrw", proof.x_raw_rw);
+    tr.absorb_bb4("fp8zk_xdrw", proof.x_dec_rw);
+
+    let r_row = tr.squeeze_bb4_vec("fp8zk_rrow", log_m);
+    tr.absorb_bb4("fp8zk_yeval", proof.y_eval);
+    let (ok_sc, r_col) = cpu_bb4_sc2_verify_1d(log_k, proof.y_eval, &proof.sc, tr);
+    if(not(ok_sc) or { r_col.len() != log_k }) { return(false, @cpu_fp8_matmul_zk_verify) };
+
+    if(not(cpu_bb4_eq(proof.zc_w.final_m, cpu_bb4_one()))) { return(false, @cpu_fp8_matmul_zk_verify) };
+    let t_raw_rt = cpu_bb4_mle_eval_bb(&t_raw_bb, &r_t);
+    let t_dec_rt = cpu_bb4_mle_eval_bb(&t_dec_bb, &r_t);
+    let t_beta_rt = cpu_bb4_add(t_raw_rt, cpu_bb4_mul(beta, t_dec_rt));
+    if(not(cpu_bb4_eq(proof.zc_t.final_d, cpu_bb4_sub(gamma, t_beta_rt)))) {
+        return(false, @cpu_fp8_matmul_zk_verify)
+    };
+    if(not(cpu_bb4_eq(cpu_bb4_scale(proof.hw_half, cpu_bb_pow2(log_k)), cpu_bb4_scale(proof.ht_half, cpu_bb_pow2(8))))) {
+        return(false, @cpu_fp8_matmul_zk_verify)
+    };
+    let exp_comb = cpu_bb4_add(proof.x_raw_rw, cpu_bb4_mul(beta, proof.x_dec_rw));
+    if(not(cpu_bb4_eq(cpu_bb4_sub(gamma, proof.zc_w.final_d), exp_comb))) {
+        return(false, @cpu_fp8_matmul_zk_verify)
+    };
+
+    let mut pts_r1: Vec<Vec<CpuBB4>> = Vec::with_capacity(3);
+    Vec::push(&mut pts_r1, cpu_bb4_map_batch_slot_point(&lay_r1, 0, &r_w));
+    Vec::push(&mut pts_r1, cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_w));
+    Vec::push(&mut pts_r1, cpu_bb4_map_batch_slot_point(&lay_r1, 1, &r_col));
+    let evs_r1 = Vec::from_array([proof.x_raw_rw, proof.x_dec_rw, proof.sc.final_b]);
+
+    let mut pts_y: Vec<Vec<CpuBB4>> = Vec::with_capacity(1);
+    Vec::push(&mut pts_y, r_row.clone());
+    let evs_y = Vec::from_array([proof.y_eval]);
+
+    let mut pts_m: Vec<Vec<CpuBB4>> = Vec::with_capacity(1);
+    Vec::push(&mut pts_m, r_t.clone());
+    let evs_m = Vec::from_array([proof.zc_t.final_m]);
+
+    let half_w = Vec::filled(log_k, cpu_bb4_from_bb(CPU_BB_INV2));
+    let half_t = Vec::filled(8, cpu_bb4_from_bb(CPU_BB_INV2));
+    let mut pts_r2: Vec<Vec<CpuBB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, cpu_bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+    let evs_r2 = Vec::from_array([proof.zc_w.final_h, proof.hw_half, proof.zc_t.final_h, proof.ht_half]);
+
+    let mut claims: Vec<CpuBB4BatchPolyClaim> = Vec::with_capacity(4);
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: lay_r1.total_vars, root: proof.root_r1, pts: pts_r1, evals: evs_r1 });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: log_m, root: proof.root_y, pts: pts_y, evals: evs_y });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: 8usize, root: proof.root_m, pts: pts_m, evals: evs_m });
+    Vec::push(&mut claims, CpuBB4BatchPolyClaim { n_vars: lay_r2.total_vars, root: proof.root_r2, pts: pts_r2, evals: evs_r2 });
+    if(not(cpu_bb31_pcs_batch_verify(&claims, q_queries, &proof.batch_open, tr))) {
+        return(false, @cpu_fp8_matmul_zk_verify)
+    };
+
+    let w_pub = cpu_eval_public_w_fp8_mle(w_fp8_packed_pub, lut_u32, &r_row, &r_col, m_active, k_active);
+    cpu_bb4_eq(w_pub, proof.sc.final_a)
+}
+
+// ============================================================================
 // 8. Canonical Binary Wire Codec for P2P Spot-ZK FP8 v4 Proofs
 //    Format header (8 bytes): "QFP8V4" || 0x00 || 0x01
 //    All bounds checks are subtraction-safe (`n <= bytes.len() - off`) and
@@ -2381,5 +2572,69 @@ pub fn cpu_decode_fp8_proof(bytes: &Vec<u8>) -> Option<CpuFp8MatMulV4Proof> {
         y_eval: y_eval,
         sc: sc,
         batch_open: batch_open,
+    })
+}
+
+pub fn cpu_encode_fp8_zk_proof(p: &CpuFp8MatMulZkProof) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(131072);
+    // Canonical 8-byte header: "QFP8V5\x00\x01" (Hidden-Y ZK format: zero plaintext activations!)
+    Vec::push(&mut buf, 81u8); Vec::push(&mut buf, 70u8); Vec::push(&mut buf, 80u8); Vec::push(&mut buf, 56u8);
+    Vec::push(&mut buf, 86u8); Vec::push(&mut buf, 53u8); Vec::push(&mut buf, 0u8);  Vec::push(&mut buf, 1u8);
+    push_u32_le_cpu(&mut buf, p.log_m as u32);
+    push_u32_le_cpu(&mut buf, p.log_k as u32);
+    push_digest32_cpu(&mut buf, &p.root_r1);
+    push_digest32_cpu(&mut buf, &p.root_y);
+    push_digest32_cpu(&mut buf, &p.root_m);
+    push_digest32_cpu(&mut buf, &p.root_r2);
+    encode_sc3_zcheck_proof(&mut buf, &p.zc_w);
+    encode_sc3_zcheck_proof(&mut buf, &p.zc_t);
+    cpu_push_bb4_le(&mut buf, p.hw_half);
+    cpu_push_bb4_le(&mut buf, p.ht_half);
+    cpu_push_bb4_le(&mut buf, p.x_raw_rw);
+    cpu_push_bb4_le(&mut buf, p.x_dec_rw);
+    cpu_push_bb4_le(&mut buf, p.y_eval);
+    encode_sc2_proof(&mut buf, &p.sc);
+    encode_batch_proof(&mut buf, &p.batch_open);
+    buf
+}
+
+pub fn cpu_decode_fp8_zk_proof(bytes: &Vec<u8>) -> Option<CpuFp8MatMulZkProof> {
+    if(bytes.len() < 8usize) {
+        return(None, @cpu_decode_fp8_zk_proof)
+    };
+    if(bytes[0] != 81u8 or { bytes[1] != 70u8 } or { bytes[2] != 80u8 }
+        or { bytes[3] != 56u8 } or { bytes[4] != 86u8 } or { bytes[5] != 53u8 }
+        or { bytes[6] != 0u8 } or { bytes[7] != 1u8 }) {
+        return(None, @cpu_decode_fp8_zk_proof)
+    };
+    let mut off = 8usize;
+    let log_m = match(wire_read_u32(bytes, &mut off)) { Some(v) => v as usize, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let log_k = match(wire_read_u32(bytes, &mut off)) { Some(v) => v as usize, None => return(None, @cpu_decode_fp8_zk_proof) };
+    if(log_m > CPU_MAX_FP8_LOG_DIM or { log_k > CPU_MAX_FP8_LOG_DIM }) {
+        return(None, @cpu_decode_fp8_zk_proof)
+    };
+    let root_r1 = match(wire_read_digest32(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let root_y = match(wire_read_digest32(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let root_m = match(wire_read_digest32(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let root_r2 = match(wire_read_digest32(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let zc_w = match(wire_read_sc3_zcheck_proof(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let zc_t = match(wire_read_sc3_zcheck_proof(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let hw_half = match(wire_read_bb4(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let ht_half = match(wire_read_bb4(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let x_raw_rw = match(wire_read_bb4(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let x_dec_rw = match(wire_read_bb4(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let y_eval = match(wire_read_bb4(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let sc = match(wire_read_sc2_proof(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    let batch_open = match(wire_read_batch_proof(bytes, &mut off)) { Some(v) => v, None => return(None, @cpu_decode_fp8_zk_proof) };
+    if(off != bytes.len()) {
+        return(None, @cpu_decode_fp8_zk_proof)
+    };
+    Some(CpuFp8MatMulZkProof {
+        log_m: log_m, log_k: log_k,
+        root_r1: root_r1, root_y: root_y, root_m: root_m, root_r2: root_r2,
+        zc_w: zc_w, zc_t: zc_t,
+        hw_half: hw_half, ht_half: ht_half,
+        x_raw_rw: x_raw_rw, x_dec_rw: x_dec_rw,
+        y_eval: y_eval, sc: sc, batch_open: batch_open,
     })
 }

@@ -522,6 +522,8 @@ class AuditTraceStore:
         if len(entry["layer_traces"]) > MAX_LAYER_TRACES_PER_ENTRY:
             entry["layer_traces"] = entry["layer_traces"][-MAX_LAYER_TRACES_PER_ENTRY:]
         entry["trace_source"] = "worker_forward_hook"
+        entry["activation_attested"] = True
+        entry["consensus_credit_eligible"] = True
 
     def record(self, entry: Dict[str, Any], *, credited: bool = True) -> Dict[str, Any]:
         sid = entry["session_id"]
@@ -656,6 +658,8 @@ class AuditTraceStore:
                 "hidden_out_hash": chosen["hidden_out_hash"],
                 "activation_summary": chosen.get("activation_summary", target_entry["activation_summary"]),
                 "trace_source": chosen.get("source") or target_entry.get("trace_source", "proxy_io_logprob_commit"),
+                "activation_attested": (chosen.get("source") == "worker_forward_hook"),
+                "consensus_credit_eligible": (chosen.get("source") == "worker_forward_hook"),
             }
             return resp
 
@@ -807,6 +811,10 @@ def _build_proxy_trace_entry(
         "activation_summary": summary,
         "layer_traces": [layer_rec],
         "trace_source": "proxy_io_logprob_commit",
+        # Text/logprob proxy hashes are NOT model hidden-state commitments; only traces
+        # merged with real worker_forward_hook activation roots are attested & credit-eligible!
+        "activation_attested": False,
+        "consensus_credit_eligible": False,
     }
 
 

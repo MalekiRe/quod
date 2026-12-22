@@ -702,7 +702,7 @@ From the very first block, anyone with commodity storage and zero starting capit
 
 == Supply Cap, Recycled Reserve, and Post-Quantum Security
 
-The total supply of Quod is strictly capped at *1,000,000,000 quods*, divisible to *18 decimal places* ($10^(27)$ atomic units in 128-bit integer accounting), ensuring fine-grained per-token micropayments remain feasible at any future scale.
+The total supply of Quod is strictly capped at *1,000,000,000 quods*, divisible to *18 decimal places* ($10^(27)$ atomic units in 128-bit integer accounting), ensuring fine-grained per-token micropayments remain feasible at any future scale. The mainnet genesis manifest allocates 0.1% (1,000,000 coins) to a 4-year daily linear-vesting founder schedule, with the remaining 99.9% locked in the emission reserve for compute and storage work (a 0%-founder fair-launch testnet manifest is also provided).
 
 Under a fixed supply cap, permanently erasing every burned and slashed coin would eventually deplete the reward pool needed to keep open-weight models hosted indefinitely. Quod solves this with a *circular emission reserve*: every coin burned by inference providers for consensus weight, and the non-bounty share (90%) of every bond slashed from a cheater, is removed permanently from the offending operator and recycled into the protocol's unissued emission reserve. Circulating supply and the reserve satisfy exact conservation at every block:
 
@@ -710,7 +710,7 @@ $ "Circulating Supply" + "Emission Reserve" = 1,000,000,000 " quods". $
 
 Because the emission reserve releases a fixed fraction ($1 \/ 3,033,122$) of its remaining balance each block — yielding a smooth four-year half-life with no abrupt halving cliffs — to fund Proof-of-Replication storage mining and ongoing block subsidies, the network maintains a perpetual security and model-hosting budget without ever exceeding the 1,000,000,000-coin hard cap. Crucially, recycling does not weaken the burn or slashing incentives: the operator who burns or forfeits coins loses 100% of them immediately, while the recycled reserve is distributed slowly across the entire global network of honest storage miners and block producers.
 
-Every cryptographic primitive in Quod is post-quantum, relying solely on cryptographic hashes and lattices rather than elliptic curves: lattice-based key exchange (ML-KEM-768) secures private channels; stateless hash-based signatures (SLH-DSA) authenticate user accounts and serving receipts; stateful hash-based trees (XMSS) finalize committee checkpoints; and verifiable random functions elect block proposers in proportion to consensus weight. Separating receipt keys from consensus keys ensures high-volume serving never interferes with block finality.
+All consensus, account, receipt, checkpoint, and private-channel cryptographic primitives in Quod are post-quantum, relying solely on cryptographic hashes and lattices rather than elliptic curves: lattice-based key exchange (ML-KEM-768) secures private inference channels; stateless hash-based signatures (SLH-DSA) authenticate user accounts and serving receipts; stateful hash-based trees (XMSS) finalize committee checkpoints; and verifiable random functions elect block proposers in proportion to consensus weight. Separating receipt keys from consensus keys ensures high-volume serving never interferes with block finality. Peer-to-peer transport and DHT discovery currently use Iroh-compatible Ed25519/X25519 keys, which can migrate to post-quantum transport suites without any ledger or consensus upgrade.
 
 Rare core protocol upgrades — such as adding new numeric proof circuits or cryptographic standards — ship as opt-in software releases that activate network-wide only after at least 80% of active block proposers signal readiness via header version bits over a lock-in window, with zero administrative keys.
 
@@ -733,7 +733,7 @@ The steps to run the network across each eight-hour epoch are as follows:
 
 We now calculate the expected financial return of a dishonest operator who cuts corners on any fraction $alpha in (0, 1]$ of its daily credited work — whether by silently serving a quantized model on a subset of requests, skipping layers, or fabricating attention outputs.
 
-Let $F_"day"$ denote the operator's rolling 24-hour fresh work backed by security deposit $B >= 80 thin kappa F_"day"$. Let $c_"flop"$ be the maximum electricity and hardware cost an operator can save per skipped floating-point operation. In competitive equilibrium, the burn-to-compute conversion rate $kappa$ tracks real serving economics; even under a generous safety margin allowing hardware savings up to $c_"flop" <= 35 thin kappa$, cheating on a fraction $alpha$ of daily volume saves the operator at most
+Let $F_"day"$ denote the operator's rolling 24-hour fresh work backed by security deposit $B >= 80 thin kappa F_"day"$. Let $c_"flop"$ be the maximum electricity and hardware cost (expressed in coin terms at prevailing exchange rates) an operator can save per skipped floating-point operation. Because real hardware and power costs are denominated in fiat while $kappa$ is denominated in coins, the deterrence bound below rests on the explicit economic cost-ratio assumption $c_"flop" <= 35 thin kappa$ (i.e., the coin-denominated burn floor $kappa$ stays within a $35"×"$ band of physical marginal compute cost); under that condition, cheating on a fraction $alpha$ of daily volume saves the operator at most
 
 $ G_"bad" = c_"flop" dot alpha F_"day" <= 35 thin alpha thin kappa F_"day". $
 
@@ -789,7 +789,7 @@ Because $g(alpha) \/ alpha$ rises sharply as $alpha$ becomes small, stealth chea
 = 10. Proof-of-Concept Measurements
 // ============================================================================
 
-To test whether the full protocol runs practically on consumer hardware, we implemented the post-quantum prover, CPU verifier, encrypted tunnel, storage miner, and QUIC peer-to-peer ledger and executed an end-to-end test on a single NVIDIA RTX 3080 serving real 7-billion-parameter FP8 language-model weights (Qwen2.5-7B-Instruct-FP8-dynamic).
+To test whether the core proving and networking primitives run practically on consumer hardware, we implemented a research prototype (the prover, CPU verifier, encrypted tunnel, storage miner, and QUIC/DHT peer-to-peer ledger) and benchmarked it on a single NVIDIA RTX 3080 serving real 7-billion-parameter FP8 language-model weights (Qwen2.5-7B-Instruct-FP8-dynamic). In the current reference implementation, audited request windows are capped at 48–64 tokens per audited chunk; longer conversations are segmented across chunks.
 
 #v(3pt)
 #figure(
@@ -812,7 +812,7 @@ To test whether the full protocol runs practically on consumer hardware, we impl
   caption: [End-to-end measurements of the reference implementation on a single consumer RTX 3080 serving real 7B FP8 weights.]
 )
 
-In addition to live hardware execution, the core cancellation, concavity deterrence, and audit-soundness theorems have been formally verified in Lean 4 (23 machine-checked theorems with zero unproven assumptions beyond standard axioms).
+In addition to prototype hardware benchmarks, the abstract economic cancellation, concavity deterrence, and surprisal-freshness inequalities have been formally checked in Lean 4 (23 machine-checked theorems over the mathematical model with zero `sorry`s; these verify the algebraic bounds under the stated assumptions rather than formally verifying the Glorious compiler or runtime code).
 
 // ============================================================================
 #block(breakable: false)[

@@ -1597,8 +1597,16 @@ def main() -> None:
             srv20.server_close()
         print("  [PASS] 20. inference_mode='mode_c' with T=0.8 + 64k mbit (JSON & SSE) does NOT evict credited Mode-A ring (Astra #15)")
 
+        # 21. Honest activation attestation flags: pure text/logprob proxy trace has activation_attested=False,
+        #     while worker_forward_hook ingested trace has activation_attested=True & consensus_credit_eligible=True!
+        assert_eq(trace_a.get("activation_attested"), False, "pure proxy trace honestly sets activation_attested=False")
+        assert_eq(trace_a.get("consensus_credit_eligible"), False, "pure proxy trace honestly sets consensus_credit_eligible=False")
+        assert_eq(trace_hook.get("activation_attested"), True, "worker_forward_hook trace sets activation_attested=True")
+        assert_eq(trace_hook.get("consensus_credit_eligible"), True, "worker_forward_hook trace sets consensus_credit_eligible=True")
+        print("  [PASS] 21. Honest activation_attested & consensus_credit_eligible flags verified (pure proxy vs worker_forward_hook)")
+
         print("============================================================================")
-        print("  ALL 20 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
+        print("  ALL 21 PROXY INTEGRATION & SECURITY TESTS PASSED 100%!")
         print("============================================================================")
     finally:
         proxy_srv.shutdown()

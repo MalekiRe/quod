@@ -25,6 +25,8 @@
 
 Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference instead of wasted hashing. GPU providers earn consensus weight by serving real models, storage nodes earn rewards by hosting open weights, and random zero-knowledge spot audits catch cheating without exposing user prompts to the chain.
 
+> **Status:** Active research & engineering prototype (devnet). Core primitives — hidden-output Binius Spot-ZK proofs, full-layer linking, real weight-shard Proof-of-Replication, inference-secured consensus weight, and on-chain audit-timeout slashing — are actively being completed and audited; do not deploy with real funds.
+
 <br />
 
 <p align="center">
@@ -43,7 +45,7 @@ Quod is a post-quantum Layer-1 blockchain secured by verifiable AI inference ins
 
 Cryptocurrency broke its promise to be a currency and became a casino. Since the beginning, the dream of Proof-of-Work was always to do *useful* work instead of throwing compute into the void. AI inference runs on blind trust and hides quantization and model swaps behind an API.
 
-Quod solves both at once. The work that secures the chain is real AI computation, verified mathematically rather than on trust. There is no ticker, no passive yield, and no way to earn except by doing real work for real users.
+Quod solves both at once. The work that secures the chain is real AI computation, verified mathematically rather than on trust. There is no ticker and no passive staking yield; ongoing issuance goes to verified compute and storage work (with a transparent 0.1% 4-year linear-vesting founder allocation in `genesis/mainnet.json`, alongside a 0%-founder fair-launch testnet manifest).
 
 <br />
 
@@ -77,8 +79,8 @@ Quod solves both at once. The work that secures the chain is real AI computation
 # Build GPU+CPU node (quod), CPU-only verifier (quod-cpu), and native desktop tray app (quod-desktop)
 glorious-build build --release
 
-# Launch persistent node (zero-seed Mainline DHT discovery, wallet GUI, explorer, and private AI chat)
-glorious-build run --release -p quod_cpu -- node
+# Launch persistent local devnet node (zero-seed Mainline DHT discovery, wallet GUI, explorer, and private AI chat)
+glorious-build run --release -p quod_cpu -- node --network testnet
 
 # Launch native Pure-Glorious desktop wallet and taskbar tray app
 glorious-build run --release -p quod_desktop

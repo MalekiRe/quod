@@ -355,18 +355,55 @@ def compute_token_seq_root_v33(seq_len: int, tokens: Sequence[int]) -> bytes:
     return blake3_hash(b"".join(parts))
 
 
+def compute_prompt_commit_v33(
+    client_salt: int,
+    prefill_len: int,
+    tokens: Sequence[int],
+) -> bytes:
+    plen = min(max(0, int(prefill_len)), len(tokens))
+    parts = [
+        b"QUOD-PROMPT-SALTED-V33",
+        struct.pack("<QQ", client_salt & 0xFFFFFFFFFFFFFFFF, plen & 0xFFFFFFFFFFFFFFFF),
+    ]
+    parts.extend(struct.pack("<I", int(tokens[i]) & 0xFFFFFFFF) for i in range(plen))
+    return blake3_hash(b"".join(parts))
+
+
+def compute_output_commit_v33(
+    prefill_len: int,
+    seq_len: int,
+    tokens: Sequence[int],
+) -> bytes:
+    start = min(max(0, int(prefill_len)), len(tokens))
+    end = min(max(start, int(seq_len)), len(tokens))
+    out_len = end - start
+    parts = [
+        b"QUOD-OUTPUT-V33",
+        struct.pack("<Q", out_len & 0xFFFFFFFFFFFFFFFF),
+    ]
+    parts.extend(struct.pack("<I", int(tokens[i]) & 0xFFFFFFFF) for i in range(start, end))
+    return blake3_hash(b"".join(parts))
+
+
 def compute_io_commit_v33(
     client_salt: int,
     prefill_len: int,
     seq_len: int,
     tokens: Sequence[int],
 ) -> bytes:
-    parts = [
-        b"QUOD-IO-V33",
-        struct.pack("<QQQ", client_salt & 0xFFFFFFFFFFFFFFFF, prefill_len & 0xFFFFFFFFFFFFFFFF, seq_len & 0xFFFFFFFFFFFFFFFF),
-    ]
-    parts.extend(struct.pack("<I", int(t) & 0xFFFFFFFF) for t in tokens)
-    return blake3_hash(b"".join(parts))
+    p_commit = compute_prompt_commit_v33(client_salt, prefill_len, tokens)
+    o_commit = compute_output_commit_v33(prefill_len, seq_len, tokens)
+    return blake3_hash(
+        b"QUOD-IO-V33"
+        + struct.pack(
+            "<QQQ",
+            client_salt & 0xFFFFFFFFFFFFFFFF,
+            prefill_len & 0xFFFFFFFFFFFFFFFF,
+            seq_len & 0xFFFFFFFFFFFFFFFF,
+        )
+        + p_commit
+        + o_commit
+    )
 
 
 def non_mode_a_prng_seed_tag(fresh_mode: int) -> bytes:
