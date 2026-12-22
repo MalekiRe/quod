@@ -25,7 +25,7 @@ use pcs::{MIN_FRI_QUERIES, load_pcs_gpu_funcs};
 use bb31::{
     BB_P, BB4,
     bb_add, bb_sub, bb_mul, bb_from_i32, bb_to_i64_signed, blake3_u32_vec,
-    bb4_zero, bb4_one, bb4_from_bb, bb4_add, bb4_sub, bb4_mul, bb4_scale, bb4_eq,
+    bb4_zero, bb4_one, bb4_from_bb, bb4_add, bb4_sub, bb4_mul, bb4_inv, bb4_scale, bb4_eq,
     bb4_eq_table, bb4_mle_eval_bb, os_csprng_seed256, Transcript31,
 };
 use bb31_pcs::{BB4PcsGpuFuncs, load_bb4_pcs_gpu_funcs};
@@ -42,7 +42,7 @@ use qwen_tok::{qwen_tokenizer_load, qwen_encode_chat_prompt};
 use qwen_engine::{
     QwenModelIdx, QwenSpotAuditTrace, QwenFullTrace,
     QWEN_LAYERS, QWEN_HIDDEN, QWEN_KV_DIM, QWEN_INTER, QWEN_VOCAB,
-    ocp_e4m3_binius_dec_i32, build_qwen_fp8_binius_luts,
+    ocp_e4m3_binius_dec_i32, build_qwen_fp8_binius_luts, qwen_det_round_div_i64,
     qwen_pad_bb_pow2, qwen_extract_rope_pos, qwen_quantize_embed_row_bb, qwen_extract_cell_trace,
     build_qwen_model_idx, qwen_gpu_engine_new, qwen_gpu_engine_free, qwen_generate_greedy_full,
 };
@@ -53,8 +53,8 @@ use weight_pcs::{
     extract_qwen_layer_aux_weights, hash_qwen_layer_aux_weights, bf16_bytes_to_f32_vec,
 };
 use qwen_zk_links::{
-    qzk_bb_from_i64, qzk_is_valid_pos_scale, qzk_derive_mask_bb,
-    qzk_derive_fp8_mask_pair, qzk_concat_masked_bb, qzk_squeeze_nonzero_lam,
+    qzk_bb_from_i64, qzk_clamp_i64, qzk_is_valid_pos_scale, qzk_derive_mask_bb,
+    qzk_derive_fp8_mask_pair, qzk_build_fp8_quant_table, qzk_concat_masked_bb, qzk_squeeze_nonzero_lam,
     qzk_pt_with_lam, qzk_eval_masked_lin_bb, qzk_compute_fp8_matvec_bb,
     qzk_rmsnorm_s_bounds_from_inv_q, qzk_rmsnorm_coeff_params,
 };
@@ -64,7 +64,7 @@ use spot_audit::{
     build_qwen_session_state_tree,
     qwen_derive_boundary_seed, qwen_derive_kv_layer_seed, qwen_pack_layer_kv_bb,
     compute_qwen_session_root, compute_expected_qwen_embed_tree_root,
-    qwen_session_state_open, qwen_session_state_verify,
+    qwen_session_state_open, qwen_session_state_verify, qwen_rebuild_forged_kv_cell_tree_pub,
     qwen_proj_spec_lw, compute_scale_and_bias_digests_lw,
     hash_qwen_anchor_leaf_pub, open_merkle_branch_sa_pub, verify_merkle_branch_sa_pub,
     next_pow2_sa_pub, compute_rope_pos_f32_sa_pub,
@@ -184,10 +184,14 @@ fn bind_compact_master_transcript(
     state_tree_root: &[u8; 32],
     embed_tree_root: &[u8; 32],
     logit_tree_root: &[u8; 32],
+    kv_layer_tree_root: &[u8; 32],
     r_h_in: &Digest256,
     r_h_out: &Digest256,
     r_h_fin: &Digest256,
     r_kv: &Digest256,
+    rms1_inv_rms_q: u32,
+    rms2_inv_rms_q: u32,
+    fn_inv_rms_q: u32,
 ) {
     tr.absorb_bytes32("qc_sid", &audit_ctx.session_id);
     tr.absorb_bytes32("qc_ppk", &audit_ctx.provider_pk);
@@ -207,10 +211,15 @@ fn bind_compact_master_transcript(
     tr.absorb_bytes32("qc_str", state_tree_root);
     tr.absorb_bytes32("qc_etr", embed_tree_root);
     tr.absorb_bytes32("qc_ltr", logit_tree_root);
+    tr.absorb_bytes32("qc_kvt", kv_layer_tree_root);
     tr.absorb_digest("qc_rhi", r_h_in);
     tr.absorb_digest("qc_rho", r_h_out);
     tr.absorb_digest("qc_rhf", r_h_fin);
-    tr.absorb_digest("qc_rkv", r_kv)
+    tr.absorb_digest("qc_rkv", r_kv);
+    // Fiat-Shamir hygiene: bind all 3 public `inv_rms_q` parameters upfront BEFORE `r1` and `(lu_beta, lu_gamma)`!
+    tr.absorb_u64("qc_ir1", rms1_inv_rms_q as u64);
+    tr.absorb_u64("qc_ir2", rms2_inv_rms_q as u64);
+    tr.absorb_u64("qc_irf", fn_inv_rms_q as u64)
 }
 
 // ============================================================================
@@ -252,6 +261,9 @@ pub struct QwenCompactLayerProof {
     pub state_tree_root: [u8; 32],
     pub embed_tree_root: [u8; 32],
     pub logit_tree_root: [u8; 32],
+    pub kv_layer_tree_root: [u8; 32],
+    pub root_kv_layer: Digest256,
+    pub kv_layer_branch: Vec<[u8; 32]>,
     pub state_proof_cur: QwenStateMerkleProof,
     pub state_proof_prev_opt: Option<QwenStateMerkleProof>,
     pub state_proof_next_opt: Option<QwenStateMerkleProof>,
@@ -286,6 +298,9 @@ pub fn encode_qwen_compact_layer_proof(p: &QwenCompactLayerProof) -> Vec<u8> {
     ww_bytes32(&mut w, &p.state_tree_root);
     ww_bytes32(&mut w, &p.embed_tree_root);
     ww_bytes32(&mut w, &p.logit_tree_root);
+    ww_bytes32(&mut w, &p.kv_layer_tree_root);
+    ww_digest(&mut w, &p.root_kv_layer);
+    ww_bytes32_vec(&mut w, &p.kv_layer_branch);
     ww_state_mp(&mut w, &p.state_proof_cur);
     match(&p.state_proof_prev_opt) {
         Some(mp) => ww_u8(&mut w, 1u8); ww_state_mp(&mut w, mp),
@@ -337,6 +352,9 @@ pub fn decode_qwen_compact_layer_proof(bytes: &Vec<u8>) -> Option<QwenCompactLay
     let state_tree_root = wr_bytes32(&mut r);
     let embed_tree_root = wr_bytes32(&mut r);
     let logit_tree_root = wr_bytes32(&mut r);
+    let kv_layer_tree_root = wr_bytes32(&mut r);
+    let root_kv_layer = wr_digest(&mut r);
+    let kv_layer_branch = wr_bytes32_vec(&mut r, 16usize);
     let state_proof_cur = wr_state_mp(&mut r);
     let hp = wr_u8(&mut r);
     let state_proof_prev_opt = if(hp == 1u8) { Some(wr_state_mp(&mut r)) }
@@ -377,6 +395,7 @@ pub fn decode_qwen_compact_layer_proof(bytes: &Vec<u8>) -> Option<QwenCompactLay
         audit_layer: audit_layer, audit_pos: audit_pos, seq_len: seq_len, q_queries: q_queries,
         x_scale_bits: x_scale_bits,
         state_tree_root: state_tree_root, embed_tree_root: embed_tree_root, logit_tree_root: logit_tree_root,
+        kv_layer_tree_root: kv_layer_tree_root, root_kv_layer: root_kv_layer, kv_layer_branch: kv_layer_branch,
         state_proof_cur: state_proof_cur,
         state_proof_prev_opt: state_proof_prev_opt,
         state_proof_next_opt: state_proof_next_opt,
@@ -712,7 +731,9 @@ pub fn prove_qwen_compact_layer_proof_gpu(
     bind_compact_master_transcript(
         &mut tr, audit_ctx, seq_len, q_queries, &x_scale_bits, &aux_dig, &fn_dig,
         &state_tree.state_tree_root, &state_tree.embed_tree_root, &state_tree.logit_tree_root,
+        &state_tree.kv_layer_tree_root,
         &r_h_in, &r_h_out, &r_h_fin, &r_kv,
+        rms1_w.inv_rms_q, rms2_w.inv_rms_q, lm_w.fn_wit.inv_rms_q,
     );
     tr.absorb_u64("qc_nr1", arena.r1_roots.len() as u64);
     for(0..arena.r1_roots.len()) { b => tr.absorb_digest("qc_r1", &arena.r1_roots[b]) };
@@ -787,6 +808,7 @@ pub fn prove_qwen_compact_layer_proof_gpu(
         None => eprintln("[compact] Missing out state leaf!"); exit(94i32)
     };
     let out_logit_branch = open_merkle_branch_sa_pub(&state_tree.logit_leaf_hashes, out_pos);
+    let kv_layer_branch = open_merkle_branch_sa_pub(&state_tree.kv_layer_leaf_hashes, layer);
 
     let mut r1_roots: Vec<Digest256> = Vec::with_capacity(arena.r1_roots.len());
     for(0..arena.r1_roots.len()) { i => Vec::push(&mut r1_roots, arena.r1_roots[i]) };
@@ -799,6 +821,9 @@ pub fn prove_qwen_compact_layer_proof_gpu(
         state_tree_root: state_tree.state_tree_root,
         embed_tree_root: state_tree.embed_tree_root,
         logit_tree_root: state_tree.logit_tree_root,
+        kv_layer_tree_root: state_tree.kv_layer_tree_root,
+        root_kv_layer: r_kv,
+        kv_layer_branch: kv_layer_branch,
         state_proof_cur: state_proof_cur,
         state_proof_prev_opt: state_proof_prev_opt,
         state_proof_next_opt: state_proof_next_opt,
@@ -953,10 +978,10 @@ pub fn verify_qwen_compact_layer_proof_code(
         return(5u32, @verify_qwen_compact_layer_proof_code)
     };
 
-    // 1. Pre-beacon SessionStateTree custody, layer adjacency, Layer-0 embed anchor & Layer-28 logit anchor
+    // 1. Pre-beacon SessionStateTree custody, layer adjacency, dedicated layer-indexed KV tree, Layer-0 embed & Layer-28 logit anchors
     let exp_ssr = compute_qwen_session_root(
         QWEN_LAYERS, p.seq_len,
-        &p.state_tree_root, &p.embed_tree_root, &p.logit_tree_root,
+        &p.state_tree_root, &p.embed_tree_root, &p.logit_tree_root, &p.kv_layer_tree_root,
     );
     if(not(ct_eq_32_cp(&exp_ssr, &audit_ctx.com_kv))
         or { not(ct_eq_32_cp(&audit_ctx.com_kv, &audit_ctx.expected_r2_heads_root)) }) {
@@ -970,6 +995,15 @@ pub fn verify_qwen_compact_layer_proof_code(
     if(cur_mp.leaf.layer != p.audit_layer or { cur_mp.leaf.pos != p.audit_pos }
         or { not(qwen_session_state_verify(&p.state_tree_root, QWEN_LAYERS, p.seq_len, cur_mp)) }) {
         return(8u32, @verify_qwen_compact_layer_proof_code)
+    };
+    // Verify dedicated layer-indexed `kv_layer_tree_root` membership (blocks per-position `root_kv_layer` equivocation!)
+    let pad_l = next_pow2_sa_pub(QWEN_LAYERS);
+    let kvlh = hash_qwen_anchor_leaf_pub("QUOD-QWEN-KVLAYER-V6", p.audit_layer, &p.root_kv_layer);
+    if(not(verify_merkle_branch_sa_pub(&p.kv_layer_tree_root, &kvlh, p.audit_layer, pad_l, &p.kv_layer_branch))) {
+        return(230u32, @verify_qwen_compact_layer_proof_code)
+    };
+    if(not(digest_eq(&cur_mp.leaf.root_kv_layer, &p.root_kv_layer))) {
+        return(231u32, @verify_qwen_compact_layer_proof_code)
     };
     if(p.audit_layer > 0usize) {
         let prev_mp = match(&p.state_proof_prev_opt) { Some(mp) => mp, None => return(9u32, @verify_qwen_compact_layer_proof_code) };
@@ -1038,7 +1072,7 @@ pub fn verify_qwen_compact_layer_proof_code(
     let r_h_in  = cur_mp.leaf.root_h_in;
     let r_h_out = cur_mp.leaf.root_h_out;
     let r_h_fin = p.out_state_proof.leaf.root_h_out;
-    let r_kv    = cur_mp.leaf.root_kv_layer;
+    let r_kv    = p.root_kv_layer;
 
     let mut va = compact_verifier_arena_new(r_h_in, r_h_out, r_h_fin, r_kv);
     let slot_h_in  = slot_fixed(0usize, 13usize);
@@ -1110,7 +1144,9 @@ pub fn verify_qwen_compact_layer_proof_code(
     bind_compact_master_transcript(
         &mut tr, audit_ctx, p.seq_len, p.q_queries, &p.x_scale_bits, &aux_dig, &fn_dig,
         &p.state_tree_root, &p.embed_tree_root, &p.logit_tree_root,
+        &p.kv_layer_tree_root,
         &r_h_in, &r_h_out, &r_h_fin, &r_kv,
+        p.rms1.inv_rms_q, p.rms2.inv_rms_q, p.lm_head.final_norm.inv_rms_q,
     );
     tr.absorb_u64("qc_nr1", p.r1_roots.len() as u64);
     for(0..p.r1_roots.len()) { b => tr.absorb_digest("qc_r1", &p.r1_roots[b]) };
@@ -1237,22 +1273,113 @@ pub fn run_compact_wire_tamper_sweep(
 }
 
 // ============================================================================
+// 4b. Dedicated Per-Position `root_kv_layer` Equivocation Adversarial Test!
+// ============================================================================
+// Proves that a dishonest provider who commits a forged `root_kv_layer_bad` inside
+// `QwenStateCellLeaf(l*, t*)` (with 100% VALID `state_tree_root_bad`, `state_proof_cur`,
+// `state_proof_prev_opt`, `state_proof_next_opt`, and `out_state_proof`!) is REJECTED 100%
+// by the dedicated layer-indexed 28-leaf `kv_layer_tree_root` + `kv_layer_branch` check!
+pub fn run_compact_kv_equivocation_adversarial_test(
+    weight_pcs_reg: &QwenWeightPcsRegistry,
+    audit_ctx: &QwenAuditContext,
+    state_tree: &QwenSessionStateTree,
+    wire_bytes: &Vec<u8>,
+    expected_embed_tree_root: &[u8; 32],
+    out_pos: usize,
+    tok_out: u32,
+) -> Bool / {Console} {
+    let mut p_atk1a = match(decode_qwen_compact_layer_proof(wire_bytes)) {
+        Some(dp) => dp,
+        None => return(false, @run_compact_kv_equivocation_adversarial_test)
+    };
+    let layer = p_atk1a.audit_layer;
+    let pos   = p_atk1a.audit_pos;
+    let mut bad_r_kv = p_atk1a.root_kv_layer;
+    bad_r_kv.bytes[0] = int_xor(bad_r_kv.bytes[0] as u32, 0xA5u32) as u8;
+
+    let (str_bad, mp_cur_b, mp_prev_b, mp_next_b, mp_out_b) =
+        qwen_rebuild_forged_kv_cell_tree_pub(state_tree, layer, pos, out_pos, bad_r_kv);
+    let com_bad = compute_qwen_session_root(
+        QWEN_LAYERS, p_atk1a.seq_len,
+        &str_bad, &p_atk1a.embed_tree_root, &p_atk1a.logit_tree_root, &p_atk1a.kv_layer_tree_root,
+    );
+    let ctx_bad = QwenAuditContext {
+        session_id: audit_ctx.session_id, provider_pk: audit_ctx.provider_pk,
+        model_id: audit_ctx.model_id, loaded_weights_digest: audit_ctx.loaded_weights_digest,
+        audit_layer: audit_ctx.audit_layer, audit_pos: audit_ctx.audit_pos,
+        com_kv: com_bad, audit_beacon: audit_ctx.audit_beacon,
+        round3_l1_beacon: audit_ctx.round3_l1_beacon, expected_r2_heads_root: com_bad,
+        chunk_commit_digest: audit_ctx.chunk_commit_digest, io_commit: audit_ctx.io_commit,
+        claimed_surprisal_millibits: audit_ctx.claimed_surprisal_millibits,
+        claimed_cone_start_t: audit_ctx.claimed_cone_start_t,
+    };
+
+    // Attack 1a: Forged per-cell `root_kv_layer_bad` + forged `p.root_kv_layer` (valid `state_tree_root_bad`!) -> code 230!
+    let honest_r_kv = p_atk1a.root_kv_layer;
+    p_atk1a.state_tree_root = str_bad;
+    p_atk1a.state_proof_cur = mp_cur_b;
+    p_atk1a.state_proof_prev_opt = mp_prev_b;
+    p_atk1a.state_proof_next_opt = mp_next_b;
+    p_atk1a.out_state_proof = mp_out_b;
+    p_atk1a.root_kv_layer = bad_r_kv;
+    let c1a = verify_qwen_compact_layer_proof_code(
+        weight_pcs_reg, &ctx_bad, &p_atk1a, Some(expected_embed_tree_root), Some(out_pos), Some(tok_out), true
+    );
+
+    // Attack 1b: Forged per-cell `cur_mp.leaf.root_kv_layer = bad_r_kv`, honest `p.root_kv_layer` & branch -> code 231!
+    p_atk1a.root_kv_layer = honest_r_kv;
+    let c1b = verify_qwen_compact_layer_proof_code(
+        weight_pcs_reg, &ctx_bad, &p_atk1a, Some(expected_embed_tree_root), Some(out_pos), Some(tok_out), true
+    );
+
+    // Attack 2: Cross-layer swap with valid `(kv_layer_roots[other_l], kv_layer_branch[other_l])` -> code 230!
+    let mut p_atk2 = match(decode_qwen_compact_layer_proof(wire_bytes)) {
+        Some(dp) => dp,
+        None => return(false, @run_compact_kv_equivocation_adversarial_test)
+    };
+    let other_l = (layer + 1usize) % QWEN_LAYERS;
+    p_atk2.root_kv_layer = state_tree.kv_layer_roots[other_l];
+    p_atk2.kv_layer_branch = open_merkle_branch_sa_pub(&state_tree.kv_layer_leaf_hashes, other_l);
+    let c2 = verify_qwen_compact_layer_proof_code(
+        weight_pcs_reg, audit_ctx, &p_atk2, Some(expected_embed_tree_root), Some(out_pos), Some(tok_out), true
+    );
+
+    // Attack 3: 1-byte mutation in `kv_layer_branch[0]` -> code 230!
+    let mut p_atk3 = match(decode_qwen_compact_layer_proof(wire_bytes)) {
+        Some(dp) => dp,
+        None => return(false, @run_compact_kv_equivocation_adversarial_test)
+    };
+    if(p_atk3.kv_layer_branch.len() == 0usize) { return(false, @run_compact_kv_equivocation_adversarial_test) };
+    p_atk3.kv_layer_branch[0][0] = int_xor(p_atk3.kv_layer_branch[0][0] as u32, 0x01u32) as u8;
+    let c3 = verify_qwen_compact_layer_proof_code(
+        weight_pcs_reg, audit_ctx, &p_atk3, Some(expected_embed_tree_root), Some(out_pos), Some(tok_out), true
+    );
+
+    let ok = (c1a == 230u32) and { c1b == 231u32 } and { c2 == 230u32 } and { c3 == 230u32 };
+    println(("  [KV-EQUIV] Dedicated 28-Leaf `kv_layer_tree_root` Anti-Equivocation Suite: "
+        + "PerCellBadKV=" + (c1a as i64) + " | CellVsTreeMismatch=" + (c1b as i64)
+        + " | CrossLayerSwap=" + (c2 as i64) + " | BranchBitFlip=" + (c3 as i64)
+        + " -> " + (if(ok) { "ALL 4 REJECTED 100%!" } else { "FAILED!" })).as_str());
+    ok
+}
+
+// ============================================================================
 // 5. A9: Automated Layer-0 Pos-0 + Secret-Token 151,643-Vocab Zero-Leakage Harness!
 // ============================================================================
 
 // Replay Fiat-Shamir transcript of `QwenCompactLayerProof` to extract the exact challenge
-// points for RMSNorm1 (`lam_rn1`, `r_dec_rn1`) and Q-Proj block 0 (`lam_q`, `r_col_q0`)!
+// points for RMSNorm1 (`lam_rn1`, `r_dec_rn1`) AND BatchedLogUp Witness ZeroCheck (`r_w[0..12]`, `r_w[12]`)!
 fn extract_a9_challenges_from_compact_proof(
     audit_ctx: &QwenAuditContext,
     p: &QwenCompactLayerProof,
-) -> (BB4, Vec<BB4>) {
+) -> (BB4, Vec<BB4>, Vec<BB4>, BB4) {
     let aux_dig = hash_qwen_layer_aux_weights(&p.aux_weights);
     let fn_dig  = blake3(Vec::as_slice(&p.aux_weights.final_norm_w_bf16));
     let cur_mp = &p.state_proof_cur;
     let r_h_in  = cur_mp.leaf.root_h_in;
     let r_h_out = cur_mp.leaf.root_h_out;
     let r_h_fin = p.out_state_proof.leaf.root_h_out;
-    let r_kv    = cur_mp.leaf.root_kv_layer;
+    let r_kv    = p.root_kv_layer;
 
     let mut va = compact_verifier_arena_new(r_h_in, r_h_out, r_h_fin, r_kv);
     let slot_h_in  = slot_fixed(0usize, 13usize);
@@ -1310,7 +1437,9 @@ fn extract_a9_challenges_from_compact_proof(
     bind_compact_master_transcript(
         &mut tr, audit_ctx, p.seq_len, p.q_queries, &p.x_scale_bits, &aux_dig, &fn_dig,
         &p.state_tree_root, &p.embed_tree_root, &p.logit_tree_root,
+        &p.kv_layer_tree_root,
         &r_h_in, &r_h_out, &r_h_fin, &r_kv,
+        p.rms1.inv_rms_q, p.rms2.inv_rms_q, p.lm_head.final_norm.inv_rms_q,
     );
     tr.absorb_u64("qc_nr1", p.r1_roots.len() as u64);
     for(0..p.r1_roots.len()) { b => tr.absorb_digest("qc_r1", &p.r1_roots[b]) };
@@ -1320,6 +1449,36 @@ fn extract_a9_challenges_from_compact_proof(
     let _ = va_finalize_r2(&mut va, &p.r2_roots);
     tr.absorb_u64("qc_nr2", p.r2_roots.len() as u64);
     for(0..p.r2_roots.len()) { b => tr.absorb_digest("qc_r2", &p.r2_roots[b]) };
+
+    // Replay `BatchedLogUp` Witness ZeroCheck on a parallel transcript to extract exact `(r_w[0..12], r_w[12])`!
+    let mut tr_rw = Transcript31::new("QUOD_QWEN_COMPACT_LAYER_V6");
+    bind_compact_master_transcript(
+        &mut tr_rw, audit_ctx, p.seq_len, p.q_queries, &p.x_scale_bits, &aux_dig, &fn_dig,
+        &p.state_tree_root, &p.embed_tree_root, &p.logit_tree_root,
+        &p.kv_layer_tree_root,
+        &r_h_in, &r_h_out, &r_h_fin, &r_kv,
+        p.rms1.inv_rms_q, p.rms2.inv_rms_q, p.lm_head.final_norm.inv_rms_q,
+    );
+    tr_rw.absorb_u64("qc_nr1", p.r1_roots.len() as u64);
+    for(0..p.r1_roots.len()) { b => tr_rw.absorb_digest("qc_r1", &p.r1_roots[b]) };
+    let _lu_b2 = tr_rw.squeeze_bb4("qc_lub");
+    let _lu_g2 = tr_rw.squeeze_bb4("qc_lug");
+    tr_rw.absorb_u64("qc_nr2", p.r2_roots.len() as u64);
+    for(0..p.r2_roots.len()) { b => tr_rw.absorb_digest("qc_r2", &p.r2_roots[b]) };
+    let _z_w = tr_rw.squeeze_bb4_vec("blu_zw", p.batched_logup.max_nw);
+    let _eta_w = tr_rw.squeeze_bb4("blu_ew");
+    let mut r_w: Vec<BB4> = Vec::with_capacity(p.batched_logup.max_nw);
+    for(0..p.batched_logup.max_nw) { r =>
+        tr_rw.absorb_bb4("blu_g0", p.batched_logup.zc_w_rounds[r * 4usize + 0usize]);
+        tr_rw.absorb_bb4("blu_g1", p.batched_logup.zc_w_rounds[r * 4usize + 1usize]);
+        tr_rw.absorb_bb4("blu_g2", p.batched_logup.zc_w_rounds[r * 4usize + 2usize]);
+        tr_rw.absorb_bb4("blu_g3", p.batched_logup.zc_w_rounds[r * 4usize + 3usize]);
+        Vec::push(&mut r_w, tr_rw.squeeze_bb4("blu_ch"))
+    };
+    let mut r_w_12: Vec<BB4> = Vec::with_capacity(QWEN_LOG_HIDDEN);
+    for(0..QWEN_LOG_HIDDEN) { i => Vec::push(&mut r_w_12, r_w[i]) };
+    let r_w_mask = r_w[QWEN_LOG_HIDDEN];
+
     let _ = batched_logup_verify(&lu_specs, &mut va, lu_beta, lu_gamma, &p.batched_logup, &mut tr);
 
     for(0..7usize) { pi =>
@@ -1341,7 +1500,7 @@ fn extract_a9_challenges_from_compact_proof(
     tr.absorb_digest("crn_chi", &chi_d); tr.absorb_digest("crn_clo", &clo_d);
     let lam_rn1 = qzk_squeeze_nonzero_lam(&mut tr, "crn_lam");
     let r_dec_rn1 = tr.squeeze_bb4_vec("crn_rd", QWEN_LOG_HIDDEN);
-    (lam_rn1, r_dec_rn1)
+    (lam_rn1, r_dec_rn1, r_w_12, r_w_mask)
 }
 
 fn build_bf16_q10_i32_lut_a9() -> Vec<i32> {
@@ -1401,6 +1560,8 @@ pub struct A9ZeroLeakageReport {
     pub vocab_scanned: usize,
     pub p0_matches: usize,
     pub p3_matches: usize,
+    pub res0_matches: usize,
+    pub res3_matches: usize,
     pub p0_wire_a_bytes: usize,
     pub p0_wire_b_bytes: usize,
     pub p3_wire_bytes: usize,
@@ -1497,12 +1658,38 @@ pub fn run_zero_knowledge_leakage_harness(
     let runs_unlinkable = wire_diff and { eval_diff };
 
     // 2. Active Attack-7 Vocabulary Scan across ALL 151,643 real Qwen2.5-7B `model.embed_tokens.weight` rows!
-    let (lam_rn1_0, r_dec_0) = extract_a9_challenges_from_compact_proof(&ctx_p0, &pf_p0_a);
-    let (lam_rn1_3, r_dec_3) = extract_a9_challenges_from_compact_proof(&ctx_p3, &pf_p3);
+    //    Scans BOTH:
+    //      (a) EVERY opened evaluation target (RMSNorm1, Res1, Projs, FRI Phase1) against `MLE(embed(v))`
+    //      (b) Explicit 2D FP8-Quant LogUp mask-cancellation check: `(ev_a_z[4] - ev_b_z[4]) / (1 - r_w[12])`
+    //          AND `(ev_a_z[4] - ev_b_z[4])` against `MLE(z_vec(v) - FP8(z_vec(v)))(r_w[0..12])`!
+    let (lam_rn1_0, r_dec_0, r_w12_0, r_wmask_0) = extract_a9_challenges_from_compact_proof(&ctx_p0, &pf_p0_a);
+    let (lam_rn1_3, r_dec_3, r_w12_3, r_wmask_3) = extract_a9_challenges_from_compact_proof(&ctx_p3, &pf_p3);
     let eq0 = bb4_eq_table(&r_dec_0);
     let eq3 = bb4_eq_table(&r_dec_3);
+    let eq_rw0 = bb4_eq_table(&r_w12_0);
+    let eq_rw3 = bb4_eq_table(&r_w12_3);
     let one_m0 = bb4_sub(bb4_one(), lam_rn1_0);
     let one_m3 = bb4_sub(bb4_one(), lam_rn1_3);
+
+    // Public RMSNorm1 parameters for `pf_p0_a` and `pf_p3` (known to any wire observer!)
+    let ln1_w_a9 = bf16_bytes_to_f32_vec(&pf_p0_a.aux_weights.ln1_w_bf16);
+    let x_qkv_s0 = f32_from_bits_cp(pf_p0_a.x_scale_bits[0]);
+    let x_qkv_s3 = f32_from_bits_cp(pf_p3.x_scale_bits[0]);
+    let (_, s_hi_0) = qzk_rmsnorm_s_bounds_from_inv_q(pf_p0_a.rms1.inv_rms_q, QWEN_HIDDEN);
+    let (_, s_hi_3) = qzk_rmsnorm_s_bounds_from_inv_q(pf_p3.rms1.inv_rms_q, QWEN_HIDDEN);
+    let (c_hi_0, c_lo_0, q_rn_0, _) = qzk_rmsnorm_coeff_params(&ln1_w_a9, (pf_p0_a.rms1.inv_rms_q as f32) / 16384.0f32, s_hi_0, 2.0f32 / x_qkv_s0, true, QWEN_HIDDEN, QWEN_LOG_HIDDEN);
+    let (c_hi_3, c_lo_3, q_rn_3, _) = qzk_rmsnorm_coeff_params(&ln1_w_a9, (pf_p3.rms1.inv_rms_q as f32) / 16384.0f32, s_hi_3, 2.0f32 / x_qkv_s3, true, QWEN_HIDDEN, QWEN_LOG_HIDDEN);
+    let q_rn_0_i = q_rn_0 as i64;
+    let q_rn_3_i = q_rn_3 as i64;
+    let (_, tb_fp8_a9) = qzk_build_fp8_quant_table();
+    let mut fp8_dec_lut: Vec<i64> = Vec::with_capacity(2048usize);
+    for(0..2048usize) { i => Vec::push(&mut fp8_dec_lut, bb_to_i64_signed(tb_fp8_a9[i])) };
+
+    // Spec 4 (pair 4) inside `BatchedLogUpProof` is `rms1`'s 2D FP8 quantization LogUp (`slot_a = z_m, slot_b = out_m`)!
+    let diff_lu_0 = bb4_sub(pf_p0_a.batched_logup.ev_a_z[4], pf_p0_a.batched_logup.ev_b_z[4]);
+    let diff_lu_3 = bb4_sub(pf_p3.batched_logup.ev_a_z[4], pf_p3.batched_logup.ev_b_z[4]);
+    let cand_res_0 = bb4_mul(diff_lu_0, bb4_inv(bb4_sub(bb4_one(), r_wmask_0)));
+    let cand_res_3 = bb4_mul(diff_lu_3, bb4_inv(bb4_sub(bb4_one(), r_wmask_3)));
 
     // Collect EVERY opened evaluation target from `pf_p0_a` and `pf_p3` (RMSNorm1, Res1, BatchedLogUp, FRI Phase1)
     let mut targets_0: Vec<BB4> = Vec::with_capacity(64);
@@ -1533,15 +1720,29 @@ pub fn run_zero_knowledge_leakage_harness(
     let mut eq0_c2 = Vec::with_capacity(QWEN_HIDDEN); let mut eq0_c3 = Vec::with_capacity(QWEN_HIDDEN);
     let mut eq3_c0 = Vec::with_capacity(QWEN_HIDDEN); let mut eq3_c1 = Vec::with_capacity(QWEN_HIDDEN);
     let mut eq3_c2 = Vec::with_capacity(QWEN_HIDDEN); let mut eq3_c3 = Vec::with_capacity(QWEN_HIDDEN);
+    let mut rw0_c0 = Vec::with_capacity(QWEN_HIDDEN); let mut rw0_c1 = Vec::with_capacity(QWEN_HIDDEN);
+    let mut rw0_c2 = Vec::with_capacity(QWEN_HIDDEN); let mut rw0_c3 = Vec::with_capacity(QWEN_HIDDEN);
+    let mut rw3_c0 = Vec::with_capacity(QWEN_HIDDEN); let mut rw3_c1 = Vec::with_capacity(QWEN_HIDDEN);
+    let mut rw3_c2 = Vec::with_capacity(QWEN_HIDDEN); let mut rw3_c3 = Vec::with_capacity(QWEN_HIDDEN);
+    let mut chi0_s = Vec::with_capacity(QWEN_HIDDEN); let mut clo0_s = Vec::with_capacity(QWEN_HIDDEN);
+    let mut chi3_s = Vec::with_capacity(QWEN_HIDDEN); let mut clo3_s = Vec::with_capacity(QWEN_HIDDEN);
     for(0..QWEN_HIDDEN) { j =>
         Vec::push(&mut eq0_c0, eq0[j].c0 as i64); Vec::push(&mut eq0_c1, eq0[j].c1 as i64);
         Vec::push(&mut eq0_c2, eq0[j].c2 as i64); Vec::push(&mut eq0_c3, eq0[j].c3 as i64);
         Vec::push(&mut eq3_c0, eq3[j].c0 as i64); Vec::push(&mut eq3_c1, eq3[j].c1 as i64);
-        Vec::push(&mut eq3_c2, eq3[j].c2 as i64); Vec::push(&mut eq3_c3, eq3[j].c3 as i64)
+        Vec::push(&mut eq3_c2, eq3[j].c2 as i64); Vec::push(&mut eq3_c3, eq3[j].c3 as i64);
+        Vec::push(&mut rw0_c0, eq_rw0[j].c0 as i64); Vec::push(&mut rw0_c1, eq_rw0[j].c1 as i64);
+        Vec::push(&mut rw0_c2, eq_rw0[j].c2 as i64); Vec::push(&mut rw0_c3, eq_rw0[j].c3 as i64);
+        Vec::push(&mut rw3_c0, eq_rw3[j].c0 as i64); Vec::push(&mut rw3_c1, eq_rw3[j].c1 as i64);
+        Vec::push(&mut rw3_c2, eq_rw3[j].c2 as i64); Vec::push(&mut rw3_c3, eq_rw3[j].c3 as i64);
+        Vec::push(&mut chi0_s, bb_to_i64_signed(c_hi_0[j])); Vec::push(&mut clo0_s, bb_to_i64_signed(c_lo_0[j]));
+        Vec::push(&mut chi3_s, bb_to_i64_signed(c_hi_3[j])); Vec::push(&mut clo3_s, bb_to_i64_signed(c_lo_3[j]))
     };
 
     let mut p0_matches = 0usize;
     let mut p3_matches = 0usize;
+    let mut res0_matches = 0usize;
+    let mut res3_matches = 0usize;
     let row_bytes = QWEN_HIDDEN * 2usize;
     let base_ptr = emb_t.data_ptr;
 
@@ -1549,6 +1750,8 @@ pub fn run_zero_knowledge_leakage_harness(
         let rptr = base_ptr + v * row_bytes;
         let mut s0_0 = 0i64; let mut s0_1 = 0i64; let mut s0_2 = 0i64; let mut s0_3 = 0i64;
         let mut s3_0 = 0i64; let mut s3_1 = 0i64; let mut s3_2 = 0i64; let mut s3_3 = 0i64;
+        let mut r0_0 = 0i64; let mut r0_1 = 0i64; let mut r0_2 = 0i64; let mut r0_3 = 0i64;
+        let mut r3_0 = 0i64; let mut r3_1 = 0i64; let mut r3_2 = 0i64; let mut r3_3 = 0i64;
         for(0..QWEN_HIDDEN) { j =>
             let bi = rptr + j * 2usize;
             let b0 = unsafe { read_byte(bi) } as usize;
@@ -1558,7 +1761,18 @@ pub fn run_zero_knowledge_leakage_harness(
             s0_0 = s0_0 + q * eq0_c0[j]; s0_1 = s0_1 + q * eq0_c1[j];
             s0_2 = s0_2 + q * eq0_c2[j]; s0_3 = s0_3 + q * eq0_c3[j];
             s3_0 = s3_0 + q * eq3_c0[j]; s3_1 = s3_1 + q * eq3_c1[j];
-            s3_2 = s3_2 + q * eq3_c2[j]; s3_3 = s3_3 + q * eq3_c3[j]
+            s3_2 = s3_2 + q * eq3_c2[j]; s3_3 = s3_3 + q * eq3_c3[j];
+            // Exact FP8 quantization residual `z_vec(v) - FP8(z_vec(v))` for Attack-7 mask-cancellation scan!
+            let qh = if(q >= 0i64) { q / 4096i64 } else { 0i64 - ((4095i64 - q) / 4096i64) };
+            let ql = q - qh * 4096i64;
+            let z0 = qzk_clamp_i64(qwen_det_round_div_i64(qh * chi0_s[j] + ql * clo0_s[j], q_rn_0_i), -1024i64, 1023i64);
+            let res0 = z0 - fp8_dec_lut[(z0 + 1024i64) as usize];
+            r0_0 = r0_0 + res0 * rw0_c0[j]; r0_1 = r0_1 + res0 * rw0_c1[j];
+            r0_2 = r0_2 + res0 * rw0_c2[j]; r0_3 = r0_3 + res0 * rw0_c3[j];
+            let z3 = qzk_clamp_i64(qwen_det_round_div_i64(qh * chi3_s[j] + ql * clo3_s[j], q_rn_3_i), -1024i64, 1023i64);
+            let res3 = z3 - fp8_dec_lut[(z3 + 1024i64) as usize];
+            r3_0 = r3_0 + res3 * rw3_c0[j]; r3_1 = r3_1 + res3 * rw3_c1[j];
+            r3_2 = r3_2 + res3 * rw3_c2[j]; r3_3 = r3_3 + res3 * rw3_c3[j]
         };
         let ev0_raw = BB4 {
             c0: qzk_bb_from_i64(s0_0 % p_i64), c1: qzk_bb_from_i64(s0_1 % p_i64),
@@ -1582,6 +1796,21 @@ pub fn run_zero_knowledge_leakage_harness(
             if(bb4_eq(ev3_raw, targets_3[ti]) or { bb4_eq(ev3_scl, targets_3[ti]) }) { hit3 = true };
         };
         if(hit3) { p3_matches = p3_matches + 1usize };
+
+        let ev_res0 = BB4 {
+            c0: qzk_bb_from_i64(r0_0 % p_i64), c1: qzk_bb_from_i64(r0_1 % p_i64),
+            c2: qzk_bb_from_i64(r0_2 % p_i64), c3: qzk_bb_from_i64(r0_3 % p_i64),
+        };
+        if(bb4_eq(ev_res0, cand_res_0) or { bb4_eq(ev_res0, diff_lu_0) }) {
+            res0_matches = res0_matches + 1usize
+        };
+        let ev_res3 = BB4 {
+            c0: qzk_bb_from_i64(r3_0 % p_i64), c1: qzk_bb_from_i64(r3_1 % p_i64),
+            c2: qzk_bb_from_i64(r3_2 % p_i64), c3: qzk_bb_from_i64(r3_3 % p_i64),
+        };
+        if(bb4_eq(ev_res3, cand_res_3) or { bb4_eq(ev_res3, diff_lu_3) }) {
+            res3_matches = res3_matches + 1usize
+        };
     };
 
     // 3. Attack-13: `embed_tree_root` unlinkability across fresh `client_salt` values
@@ -1616,11 +1845,13 @@ pub fn run_zero_knowledge_leakage_harness(
 
     let passed = ok_a and { ok_b } and { ok_3 }
         and { p0_matches == 0usize } and { p3_matches == 0usize }
+        and { res0_matches == 0usize } and { res3_matches == 0usize }
         and { runs_unlinkable } and { embed_root_unlinkable } and { zero_plaintext };
     let dt_ms = (monotonic() - t0) / 1000000i64;
     println(("  [A9-ZK]   Layer-0 Active 151,643-Vocab Leakage Scan (t*=0 <|im_start|> + t*="
-        + (p3_pos as i64) + " tok=" + (tokens[p3_pos] as i64) + ") | Matches: "
-        + (p0_matches as i64) + "/151643 & " + (p3_matches as i64) + "/151643 | Wire="
+        + (p3_pos as i64) + " tok=" + (tokens[p3_pos] as i64) + ") | EmbedMatches: "
+        + (p0_matches as i64) + "/151643 & " + (p3_matches as i64) + "/151643 | FP8ResMatches(ev_a_z-ev_b_z): "
+        + (res0_matches as i64) + "/151643 & " + (res3_matches as i64) + "/151643 | Wire="
         + (wire_p0_a.len() as i64) + " B / " + (wire_p3.len() as i64) + " B | Codes="
         + (code_a as i64) + "/" + (code_b as i64) + "/" + (code_3 as i64) + " | Unlinkable="
         + (if(runs_unlinkable and { embed_root_unlinkable }) { "YES" } else { "NO" })
@@ -1632,6 +1863,8 @@ pub fn run_zero_knowledge_leakage_harness(
         vocab_scanned: vocab_scan,
         p0_matches: p0_matches,
         p3_matches: p3_matches,
+        res0_matches: res0_matches,
+        res3_matches: res3_matches,
         p0_wire_a_bytes: wire_p0_a.len(),
         p0_wire_b_bytes: wire_p0_b.len(),
         p3_wire_bytes: wire_p3.len(),
@@ -1700,10 +1933,13 @@ pub fn run_compact_proof_test() / {Console, Process, FileRead, Clock} {
     let verify_ms = (monotonic() - tv0) / 1000000i64;
     let ok = vcode == 0u32;
     println(("[COMPACT-TEST] Lightweight Verify (" + verify_ms + " ms): code=" + (vcode as i64) + " -> " + (if(ok) { "PASS!" } else { "FAIL!" })).as_str());
+    let kv_eq_ok = run_compact_kv_equivocation_adversarial_test(
+        &reg, &audit_ctx, &state_tree, &wire, &state_tree.embed_tree_root, out_pos, tok_out
+    );
     let a9 = run_zero_knowledge_leakage_harness(
         &ctx, &bb4_pcs_funcs, &fm_funcs, &md_funcs, &wpcs_funcs,
         &weights, &model_idx, &reg, &gen.full_trace, &state_tree, &audit_ctx, &prompt_ids, 0usize, tok_out, 64usize
     );
     safetensors_close(&weights);
-    if(not(ok) or { not(a9.passed) }) { exit(1i32) };
+    if(not(ok) or { not(kv_eq_ok) } or { not(a9.passed) }) { exit(1i32) };
 }

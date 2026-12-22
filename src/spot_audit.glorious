@@ -229,10 +229,12 @@ pub struct QwenSessionStateTree {
     pub leaf_hashes: Vec<[u8; 32]>,          // [pad(L * T)]
     pub embed_leaf_hashes: Vec<[u8; 32]>,    // [pad(T)]
     pub logit_leaf_hashes: Vec<[u8; 32]>,    // [pad(T)]
+    pub kv_layer_leaf_hashes: Vec<[u8; 32]>, // [pad(L)] dedicated layer-indexed KV tree (anti-equivocation!)
     pub state_tree_root: [u8; 32],
     pub embed_tree_root: [u8; 32],
     pub logit_tree_root: [u8; 32],
-    pub root: [u8; 32], // `session_state_root = H(L, T, state_tree_root, embed_tree_root, logit_tree_root)`
+    pub kv_layer_tree_root: [u8; 32],
+    pub root: [u8; 32], // `session_state_root = H(L, T, state_tree_root, embed_tree_root, logit_tree_root, kv_layer_tree_root)`
 }
 
 pub fn qwen_derive_embed_seed(client_salt: &[u8; 32], pos: usize) -> Digest256 {
@@ -335,15 +337,17 @@ pub fn compute_qwen_session_root(
     state_tree_root: &[u8; 32],
     embed_tree_root: &[u8; 32],
     logit_tree_root: &[u8; 32],
+    kv_layer_tree_root: &[u8; 32],
 ) -> [u8; 32] {
     let dom = "QUOD-QWEN-SSR-V6".as_bytes();
-    let mut buf = Vec::with_capacity(dom.len() + 112usize);
+    let mut buf = Vec::with_capacity(dom.len() + 144usize);
     for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
     push_u64_le_buf(&mut buf, num_layers as u64);
     push_u64_le_buf(&mut buf, num_positions as u64);
     push_bytes32(&mut buf, state_tree_root);
     push_bytes32(&mut buf, embed_tree_root);
     push_bytes32(&mut buf, logit_tree_root);
+    push_bytes32(&mut buf, kv_layer_tree_root);
     b3_hash(Vec::as_slice(&buf))
 }
 
@@ -499,10 +503,18 @@ pub fn build_qwen_session_state_tree(
     };
     while({ emb_leaves.len() < pad_t }) { Vec::push(&mut emb_leaves, z32); Vec::push(&mut log_leaves, z32) };
 
+    let pad_l = next_pow2_sa(if(l_cnt == 0usize) { 1usize } else { l_cnt });
+    let mut kvl_leaves: Vec<[u8; 32]> = Vec::with_capacity(pad_l);
+    for(0..l_cnt) { l =>
+        Vec::push(&mut kvl_leaves, hash_qwen_anchor_leaf("QUOD-QWEN-KVLAYER-V6", l, &kv_layer_roots[l]))
+    };
+    while({ kvl_leaves.len() < pad_l }) { Vec::push(&mut kvl_leaves, z32) };
+
     let state_tree_root = build_merkle_root_sa(&leaves);
     let embed_tree_root = build_merkle_root_sa(&emb_leaves);
     let logit_tree_root = build_merkle_root_sa(&log_leaves);
-    let root = compute_qwen_session_root(l_cnt, t_cnt, &state_tree_root, &embed_tree_root, &logit_tree_root);
+    let kv_layer_tree_root = build_merkle_root_sa(&kvl_leaves);
+    let root = compute_qwen_session_root(l_cnt, t_cnt, &state_tree_root, &embed_tree_root, &logit_tree_root, &kv_layer_tree_root);
 
     QwenSessionStateTree {
         num_layers: l_cnt,
@@ -516,9 +528,11 @@ pub fn build_qwen_session_state_tree(
         leaf_hashes: leaves,
         embed_leaf_hashes: emb_leaves,
         logit_leaf_hashes: log_leaves,
+        kv_layer_leaf_hashes: kvl_leaves,
         state_tree_root: state_tree_root,
         embed_tree_root: embed_tree_root,
         logit_tree_root: logit_tree_root,
+        kv_layer_tree_root: kv_layer_tree_root,
         root: root,
     }
 }
@@ -559,6 +573,83 @@ pub fn qwen_session_state_verify(
     let pad_n = next_pow2_sa(num_layers * num_positions);
     let lh = hash_qwen_state_leaf(&mp.leaf);
     verify_merkle_branch_sa(state_tree_root, &lh, mp.leaf_idx, pad_n, &mp.branch)
+}
+
+// Adversarial helper: builds a valid `state_tree_root_bad` where ONLY cell `(layer, pos)` has a mutated
+// `root_kv_layer = bad_r_kv` (simulating a per-position KV equivocation attack!) while returning VALID
+// Merkle openings for `cur`, `prev`, `next`, and `out_state` against `state_tree_root_bad`.
+pub fn qwen_rebuild_forged_kv_cell_tree_pub(
+    tree: &QwenSessionStateTree,
+    layer: usize,
+    pos: usize,
+    out_pos: usize,
+    bad_r_kv: Digest256,
+) -> ([u8; 32], QwenStateMerkleProof, Option<QwenStateMerkleProof>, Option<QwenStateMerkleProof>, QwenStateMerkleProof) {
+    let mut leaves_bad: Vec<[u8; 32]> = Vec::with_capacity(tree.leaf_hashes.len());
+    for(0..tree.leaf_hashes.len()) { i => Vec::push(&mut leaves_bad, tree.leaf_hashes[i]) };
+    let cur_idx = layer * tree.num_positions + pos;
+    let cur_lf = QwenStateCellLeaf {
+        layer: layer, pos: pos,
+        root_h_in: tree.boundary_roots[layer][pos],
+        root_h_out: tree.boundary_roots[layer + 1usize][pos],
+        root_k_rope: tree.k_roots[layer][pos],
+        root_v_real: tree.v_roots[layer][pos],
+        root_kv_layer: bad_r_kv,
+    };
+    leaves_bad[cur_idx] = hash_qwen_state_leaf(&cur_lf);
+    let root_bad = build_merkle_root_sa(&leaves_bad);
+    let mp_cur = QwenStateMerkleProof {
+        leaf: cur_lf, leaf_idx: cur_idx,
+        branch: open_merkle_branch_sa(&leaves_bad, cur_idx),
+    };
+    let mp_prev = if(layer > 0usize) {
+        let l1 = layer - 1usize;
+        let idx1 = l1 * tree.num_positions + pos;
+        Some(QwenStateMerkleProof {
+            leaf: QwenStateCellLeaf {
+                layer: l1, pos: pos,
+                root_h_in: tree.boundary_roots[l1][pos],
+                root_h_out: tree.boundary_roots[l1 + 1usize][pos],
+                root_k_rope: tree.k_roots[l1][pos],
+                root_v_real: tree.v_roots[l1][pos],
+                root_kv_layer: tree.kv_layer_roots[l1],
+            },
+            leaf_idx: idx1,
+            branch: open_merkle_branch_sa(&leaves_bad, idx1),
+        })
+    } else { None };
+    let mp_next = if(layer + 1usize < tree.num_layers) {
+        let l2 = layer + 1usize;
+        let idx2 = l2 * tree.num_positions + pos;
+        Some(QwenStateMerkleProof {
+            leaf: QwenStateCellLeaf {
+                layer: l2, pos: pos,
+                root_h_in: tree.boundary_roots[l2][pos],
+                root_h_out: tree.boundary_roots[l2 + 1usize][pos],
+                root_k_rope: tree.k_roots[l2][pos],
+                root_v_real: tree.v_roots[l2][pos],
+                root_kv_layer: tree.kv_layer_roots[l2],
+            },
+            leaf_idx: idx2,
+            branch: open_merkle_branch_sa(&leaves_bad, idx2),
+        })
+    } else { None };
+    let out_l = tree.num_layers - 1usize;
+    let out_idx = out_l * tree.num_positions + out_pos;
+    let out_kv = if(out_l == layer and { out_pos == pos }) { bad_r_kv } else { tree.kv_layer_roots[out_l] };
+    let mp_out = QwenStateMerkleProof {
+        leaf: QwenStateCellLeaf {
+            layer: out_l, pos: out_pos,
+            root_h_in: tree.boundary_roots[out_l][out_pos],
+            root_h_out: tree.boundary_roots[out_l + 1usize][out_pos],
+            root_k_rope: tree.k_roots[out_l][out_pos],
+            root_v_real: tree.v_roots[out_l][out_pos],
+            root_kv_layer: out_kv,
+        },
+        leaf_idx: out_idx,
+        branch: open_merkle_branch_sa(&leaves_bad, out_idx),
+    };
+    (root_bad, mp_cur, mp_prev, mp_next, mp_out)
 }
 
 // ============================================================================
@@ -713,6 +804,8 @@ pub struct QwenLayerProofBundle {
     pub state_tree_root: [u8; 32],
     pub embed_tree_root: [u8; 32],
     pub logit_tree_root: [u8; 32],
+    pub kv_layer_tree_root: [u8; 32],
+    pub kv_layer_branch: Vec<[u8; 32]>,
     pub state_proof_cur: Option<QwenStateMerkleProof>,
     pub state_proof_prev: Option<QwenStateMerkleProof>,
     pub state_proof_next: Option<QwenStateMerkleProof>,
@@ -1260,7 +1353,7 @@ pub fn verify_qwen_layer_proof_bundle_with_anchors(
     // 1. Verify pre-beacon `(28 x T)` SessionStateTree root = H(L, T, state_tree_root, embed_tree_root, logit_tree_root)!
     let exp_ssr = compute_qwen_session_root(
         QWEN_LAYERS, bundle.seq_len,
-        &bundle.state_tree_root, &bundle.embed_tree_root, &bundle.logit_tree_root,
+        &bundle.state_tree_root, &bundle.embed_tree_root, &bundle.logit_tree_root, &bundle.kv_layer_tree_root,
     );
     if(not(ct_eq_32(&exp_ssr, &audit_ctx.com_kv))
         or { not(ct_eq_32(&audit_ctx.com_kv, &audit_ctx.expected_r2_heads_root)) }
@@ -1276,6 +1369,12 @@ pub fn verify_qwen_layer_proof_bundle_with_anchors(
     let cur_mp = match(&bundle.state_proof_cur) { Some(mp) => mp, None => return(false, @verify_qwen_layer_proof_bundle_with_anchors) };
     if(cur_mp.leaf.layer != audit_ctx.audit_layer or { cur_mp.leaf.pos != audit_ctx.audit_pos }
         or { not(qwen_session_state_verify(&bundle.state_tree_root, QWEN_LAYERS, bundle.seq_len, cur_mp)) }) {
+        return(false, @verify_qwen_layer_proof_bundle_with_anchors)
+    };
+    // Verify dedicated layer-indexed `kv_layer_tree_root` membership (blocks per-position `root_kv_layer` equivocation!)
+    let pad_l_kv = next_pow2_sa(QWEN_LAYERS);
+    let kvlh = hash_qwen_anchor_leaf("QUOD-QWEN-KVLAYER-V6", audit_ctx.audit_layer, &cur_mp.leaf.root_kv_layer);
+    if(not(verify_merkle_branch_sa(&bundle.kv_layer_tree_root, &kvlh, audit_ctx.audit_layer, pad_l_kv, &bundle.kv_layer_branch))) {
         return(false, @verify_qwen_layer_proof_bundle_with_anchors)
     };
     if(audit_ctx.audit_layer > 0usize) {
@@ -1689,7 +1788,7 @@ pub fn verify_qwen_layer_proof_bundle_lightweight(
     // 2. Verify SessionStateTree root & Merkle layer custody
     let exp_ssr = compute_qwen_session_root(
         QWEN_LAYERS, bundle.seq_len,
-        &bundle.state_tree_root, &bundle.embed_tree_root, &bundle.logit_tree_root,
+        &bundle.state_tree_root, &bundle.embed_tree_root, &bundle.logit_tree_root, &bundle.kv_layer_tree_root,
     );
     if(not(ct_eq_32(&exp_ssr, &audit_ctx.com_kv))
         or { not(ct_eq_32(&audit_ctx.com_kv, &audit_ctx.expected_r2_heads_root)) }
@@ -1703,6 +1802,11 @@ pub fn verify_qwen_layer_proof_bundle_lightweight(
     let cur_mp = match(&bundle.state_proof_cur) { Some(mp) => mp, None => return(false, @verify_qwen_layer_proof_bundle_lightweight) };
     if(cur_mp.leaf.layer != audit_ctx.audit_layer or { cur_mp.leaf.pos != audit_ctx.audit_pos }
         or { not(qwen_session_state_verify(&bundle.state_tree_root, QWEN_LAYERS, bundle.seq_len, cur_mp)) }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let pad_l_kv = next_pow2_sa(QWEN_LAYERS);
+    let kvlh = hash_qwen_anchor_leaf("QUOD-QWEN-KVLAYER-V6", audit_ctx.audit_layer, &cur_mp.leaf.root_kv_layer);
+    if(not(verify_merkle_branch_sa(&bundle.kv_layer_tree_root, &kvlh, audit_ctx.audit_layer, pad_l_kv, &bundle.kv_layer_branch))) {
         return(false, @verify_qwen_layer_proof_bundle_lightweight)
     };
     if(audit_ctx.audit_layer > 0usize) {
@@ -2184,10 +2288,10 @@ pub fn run_phase3_qwen_spot_zk_audit(
     let mut wpcs_prove_ns = 0i64;
     let mut wpcs_bytes = 0usize;
     let weight_pcs_opt = match(weight_pcs_reg_opt) {
-        Some(_) =>
+        Some(reg) =>
             let twp0 = monotonic();
             let wp = prove_qwen_layer_weight_pcs_gpu(
-                ctx, pcs_funcs, wpcs_funcs, w, idx, audit_ctx.audit_layer,
+                ctx, pcs_funcs, wpcs_funcs, w, idx, reg, audit_ctx.audit_layer,
                 &proj_r_rows, &proj_r_cols, &proj_evals,
                 &lm_r_row, &lm_r_col, lm_eval_val, q_queries,
                 &audit_ctx.session_id, &audit_ctx.com_kv
@@ -2243,6 +2347,8 @@ pub fn run_phase3_qwen_spot_zk_audit(
         state_tree_root: state_tree.state_tree_root,
         embed_tree_root: state_tree.embed_tree_root,
         logit_tree_root: state_tree.logit_tree_root,
+        kv_layer_tree_root: state_tree.kv_layer_tree_root,
+        kv_layer_branch: open_merkle_branch_sa(&state_tree.kv_layer_leaf_hashes, audit_ctx.audit_layer),
         state_proof_cur: mp_cur,
         state_proof_prev: mp_prev,
         state_proof_next: mp_next,
@@ -2387,7 +2493,8 @@ pub fn build_zero_activation_qwen_attack_bundle(
     );
     (raw_verify_passed, QwenLayerProofBundle {
         audit_layer: audit_ctx.audit_layer, audit_pos: audit_ctx.audit_pos, seq_len: 0usize, q_queries: q_queries,
-        state_tree_root: [0u8; 32], embed_tree_root: [0u8; 32], logit_tree_root: [0u8; 32],
+        state_tree_root: [0u8; 32], embed_tree_root: [0u8; 32], logit_tree_root: [0u8; 32], kv_layer_tree_root: [0u8; 32],
+        kv_layer_branch: Vec::new(),
         state_proof_cur: None, state_proof_prev: None, state_proof_next: None,
         links: None, weight_pcs: None, projs: projs,
         proof_bundle_bytes: atk_bytes, provider_proof_digest: atk_dig, recomputed_r2_root: [0u8; 32],
@@ -2545,7 +2652,8 @@ pub fn run_phase4_provider_c_cheat_audit(
         verify_ns: verify_ns,
         forged_bundle: QwenLayerProofBundle {
             audit_layer: audit_ctx_c.audit_layer, audit_pos: audit_ctx_c.audit_pos, seq_len: 0usize, q_queries: q_queries,
-            state_tree_root: [0u8; 32], embed_tree_root: [0u8; 32], logit_tree_root: [0u8; 32],
+            state_tree_root: [0u8; 32], embed_tree_root: [0u8; 32], logit_tree_root: [0u8; 32], kv_layer_tree_root: [0u8; 32],
+            kv_layer_branch: Vec::new(),
             state_proof_cur: None, state_proof_prev: None, state_proof_next: None,
             links: None, weight_pcs: None, projs: forged_projs,
             proof_bundle_bytes: forged_bytes, provider_proof_digest: forged_dig, recomputed_r2_root: [0u8; 32],
