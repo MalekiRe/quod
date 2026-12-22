@@ -451,12 +451,147 @@ pub struct QwenSpotAuditTrace {
     pub y_gate_f32: Vec<f32>,  // [18944] actual gate projection output at (l*, t*)
 }
 
+// Per-(layer, pos) compact trace cell for pre-beacon `(L x T)` SessionStateTree!
+// Stores packed u32 FP8 inputs (29.7 KB/cell) + fixed-point BabyBear `h_mid_q` (14 KB/cell).
+pub struct QwenLayerCellTrace {
+    pub x_qkv_pk: Vec<u32>,   // [896] packed OCP E4M3
+    pub x_o_pk: Vec<u32>,     // [896] packed OCP E4M3
+    pub x_mlp_pk: Vec<u32>,   // [896] packed OCP E4M3
+    pub x_down_pk: Vec<u32>,  // [4736] packed OCP E4M3
+    pub x_qkv_scale: f32,
+    pub x_o_scale: f32,
+    pub x_mlp_scale: f32,
+    pub x_down_scale: f32,
+    pub h_mid_bb: Vec<u32>,   // [3584] fixed-point BabyBear hidden state after Residual 1
+}
+
+// Complete pre-beacon `(L x T)` session trace captured across ALL 28 layers & ALL T positions!
+// `h_boundaries[l][t]` = fixed-point BabyBear hidden state entering layer `l` at pos `t` (`l in 0..=28`)
+// `cells[l][t]` = layer `l`, pos `t` projection inputs & `h_mid_bb` (`l in 0..28`)
+pub struct QwenFullTrace {
+    pub num_layers: usize,
+    pub num_positions: usize,
+    pub h_boundaries: Vec<Vec<Vec<u32>>>, // [29][T][3584]
+    pub cells: Vec<Vec<QwenLayerCellTrace>>, // [28][T]
+}
+
 pub struct QwenGenResult {
     pub generated_tokens: Vec<u32>,
     pub prefill_ns: i64,
     pub decode_ns: i64,
     pub trace: QwenSpotAuditTrace,
+    pub full_trace: QwenFullTrace,
     pub logit_error: Bool,
+}
+
+const QWEN_BB_P: u32 = 2013265921u32;
+
+fn qwen_f32_to_bb_fixed(v: f32) -> u32 {
+    // Fixed-point Q10 (scale = 1024.0), clamped safely to [-500000000, +500000000] << BB_P/2
+    let sc = v * 1024.0f32;
+    let clamped = if(sc > 500000000.0f32) { 500000000.0f32 }
+        else if(sc < -500000000.0f32) { -500000000.0f32 }
+        else { sc };
+    let iv = if(clamped >= 0.0f32) { (clamped + 0.5f32) as i64 } else { (clamped - 0.5f32) as i64 };
+    if(iv >= 0i64) {
+        ((iv as u64) % (QWEN_BB_P as u64)) as u32
+    } else {
+        let rem = (((0i64 - iv) as u64) % (QWEN_BB_P as u64)) as u32;
+        if(rem == 0u32) { 0u32 } else { QWEN_BB_P - rem }
+    }
+}
+
+fn qwen_bb_sub(a: u32, b: u32) -> u32 {
+    if(a >= b) { a - b } else { a + QWEN_BB_P - b }
+}
+
+fn qwen_quantize_row_bb(h: &Vec<f32>, row: usize, dim: usize) -> Vec<u32> {
+    let base = row * dim;
+    let mut out = Vec::with_capacity(dim);
+    for(0..dim) { j => Vec::push(&mut out, qwen_f32_to_bb_fixed(h[base + j])) };
+    out
+}
+
+fn qwen_slice_packed_row(pk: &Vec<u32>, row: usize, words_per_row: usize) -> Vec<u32> {
+    let base = row * words_per_row;
+    let mut out = Vec::with_capacity(words_per_row);
+    for(0..words_per_row) { k => Vec::push(&mut out, pk[base + k]) };
+    out
+}
+
+fn qwen_unpack_fp8_u32_to_raw(pk: &Vec<u32>) -> Vec<u32> {
+    let nw = pk.len();
+    let mut out = Vec::with_capacity(nw * 4usize);
+    for(0..nw) { k =>
+        let w = pk[k];
+        Vec::push(&mut out, int_and(w, 255u32));
+        Vec::push(&mut out, int_and(int_shr(w, 8u32), 255u32));
+        Vec::push(&mut out, int_and(int_shr(w, 16u32), 255u32));
+        Vec::push(&mut out, int_shr(w, 24u32))
+    };
+    out
+}
+
+pub fn qwen_pad_bb_pow2(v: &Vec<u32>, target_len: usize) -> Vec<u32> {
+    let mut out = Vec::filled(target_len, 0u32);
+    let n = if(v.len() < target_len) { v.len() } else { target_len };
+    for(0..n) { i => out[i] = v[i] };
+    out
+}
+
+// Extract ANY beacon-selected `(layer, pos)` cell AFTER the pre-beacon SessionStateTree is committed!
+// Returns `(QwenSpotAuditTrace, h_in_bb[4096], o_delta_bb[4096], h_mid_bb[4096], down_delta_bb[4096], h_out_bb[4096])`
+// where `h_in_bb + o_delta_bb == h_mid_bb` and `h_mid_bb + down_delta_bb == h_out_bb` EXACTLY in BabyBear!
+pub fn qwen_extract_cell_trace(
+    full: &QwenFullTrace,
+    layer: usize,
+    pos: usize,
+) -> Option<(QwenSpotAuditTrace, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> {
+    if(layer >= full.num_layers or { pos >= full.num_positions }
+        or { full.cells.len() <= layer } or { full.cells[layer].len() <= pos }
+        or { full.h_boundaries.len() <= layer + 1usize }
+        or { full.h_boundaries[layer].len() <= pos }
+        or { full.h_boundaries[layer + 1usize].len() <= pos }) {
+        return(None, @qwen_extract_cell_trace)
+    };
+    let cell = &full.cells[layer][pos];
+    let h_in_raw = &full.h_boundaries[layer][pos];
+    let h_mid_raw = &cell.h_mid_bb;
+    let h_out_raw = &full.h_boundaries[layer + 1usize][pos];
+    let pad_d = 4096usize; // 2^12 >= QWEN_HIDDEN (3584)
+    let h_in_bb = qwen_pad_bb_pow2(h_in_raw, pad_d);
+    let h_mid_bb = qwen_pad_bb_pow2(h_mid_raw, pad_d);
+    let h_out_bb = qwen_pad_bb_pow2(h_out_raw, pad_d);
+    let mut o_delta_bb = Vec::filled(pad_d, 0u32);
+    let mut down_delta_bb = Vec::filled(pad_d, 0u32);
+    for(0..pad_d) { j =>
+        o_delta_bb[j] = qwen_bb_sub(h_mid_bb[j], h_in_bb[j]);
+        down_delta_bb[j] = qwen_bb_sub(h_out_bb[j], h_mid_bb[j])
+    };
+    let trace = QwenSpotAuditTrace {
+        audit_layer: layer,
+        audit_pos: pos,
+        x_qkv_fp8: qwen_unpack_fp8_u32_to_raw(&cell.x_qkv_pk),
+        x_o_fp8: qwen_unpack_fp8_u32_to_raw(&cell.x_o_pk),
+        x_mlp_fp8: qwen_unpack_fp8_u32_to_raw(&cell.x_mlp_pk),
+        x_down_fp8: qwen_unpack_fp8_u32_to_raw(&cell.x_down_pk),
+        x_qkv_scale: cell.x_qkv_scale,
+        x_o_scale: cell.x_o_scale,
+        x_mlp_scale: cell.x_mlp_scale,
+        x_down_scale: cell.x_down_scale,
+        y_q_f32: Vec::new(),
+        y_gate_f32: Vec::new(),
+    };
+    Some((trace, h_in_bb, o_delta_bb, h_mid_bb, down_delta_bb, h_out_bb))
+}
+
+fn empty_qwen_full_trace() -> QwenFullTrace {
+    QwenFullTrace {
+        num_layers: QWEN_LAYERS,
+        num_positions: 0usize,
+        h_boundaries: Vec::new(),
+        cells: Vec::new(),
+    }
 }
 
 fn qwen_f32_is_finite(x: f32) -> Bool {
@@ -673,6 +808,34 @@ pub fn qwen_generate_greedy(
     audit_layer: usize,
     cheat_mode: u32,
 ) -> QwenGenResult / {Console, Process, Clock} {
+    qwen_generate_greedy_impl(ctx, eng, w, idx, prompt_tokens, max_new_tokens, audit_layer, cheat_mode, false)
+}
+
+// Execute a full 28-layer Qwen2.5-7B-Instruct-FP8-dynamic forward pass capturing ALL `(L x T)`
+// layer traces & hidden state boundaries BEFORE any audit beacon is drawn!
+pub fn qwen_generate_greedy_full(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    prompt_tokens: &Vec<u32>,
+    max_new_tokens: usize,
+    cheat_mode: u32,
+) -> QwenGenResult / {Console, Process, Clock} {
+    qwen_generate_greedy_impl(ctx, eng, w, idx, prompt_tokens, max_new_tokens, 0usize, cheat_mode, true)
+}
+
+fn qwen_generate_greedy_impl(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    prompt_tokens: &Vec<u32>,
+    max_new_tokens: usize,
+    audit_layer: usize,
+    cheat_mode: u32,
+    capture_all: Bool,
+) -> QwenGenResult / {Console, Process, Clock} {
     let prompt_len = prompt_tokens.len();
     let safe_audit_layer = audit_layer % QWEN_LAYERS;
     if(prompt_len == 0usize or { prompt_len > QWEN_MAX_SEQ }) {
@@ -695,8 +858,9 @@ pub fn qwen_generate_greedy(
                 y_q_f32: Vec::new(),
                 y_gate_f32: Vec::new(),
             },
+            full_trace: empty_qwen_full_trace(),
             logit_error: false,
-        }, @qwen_generate_greedy)
+        }, @qwen_generate_greedy_impl)
     };
     // Allocate KV-cache for all 28 layers: [28][QWEN_MAX_SEQ * 512]
     let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(QWEN_LAYERS);
@@ -704,6 +868,13 @@ pub fn qwen_generate_greedy(
     for(0..QWEN_LAYERS) { _ =>
         Vec::push(&mut k_cache, Vec::filled(QWEN_MAX_SEQ * QWEN_KV_DIM, 0.0f32));
         Vec::push(&mut v_cache, Vec::filled(QWEN_MAX_SEQ * QWEN_KV_DIM, 0.0f32))
+    };
+
+    let mut full_h_bounds: Vec<Vec<Vec<u32>>> = Vec::new();
+    let mut full_cells: Vec<Vec<QwenLayerCellTrace>> = Vec::new();
+    if(capture_all) {
+        for(0..(QWEN_LAYERS + 1usize)) { _ => Vec::push(&mut full_h_bounds, Vec::new()) };
+        for(0..QWEN_LAYERS) { _ => Vec::push(&mut full_cells, Vec::new()) };
     };
 
     let mut trace = QwenSpotAuditTrace {
@@ -746,11 +917,16 @@ pub fn qwen_generate_greedy(
                 let row = safetensors_read_bf16_row_as_f32(emb_t, cur_tokens[t] as usize, QWEN_HIDDEN);
                 for(0..QWEN_HIDDEN) { j => Vec::push(&mut h, row[j]) }
             };
+            if(capture_all) {
+                for(0..seq_len) { t =>
+                    Vec::push(&mut full_h_bounds[0], qwen_quantize_row_bb(&h, t, QWEN_HIDDEN))
+                };
+            };
 
             // 2. Stream all 28 Transformer layers through RTX 3080!
             for(0..QWEN_LAYERS) { l =>
                 let ly = &idx.layers[l];
-                let capture = (step == 0) and { l == safe_audit_layer };
+                let capture = (not(capture_all)) and { step == 0 } and { l == safe_audit_layer };
 
             let ln1_w = safetensors_read_bf16_as_f32(&w.tensors[ly.ln1_w]);
             let x_norm1 = rms_norm_rows(&h, &ln1_w, seq_len, QWEN_HIDDEN);
@@ -830,6 +1006,11 @@ pub fn qwen_generate_greedy(
             // Residual 1
             for(0..(seq_len * QWEN_HIDDEN)) { i => h[i] = h[i] + o_out[i] };
 
+            let mut h_mid_step: Vec<Vec<u32>> = Vec::new();
+            if(capture_all) {
+                for(0..seq_len) { t => Vec::push(&mut h_mid_step, qwen_quantize_row_bb(&h, t, QWEN_HIDDEN)) };
+            };
+
             // MLP (SwiGLU)
             let ln2_w = safetensors_read_bf16_as_f32(&w.tensors[ly.ln2_w]);
             let x_norm2 = rms_norm_rows(&h, &ln2_w, seq_len, QWEN_HIDDEN);
@@ -862,7 +1043,26 @@ pub fn qwen_generate_greedy(
             };
 
             // Residual 2
-            for(0..(seq_len * QWEN_HIDDEN)) { i => h[i] = h[i] + down[i] }
+            for(0..(seq_len * QWEN_HIDDEN)) { i => h[i] = h[i] + down[i] };
+
+            if(capture_all) {
+                let h_words = QWEN_HIDDEN / 4usize;
+                let i_words = QWEN_INTER / 4usize;
+                for(0..seq_len) { t =>
+                    Vec::push(&mut full_h_bounds[l + 1usize], qwen_quantize_row_bb(&h, t, QWEN_HIDDEN));
+                    Vec::push(&mut full_cells[l], QwenLayerCellTrace {
+                        x_qkv_pk: qwen_slice_packed_row(&x1_pk, t, h_words),
+                        x_o_pk: qwen_slice_packed_row(&xo_pk, t, h_words),
+                        x_mlp_pk: qwen_slice_packed_row(&x2_pk, t, h_words),
+                        x_down_pk: qwen_slice_packed_row(&xd_pk, t, i_words),
+                        x_qkv_scale: x1_sc[t],
+                        x_o_scale: xo_sc[t],
+                        x_mlp_scale: x2_sc[t],
+                        x_down_scale: xd_sc[t],
+                        h_mid_bb: h_mid_step[t].clone(),
+                    })
+                };
+            };
         };
 
         // 3. Final RMSNorm on last token + BF16 LM-Head argmax
@@ -894,11 +1094,23 @@ pub fn qwen_generate_greedy(
         }
     };
 
+    let full_tr = if(capture_all) {
+        QwenFullTrace {
+            num_layers: QWEN_LAYERS,
+            num_positions: cur_pos,
+            h_boundaries: full_h_bounds,
+            cells: full_cells,
+        }
+    } else {
+        empty_qwen_full_trace()
+    };
+
     QwenGenResult {
         generated_tokens: generated,
         prefill_ns: prefill_ns,
         decode_ns: decode_ns,
         trace: trace,
+        full_trace: full_tr,
         logit_error: logit_error,
     }
 }

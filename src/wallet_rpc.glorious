@@ -47,12 +47,15 @@ use keyring::{
 };
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, MAX_BLOCK_TIME_DRIFT_SECS, MIN_BOND_UNBOND_LOCK_BLOCKS,
-    COINBASE_MATURITY_BLOCKS, CONSENSUS_KIND_POR, TX_VERSION, MAX_CHAIN_BLOCKS,
+    COINBASE_MATURITY_BLOCKS, CONSENSUS_KIND_POR, CONSENSUS_KIND_INFERENCE_VRF, MIN_PROPOSER_BOND,
+    ONCHAIN_KAPPA_ATTO_PER_GFLOP, TX_VERSION, MAX_CHAIN_BLOCKS,
     MAX_CONSENSUS_BLOCK_BYTES, MAX_CONSENSUS_TXS_PER_BLOCK, MAX_CONSENSUS_TX_BYTES,
     MAX_TX_INPUTS_WALLET, MAX_ONCHAIN_REG_ENTRIES, TXOUT_SERIALIZED_BYTES, MAX_GOV_OP_BYTES,
     ONCHAIN_MIN_CURATOR_BOND, ONCHAIN_WL_UNBOND_DELAY,
     ONCHAIN_WL_STATUS_ACTIVE, ONCHAIN_WL_STATUS_INVALIDATED, ONCHAIN_WL_STATUS_RETIRED,
     GOV_OP_PROPOSE_WORKLOAD, GOV_OP_CHALLENGE_WORKLOAD, GOV_OP_RETIRE_WORKLOAD, GOV_OP_REGISTER_POR_REPLICA,
+    GOV_OP_SUBMIT_INFERENCE_WORK, GOV_OP_OPEN_AUDIT_CHALLENGE, GOV_OP_TIMEOUT_AUDIT_CHALLENGE, GOV_OP_REGISTER_VRF_KEY,
+    AUDIT_STATUS_OPEN, AUDIT_STATUS_PASSED, AUDIT_STATUS_SLASHED_FRAUD_100, AUDIT_STATUS_SLASHED_TIMEOUT_75,
     FRAUD_HASH_MISMATCH, FRAUD_LOW_RANK, FRAUD_SPARSITY, SLASH_REASON_SPOTZK,
     GenesisConfig, Ledger, Block, Transaction, TxIn, TxOut, OutPoint, BalanceSummary, UtxoEntry,
     LedgerPorModel, LedgerPorReplica,
@@ -63,10 +66,15 @@ use ledger::{
     ledger_new_genesis, ledger_state_root, ledger_balance, ledger_active_bond, ledger_total_slashable_bond,
     ledger_produce_block, ledger_produce_block_with_gov,
     ledger_register_por_model, ledger_register_por_replica, ledger_find_por_model, ledger_find_por_replica, ledger_copy_registries,
+    ledger_find_vrf_key, ledger_provider_inference_weight, ledger_total_inference_weight,
     ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy,
     ledger_utxos_for_owner, sign_transaction_all_inputs,
     sign_governance_op, verify_governance_op_sig, encode_governance_op,
-    build_register_por_replica_gov_op, ledger_curator_bond_for_workload,
+    build_register_por_replica_gov_op, build_register_vrf_key_gov_op,
+    build_submit_inference_work_gov_op, build_open_audit_challenge_gov_op, build_timeout_audit_challenge_gov_op,
+    sign_session_state_commit_v2, compute_audit_challenge_id_v2,
+    sign_vrf_proposer_pop, encode_bonded_vrf_consensus_proof,
+    ledger_curator_bond_for_workload,
     ledger_apply_gov_op, ledger_apply_slash_record, apply_validated_tx,
     verify_slash_record_evidence, compute_spotzk_evidence_hash,
     encode_spotzk_receipt_violation_evidence, encode_spotzk_r2_r3_conflict_evidence,
@@ -77,6 +85,7 @@ use ledger::{
     block_header_hash, tx_id, encode_por_consensus_proof,
     push_u32_le_buf, push_u64_le_buf, push_bytes32, read_u32_le_buf,
 };
+use vrf_xmss::{VrfKeypair, vrf_keygen_at_slot, vrf_open_global_slot};
 use storage::{
     save_chain_to_disk, save_chain_to_disk_force, load_chain_from_disk, load_chain_from_disk_with_por,
     append_block_to_disk,
@@ -513,6 +522,9 @@ pub struct WalletRpcState {
     pub last_propose_tick_ns: i64,
     pub user_por_pk: [u8; 32],
     pub user_por_replica: Option<SealedReplica>,
+    pub user_vrf_pk: [u8; 32],
+    pub user_vrf_key: Option<VrfKeypair>,
+    pub user_vrf_pop: Vec<u8>,
     pub por_signed_envelopes: Vec<([u8; 32], Vec<u8>)>,
     pub pending_gov_ops: Vec<GovernanceOp>,
     pub pending_slashes: Vec<SlashRecord>,
@@ -536,6 +548,8 @@ pub struct WalletRpcState {
     pub prompt_tokens_total: u64,
     pub completion_tokens_total: u64,
     pub blocks_proposed_total: u64,
+    pub inference_vrf_blocks_total: u64,
+    pub last_submitted_session_root: [u8; 32],
     pub last_audited_epoch: u64,
     pub audits_passed_total: u64,
     pub audits_failed_total: u64,
@@ -2039,6 +2053,9 @@ pub fn wallet_rpc_state_init(
         last_propose_tick_ns: 0i64,
         user_por_pk: bytes32_zero(),
         user_por_replica: None,
+        user_vrf_pk: bytes32_zero(),
+        user_vrf_key: None,
+        user_vrf_pop: Vec::new(),
         por_signed_envelopes: loaded_por_envelopes,
         pending_gov_ops: Vec::new(),
         pending_slashes: Vec::new(),
@@ -2062,6 +2079,8 @@ pub fn wallet_rpc_state_init(
         prompt_tokens_total: 0u64,
         completion_tokens_total: 0u64,
         blocks_proposed_total: 0u64,
+        inference_vrf_blocks_total: 0u64,
+        last_submitted_session_root: bytes32_zero(),
         last_audited_epoch: init_epoch,
         audits_passed_total: 0u64,
         audits_failed_total: 0u64,
@@ -3120,19 +3139,76 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
     if(not(ensure_user_por_replica(st, &pk32)) or { st.storage_failed }) {
         return(None, @wallet_rpc_proposer_tick)
     };
+    let _ = ensure_user_vrf_key(st, &pk32);
+    // If local node served verified Mode-A work while bootstrapping and is now bonded >= MIN_PROPOSER_BOND,
+    // automatically submit its `GOV_OP_SUBMIT_INFERENCE_WORK` (atomic burn + Lean 4 Rule 1 & Rule 2) now!
+    if(st.pending_work_millibits >= SPOTZK_MIN_SURPRISAL_MILLIBITS
+        and { ledger_provider_inference_weight(&st.chain.active, &pk32) == 0u128 }) {
+        let ssr = if(not(ct_eq_32(&st.last_submitted_session_root, &bytes32_zero()))) {
+            st.last_submitted_session_root
+        } else {
+            let mut sb = Vec::with_capacity(64);
+            let dom = "QUOD-PENDING-SSR-V1".as_bytes();
+            for(0..dom.len()) { i => Vec::push(&mut sb, dom[i]) };
+            push_bytes32(&mut sb, &pk32);
+            push_u64_le_buf(&mut sb, st.total_surprisal_millibits);
+            b3_hash(Vec::as_slice(&sb))
+        };
+        let _ = try_queue_local_inference_work(st, &pk32, &ssr, 100u64);
+    };
 
     let next_h = st.chain.active.height + 1u64;
     let sub = ledger_block_max_subsidy(&st.chain.active);
 
-    // Pre-compute PoR proof size so exact consensus byte budget (`MAX_CONSENSUS_BLOCK_BYTES = 900 KiB`)
-    // is enforced BEFORE finalizing the block!
+    // Select consensus proof:
+    //   1. Prefer `CONSENSUS_KIND_INFERENCE_VRF` (4x consensus weight over PoR!) whenever this node has
+    //      verified on-chain inference work weight (`W_inf > 0`), a pre-registered VRF key (`reg_height < next_h`),
+    //      and wins the inference-weighted VRF slot draw for `next_h`!
+    //   2. Fall back cleanly to `CONSENSUS_KIND_POR` (bootstrap / zero-capital on-ramp).
     let ts = next_valid_block_ts(&st.chain.active);
     let prev_eta = Digest { bytes: st.chain.active.beacon_eta };
-    let cp_opt = match(&st.user_por_replica) {
-        Some(rep) =>
-            let por = prove_por(rep, &st.por_tree, &st.por_model_data, &prev_eta, 4u32);
-            Some(encode_por_consensus_proof(4u32, &por)),
-        None => None
+    let mut chosen_kind = CONSENSUS_KIND_POR;
+    let mut cp_opt: Option<Vec<u8>> = None;
+
+    let prop_inf_w = ledger_provider_inference_weight(&st.chain.active, &pk32);
+    let tot_inf_w = ledger_total_inference_weight(&st.chain.active);
+    if(prop_inf_w > 0u128 and { tot_inf_w >= prop_inf_w } and { Vec::len(&st.user_vrf_pop) == SLH_SIG_BYTES }) {
+        match(&st.user_vrf_key) {
+            Some(vrf) =>
+                match(ledger_find_vrf_key(&st.chain.active, &pk32, &vrf.vrf_root, vrf.num_slots as u64, vrf.reg_slot)) {
+                    Some(k_idx) =>
+                        if(st.chain.active.registered_vrf_keys[k_idx].reg_height < next_h) {
+                            match(vrf_open_global_slot(vrf, &st.chain.active.beacon_eta, next_h)) {
+                                Some(op_v) =>
+                                    let mut ps = prop_inf_w;
+                                    let mut ts_w = tot_inf_w;
+                                    while({ ts_w > 1000000000000000000u128 }) {
+                                        ts_w = int_shr(ts_w, 1u128);
+                                        ps = int_shr(ps, 1u128)
+                                    };
+                                    if(ts_w > 0u128 and { (op_v.score_u64 as u128) * ts_w <= 18446744073709551615u128 * ps }) {
+                                        let vrf_cp = encode_bonded_vrf_consensus_proof(
+                                            &vrf.vrf_root, vrf.num_slots as u64, vrf.reg_slot,
+                                            next_h, &op_v, &st.user_vrf_pop
+                                        );
+                                        chosen_kind = CONSENSUS_KIND_INFERENCE_VRF;
+                                        cp_opt = Some(vrf_cp)
+                                    };,
+                                None => ()
+                            }
+                        };,
+                    None => ()
+                },
+            None => ()
+        }
+    };
+    if(cp_opt.is_none()) {
+        cp_opt = match(&st.user_por_replica) {
+            Some(rep) =>
+                let por = prove_por(rep, &st.por_tree, &st.por_model_data, &prev_eta, 4u32);
+                Some(encode_por_consensus_proof(4u32, &por)),
+            None => None
+        };
     };
     let cp_len = match(&cp_opt) { Some(c) => Vec::len(c), None => 0usize };
     // Base block overhead: 229B fixed + SLH_SIG_BYTES (7856B) + consensus_proof + worst-case 2-output coinbase tx
@@ -3375,7 +3451,7 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
                 ledger_produce_block_with_gov(
                     &mut st.chain.active, &uw.slh, coinbase_opt,
                     &valid_txs, &valid_slashes, &valid_gov,
-                    CONSENSUS_KIND_POR, cp, ts, st.signal_bits
+                    chosen_kind, cp, ts, st.signal_bits
                 ),
             None => None
         },
@@ -3394,8 +3470,12 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
                 return(None, @wallet_rpc_proposer_tick)
             };
             st.blocks_proposed_total = st.blocks_proposed_total + 1u64;
-            st.auto_provide_por_blocks = st.auto_provide_por_blocks + 1u64;
-            st.pending_work_millibits = 0u64;
+            if(chosen_kind == CONSENSUS_KIND_INFERENCE_VRF) {
+                st.inference_vrf_blocks_total = st.inference_vrf_blocks_total + 1u64;
+                st.pending_work_millibits = 0u64
+            } else {
+                st.auto_provide_por_blocks = st.auto_provide_por_blocks + 1u64
+            };
             Vec::push(&mut st.p2p_outbox_blocks, clone_block(&blk));
             rehydrate_wallet_provider_bonds(st);
             append_block_to_wallet_tx_log(st, &blk);
@@ -3763,6 +3843,10 @@ fn build_status_json(st: &WalletRpcState) -> String {
     for(0..l.onchain_workloads.len()) { i =>
         if(l.onchain_workloads[i].status == ONCHAIN_WL_STATUS_ACTIVE) { active_wls = active_wls + 1usize };
     };
+    let local_inf_w = match(&st.unlocked_wallet) {
+        Some(w) => ledger_provider_inference_weight(l, &w.slh.pk),
+        None => 0u128
+    };
     let api_base = String::from("http://127.0.0.1:") + u64_to_decimal_string(st.bound_port as u64).as_str() + "/v1";
     String::from("{")
         + "\"network\":" + jstr(st.network.as_str()).as_str()
@@ -3790,6 +3874,8 @@ fn build_status_json(st: &WalletRpcState) -> String {
         + ",\"audits_failed_total\":" + u64_to_decimal_string(st.audits_failed_total).as_str()
         + ",\"audits_slashed_total\":" + u64_to_decimal_string(st.audits_slashed_total).as_str()
         + ",\"blocks_proposed_total\":" + u64_to_decimal_string(st.blocks_proposed_total).as_str()
+        + ",\"inference_vrf_blocks_total\":" + u64_to_decimal_string(st.inference_vrf_blocks_total).as_str()
+        + ",\"provider_inference_weight_atto\":" + jstr(u128_to_decimal_string(local_inf_w).as_str()).as_str()
         + ",\"storage_failed\":" + jbool(st.storage_failed)
         + ",\"auto_provide\":{\"enabled\":" + jbool(st.auto_provide_enabled)
             + ",\"model\":" + jstr(st.auto_provide_model.as_str()).as_str()
@@ -5742,7 +5828,32 @@ fn record_inference_metering(
             audit_target_pos: audit_target_pos,
             has_audit_target: has_audit_target,
             audited: false,
-        })
+        });
+        // Automatically submit signed `GOV_OP_SUBMIT_INFERENCE_WORK` on-chain (Rule 1 burn + Rule 2 80x bond)
+        // whenever the local unlocked provider serves real Mode-A inference!
+        let local_pk_opt = match(&st.unlocked_wallet) {
+            Some(uw) => if(ct_eq_32(&uw.slh.pk, prov_pk)) { Some(uw.slh.pk) } else { None },
+            None => None
+        };
+        match(local_pk_opt) {
+            Some(lpk) =>
+                let z32_ssr = bytes32_zero();
+                let ssr = if(not(ct_eq_32(com_r_heads, &z32_ssr))) {
+                    *com_r_heads
+                } else {
+                    let mut sb = Vec::with_capacity(96);
+                    let dom = "QUOD-SSR-SESSION-V1".as_bytes();
+                    for(0..dom.len()) { i => Vec::push(&mut sb, dom[i]) };
+                    let sb_sid = session_id_hex.as_bytes();
+                    for(0..sb_sid.len()) { i => Vec::push(&mut sb, sb_sid[i]) };
+                    push_bytes32(&mut sb, com_kv);
+                    b3_hash(Vec::as_slice(&sb))
+                };
+                st.last_submitted_session_root = ssr;
+                let fresh_gf = if(comp_toks > 0u64) { comp_toks * 10u64 } else { 100u64 };
+                let _ = try_queue_local_inference_work(st, &lpk, &ssr, fresh_gf);,
+            None => ()
+        }
     } else if(mode == "unsubsidized") {
         // Deterministic (T = 0) NEVER adds consensus work or earns block subsidy!
         st.deterministic_inferences_total = st.deterministic_inferences_total + 1u64
@@ -8136,6 +8247,305 @@ fn handle_gov_retire(
 }
 
 // ============================================================================
+// Live Daemon Inference-VRF Helpers & On-Chain Audit Challenge Endpoints
+//   - `ensure_user_vrf_key`: derives deterministic 4096-slot VRF key for the
+//     unlocked wallet and queues `GOV_OP_REGISTER_VRF_KEY` in-block once!
+//   - `try_queue_local_inference_work`: submits signed `GOV_OP_SUBMIT_INFERENCE_WORK`
+//     (enforcing Lean 4 Rule 1 atomic burn + Rule 2 80x bond) to unlock 4x-weight
+//     `CONSENSUS_KIND_INFERENCE_VRF` block production!
+//   - `GET /api/gov/audits`, `POST /api/gov/audit/sign-commit`,
+//     `POST /api/gov/audit/open`, `POST /api/gov/audit/timeout` (75% slash!)
+// ============================================================================
+
+const LIVE_DAEMON_VRF_DEPTH: u32 = 12u32; // 2^12 = 4,096 slots (~2 ms keygen!)
+
+fn ensure_user_vrf_key(st: &mut WalletRpcState, pk32: &[u8; 32]) -> Bool {
+    if(st.storage_failed) { return(false, @ensure_user_vrf_key) };
+    let cur_h = st.chain.active.height;
+    let need_gen = match(&st.user_vrf_key) {
+        Some(v) => not(ct_eq_32(&st.user_vrf_pk, pk32))
+            or { cur_h + 8u64 >= v.reg_slot + (v.num_slots as u64) }
+            or { Vec::len(&st.user_vrf_pop) != SLH_SIG_BYTES },
+        None => true
+    };
+    if(need_gen) {
+        let reg_slot = if(cur_h < 2048u64) { 0u64 } else { cur_h };
+        let gen_opt = match(&st.unlocked_wallet) {
+            Some(uw) =>
+                if(ct_eq_32(&uw.slh.pk, pk32)) {
+                    let dom = "QUOD-WALLET-VRF-SEED-V1".as_bytes();
+                    let mut sb = Vec::with_capacity(dom.len() + 72usize);
+                    for(0..dom.len()) { i => Vec::push(&mut sb, dom[i]) };
+                    for(0..uw.slh.sk.len()) { i => Vec::push(&mut sb, uw.slh.sk[i]) };
+                    push_u64_le_buf(&mut sb, reg_slot);
+                    let vseed = b3_hash(Vec::as_slice(&sb));
+                    zeroize_vec(&mut sb);
+                    let vrf = vrf_keygen_at_slot(&vseed, LIVE_DAEMON_VRF_DEPTH, reg_slot);
+                    let opt_r = os_csprng_16();
+                    let pop = sign_vrf_proposer_pop(&uw.slh, &vrf.vrf_root, vrf.num_slots as u64, vrf.reg_slot, &opt_r);
+                    Some((vrf, pop))
+                } else { None },
+            None => None
+        };
+        match(gen_opt) {
+            Some((vrf, pop)) =>
+                st.user_vrf_pk = *pk32;
+                st.user_vrf_key = Some(vrf);
+                st.user_vrf_pop = pop,
+            None => return(false, @ensure_user_vrf_key)
+        }
+    };
+    let (vroot, vslots, vrslot) = match(&st.user_vrf_key) {
+        Some(v) => (v.vrf_root, v.num_slots as u64, v.reg_slot),
+        None => return(false, @ensure_user_vrf_key)
+    };
+    if(ledger_find_vrf_key(&st.chain.active, pk32, &vroot, vslots, vrslot).is_none()) {
+        let opt_r = os_csprng_16();
+        let gop_opt = match(&st.unlocked_wallet) {
+            Some(uw) =>
+                if(ct_eq_32(&uw.slh.pk, pk32)) {
+                    build_register_vrf_key_gov_op(&uw.slh, st.chain.active.network_id, &vroot, vslots, vrslot, &opt_r)
+                } else { None },
+            None => None
+        };
+        match(gop_opt) {
+            Some(gop) =>
+                if(wallet_rpc_queue_gov_op(st, &gop)) {
+                    Vec::push(&mut st.p2p_outbox_gov_ops, gop)
+                };,
+            None => ()
+        }
+    };
+    true
+}
+
+fn try_queue_local_inference_work(
+    st: &mut WalletRpcState,
+    pk32: &[u8; 32],
+    session_state_root: &[u8; 32],
+    raw_gflops: u64,
+) -> Bool {
+    if(st.storage_failed or { raw_gflops == 0u64 }) {
+        return(false, @try_queue_local_inference_work)
+    };
+    let active_b = ledger_active_bond(&st.chain.active, pk32);
+    if(active_b < MIN_PROPOSER_BOND) {
+        return(false, @try_queue_local_inference_work)
+    };
+    let mut cur_gf = 0u64;
+    for(0..Vec::len(&st.chain.active.provider_work)) { i =>
+        if(ct_eq_32(&st.chain.active.provider_work[i].provider_pk, pk32)) {
+            cur_gf = st.chain.active.provider_work[i].credited_gflops_day
+        };
+    };
+    let denom_80k = 80u128 * ONCHAIN_KAPPA_ATTO_PER_GFLOP;
+    let max_gf = (active_b / denom_80k) as u64;
+    if(cur_gf >= max_gf) {
+        return(false, @try_queue_local_inference_work)
+    };
+    let rem_gf = max_gf - cur_gf;
+    let add_gf = if(raw_gflops > rem_gf) { rem_gf } else { raw_gflops };
+    if(add_gf == 0u64) {
+        return(false, @try_queue_local_inference_work)
+    };
+    let kf = (add_gf as u128) * ONCHAIN_KAPPA_ATTO_PER_GFLOP;
+    let mut req_burn = (kf + 3u128) / 4u128;
+    if(req_burn == 0u128) { req_burn = 1u128 };
+
+    let next_h = st.chain.active.height + 1u64;
+    let mut avail_liq = 0u128;
+    for(0..Vec::len(&st.chain.active.utxos)) { ui =>
+        let u = &st.chain.active.utxos[ui].out;
+        if(not(u.is_bond) and { ct_eq_32(&u.owner_pk, pk32) } and { next_h >= u.unlock_height }) {
+            avail_liq = match(checked_add_u128(avail_liq, u.amount)) { Some(v) => v, None => u128_max() }
+        };
+    };
+    if(avail_liq < req_burn) {
+        return(false, @try_queue_local_inference_work)
+    };
+
+    // Use a registered on-chain model_id (local PoR model_id, or first approved/active workload model_id)
+    let mut mid = st.por_tree.model_id.bytes;
+    if(ledger_find_por_model(&st.chain.active, &mid).is_none()) {
+        if(Vec::len(&st.chain.active.registered_por_models) > 0usize) {
+            mid = st.chain.active.registered_por_models[0].model_id
+        } else if(Vec::len(&st.chain.active.approved_models) > 0usize) {
+            mid = st.chain.active.approved_models[0].model_id
+        } else {
+            return(false, @try_queue_local_inference_work)
+        }
+    };
+
+    let opt_r = os_csprng_16();
+    let gop_opt = match(&st.unlocked_wallet) {
+        Some(uw) =>
+            if(ct_eq_32(&uw.slh.pk, pk32)) {
+                Some(build_submit_inference_work_gov_op(
+                    &uw.slh, st.chain.active.network_id, &mid, session_state_root, add_gf, req_burn, &opt_r
+                ))
+            } else { None },
+        None => None
+    };
+    match(gop_opt) {
+        Some(gop) =>
+            if(wallet_rpc_queue_gov_op(st, &gop)) {
+                Vec::push(&mut st.p2p_outbox_gov_ops, gop);
+                true
+            } else { false },
+        None => false
+    }
+}
+
+fn hex_encode_bytes_rpc(bs: &Vec<u8>) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let n = Vec::len(bs);
+    let mut out: Vec<u8> = Vec::with_capacity(n * 2usize);
+    for(0..n) { i =>
+        let b = bs[i];
+        Vec::push(&mut out, digits[int_and(int_shr(b, 4u8), 0xfu8) as usize]);
+        Vec::push(&mut out, digits[int_and(b, 0xfu8) as usize])
+    };
+    match(String::from_utf8(out)) { Ok(s) => s, Err(_) => String::new() }
+}
+
+fn build_gov_audits_json(st: &WalletRpcState) -> String {
+    let l = &st.chain.active;
+    let mut out = String::from("{\"height\":") + u64_to_decimal_string(l.height).as_str() + ",\"challenges\":[";
+    for(0..Vec::len(&l.audit_challenges)) { i =>
+        let c = &l.audit_challenges[i];
+        if(i > 0usize) { out.push_str(",") };
+        let st_str = if(c.status == AUDIT_STATUS_OPEN) { "open" }
+            else if(c.status == AUDIT_STATUS_PASSED) { "passed" }
+            else if(c.status == AUDIT_STATUS_SLASHED_FRAUD_100) { "slashed_fraud_100" }
+            else if(c.status == AUDIT_STATUS_SLASHED_TIMEOUT_75) { "slashed_timeout_75" }
+            else { "unknown" };
+        out.push_str("{\"challenge_id\":");
+        out.push_str(jstr(hex_32(&c.challenge_id).as_str()).as_str());
+        out.push_str(",\"provider_pk\":");
+        out.push_str(jstr(hex_32(&c.provider_pk).as_str()).as_str());
+        out.push_str(",\"challenger_pk\":");
+        out.push_str(jstr(hex_32(&c.challenger_pk).as_str()).as_str());
+        out.push_str(",\"model_id\":");
+        out.push_str(jstr(hex_32(&c.model_id).as_str()).as_str());
+        out.push_str(",\"session_state_root\":");
+        out.push_str(jstr(hex_32(&c.session_state_root).as_str()).as_str());
+        out.push_str(",\"opened_height\":");
+        out.push_str(u64_to_decimal_string(c.opened_height).as_str());
+        out.push_str(",\"deadline_height\":");
+        out.push_str(u64_to_decimal_string(c.deadline_height).as_str());
+        out.push_str(",\"status\":");
+        out.push_str(jstr(st_str).as_str());
+        out.push_str("}")
+    };
+    out.push_str("]}");
+    out
+}
+
+fn handle_gov_audit_sign_commit(
+    jbody: &Json,
+    st: &mut WalletRpcState,
+    stream: &mut TcpStream,
+    deadline_ns: i64
+) / {Net, Clock} {
+    let ssr_hex = json_get_str(jbody, "session_state_root", "");
+    let ssr = match(hex_decode_32_strict(ssr_hex.as_str())) {
+        Some(v) => v,
+        None =>
+            send_json_error(stream, 400u32, "session_state_root must be 64 hex chars", deadline_ns);
+            return((), @handle_gov_audit_sign_commit)
+    };
+    let mid_hex = json_get_str(jbody, "model_id", "");
+    let mid = if(mid_hex.len() == 64usize) {
+        match(hex_decode_32_strict(mid_hex.as_str())) {
+            Some(v) => v,
+            None => st.por_tree.model_id.bytes
+        }
+    } else {
+        st.por_tree.model_id.bytes
+    };
+    let opt_r = os_csprng_16();
+    let (pk32, sig) = match(&st.unlocked_wallet) {
+        Some(uw) => (uw.slh.pk, sign_session_state_commit_v2(&uw.slh, st.chain.active.network_id, &mid, &ssr, &opt_r)),
+        None =>
+            send_json_error(stream, 401u32, "Wallet is locked", deadline_ns);
+            return((), @handle_gov_audit_sign_commit)
+    };
+    let cid = compute_audit_challenge_id_v2(&pk32, &ssr);
+    let resp = String::from("{\"ok\":true,\"provider_pk\":") + jstr(hex_32(&pk32).as_str()).as_str()
+        + ",\"model_id\":" + jstr(hex_32(&mid).as_str()).as_str()
+        + ",\"session_state_root\":" + jstr(hex_32(&ssr).as_str()).as_str()
+        + ",\"challenge_id\":" + jstr(hex_32(&cid).as_str()).as_str()
+        + ",\"provider_state_sig_hex\":" + jstr(hex_encode_bytes_rpc(&sig).as_str()).as_str() + "}";
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
+}
+
+fn handle_gov_audit_open(
+    jbody: &Json,
+    st: &mut WalletRpcState,
+    stream: &mut TcpStream,
+    deadline_ns: i64
+) / {Net, Clock} {
+    let ppk_hex = json_get_str(jbody, "provider_pk", "");
+    let mid_hex = json_get_str(jbody, "model_id", "");
+    let ssr_hex = json_get_str(jbody, "session_state_root", "");
+    let sig_hex = json_get_str(jbody, "provider_state_sig_hex", "");
+    let ppk = match(hex_decode_32_strict(ppk_hex.as_str())) {
+        Some(v) => v,
+        None => send_json_error(stream, 400u32, "Invalid provider_pk", deadline_ns); return((), @handle_gov_audit_open)
+    };
+    let mid = match(hex_decode_32_strict(mid_hex.as_str())) {
+        Some(v) => v,
+        None => send_json_error(stream, 400u32, "Invalid model_id", deadline_ns); return((), @handle_gov_audit_open)
+    };
+    let ssr = match(hex_decode_32_strict(ssr_hex.as_str())) {
+        Some(v) => v,
+        None => send_json_error(stream, 400u32, "Invalid session_state_root", deadline_ns); return((), @handle_gov_audit_open)
+    };
+    let psig = match(hex_decode_vec(sig_hex.as_str())) {
+        Some(v) => v,
+        None => send_json_error(stream, 400u32, "Invalid provider_state_sig_hex", deadline_ns); return((), @handle_gov_audit_open)
+    };
+    let opt_r = os_csprng_16();
+    let gov_op = match(&st.unlocked_wallet) {
+        Some(uw) => build_open_audit_challenge_gov_op(&uw.slh, st.chain.active.network_id, &ppk, &mid, &ssr, &psig, &opt_r),
+        None => send_json_error(stream, 401u32, "Wallet is locked", deadline_ns); return((), @handle_gov_audit_open)
+    };
+    if(not(wallet_rpc_queue_gov_op(st, &gov_op))) {
+        send_json_error(stream, 400u32, "Audit challenge open rejected by consensus rules", deadline_ns);
+        return((), @handle_gov_audit_open)
+    };
+    Vec::push(&mut st.p2p_outbox_gov_ops, gov_op);
+    let cid = compute_audit_challenge_id_v2(&ppk, &ssr);
+    let resp = String::from("{\"ok\":true,\"pending\":true,\"challenge_id\":") + jstr(hex_32(&cid).as_str()).as_str() + "}";
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
+}
+
+fn handle_gov_audit_timeout(
+    jbody: &Json,
+    st: &mut WalletRpcState,
+    stream: &mut TcpStream,
+    deadline_ns: i64
+) / {Net, Clock} {
+    let cid_hex = json_get_str(jbody, "challenge_id", "");
+    let cid = match(hex_decode_32_strict(cid_hex.as_str())) {
+        Some(v) => v,
+        None => send_json_error(stream, 400u32, "Invalid challenge_id", deadline_ns); return((), @handle_gov_audit_timeout)
+    };
+    let opt_r = os_csprng_16();
+    let gov_op = match(&st.unlocked_wallet) {
+        Some(uw) => build_timeout_audit_challenge_gov_op(&uw.slh, st.chain.active.network_id, &cid, &opt_r),
+        None => send_json_error(stream, 401u32, "Wallet is locked", deadline_ns); return((), @handle_gov_audit_timeout)
+    };
+    if(not(wallet_rpc_queue_gov_op(st, &gov_op))) {
+        send_json_error(stream, 400u32, "Audit timeout slash rejected (challenge not open or deadline not yet reached)", deadline_ns);
+        return((), @handle_gov_audit_timeout)
+    };
+    Vec::push(&mut st.p2p_outbox_gov_ops, gov_op);
+    let resp = String::from("{\"ok\":true,\"pending\":true,\"challenge_id\":") + jstr(hex_32(&cid).as_str()).as_str() + "}";
+    send_json(stream, 200u32, resp.as_str(), deadline_ns)
+}
+
+// ============================================================================
 // Prometheus `GET /metrics` Endpoint (Loopback-Only, text/plain; version=0.0.4)
 // ============================================================================
 
@@ -8193,6 +8603,9 @@ fn build_prometheus_metrics(st: &WalletRpcState) -> String {
         + "# HELP quod_blocks_proposed_total Total blocks proposed by this node.\n"
         + "# TYPE quod_blocks_proposed_total counter\n"
         + "quod_blocks_proposed_total " + u64_to_decimal_string(st.blocks_proposed_total).as_str() + "\n"
+        + "# HELP quod_inference_vrf_blocks_total Total inference-weighted VRF blocks proposed by this node.\n"
+        + "# TYPE quod_inference_vrf_blocks_total counter\n"
+        + "quod_inference_vrf_blocks_total " + u64_to_decimal_string(st.inference_vrf_blocks_total).as_str() + "\n"
         + "# HELP quod_emission_reserve_quods Remaining Circular Emission Reserve in quods.\n"
         + "# TYPE quod_emission_reserve_quods gauge\n"
         + "quod_emission_reserve_quods " + resv_quods_str.as_str() + "\n"
@@ -8301,6 +8714,9 @@ pub fn handle_http_client(
             } else if(p == "/api/gov/workloads") {
                 let body = build_gov_workloads_json(st);
                 send_json(stream, 200u32, body.as_str(), deadline_ns)
+            } else if(p == "/api/gov/audits") {
+                let body = build_gov_audits_json(st);
+                send_json(stream, 200u32, body.as_str(), deadline_ns)
             } else if(p == "/metrics") {
                 let body = build_prometheus_metrics(st);
                 send_http_response(stream, 200u32, "text/plain; version=0.0.4; charset=utf-8", body.as_bytes(), deadline_ns)
@@ -8375,6 +8791,12 @@ pub fn handle_http_client(
                 handle_gov_challenge(&jbody, st, stream, deadline_ns)
             } else if(p == "/api/gov/retire") {
                 handle_gov_retire(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/gov/audit/sign-commit") {
+                handle_gov_audit_sign_commit(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/gov/audit/open") {
+                handle_gov_audit_open(&jbody, st, stream, deadline_ns)
+            } else if(p == "/api/gov/audit/timeout") {
+                handle_gov_audit_timeout(&jbody, st, stream, deadline_ns)
             } else if(p == "/api/api-key/rotate") {
                 handle_api_key_rotate(st, stream, deadline_ns)
             } else {
