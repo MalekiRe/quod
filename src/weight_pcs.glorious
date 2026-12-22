@@ -39,6 +39,9 @@ use crate::bb31::{
 use crate::bb31_pcs::{
     BB4PcsGpuFuncs, bb_canon_coset_g, bb4_dif_ntt_coset_cpu,
     upload_bb4_vec, download_bb4_vec, build_bb4_eq_table_gpu,
+    bb4_eq1_pub, bb4_bitrev_usize,
+    MerkleMultiProof, merkle_multiproof_bytes,
+    merkle_multiproof_build_from_cap_paths, merkle_multiproof_verify_cpu,
 };
 use crate::pcs::{MIN_FRI_QUERIES, merkle_cap_bits};
 use crate::transcript::{digest_eq, hash_merkle_node};
@@ -63,7 +66,9 @@ extern "C" {
 pub const WPCS_FP8_K_BLOCK: usize = 1024;
 pub const WPCS_LM_TILE_ROWS: usize = 4096;
 pub const WPCS_LM_NUM_TILES: usize = 38; // ceil(152064 / 4096) = 38
-pub const WPCS_LAYER_NUM_ROOTS: usize = 17; // q(1)+k(1)+v(1)+o(1)+gate(4)+up(4)+down(5)
+pub const WPCS_LAYER_NUM_TILES: usize = 24; // q(1)+kv(1)+o(1)+gate(8)+up(8)+down(5) = 24 tiles of 2^24
+pub const WPCS_LAYER_NUM_GROUPS: usize = 17; // q(1)+kv(1)+o(1)+gate(4)+up(4)+down(5)+lm_head(1)
+pub const WPCS_LAYER_NUM_ROOTS: usize = 17; // kept for API compat
 
 fn check_cu_wpcs<T>(label: &str, r: Result<T, i32>) -> T / {Console, Process} {
     r else { rc => eprintln(("CUDA error in weight_pcs/" + label + ": " + (rc as i64)).as_str()); exit(81i32) }
@@ -1650,18 +1655,57 @@ pub fn hash_qwen_layer_aux_weights(aux: &QwenLayerAuxWeights) -> Digest256 {
     blake3(Vec::as_slice(&buf))
 }
 
+pub struct UnifiedWeightPcsProof {
+    pub phase1_sc_rounds: Vec<BB4>,              // 3 * 24 = 72 BB4s
+    pub phase1_evals: Vec<BB4>,                  // 17 scalars: u_g = P_g(z) for g in 0..17
+    pub phase2_sc_rounds: Vec<BB4>,              // 3 * 24 = 72 BB4s
+    pub layer_roots: Vec<Digest256>,             // 11 intermediate FRI roots (s = 1..11)
+    pub final_poly: Vec<BB4>,                    // length 4
+    pub layer0_layer_cosets: Vec<Vec<Vec<u32>>>, // q x 24 x 4 (all 24 layer tiles!)
+    pub layer0_layer_mproof: MerkleMultiProof,   // canonical deduped Merkle multi-proof -> layer_wpcs_roots[l]
+    pub layer0_lm_cosets: Vec<Vec<Vec<u32>>>,    // q x 38 x 4 (all 38 lm_head tiles!)
+    pub layer0_lm_mproof: MerkleMultiProof,      // canonical deduped Merkle multi-proof -> lm_head_pcs_root
+    pub fri_cosets: Vec<Vec<Vec<BB4>>>,          // 11 x q x 4
+    pub fri_mproofs: Vec<MerkleMultiProof>,      // 11 canonical deduped Merkle multi-proofs
+}
+
+pub fn unified_wpcs_proof_bytes(p: &UnifiedWeightPcsProof) -> usize {
+    let mut b = p.phase1_sc_rounds.len() * 16usize
+        + p.phase1_evals.len() * 16usize
+        + p.phase2_sc_rounds.len() * 16usize
+        + p.layer_roots.len() * 32usize
+        + p.final_poly.len() * 16usize
+        + merkle_multiproof_bytes(&p.layer0_layer_mproof)
+        + merkle_multiproof_bytes(&p.layer0_lm_mproof);
+    for(0..p.layer0_layer_cosets.len()) { qi =>
+        for(0..p.layer0_layer_cosets[qi].len()) { t =>
+            b = b + p.layer0_layer_cosets[qi][t].len() * 4usize
+        }
+    };
+    for(0..p.layer0_lm_cosets.len()) { qi =>
+        for(0..p.layer0_lm_cosets[qi].len()) { t =>
+            b = b + p.layer0_lm_cosets[qi][t].len() * 4usize
+        }
+    };
+    for(0..p.fri_cosets.len()) { s =>
+        for(0..p.fri_cosets[s].len()) { qi =>
+            b = b + p.fri_cosets[s][qi].len() * 16usize
+        }
+    };
+    for(0..p.fri_mproofs.len()) { s =>
+        b = b + merkle_multiproof_bytes(&p.fri_mproofs[s])
+    };
+    b
+}
+
 pub struct QwenLayerWeightPcsProof {
     pub layer: usize,
-    pub layer_17_roots: Vec<Digest256>,          // 17 BaseFold PCS roots for Layer `l*`
-    pub proj_openings: Vec<PublicWeightPcsProof>, // 17 BaseFold PCS openings
-    pub lm_head_opening: PublicWeightPcsProof,    // 1 BaseFold PCS opening for all 152,064x3584 lm_head
+    pub unified_fri: UnifiedWeightPcsProof,       // ONE SINGLE BaseFold FRI for ALL 24 layer tiles + ALL 38 lm_head tiles!
     pub aux_weights: QwenLayerAuxWeights,         // authenticated BF16 norms/scales/biases + 43 w_blk digests
 }
 
 pub fn qwen_layer_weight_pcs_proof_bytes(p: &QwenLayerWeightPcsProof) -> usize {
-    let mut b = p.layer_17_roots.len() * 32usize + public_wpcs_proof_bytes(&p.lm_head_opening) + qwen_layer_aux_weights_bytes(&p.aux_weights);
-    for(0..p.proj_openings.len()) { i => b = b + public_wpcs_proof_bytes(&p.proj_openings[i]) };
-    b
+    unified_wpcs_proof_bytes(&p.unified_fri) + qwen_layer_aux_weights_bytes(&p.aux_weights)
 }
 
 // Fast memcpy-backed exact `blake3_u32_vec("W_FP8", &w_blk)` matching `bb31.glorious` bit-for-bit:
@@ -1868,7 +1912,51 @@ pub fn extract_qwen_layer_aux_weights(
     }
 }
 
-// Register ONE Qwen2.5-7B-FP8 layer into its 17 BaseFold PCS roots + layer aux digest!
+// Helper: unpack `k_proj` (4 blocks -> offset 0..2^21) + `v_proj` (4 blocks -> offset 2^21..2^22) into ONE 2^24 tile!
+fn wpcs_fill_kv_combined_tile_gpu(
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    d_wk_full: &DeviceBuf,
+    d_wv_full: &DeviceBuf,
+    d_lut_bb: &DeviceBuf,
+    d_poly24: &DeviceBuf,
+) / {Console, Process} {
+    let tile_len = 16777216usize;
+    let block = 256u32;
+    let zgrid = ((tile_len as u32) + block - 1u32) / block;
+    let mut zp = Vec::from_array([d_poly24.dptr(), tile_len as u64]);
+    let _ = check_cu_wpcs("zero kv tile", unsafe { wpcs_funcs.zero_u32_fn.launch_1d(zgrid, block, 0u32, &mut zp) });
+
+    let k_full_words = QWEN_HIDDEN / 4usize;
+    let slot_stride = QWEN_KV_DIM * WPCS_FP8_K_BLOCK; // 512 * 1024 = 2^19
+    for(0..4usize) { b =>
+        let col_start = b * WPCS_FP8_K_BLOCK;
+        let rem = QWEN_HIDDEN - col_start;
+        let k_blk = if(rem > WPCS_FP8_K_BLOCK) { WPCS_FP8_K_BLOCK } else { rem };
+        let k_blk_words = k_blk / 4usize;
+        let total_w = QWEN_KV_DIM * k_blk_words;
+        let grid = ((total_w as u32) + block - 1u32) / block;
+        let mut up_k = Vec::from_array([
+            d_wk_full.dptr(), d_lut_bb.dptr(), d_poly24.dptr(),
+            k_full_words as u64, (col_start / 4usize) as u64, k_blk_words as u64,
+            0u64, QWEN_KV_DIM as u64, (b * slot_stride) as u64,
+        ]);
+        let _ = check_cu_wpcs("unpack kv k", unsafe { wpcs_funcs.fp8_unpack_fn.launch_1d(grid, block, 0u32, &mut up_k) });
+        let mut up_v = Vec::from_array([
+            d_wv_full.dptr(), d_lut_bb.dptr(), d_poly24.dptr(),
+            k_full_words as u64, (col_start / 4usize) as u64, k_blk_words as u64,
+            0u64, QWEN_KV_DIM as u64, (2097152usize + b * slot_stride) as u64,
+        ]);
+        let _ = check_cu_wpcs("unpack kv v", unsafe { wpcs_funcs.fp8_unpack_fn.launch_1d(grid, block, 0u32, &mut up_v) });
+    }
+}
+
+// Register ONE Qwen2.5-7B-FP8 layer into ONE SINGLE 24-tile shared-index BaseFold Merkle root (depth 24) + layer aux digest!
+//   Tile 0:      q_proj (4 blocks)
+//   Tile 1:      k_proj (slot 0, 2^21) || v_proj (slot 1, 2^21)
+//   Tile 2:      o_proj (4 blocks)
+//   Tiles 3..10: gate_proj (4 blocks x 2 row-halves)
+//   Tiles 11..18: up_proj (4 blocks x 2 row-halves)
+//   Tiles 19..23: down_proj (19 blocks in 5 tiles of <=4 blocks)
 fn register_qwen_layer_with_scratch_gpu(
     ctx: &CudaCtx,
     pcs_funcs: &BB4PcsGpuFuncs,
@@ -1881,93 +1969,81 @@ fn register_qwen_layer_with_scratch_gpu(
     d_code24: &DeviceBuf,
     d_tree24: &DeviceBuf,
     d_tw26: &DeviceBuf,
-    d_tw24: &DeviceBuf,
+    _d_tw24: &DeviceBuf,
 ) -> (Digest256, Digest256, Vec<Digest256>) / {Console, Process} {
     let ly = &idx.layers[layer];
-    let mut roots17: Vec<Digest256> = Vec::with_capacity(WPCS_LAYER_NUM_ROOTS);
     let block = 256u32;
+    let n_leaves = 16777216usize;
+    let leaves_ptr = d_tree24.dptr() + ((n_leaves * 32usize) as u64);
+    let lgrid = ((n_leaves as u32) + block - 1u32) / block;
 
-    // 0: q_proj (4 blocks -> 1 tile, 24 vars)
+    // Tile 0: q_proj (is_first = 1)
     {
         let wp = safetensors_copy_u32(&w.tensors[ly.q_w]);
         let d_w = check_cu_wpcs("alloc w q", DeviceBuf::alloc(wp.len() * 4usize));
         let _ = check_cu_wpcs("up w q", d_w.upload_u32(&wp));
         wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, d_lut_bb, d_poly24, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, 16777216usize);
-        let (r, _) = wpcs_commit_1tile_reuse_gpu(ctx, pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, d_tree24, 24usize);
-        Vec::push(&mut roots17, r);
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, 24usize);
+        let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, 1u64]);
+        let _ = check_cu_wpcs("leaf4 l0", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(lgrid, block, 0u32, &mut lp) });
         let _ = d_w.free();
     };
-    // 1: k_proj (4 blocks -> 1 tile, 22 vars)
+    // Tile 1: k_proj || v_proj
     {
-        let wp = safetensors_copy_u32(&w.tensors[ly.k_w]);
-        let d_w = check_cu_wpcs("alloc w k", DeviceBuf::alloc(wp.len() * 4usize));
-        let _ = check_cu_wpcs("up w k", d_w.upload_u32(&wp));
-        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, d_lut_bb, d_poly24, QWEN_KV_DIM, QWEN_HIDDEN, 512usize, 0usize, 4usize, 4194304usize);
-        let (r, _) = wpcs_commit_1tile_reuse_gpu(ctx, pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw24, d_tree24, 22usize);
-        Vec::push(&mut roots17, r);
-        let _ = d_w.free();
+        let wk = safetensors_copy_u32(&w.tensors[ly.k_w]);
+        let wv = safetensors_copy_u32(&w.tensors[ly.v_w]);
+        let d_wk = check_cu_wpcs("alloc w k", DeviceBuf::alloc(wk.len() * 4usize));
+        let d_wv = check_cu_wpcs("alloc w v", DeviceBuf::alloc(wv.len() * 4usize));
+        let _ = check_cu_wpcs("up w k", d_wk.upload_u32(&wk));
+        let _ = check_cu_wpcs("up w v", d_wv.upload_u32(&wv));
+        wpcs_fill_kv_combined_tile_gpu(wpcs_funcs, &d_wk, &d_wv, d_lut_bb, d_poly24);
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, 24usize);
+        let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, 0u64]);
+        let _ = check_cu_wpcs("leaf4 l1", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(lgrid, block, 0u32, &mut lp) });
+        let _ = d_wk.free(); let _ = d_wv.free();
     };
-    // 2: v_proj (4 blocks -> 1 tile, 22 vars)
-    {
-        let wp = safetensors_copy_u32(&w.tensors[ly.v_w]);
-        let d_w = check_cu_wpcs("alloc w v", DeviceBuf::alloc(wp.len() * 4usize));
-        let _ = check_cu_wpcs("up w v", d_w.upload_u32(&wp));
-        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, d_lut_bb, d_poly24, QWEN_KV_DIM, QWEN_HIDDEN, 512usize, 0usize, 4usize, 4194304usize);
-        let (r, _) = wpcs_commit_1tile_reuse_gpu(ctx, pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw24, d_tree24, 22usize);
-        Vec::push(&mut roots17, r);
-        let _ = d_w.free();
-    };
-    // 3: o_proj (4 blocks -> 1 tile, 24 vars)
+    // Tile 2: o_proj
     {
         let wp = safetensors_copy_u32(&w.tensors[ly.o_w]);
         let d_w = check_cu_wpcs("alloc w o", DeviceBuf::alloc(wp.len() * 4usize));
         let _ = check_cu_wpcs("up w o", d_w.upload_u32(&wp));
         wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, d_lut_bb, d_poly24, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, 16777216usize);
-        let (r, _) = wpcs_commit_1tile_reuse_gpu(ctx, pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, d_tree24, 24usize);
-        Vec::push(&mut roots17, r);
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, 24usize);
+        let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, 0u64]);
+        let _ = check_cu_wpcs("leaf4 l2", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(lgrid, block, 0u32, &mut lp) });
         let _ = d_w.free();
     };
-    // 4..7: gate_proj (4 blocks, each T=2 row-halves, 24 vars)
+    // Tiles 3..10: gate_proj (4 blocks x 2 row-halves)
     {
         let wp = safetensors_copy_u32(&w.tensors[ly.gate_w]);
         let d_w = check_cu_wpcs("alloc w gate", DeviceBuf::alloc(wp.len() * 4usize));
         let _ = check_cu_wpcs("up w gate", d_w.upload_u32(&wp));
-        let n_leaves = 16777216usize;
-        let leaves_ptr = d_tree24.dptr() + ((n_leaves * 32usize) as u64);
-        let lgrid = ((n_leaves as u32) + block - 1u32) / block;
         for(0..4usize) { b =>
             for(0..2usize) { h =>
                 wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, d_lut_bb, d_poly24, QWEN_INTER, QWEN_HIDDEN, b, h);
                 wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, 24usize);
-                let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, (if(h == 0usize) { 1u64 } else { 0u64 })]);
+                let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, 0u64]);
                 let _ = check_cu_wpcs("leaf4 gate", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(lgrid, block, 0u32, &mut lp) });
-            };
-            let (r, _, _) = wpcs_finish_merkle_tree_gpu(ctx, pcs_funcs, d_tree24, n_leaves);
-            Vec::push(&mut roots17, r)
+            }
         };
         let _ = d_w.free();
     };
-    // 8..11: up_proj (4 blocks, each T=2 row-halves, 24 vars)
+    // Tiles 11..18: up_proj (4 blocks x 2 row-halves)
     {
         let wp = safetensors_copy_u32(&w.tensors[ly.up_w]);
         let d_w = check_cu_wpcs("alloc w up", DeviceBuf::alloc(wp.len() * 4usize));
         let _ = check_cu_wpcs("up w up", d_w.upload_u32(&wp));
-        let n_leaves = 16777216usize;
-        let leaves_ptr = d_tree24.dptr() + ((n_leaves * 32usize) as u64);
-        let lgrid = ((n_leaves as u32) + block - 1u32) / block;
         for(0..4usize) { b =>
             for(0..2usize) { h =>
                 wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, d_lut_bb, d_poly24, QWEN_INTER, QWEN_HIDDEN, b, h);
                 wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, 24usize);
-                let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, (if(h == 0usize) { 1u64 } else { 0u64 })]);
+                let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, 0u64]);
                 let _ = check_cu_wpcs("leaf4 up", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(lgrid, block, 0u32, &mut lp) });
-            };
-            let (r, _, _) = wpcs_finish_merkle_tree_gpu(ctx, pcs_funcs, d_tree24, n_leaves);
-            Vec::push(&mut roots17, r)
+            }
         };
         let _ = d_w.free();
     };
-    // 12..16: down_proj (19 blocks -> 5 tiles of <=4 blocks each, 24 vars)
+    // Tiles 19..23: down_proj (5 tiles of <=4 blocks)
     {
         let wp = safetensors_copy_u32(&w.tensors[ly.down_w]);
         let d_w = check_cu_wpcs("alloc w down", DeviceBuf::alloc(wp.len() * 4usize));
@@ -1976,16 +2052,17 @@ fn register_qwen_layer_with_scratch_gpu(
             let blk_start = g * 4usize;
             let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
             wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, d_lut_bb, d_poly24, QWEN_HIDDEN, QWEN_INTER, 4096usize, blk_start, n_in, 16777216usize);
-            let (r, _) = wpcs_commit_1tile_reuse_gpu(ctx, pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, d_tree24, 24usize);
-            Vec::push(&mut roots17, r)
+            wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, d_poly24, d_code24, d_tw26, 24usize);
+            let mut lp = Vec::from_array([d_code24.dptr(), leaves_ptr, n_leaves as u64, 0u64]);
+            let _ = check_cu_wpcs("leaf4 dn", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(lgrid, block, 0u32, &mut lp) });
         };
         let _ = d_w.free();
     };
 
-    let l_root = hash_layer_wpcs_17_roots(&roots17);
+    let (l_root, _, _) = wpcs_finish_merkle_tree_gpu(ctx, pcs_funcs, d_tree24, n_leaves);
     let aux = extract_qwen_layer_aux_weights(w, idx, layer);
     let aux_dig = hash_qwen_layer_aux_weights(&aux);
-    (l_root, aux_dig, roots17)
+    (l_root, aux_dig, Vec::from_array([l_root]))
 }
 
 // Commit full 152,064 x 3584 `lm_head.weight` into ONE 32-byte BaseFold PCS root!
@@ -2064,6 +2141,44 @@ pub fn register_qwen_weight_pcs_full_gpu(
         num_layers: QWEN_LAYERS,
         layer_wpcs_roots: layer_wpcs_roots,
         layer_aux_digests: layer_aux_digests,
+        lm_head_pcs_root: lm_root,
+        final_norm_digest: fn_dig,
+    }
+}
+
+pub fn register_qwen_single_layer_pcs_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    model_id: &[u8; 32],
+    target_layer: usize,
+) -> QwenWeightPcsRegistry / {Console, Process, Clock} {
+    let lut_bb = build_fp8_dec_bb_lut();
+    let d_lut_bb = check_cu_wpcs("alloc fp8 lut bb", DeviceBuf::alloc(256usize * 4usize));
+    let _ = check_cu_wpcs("up fp8 lut bb", d_lut_bb.upload_u32(&lut_bb));
+    let d_poly24 = check_cu_wpcs("alloc reg poly24", DeviceBuf::alloc(16777216usize * 4usize));
+    let d_code24 = check_cu_wpcs("alloc reg code24", DeviceBuf::alloc(67108864usize * 4usize));
+    let d_tree24 = check_cu_wpcs("alloc reg tree24", DeviceBuf::alloc(16777216usize * 2usize * 32usize));
+    let d_tw26 = wpcs_alloc_twiddles_gpu(pcs_funcs, 26usize);
+    let d_tw24 = wpcs_alloc_twiddles_gpu(pcs_funcs, 24usize);
+    let (lr, ad, _) = register_qwen_layer_with_scratch_gpu(
+        ctx, pcs_funcs, wpcs_funcs, w, idx, target_layer,
+        &d_lut_bb, &d_poly24, &d_code24, &d_tree24, &d_tw26, &d_tw24,
+    );
+    let _ = d_lut_bb.free(); let _ = d_poly24.free(); let _ = d_code24.free();
+    let _ = d_tree24.free(); let _ = d_tw26.free(); let _ = d_tw24.free();
+    let (lm_root, fn_dig) = register_qwen_lmhead_pcs_root_gpu(ctx, pcs_funcs, wpcs_funcs, w, idx);
+    let mut lrs = Vec::filled(QWEN_LAYERS, lr);
+    let mut ads = Vec::filled(QWEN_LAYERS, ad);
+    lrs[target_layer] = lr;
+    ads[target_layer] = ad;
+    QwenWeightPcsRegistry {
+        model_id: *model_id,
+        num_layers: QWEN_LAYERS,
+        layer_wpcs_roots: lrs,
+        layer_aux_digests: ads,
         lm_head_pcs_root: lm_root,
         final_norm_digest: fn_dig,
     }
@@ -2340,8 +2455,882 @@ pub fn verify_qwen_lmhead_weight_pcs_cpu(
     public_wpcs_verify_multitile_cpu(expected_lm_root, 24usize, WPCS_LM_NUM_TILES, &tile_weights, &pts, &evals, q_queries, proof, tr)
 }
 
-// Prove ALL 17 layer Weight PCS openings + 1 full `lm_head` opening for audited Layer `l*`!
-// `proj_claims[p][b]` = `(r_row, r_col, sc_final_a)` for proj `p in 0..7`, block `b`!
+// ============================================================================
+// 6b. Reusable 17-Group Unified Weight PCS Engine (24 Layer Tiles + 38 LM-Head Tiles)
+//     Shared by BOTH standalone `QwenLayerWeightPcsProof` (~343 KiB) AND
+//     `QwenCompactLayerProof` Grand Unified Single-FRI (Witness + Weight PCS)!
+// ============================================================================
+
+pub struct WpcsGroupSpec {
+    pub pts: Vec<Vec<BB4>>,      // each pt has length 24
+    pub evals: Vec<BB4>,
+    pub tile_weights: Vec<BB4>,  // len 1 (q/kv/o/down), len 2 (gate/up), or len 38 (lm_head)
+    pub is_lm: Bool,
+    pub tile_start: usize,       // 0..24 in layer tree, or 0 in lm_head tree
+}
+
+fn wpcs_make_kv_point(r_col: &Vec<BB4>, r_row: &Vec<BB4>, sub_blk: usize, is_v: Bool) -> Vec<BB4> {
+    let mut pt = Vec::with_capacity(24);
+    for(0..10usize) { i => Vec::push(&mut pt, r_col[i]) };
+    for(0..9usize)  { i => Vec::push(&mut pt, r_row[i]) };
+    Vec::push(&mut pt, if(int_and(sub_blk as u64, 1u64) == 1u64) { bb4_one() } else { bb4_zero() });
+    Vec::push(&mut pt, if(int_and(int_shr(sub_blk as u64, 1u64), 1u64) == 1u64) { bb4_one() } else { bb4_zero() });
+    Vec::push(&mut pt, if(is_v) { bb4_one() } else { bb4_zero() });
+    Vec::push(&mut pt, bb4_zero());
+    Vec::push(&mut pt, bb4_zero());
+    pt
+}
+
+// Build canonical 17-group Weight PCS specs covering ALL 24 layer tiles + ALL 38 lm_head tiles!
+pub fn wpcs_build_17_group_specs(
+    proj_r_rows: &Vec<Vec<Vec<BB4>>>,
+    proj_r_cols: &Vec<Vec<Vec<BB4>>>,
+    proj_evals: &Vec<Vec<BB4>>,
+    lm_r_row: &Vec<BB4>,
+    lm_r_col: &Vec<BB4>,
+    lm_eval: BB4,
+) -> Option<Vec<WpcsGroupSpec>> {
+    if(proj_r_rows.len() != 7usize or { proj_r_cols.len() != 7usize } or { proj_evals.len() != 7usize }
+        or { lm_r_row.len() != 18usize } or { lm_r_col.len() != 12usize }
+        or { not(bb4_vec_is_canonical(lm_r_row)) } or { not(bb4_vec_is_canonical(lm_r_col)) }
+        or { not(bb4_is_canonical(lm_eval)) }) {
+        return(None, @wpcs_build_17_group_specs)
+    };
+    let exp_blks = Vec::from_array([4usize, 4usize, 4usize, 4usize, 4usize, 4usize, 19usize]);
+    let exp_rm   = Vec::from_array([12usize, 9usize, 9usize, 12usize, 15usize, 15usize, 12usize]);
+    for(0..7usize) { pid =>
+        if(proj_r_rows[pid].len() != exp_blks[pid]
+            or { proj_r_cols[pid].len() != exp_blks[pid] }
+            or { proj_evals[pid].len() != exp_blks[pid] }
+            or { not(bb4_vec_is_canonical(&proj_evals[pid])) }) {
+            return(None, @wpcs_build_17_group_specs)
+        };
+        for(0..exp_blks[pid]) { b =>
+            if(proj_r_rows[pid][b].len() != exp_rm[pid] or { proj_r_cols[pid][b].len() != 10usize }
+                or { not(bb4_vec_is_canonical(&proj_r_rows[pid][b])) }
+                or { not(bb4_vec_is_canonical(&proj_r_cols[pid][b])) }) {
+                return(None, @wpcs_build_17_group_specs)
+            };
+        }
+    };
+
+    let mut specs: Vec<WpcsGroupSpec> = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+    let tw1 = Vec::from_array([bb4_one()]);
+
+    // Group 0: q_proj -> Layer Tile 0
+    {
+        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(4);
+        let mut evs: Vec<BB4> = Vec::with_capacity(4);
+        for(0..4usize) { b =>
+            Vec::push(&mut pts, wpcs_make_4blk_point(&proj_r_cols[0][b], &proj_r_rows[0][b], b, false));
+            Vec::push(&mut evs, proj_evals[0][b])
+        };
+        Vec::push(&mut specs, WpcsGroupSpec { pts: pts, evals: evs, tile_weights: tw1.clone(), is_lm: false, tile_start: 0usize })
+    };
+
+    // Group 1: k_proj (slot 0) + v_proj (slot 1) -> Layer Tile 1
+    {
+        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(8);
+        let mut evs: Vec<BB4> = Vec::with_capacity(8);
+        for(0..4usize) { b =>
+            Vec::push(&mut pts, wpcs_make_kv_point(&proj_r_cols[1][b], &proj_r_rows[1][b], b, false));
+            Vec::push(&mut evs, proj_evals[1][b])
+        };
+        for(0..4usize) { b =>
+            Vec::push(&mut pts, wpcs_make_kv_point(&proj_r_cols[2][b], &proj_r_rows[2][b], b, true));
+            Vec::push(&mut evs, proj_evals[2][b])
+        };
+        Vec::push(&mut specs, WpcsGroupSpec { pts: pts, evals: evs, tile_weights: tw1.clone(), is_lm: false, tile_start: 1usize })
+    };
+
+    // Group 2: o_proj -> Layer Tile 2
+    {
+        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(4);
+        let mut evs: Vec<BB4> = Vec::with_capacity(4);
+        for(0..4usize) { b =>
+            Vec::push(&mut pts, wpcs_make_4blk_point(&proj_r_cols[3][b], &proj_r_rows[3][b], b, false));
+            Vec::push(&mut evs, proj_evals[3][b])
+        };
+        Vec::push(&mut specs, WpcsGroupSpec { pts: pts, evals: evs, tile_weights: tw1.clone(), is_lm: false, tile_start: 2usize })
+    };
+
+    // Groups 3..6 (gate_proj) and 7..10 (up_proj) -> Layer Tiles 3..18
+    for(0..2usize) { gi =>
+        let pid = 4usize + gi;
+        for(0..4usize) { b =>
+            let w1 = proj_r_rows[pid][b][14];
+            let w0 = bb4_sub(bb4_one(), w1);
+            let mut pt = Vec::with_capacity(24);
+            for(0..10usize) { i => Vec::push(&mut pt, proj_r_cols[pid][b][i]) };
+            for(0..14usize) { i => Vec::push(&mut pt, proj_r_rows[pid][b][i]) };
+            let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pts, pt);
+            let evs = Vec::from_array([proj_evals[pid][b]]);
+            let tstart = 3usize + (gi * 4usize + b) * 2usize;
+            Vec::push(&mut specs, WpcsGroupSpec {
+                pts: pts, evals: evs, tile_weights: Vec::from_array([w0, w1]),
+                is_lm: false, tile_start: tstart,
+            })
+        }
+    };
+
+    // Groups 11..15 (down_proj) -> Layer Tiles 19..23
+    for(0..5usize) { g =>
+        let blk_start = g * 4usize;
+        let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
+        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(n_in);
+        let mut evs: Vec<BB4> = Vec::with_capacity(n_in);
+        for(0..n_in) { bi =>
+            let b = blk_start + bi;
+            Vec::push(&mut pts, wpcs_make_4blk_point(&proj_r_cols[6][b], &proj_r_rows[6][b], bi, false));
+            Vec::push(&mut evs, proj_evals[6][b])
+        };
+        Vec::push(&mut specs, WpcsGroupSpec {
+            pts: pts, evals: evs, tile_weights: tw1.clone(),
+            is_lm: false, tile_start: 19usize + g,
+        })
+    };
+
+    // Group 16: lm_head -> 38 LM-Head Tiles
+    {
+        let mut r_lo = Vec::with_capacity(12);
+        for(0..12usize) { i => Vec::push(&mut r_lo, lm_r_row[i]) };
+        let mut r_hi = Vec::with_capacity(6);
+        for(12..18usize) { i => Vec::push(&mut r_hi, lm_r_row[i]) };
+        let eq_hi = bb4_eq_table(&r_hi);
+        let mut lm_tw = Vec::with_capacity(WPCS_LM_NUM_TILES);
+        for(0..WPCS_LM_NUM_TILES) { t => Vec::push(&mut lm_tw, eq_hi[t]) };
+        let mut pt = Vec::with_capacity(24);
+        for(0..12usize) { i => Vec::push(&mut pt, lm_r_col[i]) };
+        for(0..12usize) { i => Vec::push(&mut pt, r_lo[i]) };
+        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pts, pt);
+        Vec::push(&mut specs, WpcsGroupSpec {
+            pts: pts, evals: Vec::from_array([lm_eval]), tile_weights: lm_tw,
+            is_lm: true, tile_start: 0usize,
+        })
+    };
+
+    Some(specs)
+}
+
+// Build combined eq-table on GPU for a group's points after binding prefix `z_chals[0..round]`!
+pub fn wpcs_build_group_eq_suffix_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    pts: &Vec<Vec<BB4>>,
+    round: usize,
+    z_chals: &Vec<BB4>,
+    lam: BB4,
+) -> DeviceBuf / {Console, Process} {
+    let rem_vars = 24usize - round;
+    let cur_len = int_shl(1u64, rem_vars as u64) as usize;
+    let block = 256u32;
+    let d_eq = check_cu_wpcs("alloc wpcs eq_suf", DeviceBuf::alloc(cur_len * 16usize));
+    let zgrid = ((cur_len as u32) + block - 1u32) / block;
+    let mut zp = Vec::from_array([d_eq.dptr(), cur_len as u64]);
+    let _ = check_cu_wpcs("zero wpcs eq_suf", unsafe { pcs_funcs.zero_fn.launch_1d(zgrid, block, 0u32, &mut zp) });
+
+    let mut lam_pow = bb4_one();
+    for(0..pts.len()) { t =>
+        let mut pref = lam_pow;
+        for(0..round) { j => pref = bb4_mul(pref, bb4_eq1_pub(pts[t][j], z_chals[j])) };
+        let mut suf = Vec::with_capacity(rem_vars);
+        for(round..24usize) { j => Vec::push(&mut suf, pts[t][j]) };
+        let d_eq_t = build_bb4_eq_table_gpu(pcs_funcs, &suf);
+        let mut ap = Vec::from_array([
+            d_eq.dptr(), d_eq_t.dptr(), cur_len as u64,
+            pref.c0 as u64, pref.c1 as u64, pref.c2 as u64, pref.c3 as u64,
+        ]);
+        let _ = check_cu_wpcs("axpy wpcs eq_suf", unsafe { pcs_funcs.axpy_fn.launch_1d(zgrid, block, 0u32, &mut ap) });
+        let _ = check_cu_wpcs("sync wpcs eq_suf", ctx.sync());
+        let _ = d_eq_t.free();
+        lam_pow = bb4_mul(lam_pow, lam)
+    };
+    d_eq
+}
+
+// Build combined eq-table on CPU (used once cur_len <= 1024)
+pub fn wpcs_build_group_eq_suffix_cpu(
+    pts: &Vec<Vec<BB4>>,
+    round: usize,
+    z_chals: &Vec<BB4>,
+    lam: BB4,
+) -> Vec<BB4> {
+    let rem_vars = 24usize - round;
+    let cur_len = int_shl(1u64, rem_vars as u64) as usize;
+    let mut eq = Vec::filled(cur_len, bb4_zero());
+    let mut lam_pow = bb4_one();
+    for(0..pts.len()) { t =>
+        let mut pref = lam_pow;
+        for(0..round) { j => pref = bb4_mul(pref, bb4_eq1_pub(pts[t][j], z_chals[j])) };
+        let mut suf = Vec::with_capacity(rem_vars);
+        for(round..24usize) { j => Vec::push(&mut suf, pts[t][j]) };
+        let eq_t = bb4_eq_table(&suf);
+        for(0..cur_len) { i => eq[i] = bb4_add(eq[i], bb4_mul(pref, eq_t[i])) };
+        lam_pow = bb4_mul(lam_pow, lam)
+    };
+    eq
+}
+
+fn wpcs_sc2_round_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    d_f: &DeviceBuf,
+    d_e: &DeviceBuf,
+    d_sc_out: &DeviceBuf,
+    half: usize,
+) -> (BB4, BB4, BB4) / {Console, Process} {
+    let block = 256u32;
+    let mut grid = ((half as u32) + block - 1u32) / block;
+    if(grid > 256u32) { grid = 256u32 };
+    if(grid == 0u32) { grid = 1u32 };
+    let mut p = Vec::from_array([d_f.dptr(), d_e.dptr(), d_sc_out.dptr(), half as u64]);
+    let _ = check_cu_wpcs("launch wpcs sc2", unsafe { pcs_funcs.sc2_round_fn.launch_1d(grid, block, 12288u32, &mut p) });
+    let _ = check_cu_wpcs("sync wpcs sc2", ctx.sync());
+    let mut raw = Vec::filled((grid as usize) * 12usize, 0u32);
+    let _ = check_cu_wpcs("dl wpcs sc2", unsafe {
+        d_sc_out.download_raw(ptr_address(ptr_const(Vec::as_mut_ptr(&raw))), (grid as usize) * 48usize)
+    });
+    let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+    for(0..(grid as usize)) { g =>
+        let b = g * 12usize;
+        s0 = bb4_add(s0, bb4_new(raw[b], raw[b + 1], raw[b + 2], raw[b + 3]));
+        s1 = bb4_add(s1, bb4_new(raw[b + 4], raw[b + 5], raw[b + 6], raw[b + 7]));
+        s2 = bb4_add(s2, bb4_new(raw[b + 8], raw[b + 9], raw[b + 10], raw[b + 11]))
+    };
+    (s0, s1, s2)
+}
+
+fn wpcs_fold_lsb_gpu(
+    pcs_funcs: &BB4PcsGpuFuncs,
+    d_in: &DeviceBuf,
+    d_out: &DeviceBuf,
+    half: usize,
+    ch: BB4,
+) / {Console, Process} {
+    let block = 256u32;
+    let grid = ((half as u32) + block - 1u32) / block;
+    let mut fp = Vec::from_array([d_in.dptr(), d_out.dptr(), half as u64, ch.c0 as u64, ch.c1 as u64, ch.c2 as u64, ch.c3 as u64]);
+    let _ = check_cu_wpcs("launch wpcs fold_lsb", unsafe { pcs_funcs.fold_lsb_fn.launch_1d(grid, block, 0u32, &mut fp) });
+}
+
+fn wpcs_promote_u32_to_bb4_gpu(
+    pcs_funcs: &BB4PcsGpuFuncs,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    d_poly_u32: &DeviceBuf,
+    d_out_bb4: &DeviceBuf,
+    m_len: usize,
+    wt: BB4,
+    zero_first: Bool,
+) / {Console, Process} {
+    let block = 256u32;
+    let grid = ((m_len as u32) + block - 1u32) / block;
+    if(zero_first) {
+        let mut zp = Vec::from_array([d_out_bb4.dptr(), m_len as u64]);
+        let _ = check_cu_wpcs("zero promote", unsafe { pcs_funcs.zero_fn.launch_1d(grid, block, 0u32, &mut zp) });
+    };
+    let mut ap = Vec::from_array([d_poly_u32.dptr(), d_out_bb4.dptr(), m_len as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+    let _ = check_cu_wpcs("accum promote", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(grid, block, 0u32, &mut ap) });
+}
+
+// Compute Round-0 Phase-1 sumcheck contribution `(s0, s1, s2)` across ALL 17 Weight PCS groups (weighted by `beta_g[0..17]`),
+// streaming layer tiles in low VRAM and keeping `d_P_lm` (256 MiB) alive so `lm_head` is NOT re-streamed for Fold-Round-0!
+pub fn wpcs_phase1_round0_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    layer: usize,
+    specs: &Vec<WpcsGroupSpec>,
+    beta_g: &Vec<BB4>,
+    lam: BB4,
+    d_sc_out: &DeviceBuf,
+) -> (BB4, BB4, BB4, DeviceBuf) / {Console, Process} {
+    let ly = &idx.layers[layer];
+    let m_len = 16777216usize;
+    let half = 8388608usize;
+    let lut_bb = build_fp8_dec_bb_lut();
+    let d_lut_bb = check_cu_wpcs("alloc r0 lut", DeviceBuf::alloc(256usize * 4usize));
+    let _ = check_cu_wpcs("up r0 lut", d_lut_bb.upload_u32(&lut_bb));
+    let d_poly = check_cu_wpcs("alloc r0 poly", DeviceBuf::alloc(m_len * 4usize));
+    let d_P_cur = check_cu_wpcs("alloc r0 Pcur", DeviceBuf::alloc(m_len * 16usize));
+    let empty_z: Vec<BB4> = Vec::new();
+
+    let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+
+    // Group 0: q_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.q_w]);
+        let d_w = check_cu_wpcs("alloc r0 q", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up r0 q", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+        let sp0 = &specs[0];
+        let d_E = wpcs_build_group_eq_suffix_gpu(ctx, pcs_funcs, &sp0.pts, 0usize, &empty_z, lam);
+        let (k0, k1, k2) = wpcs_sc2_round_gpu(ctx, pcs_funcs, &d_P_cur, &d_E, d_sc_out, half);
+        let _ = d_E.free();
+        s0 = bb4_add(s0, bb4_mul(beta_g[0], k0)); s1 = bb4_add(s1, bb4_mul(beta_g[0], k1)); s2 = bb4_add(s2, bb4_mul(beta_g[0], k2))
+    };
+    // Group 1: k_proj || v_proj
+    {
+        let wk = safetensors_copy_u32(&w.tensors[ly.k_w]);
+        let wv = safetensors_copy_u32(&w.tensors[ly.v_w]);
+        let d_wk = check_cu_wpcs("alloc r0 k", DeviceBuf::alloc(wk.len() * 4usize));
+        let d_wv = check_cu_wpcs("alloc r0 v", DeviceBuf::alloc(wv.len() * 4usize));
+        let _ = check_cu_wpcs("up r0 k", d_wk.upload_u32(&wk));
+        let _ = check_cu_wpcs("up r0 v", d_wv.upload_u32(&wv));
+        wpcs_fill_kv_combined_tile_gpu(wpcs_funcs, &d_wk, &d_wv, &d_lut_bb, &d_poly);
+        let _ = d_wk.free(); let _ = d_wv.free();
+        wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+        let sp1 = &specs[1];
+        let d_E = wpcs_build_group_eq_suffix_gpu(ctx, pcs_funcs, &sp1.pts, 0usize, &empty_z, lam);
+        let (k0, k1, k2) = wpcs_sc2_round_gpu(ctx, pcs_funcs, &d_P_cur, &d_E, d_sc_out, half);
+        let _ = d_E.free();
+        s0 = bb4_add(s0, bb4_mul(beta_g[1], k0)); s1 = bb4_add(s1, bb4_mul(beta_g[1], k1)); s2 = bb4_add(s2, bb4_mul(beta_g[1], k2))
+    };
+    // Group 2: o_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.o_w]);
+        let d_w = check_cu_wpcs("alloc r0 o", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up r0 o", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+        let sp2 = &specs[2];
+        let d_E = wpcs_build_group_eq_suffix_gpu(ctx, pcs_funcs, &sp2.pts, 0usize, &empty_z, lam);
+        let (k0, k1, k2) = wpcs_sc2_round_gpu(ctx, pcs_funcs, &d_P_cur, &d_E, d_sc_out, half);
+        let _ = d_E.free();
+        s0 = bb4_add(s0, bb4_mul(beta_g[2], k0)); s1 = bb4_add(s1, bb4_mul(beta_g[2], k1)); s2 = bb4_add(s2, bb4_mul(beta_g[2], k2))
+    };
+    // Groups 3..6 (gate_proj) and 7..10 (up_proj)
+    let w_gu = Vec::from_array([ly.gate_w, ly.up_w]);
+    for(0..2usize) { gi =>
+        let wp = safetensors_copy_u32(&w.tensors[w_gu[gi]]);
+        let d_w = check_cu_wpcs("alloc r0 gu", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up r0 gu", d_w.upload_u32(&wp));
+        for(0..4usize) { b =>
+            let g_idx = 3usize + gi * 4usize + b;
+            wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_INTER, QWEN_HIDDEN, b, 0usize);
+            wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, specs[g_idx].tile_weights[0], true);
+            wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_INTER, QWEN_HIDDEN, b, 1usize);
+            wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, specs[g_idx].tile_weights[1], false);
+            let spg = &specs[g_idx];
+            let d_E = wpcs_build_group_eq_suffix_gpu(ctx, pcs_funcs, &spg.pts, 0usize, &empty_z, lam);
+            let (k0, k1, k2) = wpcs_sc2_round_gpu(ctx, pcs_funcs, &d_P_cur, &d_E, d_sc_out, half);
+            let _ = d_E.free();
+            s0 = bb4_add(s0, bb4_mul(beta_g[g_idx], k0)); s1 = bb4_add(s1, bb4_mul(beta_g[g_idx], k1)); s2 = bb4_add(s2, bb4_mul(beta_g[g_idx], k2))
+        };
+        let _ = d_w.free();
+    };
+    // Groups 11..15 (down_proj)
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.down_w]);
+        let d_w = check_cu_wpcs("alloc r0 dn", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up r0 dn", d_w.upload_u32(&wp));
+        for(0..5usize) { dg =>
+            let g_idx = 11usize + dg;
+            let blk_start = dg * 4usize;
+            let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
+            wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_INTER, 4096usize, blk_start, n_in, m_len);
+            wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+            let spg = &specs[g_idx];
+            let d_E = wpcs_build_group_eq_suffix_gpu(ctx, pcs_funcs, &spg.pts, 0usize, &empty_z, lam);
+            let (k0, k1, k2) = wpcs_sc2_round_gpu(ctx, pcs_funcs, &d_P_cur, &d_E, d_sc_out, half);
+            let _ = d_E.free();
+            s0 = bb4_add(s0, bb4_mul(beta_g[g_idx], k0)); s1 = bb4_add(s1, bb4_mul(beta_g[g_idx], k1)); s2 = bb4_add(s2, bb4_mul(beta_g[g_idx], k2))
+        };
+        let _ = d_w.free();
+    };
+    let _ = d_lut_bb.free();
+
+    // Group 16: lm_head (accumulate into `d_P_cur` and return it alive for Fold-Round-0!)
+    {
+        let (bf16_lut_bb, _) = build_bf16_q10_luts();
+        let d_bf16_lut = check_cu_wpcs("alloc r0 bflut", DeviceBuf::alloc(65536usize * 4usize));
+        let _ = check_cu_wpcs("up r0 bflut", d_bf16_lut.upload_u32(&bf16_lut_bb));
+        let d_chunk = check_cu_wpcs("alloc r0 lmchk", DeviceBuf::alloc(WPCS_LM_TILE_ROWS * QWEN_HIDDEN * 2usize));
+        let lm_t = &w.tensors[idx.lm_head_w];
+        for(0..WPCS_LM_NUM_TILES) { t =>
+            wpcs_fill_lmhead_tile_gpu(wpcs_funcs, lm_t, &d_chunk, &d_bf16_lut, &d_poly, t);
+            wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, specs[16].tile_weights[t], t == 0usize)
+        };
+        let _ = d_chunk.free(); let _ = d_bf16_lut.free();
+        let sp16 = &specs[16];
+        let d_E = wpcs_build_group_eq_suffix_gpu(ctx, pcs_funcs, &sp16.pts, 0usize, &empty_z, lam);
+        let (k0, k1, k2) = wpcs_sc2_round_gpu(ctx, pcs_funcs, &d_P_cur, &d_E, d_sc_out, half);
+        let _ = d_E.free();
+        s0 = bb4_add(s0, bb4_mul(beta_g[16], k0)); s1 = bb4_add(s1, bb4_mul(beta_g[16], k1)); s2 = bb4_add(s2, bb4_mul(beta_g[16], k2))
+    };
+    let _ = d_poly.free();
+    (s0, s1, s2, d_P_cur)
+}
+
+// Fold ALL 17 Weight PCS groups by `z0` into 17 `2^23` BB4 buffers (17 * 128 MiB = 2.17 GiB VRAM)!
+pub fn wpcs_phase1_fold_round0_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    layer: usize,
+    specs: &Vec<WpcsGroupSpec>,
+    z0: BB4,
+    d_P_lm: DeviceBuf,
+) -> Vec<DeviceBuf> / {Console, Process} {
+    let ly = &idx.layers[layer];
+    let m_len = 16777216usize;
+    let half = 8388608usize;
+    let lut_bb = build_fp8_dec_bb_lut();
+    let d_lut_bb = check_cu_wpcs("alloc f0 lut", DeviceBuf::alloc(256usize * 4usize));
+    let _ = check_cu_wpcs("up f0 lut", d_lut_bb.upload_u32(&lut_bb));
+    let d_poly = check_cu_wpcs("alloc f0 poly", DeviceBuf::alloc(m_len * 4usize));
+    let d_P_cur = check_cu_wpcs("alloc f0 Pcur", DeviceBuf::alloc(m_len * 16usize));
+
+    let mut folded: Vec<DeviceBuf> = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+
+    // Group 0: q_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.q_w]);
+        let d_w = check_cu_wpcs("alloc f0 q", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up f0 q", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+        let d_out = check_cu_wpcs("alloc f0 o0", DeviceBuf::alloc(half * 16usize));
+        wpcs_fold_lsb_gpu(pcs_funcs, &d_P_cur, &d_out, half, z0);
+        Vec::push(&mut folded, d_out)
+    };
+    // Group 1: k_proj || v_proj
+    {
+        let wk = safetensors_copy_u32(&w.tensors[ly.k_w]);
+        let wv = safetensors_copy_u32(&w.tensors[ly.v_w]);
+        let d_wk = check_cu_wpcs("alloc f0 k", DeviceBuf::alloc(wk.len() * 4usize));
+        let d_wv = check_cu_wpcs("alloc f0 v", DeviceBuf::alloc(wv.len() * 4usize));
+        let _ = check_cu_wpcs("up f0 k", d_wk.upload_u32(&wk));
+        let _ = check_cu_wpcs("up f0 v", d_wv.upload_u32(&wv));
+        wpcs_fill_kv_combined_tile_gpu(wpcs_funcs, &d_wk, &d_wv, &d_lut_bb, &d_poly);
+        let _ = d_wk.free(); let _ = d_wv.free();
+        wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+        let d_out = check_cu_wpcs("alloc f0 o1", DeviceBuf::alloc(half * 16usize));
+        wpcs_fold_lsb_gpu(pcs_funcs, &d_P_cur, &d_out, half, z0);
+        Vec::push(&mut folded, d_out)
+    };
+    // Group 2: o_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.o_w]);
+        let d_w = check_cu_wpcs("alloc f0 o", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up f0 o", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+        let d_out = check_cu_wpcs("alloc f0 o2", DeviceBuf::alloc(half * 16usize));
+        wpcs_fold_lsb_gpu(pcs_funcs, &d_P_cur, &d_out, half, z0);
+        Vec::push(&mut folded, d_out)
+    };
+    // Groups 3..10: gate_proj, up_proj
+    let w_gu = Vec::from_array([ly.gate_w, ly.up_w]);
+    for(0..2usize) { gi =>
+        let wp = safetensors_copy_u32(&w.tensors[w_gu[gi]]);
+        let d_w = check_cu_wpcs("alloc f0 gu", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up f0 gu", d_w.upload_u32(&wp));
+        for(0..4usize) { b =>
+            let g_idx = 3usize + gi * 4usize + b;
+            wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_INTER, QWEN_HIDDEN, b, 0usize);
+            wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, specs[g_idx].tile_weights[0], true);
+            wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_INTER, QWEN_HIDDEN, b, 1usize);
+            wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, specs[g_idx].tile_weights[1], false);
+            let d_out = check_cu_wpcs("alloc f0 ogu", DeviceBuf::alloc(half * 16usize));
+            wpcs_fold_lsb_gpu(pcs_funcs, &d_P_cur, &d_out, half, z0);
+            Vec::push(&mut folded, d_out)
+        };
+        let _ = d_w.free();
+    };
+    // Groups 11..15: down_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.down_w]);
+        let d_w = check_cu_wpcs("alloc f0 dn", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up f0 dn", d_w.upload_u32(&wp));
+        for(0..5usize) { dg =>
+            let blk_start = dg * 4usize;
+            let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
+            wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_INTER, 4096usize, blk_start, n_in, m_len);
+            wpcs_promote_u32_to_bb4_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_P_cur, m_len, bb4_one(), true);
+            let d_out = check_cu_wpcs("alloc f0 odn", DeviceBuf::alloc(half * 16usize));
+            wpcs_fold_lsb_gpu(pcs_funcs, &d_P_cur, &d_out, half, z0);
+            Vec::push(&mut folded, d_out)
+        };
+        let _ = d_w.free();
+    };
+    let _ = d_lut_bb.free(); let _ = d_poly.free(); let _ = d_P_cur.free();
+
+    // Group 16: lm_head (fold `d_P_lm` directly and free it!)
+    {
+        let d_out = check_cu_wpcs("alloc f0 olm", DeviceBuf::alloc(half * 16usize));
+        wpcs_fold_lsb_gpu(pcs_funcs, &d_P_lm, &d_out, half, z0);
+        let _ = check_cu_wpcs("sync f0", ctx.sync());
+        let _ = d_P_lm.free();
+        Vec::push(&mut folded, d_out)
+    };
+    folded
+}
+
+// Accumulate ALL 24 layer tiles + ALL 38 lm_head tiles into caller's `d_Q_bb4` (2^24) and `d_Q_code` (2^26)
+// weighted by `alpha_g[0..17] * spec.tile_weights`, AND build both Layer-0 Merkle trees (`d_tree_layer`, `d_tree_lm`)!
+pub fn wpcs_accum_q_and_trees_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    layer: usize,
+    specs: &Vec<WpcsGroupSpec>,
+    alpha_g: &Vec<BB4>,
+    d_Q_bb4: &DeviceBuf,
+    d_Q_code: &DeviceBuf,
+) -> (DeviceBuf, Digest256, Vec<Digest256>, DeviceBuf, Digest256, Vec<Digest256>) / {Console, Process} {
+    let ly = &idx.layers[layer];
+    let m_len = 16777216usize;
+    let n_code = 67108864usize;
+    let block = 256u32;
+    let g_m = ((m_len as u32) + block - 1u32) / block;
+    let g_n = ((n_code as u32) + block - 1u32) / block;
+
+    let d_poly = check_cu_wpcs("alloc aq poly", DeviceBuf::alloc(m_len * 4usize));
+    let d_code = check_cu_wpcs("alloc aq code", DeviceBuf::alloc(n_code * 4usize));
+    let d_tw26 = wpcs_alloc_twiddles_gpu(pcs_funcs, 26usize);
+
+    let lut_bb = build_fp8_dec_bb_lut();
+    let d_lut_bb = check_cu_wpcs("alloc aq lut", DeviceBuf::alloc(256usize * 4usize));
+    let _ = check_cu_wpcs("up aq lut", d_lut_bb.upload_u32(&lut_bb));
+
+    // 1. Build 24-tile Layer Merkle tree + accumulate into d_Q_bb4 & d_Q_code
+    let d_tree_layer = check_cu_wpcs("alloc aq tlay", DeviceBuf::alloc(m_len * 2usize * 32usize));
+    let l_leaves_ptr = d_tree_layer.dptr() + ((m_len * 32usize) as u64);
+
+    // Tile 0: q_proj (group 0)
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.q_w]);
+        let d_w = check_cu_wpcs("alloc aq q", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up aq q", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        let mut lp = Vec::from_array([d_code.dptr(), l_leaves_ptr, m_len as u64, 1u64]);
+        let _ = check_cu_wpcs("aq l0", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(g_m, block, 0u32, &mut lp) });
+        let wt = alpha_g[0];
+        let mut ap1 = Vec::from_array([d_poly.dptr(), d_Q_bb4.dptr(), m_len as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Q0", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_m, block, 0u32, &mut ap1) });
+        let mut ap2 = Vec::from_array([d_code.dptr(), d_Q_code.dptr(), n_code as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Qc0", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_n, block, 0u32, &mut ap2) });
+    };
+    // Tile 1: k_proj || v_proj (group 1)
+    {
+        let wk = safetensors_copy_u32(&w.tensors[ly.k_w]);
+        let wv = safetensors_copy_u32(&w.tensors[ly.v_w]);
+        let d_wk = check_cu_wpcs("alloc aq k", DeviceBuf::alloc(wk.len() * 4usize));
+        let d_wv = check_cu_wpcs("alloc aq v", DeviceBuf::alloc(wv.len() * 4usize));
+        let _ = check_cu_wpcs("up aq k", d_wk.upload_u32(&wk));
+        let _ = check_cu_wpcs("up aq v", d_wv.upload_u32(&wv));
+        wpcs_fill_kv_combined_tile_gpu(wpcs_funcs, &d_wk, &d_wv, &d_lut_bb, &d_poly);
+        let _ = d_wk.free(); let _ = d_wv.free();
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        let mut lp = Vec::from_array([d_code.dptr(), l_leaves_ptr, m_len as u64, 0u64]);
+        let _ = check_cu_wpcs("aq l1", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(g_m, block, 0u32, &mut lp) });
+        let wt = alpha_g[1];
+        let mut ap1 = Vec::from_array([d_poly.dptr(), d_Q_bb4.dptr(), m_len as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Q1", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_m, block, 0u32, &mut ap1) });
+        let mut ap2 = Vec::from_array([d_code.dptr(), d_Q_code.dptr(), n_code as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Qc1", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_n, block, 0u32, &mut ap2) });
+    };
+    // Tile 2: o_proj (group 2)
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.o_w]);
+        let d_w = check_cu_wpcs("alloc aq o", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up aq o", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        let mut lp = Vec::from_array([d_code.dptr(), l_leaves_ptr, m_len as u64, 0u64]);
+        let _ = check_cu_wpcs("aq l2", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(g_m, block, 0u32, &mut lp) });
+        let wt = alpha_g[2];
+        let mut ap1 = Vec::from_array([d_poly.dptr(), d_Q_bb4.dptr(), m_len as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Q2", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_m, block, 0u32, &mut ap1) });
+        let mut ap2 = Vec::from_array([d_code.dptr(), d_Q_code.dptr(), n_code as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Qc2", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_n, block, 0u32, &mut ap2) });
+    };
+    // Tiles 3..18: gate_proj (groups 3..6), up_proj (groups 7..10)
+    let w_gu = Vec::from_array([ly.gate_w, ly.up_w]);
+    for(0..2usize) { gi =>
+        let wp = safetensors_copy_u32(&w.tensors[w_gu[gi]]);
+        let d_w = check_cu_wpcs("alloc aq gu", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up aq gu", d_w.upload_u32(&wp));
+        for(0..4usize) { b =>
+            let g_idx = 3usize + gi * 4usize + b;
+            for(0..2usize) { h =>
+                wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_INTER, QWEN_HIDDEN, b, h);
+                wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+                let mut lp = Vec::from_array([d_code.dptr(), l_leaves_ptr, m_len as u64, 0u64]);
+                let _ = check_cu_wpcs("aq lgu", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(g_m, block, 0u32, &mut lp) });
+                let wt = bb4_mul(alpha_g[g_idx], specs[g_idx].tile_weights[h]);
+                let mut ap1 = Vec::from_array([d_poly.dptr(), d_Q_bb4.dptr(), m_len as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+                let _ = check_cu_wpcs("aq Qgu", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_m, block, 0u32, &mut ap1) });
+                let mut ap2 = Vec::from_array([d_code.dptr(), d_Q_code.dptr(), n_code as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+                let _ = check_cu_wpcs("aq Qcgu", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_n, block, 0u32, &mut ap2) });
+            }
+        };
+        let _ = d_w.free();
+    };
+    // Tiles 19..23: down_proj (groups 11..15)
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.down_w]);
+        let d_w = check_cu_wpcs("alloc aq dn", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up aq dn", d_w.upload_u32(&wp));
+        for(0..5usize) { dg =>
+            let g_idx = 11usize + dg;
+            let blk_start = dg * 4usize;
+            let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
+            wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_INTER, 4096usize, blk_start, n_in, m_len);
+            wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+            let mut lp = Vec::from_array([d_code.dptr(), l_leaves_ptr, m_len as u64, 0u64]);
+            let _ = check_cu_wpcs("aq ldn", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(g_m, block, 0u32, &mut lp) });
+            let wt = alpha_g[g_idx];
+            let mut ap1 = Vec::from_array([d_poly.dptr(), d_Q_bb4.dptr(), m_len as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+            let _ = check_cu_wpcs("aq Qdn", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_m, block, 0u32, &mut ap1) });
+            let mut ap2 = Vec::from_array([d_code.dptr(), d_Q_code.dptr(), n_code as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+            let _ = check_cu_wpcs("aq Qcdn", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_n, block, 0u32, &mut ap2) });
+        };
+        let _ = d_w.free();
+    };
+    let (root_layer, cap_layer, _) = wpcs_finish_merkle_tree_gpu(ctx, pcs_funcs, &d_tree_layer, m_len);
+    let _ = d_lut_bb.free();
+
+    // 2. Build 38-tile LM-Head Merkle tree + accumulate into d_Q_bb4 & d_Q_code (group 16)
+    let d_tree_lm = check_cu_wpcs("alloc aq tlm", DeviceBuf::alloc(m_len * 2usize * 32usize));
+    let lm_leaves_ptr = d_tree_lm.dptr() + ((m_len * 32usize) as u64);
+    let (bf16_lut_bb, _) = build_bf16_q10_luts();
+    let d_bf16_lut = check_cu_wpcs("alloc aq bflut", DeviceBuf::alloc(65536usize * 4usize));
+    let _ = check_cu_wpcs("up aq bflut", d_bf16_lut.upload_u32(&bf16_lut_bb));
+    let d_chunk = check_cu_wpcs("alloc aq lmchk", DeviceBuf::alloc(WPCS_LM_TILE_ROWS * QWEN_HIDDEN * 2usize));
+    let lm_t = &w.tensors[idx.lm_head_w];
+    for(0..WPCS_LM_NUM_TILES) { t =>
+        wpcs_fill_lmhead_tile_gpu(wpcs_funcs, lm_t, &d_chunk, &d_bf16_lut, &d_poly, t);
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        let mut lp = Vec::from_array([d_code.dptr(), lm_leaves_ptr, m_len as u64, (if(t == 0usize) { 1u64 } else { 0u64 })]);
+        let _ = check_cu_wpcs("aq llm", unsafe { wpcs_funcs.leaf4_chain_fn.launch_1d(g_m, block, 0u32, &mut lp) });
+        let wt = bb4_mul(alpha_g[16], specs[16].tile_weights[t]);
+        let mut ap1 = Vec::from_array([d_poly.dptr(), d_Q_bb4.dptr(), m_len as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Qlm", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_m, block, 0u32, &mut ap1) });
+        let mut ap2 = Vec::from_array([d_code.dptr(), d_Q_code.dptr(), n_code as u64, wt.c0 as u64, wt.c1 as u64, wt.c2 as u64, wt.c3 as u64]);
+        let _ = check_cu_wpcs("aq Qclm", unsafe { wpcs_funcs.accum_u32_fn.launch_1d(g_n, block, 0u32, &mut ap2) });
+    };
+    let (root_lm, cap_lm, _) = wpcs_finish_merkle_tree_gpu(ctx, pcs_funcs, &d_tree_lm, m_len);
+    let _ = d_chunk.free(); let _ = d_bf16_lut.free();
+    let _ = d_poly.free(); let _ = d_code.free(); let _ = d_tw26.free();
+    (d_tree_layer, root_layer, cap_layer, d_tree_lm, root_lm, cap_lm)
+}
+
+// Gather Layer-0 u32 cosets at `q_idx0` for ALL 24 layer tiles AND ALL 38 lm_head tiles!
+pub fn wpcs_gather_all_layer0_cosets_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    layer: usize,
+    q_idx0: &Vec<u32>,
+) -> (Vec<Vec<Vec<u32>>>, Vec<Vec<Vec<u32>>>) / {Console, Process} {
+    let ly = &idx.layers[layer];
+    let m_len = 16777216usize;
+    let n_code = 67108864usize;
+    let q_cnt = q_idx0.len();
+
+    let d_poly = check_cu_wpcs("alloc gc poly", DeviceBuf::alloc(m_len * 4usize));
+    let d_code = check_cu_wpcs("alloc gc code", DeviceBuf::alloc(n_code * 4usize));
+    let d_tw26 = wpcs_alloc_twiddles_gpu(pcs_funcs, 26usize);
+
+    let lut_bb = build_fp8_dec_bb_lut();
+    let d_lut_bb = check_cu_wpcs("alloc gc lut", DeviceBuf::alloc(256usize * 4usize));
+    let _ = check_cu_wpcs("up gc lut", d_lut_bb.upload_u32(&lut_bb));
+
+    let mut lay_t: Vec<Vec<Vec<u32>>> = Vec::with_capacity(WPCS_LAYER_NUM_TILES);
+    // Tile 0: q_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.q_w]);
+        let d_w = check_cu_wpcs("alloc gc q", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up gc q", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        Vec::push(&mut lay_t, wpcs_gather_cosets_u32_gpu(ctx, wpcs_funcs, &d_code, q_idx0))
+    };
+    // Tile 1: k_proj || v_proj
+    {
+        let wk = safetensors_copy_u32(&w.tensors[ly.k_w]);
+        let wv = safetensors_copy_u32(&w.tensors[ly.v_w]);
+        let d_wk = check_cu_wpcs("alloc gc k", DeviceBuf::alloc(wk.len() * 4usize));
+        let d_wv = check_cu_wpcs("alloc gc v", DeviceBuf::alloc(wv.len() * 4usize));
+        let _ = check_cu_wpcs("up gc k", d_wk.upload_u32(&wk));
+        let _ = check_cu_wpcs("up gc v", d_wv.upload_u32(&wv));
+        wpcs_fill_kv_combined_tile_gpu(wpcs_funcs, &d_wk, &d_wv, &d_lut_bb, &d_poly);
+        let _ = d_wk.free(); let _ = d_wv.free();
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        Vec::push(&mut lay_t, wpcs_gather_cosets_u32_gpu(ctx, wpcs_funcs, &d_code, q_idx0))
+    };
+    // Tile 2: o_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.o_w]);
+        let d_w = check_cu_wpcs("alloc gc o", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up gc o", d_w.upload_u32(&wp));
+        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_HIDDEN, 4096usize, 0usize, 4usize, m_len);
+        let _ = d_w.free();
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        Vec::push(&mut lay_t, wpcs_gather_cosets_u32_gpu(ctx, wpcs_funcs, &d_code, q_idx0))
+    };
+    // Tiles 3..18: gate_proj, up_proj
+    let w_gu = Vec::from_array([ly.gate_w, ly.up_w]);
+    for(0..2usize) { gi =>
+        let wp = safetensors_copy_u32(&w.tensors[w_gu[gi]]);
+        let d_w = check_cu_wpcs("alloc gc gu", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up gc gu", d_w.upload_u32(&wp));
+        for(0..4usize) { b =>
+            for(0..2usize) { h =>
+                wpcs_fill_fp8_half_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_INTER, QWEN_HIDDEN, b, h);
+                wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+                Vec::push(&mut lay_t, wpcs_gather_cosets_u32_gpu(ctx, wpcs_funcs, &d_code, q_idx0))
+            }
+        };
+        let _ = d_w.free();
+    };
+    // Tiles 19..23: down_proj
+    {
+        let wp = safetensors_copy_u32(&w.tensors[ly.down_w]);
+        let d_w = check_cu_wpcs("alloc gc dn", DeviceBuf::alloc(wp.len() * 4usize));
+        let _ = check_cu_wpcs("up gc dn", d_w.upload_u32(&wp));
+        for(0..5usize) { dg =>
+            let blk_start = dg * 4usize;
+            let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
+            wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_INTER, 4096usize, blk_start, n_in, m_len);
+            wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+            Vec::push(&mut lay_t, wpcs_gather_cosets_u32_gpu(ctx, wpcs_funcs, &d_code, q_idx0))
+        };
+        let _ = d_w.free();
+    };
+    let _ = d_lut_bb.free();
+
+    // 38 LM-Head tiles
+    let (bf16_lut_bb, _) = build_bf16_q10_luts();
+    let d_bf16_lut = check_cu_wpcs("alloc gc bflut", DeviceBuf::alloc(65536usize * 4usize));
+    let _ = check_cu_wpcs("up gc bflut", d_bf16_lut.upload_u32(&bf16_lut_bb));
+    let d_chunk = check_cu_wpcs("alloc gc lmchk", DeviceBuf::alloc(WPCS_LM_TILE_ROWS * QWEN_HIDDEN * 2usize));
+    let lm_t = &w.tensors[idx.lm_head_w];
+    let mut lm_t_c: Vec<Vec<Vec<u32>>> = Vec::with_capacity(WPCS_LM_NUM_TILES);
+    for(0..WPCS_LM_NUM_TILES) { t =>
+        wpcs_fill_lmhead_tile_gpu(wpcs_funcs, lm_t, &d_chunk, &d_bf16_lut, &d_poly, t);
+        wpcs_ntt_u32_gpu(pcs_funcs, wpcs_funcs, &d_poly, &d_code, &d_tw26, 24usize);
+        Vec::push(&mut lm_t_c, wpcs_gather_cosets_u32_gpu(ctx, wpcs_funcs, &d_code, q_idx0))
+    };
+    let _ = d_chunk.free(); let _ = d_bf16_lut.free();
+    let _ = d_poly.free(); let _ = d_code.free(); let _ = d_tw26.free();
+
+    // Transpose [tile][qi][4] -> [qi][tile][4]
+    let mut layer_cosets: Vec<Vec<Vec<u32>>> = Vec::with_capacity(q_cnt);
+    let mut lm_cosets: Vec<Vec<Vec<u32>>> = Vec::with_capacity(q_cnt);
+    for(0..q_cnt) { qi =>
+        let mut lt: Vec<Vec<u32>> = Vec::with_capacity(WPCS_LAYER_NUM_TILES);
+        for(0..WPCS_LAYER_NUM_TILES) { t => Vec::push(&mut lt, lay_t[t][qi].clone()) };
+        Vec::push(&mut layer_cosets, lt);
+        let mut lmt: Vec<Vec<u32>> = Vec::with_capacity(WPCS_LM_NUM_TILES);
+        for(0..WPCS_LM_NUM_TILES) { t => Vec::push(&mut lmt, lm_t_c[t][qi].clone()) };
+        Vec::push(&mut lm_cosets, lmt)
+    };
+    (layer_cosets, lm_cosets)
+}
+
+// Gather Layer-0 paths from a depth-24 `d_tree` and build its canonical deduplicated `MerkleMultiProof`!
+pub fn wpcs_build_layer0_mproof_gpu(
+    ctx: &CudaCtx,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    d_tree: &DeviceBuf,
+    cap: &Vec<Digest256>,
+    q_idx_u32: &Vec<u32>,
+) -> MerkleMultiProof / {Console, Process} {
+    let m_len = 16777216usize;
+    let depth = 24usize;
+    let path_len = depth - merkle_cap_bits(depth);
+    let paths = wpcs_gather_paths_only_gpu(ctx, wpcs_funcs, d_tree, m_len, path_len, q_idx_u32);
+    let mut q_usize = Vec::with_capacity(q_idx_u32.len());
+    for(0..q_idx_u32.len()) { i => Vec::push(&mut q_usize, q_idx_u32[i] as usize) };
+    merkle_multiproof_build_from_cap_paths(&q_usize, depth, &paths, cap)
+}
+
+// Verify Layer-0 deduplicated Merkle multi-proofs for BOTH the 24-tile Layer tree AND the 38-tile LM-Head tree,
+// AND return the 64 combined Layer-0 BB4 cosets `sum_{g=0}^{16} alpha_g[g] * group_coset[g]`!
+pub fn wpcs_verify_layer0_and_combine_cpu(
+    expected_layer_root: &Digest256,
+    expected_lm_root: &Digest256,
+    specs: &Vec<WpcsGroupSpec>,
+    alpha_g: &Vec<BB4>,
+    q_idx0: &Vec<usize>,
+    layer0_layer_cosets: &Vec<Vec<Vec<u32>>>,
+    layer0_layer_mproof: &MerkleMultiProof,
+    layer0_lm_cosets: &Vec<Vec<Vec<u32>>>,
+    layer0_lm_mproof: &MerkleMultiProof,
+) -> Option<Vec<Vec<BB4>>> {
+    let q = q_idx0.len();
+    if(specs.len() != WPCS_LAYER_NUM_GROUPS or { alpha_g.len() != WPCS_LAYER_NUM_GROUPS }
+        or { layer0_layer_cosets.len() != q } or { layer0_lm_cosets.len() != q }) {
+        return(None, @wpcs_verify_layer0_and_combine_cpu)
+    };
+    let mut lay_leaves: Vec<Digest256> = Vec::with_capacity(q);
+    let mut lm_leaves: Vec<Digest256> = Vec::with_capacity(q);
+    for(0..q) { qi =>
+        if(layer0_layer_cosets[qi].len() != WPCS_LAYER_NUM_TILES
+            or { layer0_lm_cosets[qi].len() != WPCS_LM_NUM_TILES }) {
+            return(None, @wpcs_verify_layer0_and_combine_cpu)
+        };
+        for(0..WPCS_LAYER_NUM_TILES) { t =>
+            if(layer0_layer_cosets[qi][t].len() != 4usize) { return(None, @wpcs_verify_layer0_and_combine_cpu) };
+            for(0..4usize) { j => if(not(bb_is_canonical(layer0_layer_cosets[qi][t][j]))) { return(None, @wpcs_verify_layer0_and_combine_cpu) }; }
+        };
+        for(0..WPCS_LM_NUM_TILES) { t =>
+            if(layer0_lm_cosets[qi][t].len() != 4usize) { return(None, @wpcs_verify_layer0_and_combine_cpu) };
+            for(0..4usize) { j => if(not(bb_is_canonical(layer0_lm_cosets[qi][t][j]))) { return(None, @wpcs_verify_layer0_and_combine_cpu) }; }
+        };
+        Vec::push(&mut lay_leaves, wpcs_hash_multitile_leaf_cpu(&layer0_layer_cosets[qi]));
+        Vec::push(&mut lm_leaves, wpcs_hash_multitile_leaf_cpu(&layer0_lm_cosets[qi]))
+    };
+    if(not(merkle_multiproof_verify_cpu(expected_layer_root, q_idx0, &lay_leaves, 24usize, layer0_layer_mproof))) {
+        return(None, @wpcs_verify_layer0_and_combine_cpu)
+    };
+    if(not(merkle_multiproof_verify_cpu(expected_lm_root, q_idx0, &lm_leaves, 24usize, layer0_lm_mproof))) {
+        return(None, @wpcs_verify_layer0_and_combine_cpu)
+    };
+
+    // Combine all 17 groups into Layer-0 BB4 cosets `[q][4]`!
+    let mut combined: Vec<Vec<BB4>> = Vec::with_capacity(q);
+    for(0..q) { qi =>
+        let mut y0 = bb4_zero(); let mut y1 = bb4_zero();
+        let mut y2 = bb4_zero(); let mut y3 = bb4_zero();
+        for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+            let sp = &specs[g];
+            let ag = alpha_g[g];
+            let n_t = sp.tile_weights.len();
+            for(0..n_t) { ti =>
+                let wt = bb4_mul(ag, sp.tile_weights[ti]);
+                let c4 = if(sp.is_lm) { &layer0_lm_cosets[qi][ti] } else { &layer0_layer_cosets[qi][sp.tile_start + ti] };
+                y0 = bb4_add(y0, bb4_scale(wt, c4[0]));
+                y1 = bb4_add(y1, bb4_scale(wt, c4[1]));
+                y2 = bb4_add(y2, bb4_scale(wt, c4[2]));
+                y3 = bb4_add(y3, bb4_scale(wt, c4[3]))
+            }
+        };
+        Vec::push(&mut combined, Vec::from_array([y0, y1, y2, y3]))
+    };
+    Some(combined)
+}
+
+// Prove ALL 24 Layer tiles (all 7 projections, 43 blocks) + ALL 38 `lm_head` tiles in ONE SINGLE BaseFold FRI!
 pub fn prove_qwen_layer_weight_pcs_gpu(
     ctx: &CudaCtx,
     pcs_funcs: &BB4PcsGpuFuncs,
@@ -2359,111 +3348,326 @@ pub fn prove_qwen_layer_weight_pcs_gpu(
     session_id: &[u8; 32],
     com_kv: &[u8; 32],
 ) -> QwenLayerWeightPcsProof / {Console, Process} {
-    let ly = &idx.layers[layer];
-    let lut_bb = build_fp8_dec_bb_lut();
-    let d_lut_bb = check_cu_wpcs("alloc pwpcs lut", DeviceBuf::alloc(256usize * 4usize));
-    let _ = check_cu_wpcs("up pwpcs lut", d_lut_bb.upload_u32(&lut_bb));
-
-    let mut layer_17_roots: Vec<Digest256> = Vec::with_capacity(WPCS_LAYER_NUM_ROOTS);
-    let mut proj_openings: Vec<PublicWeightPcsProof> = Vec::with_capacity(WPCS_LAYER_NUM_ROOTS);
-
-    // Helper closure-free loop over projections 0..3 (q, k, v, o)
-    let w_idxs4 = Vec::from_array([ly.q_w, ly.k_w, ly.v_w, ly.o_w]);
-    let ms4 = Vec::from_array([QWEN_HIDDEN, QWEN_KV_DIM, QWEN_KV_DIM, QWEN_HIDDEN]);
-    let mpads4 = Vec::from_array([4096usize, 512usize, 512usize, 4096usize]);
-    let tvars4 = Vec::from_array([24usize, 22usize, 22usize, 24usize]);
-    for(0..4usize) { pid =>
-        let wp = safetensors_copy_u32(&w.tensors[w_idxs4[pid]]);
-        let d_w = check_cu_wpcs("alloc pw4", DeviceBuf::alloc(wp.len() * 4usize));
-        let _ = check_cu_wpcs("up pw4", d_w.upload_u32(&wp));
-        let tv = tvars4[pid];
-        let tile_len = int_shl(1u64, tv as u64) as usize;
-        let d_poly = check_cu_wpcs("alloc ppoly4", DeviceBuf::alloc(tile_len * 4usize));
-        wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, ms4[pid], QWEN_HIDDEN, mpads4[pid], 0usize, 4usize, tile_len);
-        let _ = d_w.free();
-
-        let extra_z = tv == 22usize;
-        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(4);
-        for(0..4usize) { b => Vec::push(&mut pts, wpcs_make_4blk_point(&proj_r_cols[pid][b], &proj_r_rows[pid][b], b, extra_z)) };
-        let mut tr = Transcript31::new("QUOD_WPCS_PROJ_V1");
-        tr.absorb_bytes32("sid", session_id); tr.absorb_bytes32("ckv", com_kv);
-        tr.absorb_u64("ly", layer as u64); tr.absorb_u64("slot", pid as u64);
-        let (rt, pf) = wpcs_open_1tile_fp8_gpu(ctx, pcs_funcs, wpcs_funcs, &d_poly, tv, &pts, &proj_evals[pid], q_queries, &mut tr);
-        let _ = d_poly.free();
-        Vec::push(&mut layer_17_roots, rt);
-        Vec::push(&mut proj_openings, pf)
+    let specs = match(wpcs_build_17_group_specs(proj_r_rows, proj_r_cols, proj_evals, lm_r_row, lm_r_col, lm_eval)) {
+        Some(s) => s,
+        None => eprintln("[weight_pcs] Invalid 17-group specs in prove_qwen_layer_weight_pcs_gpu!"); exit(85i32)
     };
-
-    // Projections 4 (gate_proj) and 5 (up_proj): 4 blocks each -> 8 openings (slots 4..11)
-    let w_gu = Vec::from_array([ly.gate_w, ly.up_w]);
-    for(0..2usize) { gi =>
-        let pid = 4usize + gi;
-        let wp = safetensors_copy_u32(&w.tensors[w_gu[gi]]);
-        let d_w = check_cu_wpcs("alloc pw gu", DeviceBuf::alloc(wp.len() * 4usize));
-        let _ = check_cu_wpcs("up pw gu", d_w.upload_u32(&wp));
-        for(0..4usize) { b =>
-            let slot = 4usize + gi * 4usize + b;
-            let mut tr = Transcript31::new("QUOD_WPCS_PROJ_V1");
-            tr.absorb_bytes32("sid", session_id); tr.absorb_bytes32("ckv", com_kv);
-            tr.absorb_u64("ly", layer as u64); tr.absorb_u64("slot", slot as u64);
-            let (rt, pf) = wpcs_open_2tile_gate_up_blk_gpu(
-                ctx, pcs_funcs, wpcs_funcs, &d_w, &d_lut_bb, QWEN_INTER, QWEN_HIDDEN, b,
-                &proj_r_rows[pid][b], &proj_r_cols[pid][b], proj_evals[pid][b], q_queries, &mut tr
-            );
-            Vec::push(&mut layer_17_roots, rt);
-            Vec::push(&mut proj_openings, pf)
-        };
-        let _ = d_w.free();
+    let mut tr = Transcript31::new("QUOD_WPCS_UNIFIED_V2");
+    tr.absorb_bytes32("sid", session_id);
+    tr.absorb_bytes32("ckv", com_kv);
+    tr.absorb_u64("ly", layer as u64);
+    for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+        let sp = &specs[g];
+        tr.absorb_u64("gn", sp.pts.len() as u64);
+        for(0..sp.pts.len()) { t =>
+            tr.absorb_bb4_vec("gpt", &sp.pts[t]);
+            tr.absorb_bb4("gev", sp.evals[t])
+        }
     };
+    let lam = tr.squeeze_bb4("uwp_lam");
+    let beta = tr.squeeze_bb4("uwp_beta");
+    let mut beta_g = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+    let mut bp = bb4_one();
+    for(0..WPCS_LAYER_NUM_GROUPS) { _ => Vec::push(&mut beta_g, bp); bp = bb4_mul(bp, beta) };
 
-    // Projection 6 (down_proj): 19 blocks -> 5 tiles of <=4 blocks each (slots 12..16)
-    {
-        let wp = safetensors_copy_u32(&w.tensors[ly.down_w]);
-        let d_w = check_cu_wpcs("alloc pw dn", DeviceBuf::alloc(wp.len() * 4usize));
-        let _ = check_cu_wpcs("up pw dn", d_w.upload_u32(&wp));
-        let d_poly = check_cu_wpcs("alloc ppoly dn", DeviceBuf::alloc(16777216usize * 4usize));
-        for(0..5usize) { g =>
-            let blk_start = g * 4usize;
-            let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
-            wpcs_fill_fp8_4blk_tile_gpu(wpcs_funcs, &d_w, &d_lut_bb, &d_poly, QWEN_HIDDEN, QWEN_INTER, 4096usize, blk_start, n_in, 16777216usize);
-            let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(n_in);
-            let mut evs: Vec<BB4> = Vec::with_capacity(n_in);
-            for(0..n_in) { bi =>
-                let b = blk_start + bi;
-                Vec::push(&mut pts, wpcs_make_4blk_point(&proj_r_cols[6][b], &proj_r_rows[6][b], bi, false));
-                Vec::push(&mut evs, proj_evals[6][b])
+    // ---- PHASE 1: 24-Round Batched Sumcheck across all 17 groups -> common point z & 17 scalars u_g ----
+    let d_sc_out = check_cu_wpcs("alloc uwp sc", DeviceBuf::alloc(256usize * 48usize));
+    let mut phase1_sc_rounds = Vec::with_capacity(72);
+    let mut z_chals = Vec::with_capacity(24);
+
+    // Round 0 (streaming)
+    let (r0_s0, r0_s1, r0_s2, d_P_lm) = wpcs_phase1_round0_gpu(
+        ctx, pcs_funcs, wpcs_funcs, w, idx, layer, &specs, &beta_g, lam, &d_sc_out
+    );
+    Vec::push(&mut phase1_sc_rounds, r0_s0); Vec::push(&mut phase1_sc_rounds, r0_s1); Vec::push(&mut phase1_sc_rounds, r0_s2);
+    tr.absorb_bb4("p1_s0", r0_s0); tr.absorb_bb4("p1_s1", r0_s1); tr.absorb_bb4("p1_s2", r0_s2);
+    let z0 = tr.squeeze_bb4("uwp_z");
+    Vec::push(&mut z_chals, z0);
+
+    // Fold Round 0 -> 17 GPU buffers of length 2^23
+    let mut p_bufs = wpcs_phase1_fold_round0_gpu(ctx, pcs_funcs, wpcs_funcs, w, idx, layer, &specs, z0, d_P_lm);
+    let mut p_cpu: Vec<Vec<BB4>> = Vec::new();
+    let mut on_cpu = false;
+
+    for(1..24usize) { round =>
+        let cur_len = int_shl(1u64, (24usize - round) as u64) as usize;
+        let half = cur_len / 2usize;
+        if(not(on_cpu) and { cur_len <= 1024usize }) {
+            let _ = check_cu_wpcs("sync uwp p1 cpu", ctx.sync());
+            for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+                Vec::push(&mut p_cpu, download_bb4_vec(&p_bufs[g], cur_len))
             };
-            let slot = 12usize + g;
-            let mut tr = Transcript31::new("QUOD_WPCS_PROJ_V1");
-            tr.absorb_bytes32("sid", session_id); tr.absorb_bytes32("ckv", com_kv);
-            tr.absorb_u64("ly", layer as u64); tr.absorb_u64("slot", slot as u64);
-            let (rt, pf) = wpcs_open_1tile_fp8_gpu(ctx, pcs_funcs, wpcs_funcs, &d_poly, 24usize, &pts, &evs, q_queries, &mut tr);
-            Vec::push(&mut layer_17_roots, rt);
-            Vec::push(&mut proj_openings, pf)
+            while({ p_bufs.len() > 0usize }) {
+                match(Vec::pop(&mut p_bufs)) { Some(b) => { let _ = b.free(); }, None => () }
+            };
+            on_cpu = true
         };
-        let _ = d_poly.free(); let _ = d_w.free();
-    };
-    let _ = d_lut_bb.free();
 
-    // Full 152,064 x 3584 `lm_head` opening!
-    let mut tr_lm = Transcript31::new("QUOD_WPCS_LMHEAD_V1");
-    tr_lm.absorb_bytes32("sid", session_id); tr_lm.absorb_bytes32("ckv", com_kv);
-    let (_lm_root, lm_opening) = prove_qwen_lmhead_weight_pcs_gpu(
-        ctx, pcs_funcs, wpcs_funcs, w, idx, lm_r_row, lm_r_col, lm_eval, q_queries, &mut tr_lm
+        let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+        if(on_cpu) {
+            for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+                let eg = wpcs_build_group_eq_suffix_cpu(&specs[g].pts, round, &z_chals, lam);
+                let fg = &p_cpu[g];
+                let mut k0 = bb4_zero(); let mut k1 = bb4_zero(); let mut k2 = bb4_zero();
+                for(0..half) { j =>
+                    let f0 = fg[2 * j]; let f1 = fg[2 * j + 1];
+                    let e0 = eg[2 * j]; let e1 = eg[2 * j + 1];
+                    let f2 = bb4_sub(bb4_add(f1, f1), f0);
+                    let e2 = bb4_sub(bb4_add(e1, e1), e0);
+                    k0 = bb4_add(k0, bb4_mul(f0, e0));
+                    k1 = bb4_add(k1, bb4_mul(f1, e1));
+                    k2 = bb4_add(k2, bb4_mul(f2, e2))
+                };
+                s0 = bb4_add(s0, bb4_mul(beta_g[g], k0));
+                s1 = bb4_add(s1, bb4_mul(beta_g[g], k1));
+                s2 = bb4_add(s2, bb4_mul(beta_g[g], k2))
+            }
+        } else {
+            for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+                let sp = &specs[g];
+                let d_E = wpcs_build_group_eq_suffix_gpu(ctx, pcs_funcs, &sp.pts, round, &z_chals, lam);
+                let (k0, k1, k2) = wpcs_sc2_round_gpu(ctx, pcs_funcs, &p_bufs[g], &d_E, &d_sc_out, half);
+                let _ = d_E.free();
+                s0 = bb4_add(s0, bb4_mul(beta_g[g], k0));
+                s1 = bb4_add(s1, bb4_mul(beta_g[g], k1));
+                s2 = bb4_add(s2, bb4_mul(beta_g[g], k2))
+            }
+        };
+
+        Vec::push(&mut phase1_sc_rounds, s0); Vec::push(&mut phase1_sc_rounds, s1); Vec::push(&mut phase1_sc_rounds, s2);
+        tr.absorb_bb4("p1_s0", s0); tr.absorb_bb4("p1_s1", s1); tr.absorb_bb4("p1_s2", s2);
+        let zr = tr.squeeze_bb4("uwp_z");
+        Vec::push(&mut z_chals, zr);
+
+        if(on_cpu) {
+            for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+                let fg = &p_cpu[g];
+                let mut nf = Vec::with_capacity(half);
+                for(0..half) { j =>
+                    Vec::push(&mut nf, bb4_add(fg[2 * j], bb4_mul(zr, bb4_sub(fg[2 * j + 1], fg[2 * j]))))
+                };
+                p_cpu[g] = nf
+            }
+        } else {
+            let mut nxt_bufs: Vec<DeviceBuf> = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+            for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+                let d_nf = check_cu_wpcs("alloc uwp nf", DeviceBuf::alloc(half * 16usize));
+                wpcs_fold_lsb_gpu(pcs_funcs, &p_bufs[g], &d_nf, half, zr);
+                Vec::push(&mut nxt_bufs, d_nf)
+            };
+            let _ = check_cu_wpcs("sync uwp fold", ctx.sync());
+            while({ p_bufs.len() > 0usize }) {
+                match(Vec::pop(&mut p_bufs)) { Some(b) => { let _ = b.free(); }, None => () }
+            };
+            p_bufs = nxt_bufs
+        }
+    };
+
+    let mut phase1_evals = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+    for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+        let ug = p_cpu[g][0];
+        Vec::push(&mut phase1_evals, ug);
+        tr.absorb_bb4("uwp_u", ug)
+    };
+    let alpha = tr.squeeze_bb4("uwp_alpha");
+    let mut alpha_g = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+    let mut ap_cur = bb4_one();
+    for(0..WPCS_LAYER_NUM_GROUPS) { _ => Vec::push(&mut alpha_g, ap_cur); ap_cur = bb4_mul(ap_cur, alpha) };
+
+    // ---- PHASE 2: ONE SINGLE BaseFold FRI over combined Q (24 layer tiles + 38 lm_head tiles!) ----
+    let m_len = 16777216usize;
+    let n_code = 67108864usize;
+    let block = 256u32;
+    let d_Q_bb4 = check_cu_wpcs("alloc uwp Q", DeviceBuf::alloc(m_len * 16usize));
+    let d_Q_code = check_cu_wpcs("alloc uwp Qc", DeviceBuf::alloc(n_code * 16usize));
+    {
+        let gm = ((m_len as u32) + block - 1u32) / block;
+        let gn = ((n_code as u32) + block - 1u32) / block;
+        let mut zq = Vec::from_array([d_Q_bb4.dptr(), m_len as u64]);
+        let _ = check_cu_wpcs("zero uwp Q", unsafe { pcs_funcs.zero_fn.launch_1d(gm, block, 0u32, &mut zq) });
+        let mut zc = Vec::from_array([d_Q_code.dptr(), n_code as u64]);
+        let _ = check_cu_wpcs("zero uwp Qc", unsafe { pcs_funcs.zero_fn.launch_1d(gn, block, 0u32, &mut zc) });
+    };
+
+    let (d_tree_layer, root_layer, cap_layer, d_tree_lm, root_lm, cap_lm) = wpcs_accum_q_and_trees_gpu(
+        ctx, pcs_funcs, wpcs_funcs, w, idx, layer, &specs, &alpha_g, &d_Q_bb4, &d_Q_code
+    );
+    tr.absorb_digest("uwp_rlay", &root_layer);
+    tr.absorb_digest("uwp_rlm", &root_lm);
+
+    // Run 24-round Phase 2 BaseFold Sumcheck + 11-layer Radix-4 FRI folding!
+    let n_layers = 11usize; // (24 - 2) / 2 = 11 folded rounds (s = 0..11 -> rem_vars = 2)
+    let mut d_p = d_Q_bb4;
+    let mut d_e = build_bb4_eq_table_gpu(pcs_funcs, &z_chals);
+    let mut p2_cpu: Vec<BB4> = Vec::new();
+    let mut e2_cpu: Vec<BB4> = Vec::new();
+    let mut p2_on_cpu = false;
+    let mut phase2_sc_rounds = Vec::with_capacity(72);
+    let mut a_chals = Vec::with_capacity(24);
+    let mut layer_codes: Vec<DeviceBuf> = Vec::new();
+    let mut layer_trees: Vec<DeviceBuf> = Vec::new();
+    let mut layer_roots: Vec<Digest256> = Vec::with_capacity(n_layers);
+    let mut layer_caps: Vec<Vec<Digest256>> = Vec::with_capacity(n_layers);
+    let mut cur_len = m_len;
+
+    for(0..n_layers) { s =>
+        let cur_log_n = 26usize - 2usize * s;
+        if(not(p2_on_cpu) and { cur_len <= 1024usize }) {
+            let _ = check_cu_wpcs("sync uwp p2 cpu", ctx.sync());
+            p2_cpu = download_bb4_vec(&d_p, cur_len);
+            e2_cpu = download_bb4_vec(&d_e, cur_len);
+            p2_on_cpu = true
+        };
+        let mut a0 = bb4_zero(); let mut a1 = bb4_zero();
+        for(0..2usize) { sub =>
+            let half = cur_len / 2usize;
+            let (s0, s1, s2) = if(p2_on_cpu) {
+                let mut k0 = bb4_zero(); let mut k1 = bb4_zero(); let mut k2 = bb4_zero();
+                for(0..half) { j =>
+                    let f0 = p2_cpu[2 * j]; let f1 = p2_cpu[2 * j + 1];
+                    let e0 = e2_cpu[2 * j]; let e1 = e2_cpu[2 * j + 1];
+                    let f2 = bb4_sub(bb4_add(f1, f1), f0);
+                    let e2 = bb4_sub(bb4_add(e1, e1), e0);
+                    k0 = bb4_add(k0, bb4_mul(f0, e0)); k1 = bb4_add(k1, bb4_mul(f1, e1)); k2 = bb4_add(k2, bb4_mul(f2, e2))
+                };
+                (k0, k1, k2)
+            } else {
+                wpcs_sc2_round_gpu(ctx, pcs_funcs, &d_p, &d_e, &d_sc_out, half)
+            };
+            Vec::push(&mut phase2_sc_rounds, s0); Vec::push(&mut phase2_sc_rounds, s1); Vec::push(&mut phase2_sc_rounds, s2);
+            tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+            let ch = tr.squeeze_bb4("uwp_a");
+            Vec::push(&mut a_chals, ch);
+            if(sub == 0usize) { a0 = ch } else { a1 = ch };
+            if(p2_on_cpu) {
+                let mut np = Vec::with_capacity(half); let mut ne = Vec::with_capacity(half);
+                for(0..half) { j =>
+                    Vec::push(&mut np, bb4_add(p2_cpu[2 * j], bb4_mul(ch, bb4_sub(p2_cpu[2 * j + 1], p2_cpu[2 * j]))));
+                    Vec::push(&mut ne, bb4_add(e2_cpu[2 * j], bb4_mul(ch, bb4_sub(e2_cpu[2 * j + 1], e2_cpu[2 * j]))))
+                };
+                p2_cpu = np; e2_cpu = ne
+            } else {
+                let d_np = check_cu_wpcs("alloc uwp p2 np", DeviceBuf::alloc(half * 16usize));
+                let d_ne = check_cu_wpcs("alloc uwp p2 ne", DeviceBuf::alloc(half * 16usize));
+                wpcs_fold_lsb_gpu(pcs_funcs, &d_p, &d_np, half, ch);
+                wpcs_fold_lsb_gpu(pcs_funcs, &d_e, &d_ne, half, ch);
+                let _ = check_cu_wpcs("sync uwp p2 fold", ctx.sync());
+                let _ = d_p.free(); let _ = d_e.free();
+                d_p = d_np; d_e = d_ne
+            };
+            cur_len = half
+        };
+
+        if(s + 1usize < n_layers) {
+            let in_ptr = if(s == 0usize) { d_Q_code.dptr() } else { layer_codes[s - 1usize].dptr() };
+            let next_log_n = cur_log_n - 2usize;
+            let n_cosets = int_shl(1u64, next_log_n as u64) as usize;
+            let w_cur = bb_root_of_unity(cur_log_n);
+            let inv_w = bb_inv(w_cur);
+            let inv_g = bb_inv(bb_canon_coset_g(cur_log_n));
+            let j_root = bb_pow(w_cur, int_shl(1u64, (cur_log_n - 2usize) as u64));
+            let inv_j = bb_inv(j_root);
+
+            let d_next_code = check_cu_wpcs("alloc uwp nc", DeviceBuf::alloc(n_cosets * 16usize));
+            let cgrid = ((n_cosets as u32) + block - 1u32) / block;
+            let mut f4p = Vec::from_array([
+                in_ptr, d_next_code.dptr(), n_cosets as u64, next_log_n as u64,
+                inv_g as u64, inv_w as u64, inv_j as u64,
+                a0.c0 as u64, a0.c1 as u64, a0.c2 as u64, a0.c3 as u64,
+                a1.c0 as u64, a1.c1 as u64, a1.c2 as u64, a1.c3 as u64,
+                0u64,
+            ]);
+            let _ = check_cu_wpcs("launch uwp fold4", unsafe { pcs_funcs.fold4_fn.launch_1d(cgrid, block, 0u32, &mut f4p) });
+            let (d_ntree, nroot, ncap) = wpcs_build_bb4_merkle4_gpu(ctx, pcs_funcs, &d_next_code, n_cosets);
+            tr.absorb_digest("uwp_lr", &nroot);
+            Vec::push(&mut layer_roots, nroot);
+            Vec::push(&mut layer_caps, ncap);
+            Vec::push(&mut layer_codes, d_next_code);
+            Vec::push(&mut layer_trees, d_ntree)
+        };
+    };
+    let _ = d_p.free(); let _ = d_e.free(); let _ = d_Q_code.free(); let _ = d_sc_out.free();
+
+    let final_poly = p2_cpu.clone();
+    tr.absorb_bb4_vec("uwp_fp", &final_poly);
+    for(0..2usize) { _ =>
+        let half = p2_cpu.len() / 2usize;
+        let mut s0 = bb4_zero(); let mut s1 = bb4_zero(); let mut s2 = bb4_zero();
+        for(0..half) { j =>
+            let f0 = p2_cpu[2 * j]; let f1 = p2_cpu[2 * j + 1];
+            let e0 = e2_cpu[2 * j]; let e1 = e2_cpu[2 * j + 1];
+            let f2 = bb4_sub(bb4_add(f1, f1), f0);
+            let e2 = bb4_sub(bb4_add(e1, e1), e0);
+            s0 = bb4_add(s0, bb4_mul(f0, e0)); s1 = bb4_add(s1, bb4_mul(f1, e1)); s2 = bb4_add(s2, bb4_mul(f2, e2))
+        };
+        Vec::push(&mut phase2_sc_rounds, s0); Vec::push(&mut phase2_sc_rounds, s1); Vec::push(&mut phase2_sc_rounds, s2);
+        tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+        let ch = tr.squeeze_bb4("uwp_a");
+        Vec::push(&mut a_chals, ch);
+        let mut np = Vec::with_capacity(half); let mut ne = Vec::with_capacity(half);
+        for(0..half) { j =>
+            Vec::push(&mut np, bb4_add(p2_cpu[2 * j], bb4_mul(ch, bb4_sub(p2_cpu[2 * j + 1], p2_cpu[2 * j]))));
+            Vec::push(&mut ne, bb4_add(e2_cpu[2 * j], bb4_mul(ch, bb4_sub(e2_cpu[2 * j + 1], e2_cpu[2 * j]))))
+        };
+        p2_cpu = np; e2_cpu = ne
+    };
+
+    // ---- QUERY PHASE: q_queries (>= 64) with Canonical Deduplicated Merkle Multi-Proofs! ----
+    let mut q_idx0_u32 = Vec::with_capacity(q_queries);
+    for(0..q_queries) { _ => Vec::push(&mut q_idx0_u32, tr.squeeze_usize("uwp_q", m_len) as u32) };
+
+    let layer0_layer_mproof = wpcs_build_layer0_mproof_gpu(ctx, wpcs_funcs, &d_tree_layer, &cap_layer, &q_idx0_u32);
+    let layer0_lm_mproof = wpcs_build_layer0_mproof_gpu(ctx, wpcs_funcs, &d_tree_lm, &cap_lm, &q_idx0_u32);
+    let _ = d_tree_layer.free(); let _ = d_tree_lm.free();
+
+    let mut cur_q = q_idx0_u32.clone();
+    let mut fri_cosets: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(n_layers - 1usize);
+    let mut fri_mproofs: Vec<MerkleMultiProof> = Vec::with_capacity(n_layers - 1usize);
+    for(0..n_layers) { s =>
+        if(s > 0usize) {
+            let l_log_n = 26usize - 2usize * s;
+            let depth = l_log_n - 2usize;
+            let l_leaves = int_shl(1u64, depth as u64) as usize;
+            let path_len = depth - merkle_cap_bits(depth);
+            let (cs, ps) = wpcs_gather_bb4_queries_gpu(ctx, pcs_funcs, &layer_codes[s - 1usize], &layer_trees[s - 1usize], l_leaves, path_len, &cur_q);
+            let mut q_us = Vec::with_capacity(q_queries);
+            for(0..q_queries) { qi => Vec::push(&mut q_us, cur_q[qi] as usize) };
+            let mp = merkle_multiproof_build_from_cap_paths(&q_us, depth, &ps, &layer_caps[s - 1usize]);
+            Vec::push(&mut fri_cosets, cs);
+            Vec::push(&mut fri_mproofs, mp)
+        };
+        for(0..q_queries) { qi => cur_q[qi] = int_shr(cur_q[qi], 2u32) }
+    };
+    while({ layer_codes.len() > 0usize }) { match(Vec::pop(&mut layer_codes)) { Some(b) => { let _ = b.free(); }, None => () } };
+    while({ layer_trees.len() > 0usize }) { match(Vec::pop(&mut layer_trees)) { Some(b) => { let _ = b.free(); }, None => () } };
+
+    // Pass 2: Gather Layer-0 cosets for all 24 layer tiles + 38 lm_head tiles at `q_idx0_u32`!
+    let (layer0_layer_cosets, layer0_lm_cosets) = wpcs_gather_all_layer0_cosets_gpu(
+        ctx, pcs_funcs, wpcs_funcs, w, idx, layer, &q_idx0_u32
     );
 
     let aux = extract_qwen_layer_aux_weights(w, idx, layer);
     QwenLayerWeightPcsProof {
         layer: layer,
-        layer_17_roots: layer_17_roots,
-        proj_openings: proj_openings,
-        lm_head_opening: lm_opening,
+        unified_fri: UnifiedWeightPcsProof {
+            phase1_sc_rounds: phase1_sc_rounds,
+            phase1_evals: phase1_evals,
+            phase2_sc_rounds: phase2_sc_rounds,
+            layer_roots: layer_roots,
+            final_poly: final_poly,
+            layer0_layer_cosets: layer0_layer_cosets,
+            layer0_layer_mproof: layer0_layer_mproof,
+            layer0_lm_cosets: layer0_lm_cosets,
+            layer0_lm_mproof: layer0_lm_mproof,
+            fri_cosets: fri_cosets,
+            fri_mproofs: fri_mproofs,
+        },
         aux_weights: aux,
     }
 }
 
-// TRUE ZERO-WEIGHT-FILE CPU Verifier for ALL 17 Layer Projection PCS Openings + Full `lm_head` PCS Opening + Aux Weights!
-// Takes NO `&QwenWeights` and NO `&QwenModelIdx` — ONLY the ~1.88 KiB `QwenWeightPcsRegistry`!
+// TRUE ZERO-WEIGHT-FILE CPU Verifier for ONE SINGLE UNIFIED Weight PCS FRI (ALL 24 Layer Tiles + ALL 38 LM-Head Tiles + Aux Weights)!
+// Takes NO `&QwenWeights` and NO `&QwenModelIdx` — ONLY the 1,896 B `QwenWeightPcsRegistry`!
 pub fn verify_qwen_layer_weight_pcs_cpu(
     reg: &QwenWeightPcsRegistry,
     layer: usize,
@@ -2482,17 +3686,10 @@ pub fn verify_qwen_layer_weight_pcs_cpu(
         or { layer >= reg.layer_wpcs_roots.len() }
         or { layer >= reg.layer_aux_digests.len() }
         or { wpcs_proof.layer != layer }
-        or { wpcs_proof.layer_17_roots.len() != WPCS_LAYER_NUM_ROOTS }
-        or { wpcs_proof.proj_openings.len() != WPCS_LAYER_NUM_ROOTS }
-        or { proj_r_rows.len() != 7usize } or { proj_r_cols.len() != 7usize } or { proj_evals.len() != 7usize }) {
+        or { q_queries < MIN_FRI_QUERIES }) {
         return(false, @verify_qwen_layer_weight_pcs_cpu)
     };
-    // 1. Verify the 17 layer PCS roots match `reg.layer_wpcs_roots[layer]`!
-    let comp_lroot = hash_layer_wpcs_17_roots(&wpcs_proof.layer_17_roots);
-    if(not(digest_eq(&comp_lroot, &reg.layer_wpcs_roots[layer]))) {
-        return(false, @verify_qwen_layer_weight_pcs_cpu)
-    };
-    // 2. Verify authenticated BF16 norms/scales/biases + 43 w_blk digests match `reg.layer_aux_digests[layer]` & `reg.final_norm_digest`!
+    // 1. Verify authenticated BF16 norms/scales/biases + 43 w_blk digests match `reg`!
     if(wpcs_proof.aux_weights.layer != layer or { wpcs_proof.aux_weights.w_blk_digests.len() != 43usize }) {
         return(false, @verify_qwen_layer_weight_pcs_cpu)
     };
@@ -2505,89 +3702,218 @@ pub fn verify_qwen_layer_weight_pcs_cpu(
         return(false, @verify_qwen_layer_weight_pcs_cpu)
     };
 
-    // 3. Verify projections 0..3 (q, k, v, o)
-    let tvars4 = Vec::from_array([24usize, 22usize, 22usize, 24usize]);
-    let tw1 = Vec::from_array([bb4_one()]);
-    for(0..4usize) { pid =>
-        if(proj_r_rows[pid].len() != 4usize or { proj_r_cols[pid].len() != 4usize } or { proj_evals[pid].len() != 4usize }) {
-            return(false, @verify_qwen_layer_weight_pcs_cpu)
-        };
-        let tv = tvars4[pid];
-        let extra_z = tv == 22usize;
-        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(4);
-        for(0..4usize) { b => Vec::push(&mut pts, wpcs_make_4blk_point(&proj_r_cols[pid][b], &proj_r_rows[pid][b], b, extra_z)) };
-        let mut tr = Transcript31::new("QUOD_WPCS_PROJ_V1");
-        tr.absorb_bytes32("sid", session_id); tr.absorb_bytes32("ckv", com_kv);
-        tr.absorb_u64("ly", layer as u64); tr.absorb_u64("slot", pid as u64);
-        if(not(public_wpcs_verify_multitile_cpu(
-            &wpcs_proof.layer_17_roots[pid], tv, 1usize, &tw1, &pts, &proj_evals[pid],
-            q_queries, &wpcs_proof.proj_openings[pid], &mut tr
-        ))) {
-            return(false, @verify_qwen_layer_weight_pcs_cpu)
-        };
+    let specs = match(wpcs_build_17_group_specs(proj_r_rows, proj_r_cols, proj_evals, lm_r_row, lm_r_col, lm_eval)) {
+        Some(s) => s,
+        None => return(false, @verify_qwen_layer_weight_pcs_cpu)
     };
-
-    // 4. Verify projections 4 (gate_proj) and 5 (up_proj): 4 blocks each (slots 4..11)
-    for(0..2usize) { gi =>
-        let pid = 4usize + gi;
-        if(proj_r_rows[pid].len() != 4usize or { proj_r_cols[pid].len() != 4usize } or { proj_evals[pid].len() != 4usize }) {
-            return(false, @verify_qwen_layer_weight_pcs_cpu)
-        };
-        for(0..4usize) { b =>
-            if(proj_r_rows[pid][b].len() != 15usize or { proj_r_cols[pid][b].len() != 10usize }) {
-                return(false, @verify_qwen_layer_weight_pcs_cpu)
-            };
-            let w1 = proj_r_rows[pid][b][14];
-            let w0 = bb4_sub(bb4_one(), w1);
-            let tw2 = Vec::from_array([w0, w1]);
-            let mut pt = Vec::with_capacity(24);
-            for(0..10usize) { i => Vec::push(&mut pt, proj_r_cols[pid][b][i]) };
-            for(0..14usize) { i => Vec::push(&mut pt, proj_r_rows[pid][b][i]) };
-            let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pts, pt);
-            let evs = Vec::from_array([proj_evals[pid][b]]);
-            let slot = 4usize + gi * 4usize + b;
-            let mut tr = Transcript31::new("QUOD_WPCS_PROJ_V1");
-            tr.absorb_bytes32("sid", session_id); tr.absorb_bytes32("ckv", com_kv);
-            tr.absorb_u64("ly", layer as u64); tr.absorb_u64("slot", slot as u64);
-            if(not(public_wpcs_verify_multitile_cpu(
-                &wpcs_proof.layer_17_roots[slot], 24usize, 2usize, &tw2, &pts, &evs,
-                q_queries, &wpcs_proof.proj_openings[slot], &mut tr
-            ))) {
+    let p = &wpcs_proof.unified_fri;
+    let n_layers = 11usize;
+    if(p.phase1_sc_rounds.len() != 72usize
+        or { p.phase1_evals.len() != WPCS_LAYER_NUM_GROUPS }
+        or { p.phase2_sc_rounds.len() != 72usize }
+        or { p.layer_roots.len() != n_layers - 1usize }
+        or { p.final_poly.len() != 4usize }
+        or { p.fri_cosets.len() != n_layers - 1usize }
+        or { p.fri_mproofs.len() != n_layers - 1usize }
+        or { not(bb4_vec_is_canonical(&p.phase1_sc_rounds)) }
+        or { not(bb4_vec_is_canonical(&p.phase1_evals)) }
+        or { not(bb4_vec_is_canonical(&p.phase2_sc_rounds)) }
+        or { not(bb4_vec_is_canonical(&p.final_poly)) }) {
+        return(false, @verify_qwen_layer_weight_pcs_cpu)
+    };
+    for(0..(n_layers - 1usize)) { s =>
+        if(p.fri_cosets[s].len() != q_queries) { return(false, @verify_qwen_layer_weight_pcs_cpu) };
+        for(0..q_queries) { qi =>
+            if(p.fri_cosets[s][qi].len() != 4usize or { not(bb4_vec_is_canonical(&p.fri_cosets[s][qi])) }) {
                 return(false, @verify_qwen_layer_weight_pcs_cpu)
             };
         }
     };
 
-    // 5. Verify projection 6 (down_proj): 19 blocks in 5 tiles (slots 12..16)
-    if(proj_r_rows[6].len() != 19usize or { proj_r_cols[6].len() != 19usize } or { proj_evals[6].len() != 19usize }) {
-        return(false, @verify_qwen_layer_weight_pcs_cpu)
+    let mut tr = Transcript31::new("QUOD_WPCS_UNIFIED_V2");
+    tr.absorb_bytes32("sid", session_id);
+    tr.absorb_bytes32("ckv", com_kv);
+    tr.absorb_u64("ly", layer as u64);
+    for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+        let sp = &specs[g];
+        tr.absorb_u64("gn", sp.pts.len() as u64);
+        for(0..sp.pts.len()) { t =>
+            tr.absorb_bb4_vec("gpt", &sp.pts[t]);
+            tr.absorb_bb4("gev", sp.evals[t])
+        }
     };
-    for(0..5usize) { g =>
-        let blk_start = g * 4usize;
-        let n_in = if(blk_start + 4usize <= 19usize) { 4usize } else { 19usize - blk_start };
-        let mut pts: Vec<Vec<BB4>> = Vec::with_capacity(n_in);
-        let mut evs: Vec<BB4> = Vec::with_capacity(n_in);
-        for(0..n_in) { bi =>
-            let b = blk_start + bi;
-            Vec::push(&mut pts, wpcs_make_4blk_point(&proj_r_cols[6][b], &proj_r_rows[6][b], bi, false));
-            Vec::push(&mut evs, proj_evals[6][b])
+    let lam = tr.squeeze_bb4("uwp_lam");
+    let beta = tr.squeeze_bb4("uwp_beta");
+    let mut beta_g = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+    let mut bp = bb4_one();
+    let mut claim1 = bb4_zero();
+    for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+        Vec::push(&mut beta_g, bp);
+        let mut vg = bb4_zero();
+        let mut lp = bb4_one();
+        for(0..specs[g].evals.len()) { t =>
+            vg = bb4_add(vg, bb4_mul(lp, specs[g].evals[t]));
+            lp = bb4_mul(lp, lam)
         };
-        let slot = 12usize + g;
-        let mut tr = Transcript31::new("QUOD_WPCS_PROJ_V1");
-        tr.absorb_bytes32("sid", session_id); tr.absorb_bytes32("ckv", com_kv);
-        tr.absorb_u64("ly", layer as u64); tr.absorb_u64("slot", slot as u64);
-        if(not(public_wpcs_verify_multitile_cpu(
-            &wpcs_proof.layer_17_roots[slot], 24usize, 1usize, &tw1, &pts, &evs,
-            q_queries, &wpcs_proof.proj_openings[slot], &mut tr
-        ))) {
-            return(false, @verify_qwen_layer_weight_pcs_cpu)
-        };
+        claim1 = bb4_add(claim1, bb4_mul(bp, vg));
+        bp = bb4_mul(bp, beta)
     };
 
-    // 6. Verify full 152,064 x 3584 `lm_head` opening against `reg.lm_head_pcs_root`!
-    let mut tr_lm = Transcript31::new("QUOD_WPCS_LMHEAD_V1");
-    tr_lm.absorb_bytes32("sid", session_id); tr_lm.absorb_bytes32("ckv", com_kv);
-    verify_qwen_lmhead_weight_pcs_cpu(&reg.lm_head_pcs_root, lm_r_row, lm_r_col, lm_eval, q_queries, &wpcs_proof.lm_head_opening, &mut tr_lm)
+    // ---- Verify Phase 1 Sumcheck ----
+    let mut z_chals = Vec::with_capacity(24);
+    for(0..24usize) { r =>
+        let s0 = p.phase1_sc_rounds[r * 3usize];
+        let s1 = p.phase1_sc_rounds[r * 3usize + 1usize];
+        let s2 = p.phase1_sc_rounds[r * 3usize + 2usize];
+        if(not(bb4_eq(bb4_add(s0, s1), claim1))) { return(false, @verify_qwen_layer_weight_pcs_cpu) };
+        tr.absorb_bb4("p1_s0", s0); tr.absorb_bb4("p1_s1", s1); tr.absorb_bb4("p1_s2", s2);
+        let zr = tr.squeeze_bb4("uwp_z");
+        Vec::push(&mut z_chals, zr);
+        claim1 = bb4_lagrange_deg2(s0, s1, s2, zr)
+    };
+    let mut rhs1 = bb4_zero();
+    for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+        let sp = &specs[g];
+        let mut eq_g = bb4_zero();
+        let mut lp = bb4_one();
+        for(0..sp.pts.len()) { t =>
+            eq_g = bb4_add(eq_g, bb4_mul(lp, bb4_eq_eval(&sp.pts[t], &z_chals)));
+            lp = bb4_mul(lp, lam)
+        };
+        rhs1 = bb4_add(rhs1, bb4_mul(beta_g[g], bb4_mul(p.phase1_evals[g], eq_g)))
+    };
+    if(not(bb4_eq(claim1, rhs1))) { return(false, @verify_qwen_layer_weight_pcs_cpu) };
+
+    for(0..WPCS_LAYER_NUM_GROUPS) { g => tr.absorb_bb4("uwp_u", p.phase1_evals[g]) };
+    let alpha = tr.squeeze_bb4("uwp_alpha");
+    let mut alpha_g = Vec::with_capacity(WPCS_LAYER_NUM_GROUPS);
+    let mut ap = bb4_one();
+    let mut claim2 = bb4_zero();
+    for(0..WPCS_LAYER_NUM_GROUPS) { g =>
+        Vec::push(&mut alpha_g, ap);
+        claim2 = bb4_add(claim2, bb4_mul(ap, p.phase1_evals[g]));
+        ap = bb4_mul(ap, alpha)
+    };
+
+    tr.absorb_digest("uwp_rlay", &reg.layer_wpcs_roots[layer]);
+    tr.absorb_digest("uwp_rlm", &reg.lm_head_pcs_root);
+
+    // ---- Verify Phase 2 BaseFold Sumcheck ----
+    let mut a_chals = Vec::with_capacity(24);
+    for(0..n_layers) { s =>
+        for(0..2usize) { sub =>
+            let r = s * 2usize + sub;
+            let s0 = p.phase2_sc_rounds[r * 3usize];
+            let s1 = p.phase2_sc_rounds[r * 3usize + 1usize];
+            let s2 = p.phase2_sc_rounds[r * 3usize + 2usize];
+            if(not(bb4_eq(bb4_add(s0, s1), claim2))) { return(false, @verify_qwen_layer_weight_pcs_cpu) };
+            tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+            let ch = tr.squeeze_bb4("uwp_a");
+            Vec::push(&mut a_chals, ch);
+            claim2 = bb4_lagrange_deg2(s0, s1, s2, ch)
+        };
+        if(s + 1usize < n_layers) {
+            tr.absorb_digest("uwp_lr", &p.layer_roots[s])
+        };
+    };
+    tr.absorb_bb4_vec("uwp_fp", &p.final_poly);
+    for(0..2usize) { k =>
+        let r = 22usize + k;
+        let s0 = p.phase2_sc_rounds[r * 3usize];
+        let s1 = p.phase2_sc_rounds[r * 3usize + 1usize];
+        let s2 = p.phase2_sc_rounds[r * 3usize + 2usize];
+        if(not(bb4_eq(bb4_add(s0, s1), claim2))) { return(false, @verify_qwen_layer_weight_pcs_cpu) };
+        tr.absorb_bb4("p2_s0", s0); tr.absorb_bb4("p2_s1", s1); tr.absorb_bb4("p2_s2", s2);
+        let ch = tr.squeeze_bb4("uwp_a");
+        Vec::push(&mut a_chals, ch);
+        claim2 = bb4_lagrange_deg2(s0, s1, s2, ch)
+    };
+    let c22 = a_chals[22]; let c23 = a_chals[23];
+    let f0 = bb4_add(p.final_poly[0], bb4_mul(c22, bb4_sub(p.final_poly[1], p.final_poly[0])));
+    let f1 = bb4_add(p.final_poly[2], bb4_mul(c22, bb4_sub(p.final_poly[3], p.final_poly[2])));
+    let f_final = bb4_add(f0, bb4_mul(c23, bb4_sub(f1, f0)));
+    if(not(bb4_eq(claim2, bb4_mul(f_final, bb4_eq_eval(&z_chals, &a_chals))))) {
+        return(false, @verify_qwen_layer_weight_pcs_cpu)
+    };
+
+    let final_code = bb4_dif_ntt_coset_cpu(&p.final_poly, 4usize, bb_canon_coset_g(4usize));
+
+    // ---- Verify ONE SINGLE Shared FRI Query Chain (q >= 64, Deduplicated Multi-Proofs!) ----
+    let m_len = 16777216usize;
+    let mut q_idx = Vec::with_capacity(q_queries);
+    for(0..q_queries) { _ => Vec::push(&mut q_idx, tr.squeeze_usize("uwp_q", m_len)) };
+
+    let l0_combined = match(wpcs_verify_layer0_and_combine_cpu(
+        &reg.layer_wpcs_roots[layer], &reg.lm_head_pcs_root, &specs, &alpha_g,
+        &q_idx, &p.layer0_layer_cosets, &p.layer0_layer_mproof, &p.layer0_lm_cosets, &p.layer0_lm_mproof
+    )) {
+        Some(c) => c,
+        None => return(false, @verify_qwen_layer_weight_pcs_cpu)
+    };
+
+    let mut prev_folded = Vec::filled(q_queries, bb4_zero());
+    let mut prev_slot = Vec::filled(q_queries, 0usize);
+    let one = bb4_one();
+
+    for(0..n_layers) { s =>
+        let l_log_n = 26usize - 2usize * s;
+        let log_cosets = l_log_n - 2usize;
+        if(s > 0usize) {
+            let mut leaves: Vec<Digest256> = Vec::with_capacity(q_queries);
+            for(0..q_queries) { qi =>
+                let fc = &p.fri_cosets[s - 1usize][qi];
+                Vec::push(&mut leaves, hash_bb4_coset4(fc[0], fc[1], fc[2], fc[3]))
+            };
+            if(not(merkle_multiproof_verify_cpu(&p.layer_roots[s - 1usize], &q_idx, &leaves, log_cosets, &p.fri_mproofs[s - 1usize]))) {
+                return(false, @verify_qwen_layer_weight_pcs_cpu)
+            };
+        };
+
+        let w_cur = bb_root_of_unity(l_log_n);
+        let inv_w = bb_inv(w_cur);
+        let inv_g = bb_inv(bb_canon_coset_g(l_log_n));
+        let j_root = bb_pow(w_cur, int_shl(1u64, log_cosets as u64));
+        let inv_j = bb_inv(j_root);
+        let a0 = a_chals[s * 2usize];
+        let a1 = a_chals[s * 2usize + 1usize];
+        let om_a0 = bb4_sub(one, a0);
+        let om_a1 = bb4_sub(one, a1);
+
+        for(0..q_queries) { qi =>
+            let c = q_idx[qi];
+            let cc = if(s == 0usize) { &l0_combined[qi] } else { &p.fri_cosets[s - 1usize][qi] };
+            if(s > 0usize and { not(bb4_eq(prev_folded[qi], cc[prev_slot[qi]])) }) {
+                return(false, @verify_qwen_layer_weight_pcs_cpu)
+            };
+            let rev_c = bb4_bitrev_usize(c, log_cosets);
+            let inv_x = bb_mul(inv_g, bb_pow(inv_w, rev_c as u64));
+            let inv_jx = bb_mul(inv_x, inv_j);
+            let inv_x2 = bb_mul(inv_x, inv_x);
+
+            let e0 = bb4_scale(bb4_add(cc[0], cc[1]), BB_INV2);
+            let o0 = bb4_scale(bb4_sub(cc[0], cc[1]), bb_mul(BB_INV2, inv_x));
+            let z0 = bb4_add(bb4_mul(om_a0, e0), bb4_mul(a0, o0));
+
+            let e1 = bb4_scale(bb4_add(cc[2], cc[3]), BB_INV2);
+            let o1 = bb4_scale(bb4_sub(cc[2], cc[3]), bb_mul(BB_INV2, inv_jx));
+            let z1 = bb4_add(bb4_mul(om_a0, e1), bb4_mul(a0, o1));
+
+            let e2 = bb4_scale(bb4_add(z0, z1), BB_INV2);
+            let o2 = bb4_scale(bb4_sub(z0, z1), bb_mul(BB_INV2, inv_x2));
+            let folded = bb4_add(bb4_mul(om_a1, e2), bb4_mul(a1, o2));
+
+            if(s + 1usize < n_layers) {
+                prev_folded[qi] = folded;
+                prev_slot[qi] = int_and(c as u64, 3u64) as usize;
+                q_idx[qi] = int_shr(c as u64, 2u64) as usize
+            } else {
+                if(c >= final_code.len() or { not(bb4_eq(folded, final_code[c])) }) {
+                    return(false, @verify_qwen_layer_weight_pcs_cpu)
+                };
+            }
+        }
+    };
+    true
 }
 
 // Host wrapper 1: Compute ALL 152,064 exact Q20 logits `L_i64` & `L_bb` AND exact `rho_L = W_lm * rho_hn` on RTX 3080!
@@ -2952,10 +4278,84 @@ pub fn run_weight_pcs_test() / {Console, Process, FileRead, Clock} {
     let t1 = monotonic();
     let ok_a8 = run_weight_pcs_adversarial_a8(&ctx, &bb4_pcs, &wpcs, &w, &idx, &reg, 0usize, 64usize);
     let a8_ms = (monotonic() - t1) / 1000000i64;
-    crate::safetensors::safetensors_close(&w);
     if(not(ok_a8)) {
+        crate::safetensors::safetensors_close(&w);
         eprintln("[FAIL] Weight PCS adversarial suite A8 failed!");
         exit(1i32)
     };
-    println(("  [PASS] Weight PCS suite COMPLETE (" + a8_ms + " ms) — ZERO weight files required on L1 validators!").as_str())
+
+    // Also test FULL Unified Single-FRI Layer-0 (24 layer tiles, 43 blocks) + 152,064x3584 lm_head (38 tiles)!
+    let mut tr_u = Transcript31::new("QUOD_WPCS_UNIFIED_TEST");
+    let ly0 = &idx.layers[0];
+    let (gpu_lut, _) = build_qwen_fp8_binius_luts();
+    let w_idxs = Vec::from_array([ly0.q_w, ly0.k_w, ly0.v_w, ly0.o_w, ly0.gate_w, ly0.up_w, ly0.down_w]);
+    let ms = Vec::from_array([QWEN_HIDDEN, QWEN_KV_DIM, QWEN_KV_DIM, QWEN_HIDDEN, QWEN_INTER, QWEN_INTER, QWEN_HIDDEN]);
+    let ks = Vec::from_array([QWEN_HIDDEN, QWEN_HIDDEN, QWEN_HIDDEN, QWEN_HIDDEN, QWEN_HIDDEN, QWEN_HIDDEN, QWEN_INTER]);
+    let lms = Vec::from_array([12usize, 9usize, 9usize, 12usize, 15usize, 15usize, 12usize]);
+    let mut proj_rr: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(7);
+    let mut proj_rc: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(7);
+    let mut proj_ev: Vec<Vec<BB4>> = Vec::with_capacity(7);
+    for(0..7usize) { pid =>
+        let wp = safetensors_copy_u32(&w.tensors[w_idxs[pid]]);
+        let m_act = ms[pid]; let k_act = ks[pid]; let log_m = lms[pid];
+        let n_blk = (k_act + WPCS_FP8_K_BLOCK - 1usize) / WPCS_FP8_K_BLOCK;
+        let k_words = k_act / 4usize;
+        let mut rrs: Vec<Vec<BB4>> = Vec::with_capacity(n_blk);
+        let mut rcs: Vec<Vec<BB4>> = Vec::with_capacity(n_blk);
+        let mut evs: Vec<BB4> = Vec::with_capacity(n_blk);
+        for(0..n_blk) { b =>
+            let rr = tr_u.squeeze_bb4_vec("rr", log_m);
+            let rc = tr_u.squeeze_bb4_vec("rc", 10usize);
+            let col_start = b * WPCS_FP8_K_BLOCK;
+            let rem = k_act - col_start;
+            let k_blk = if(rem > WPCS_FP8_K_BLOCK) { WPCS_FP8_K_BLOCK } else { rem };
+            let sw = col_start / 4usize; let bw = k_blk / 4usize;
+            let mut blk = Vec::with_capacity(m_act * bw);
+            for(0..m_act) { r =>
+                let ro = r * k_words + sw;
+                for(0..bw) { t => Vec::push(&mut blk, wp[ro + t]) }
+            };
+            let ev = crate::multidtype::eval_public_w_fp8_mle_cpu(&blk, &gpu_lut, &rr, &rc, m_act, k_blk);
+            Vec::push(&mut rrs, rr); Vec::push(&mut rcs, rc); Vec::push(&mut evs, ev)
+        };
+        Vec::push(&mut proj_rr, rrs); Vec::push(&mut proj_rc, rcs); Vec::push(&mut proj_ev, evs)
+    };
+    let lm_rr = tr_u.squeeze_bb4_vec("lmrr", 18usize);
+    let lm_rc = tr_u.squeeze_bb4_vec("lmrc", 12usize);
+    let lm_ev = eval_public_lm_head_mle_cpu(&w.tensors[idx.lm_head_w], &lm_rr, &lm_rc);
+    let sid_t = [0x11u8; 32];
+    let ckv_t = [0x22u8; 32];
+
+    let t_up0 = monotonic();
+    let mut u_pf = prove_qwen_layer_weight_pcs_gpu(
+        &ctx, &bb4_pcs, &wpcs, &w, &idx, 0usize,
+        &proj_rr, &proj_rc, &proj_ev, &lm_rr, &lm_rc, lm_ev,
+        64usize, &sid_t, &ckv_t
+    );
+    let up_ms = (monotonic() - t_up0) / 1000000i64;
+    let u_fri_bytes = unified_wpcs_proof_bytes(&u_pf.unified_fri);
+    let u_tot_bytes = qwen_layer_weight_pcs_proof_bytes(&u_pf);
+
+    let t_uv0 = monotonic();
+    let ok_u_hon = verify_qwen_layer_weight_pcs_cpu(
+        &reg, 0usize, &proj_rr, &proj_rc, &proj_ev, &lm_rr, &lm_rc, lm_ev,
+        64usize, &sid_t, &ckv_t, &u_pf
+    );
+    let uv_ms = (monotonic() - t_uv0) / 1000000i64;
+    // Tamper 1 layer0 coset word -> MUST REJECT 100%!
+    u_pf.unified_fri.layer0_layer_cosets[0][1][0] = bb_add(u_pf.unified_fri.layer0_layer_cosets[0][1][0], 1u32);
+    let rej_u_tam = not(verify_qwen_layer_weight_pcs_cpu(
+        &reg, 0usize, &proj_rr, &proj_rc, &proj_ev, &lm_rr, &lm_rc, lm_ev,
+        64usize, &sid_t, &ckv_t, &u_pf
+    ));
+    crate::safetensors::safetensors_close(&w);
+    if(not(ok_u_hon) or { not(rej_u_tam) }) {
+        eprintln(("[FAIL] Unified Single-FRI Weight PCS failed! ok_hon=" + (if(ok_u_hon) { 1i64 } else { 0i64 })
+            + " rej_tam=" + (if(rej_u_tam) { 1i64 } else { 0i64 })).as_str());
+        exit(1i32)
+    };
+    println(("  [UNIFIED-FRI PASS] ALL 43 Layer-0 Blocks (24 tiles) + 152,064x3584 LM-Head (38 tiles) in ONE SINGLE FRI (q=64):").as_str());
+    println(("    FRI proof = " + (u_fri_bytes as i64) + " B (" + ((u_fri_bytes / 1024usize) as i64) + " KiB) | +Aux = "
+        + (u_tot_bytes as i64) + " B (" + ((u_tot_bytes / 1024usize) as i64) + " KiB) | Prove = " + up_ms + " ms | CPU Verify = " + uv_ms + " ms!").as_str());
+    println(("  [PASS] Weight PCS suite COMPLETE (" + a8_ms + " ms A8 + " + up_ms + " ms unified) — ZERO weight files required on L1 validators!").as_str())
 }
