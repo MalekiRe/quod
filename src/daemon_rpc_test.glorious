@@ -22,13 +22,13 @@
 //     + Memory-Hard Balloon-BLAKE3 v3 Keystore + Live OS UDP Iroh QUIC v1 Block Sync!
 // ============================================================================
 
-use std::fs::{read};
+use std::fs::{read, create_dir_all, write_file_atomic};
 use std::host::{
     run_host, println, eprintln, exit, monotonic, sleep,
     Console, Process, Clock, Sleep, Net,
     FileRead, FileWrite, FileChange, FileMetadata
 };
-use std::intrinsics::{int_and};
+use std::intrinsics::{int_and, int_xor};
 use std::json::{Json};
 use std::net::{TcpStream, UdpSocket, SocketAddr, Net};
 use std::thread::{AtomicInt, Shared, load, store, share, with_shared, spawn_os, join_os};
@@ -57,7 +57,15 @@ use ledger::{
     chain_manager_new, encode_por_consensus_proof, mempool_spent_outpoints,
     push_u32_le_buf, push_u64_le_buf, push_bytes32,
 };
-use storage::{load_chain_from_disk};
+use storage::{
+    QUOD_STORE_SCHEMA_V1, QUOD_STORE_SCHEMA_V2, WAL_KIND_BLOCK_DELTA,
+    save_chain_to_disk, save_chain_to_disk_force, append_block_to_disk,
+    load_chain_from_disk, storage_load_chain_strict_ckpt,
+    storage_read_schema_version, storage_wal_compact_now, storage_migrate_v1_to_v2,
+    wal_append_block_delta, encode_wal_record, encode_block,
+    serialize_blocks_log, serialize_ledger_state,
+    storage_export_snapshot, storage_import_snapshot,
+};
 use governance::{build_propose_workload_gov_op};
 use genesis_config::{u64_to_decimal_string};
 use wallet::{
@@ -1495,7 +1503,168 @@ pub fn run_daemon_rpc_test() / {Console, Process, Clock, Sleep, Net, FileRead, F
     };
     println("  [PASS] 12. [FP8-B / Astra #5, #10, #11, #13, #14, #16] QSZK slash recompute + pending manifest collision cleanup + 16-blk Auto-Provide + durable audit_unverified.bin + tx_log dedup PASS");
 
+    // ------------------------------------------------------------------------
+    // 13. [Item 20] Crash-Safe Atomic WAL Storage, Corruption Detection,
+    //     Periodic Checkpoint Compaction & V1->V2 Schema Migration Suite!
+    // ------------------------------------------------------------------------
+    {
+        let wal_dir = String::from("/tmp/quod-item20-wal-test-") + u64_to_decimal_string(monotonic() as u64).as_str();
+        let mut w_wal = wallet_generate("quod-wal-proposer", NETWORK_MAINNET, &os_csprng_32());
+        let wal_gen = GenesisConfig {
+            network_id: NETWORK_MAINNET,
+            fair_launch: false,
+            founder_pk: w_wal.slh.pk,
+            founder_vest_days: 1u64,
+            founder_vest_interval_blocks: 0u64,
+            initial_beacon: b3_hash("quod-item20-wal-beacon".as_bytes()),
+        };
+        let mut wal_l = ledger_new_genesis(&wal_gen);
+        let mut mdata_w: Vec<u8> = Vec::with_capacity(SECTOR_BYTES);
+        for(0..SECTOR_BYTES) { i => Vec::push(&mut mdata_w, ((i * 37 + 13) % 251) as u8) };
+        let mtree_w = compute_model_root(&mdata_w);
+        let rep_w = seal_sector(&Digest { bytes: w_wal.slh.pk }, &mtree_w.model_id, 0u64, &mdata_w);
+        let kr_w = replica_key_roots(&rep_w);
+        let mut krs_w: Vec<[u8; 32]> = Vec::with_capacity(SEAL_LAYERS);
+        for(0..SEAL_LAYERS) { l => Vec::push(&mut krs_w, kr_w[l].bytes) };
+        let mid_w = mtree_w.model_id.bytes;
+        let rroot_w = rep_w.replica_tree.model_id.bytes;
+        check_dt(ledger_register_por_model(&mut wal_l, &mid_w, mtree_w.total_bytes, mtree_w.total_chunks as u64),
+            "[Item 20] Register WAL test PoR model");
+        check_dt(ledger_register_por_replica(&mut wal_l, &w_wal.slh.pk, &mid_w, 0u64, &rroot_w, &krs_w).is_some(),
+            "[Item 20] Register WAL test PoR replica");
+
+        // Save genesis (creates V2 schema.meta + height-0 checkpoint + empty wal.bin)
+        check_dt(save_chain_to_disk_force(wal_dir.as_str(), &wal_l), "[Item 20] Save V2 genesis store");
+        check_dt(match(storage_read_schema_version(wal_dir.as_str())) { Some(v) => v == QUOD_STORE_SCHEMA_V2, None => false },
+            "[Item 20] Schema version header == QUOD_STORE_SCHEMA_V2");
+
+        // Append 4 blocks via append_block_to_disk (each writes QWAL record + fsync!)
+        let empty_txs_w: Vec<Transaction> = Vec::new();
+        for(1u64..5u64) { h =>
+            let cp_w = encode_por_consensus_proof(4u32, &prove_por(&rep_w, &mtree_w, &mdata_w, &Digest { bytes: wal_l.beacon_eta }, 4u32));
+            let blk_w = ledger_produce_block(&mut wal_l, &w_wal.slh, None, &empty_txs_w, CONSENSUS_KIND_POR, &cp_w, 1789000000u64 + h * 60u64).unwrap();
+            check_dt(append_block_to_disk(wal_dir.as_str(), &blk_w, &wal_l), "[Item 20] append_block_to_disk wrote QWAL + fsync")
+        };
+        let sr_h4 = ledger_state_root(&wal_l);
+        let wal_p = wal_dir.clone() + "/wal.bin";
+        let wal_orig = match(read(wal_p.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+        check_dt(Vec::len(&wal_orig) > 0usize, "[Item 20] wal.bin contains persisted QWAL delta records");
+
+        // 13a. Simulated crash mid-write (torn/partial final WAL record at EOF!) -> cleanly truncated & recovered!
+        let cp_w5 = encode_por_consensus_proof(4u32, &prove_por(&rep_w, &mtree_w, &mdata_w, &Digest { bytes: wal_l.beacon_eta }, 4u32));
+        let blk_w5 = ledger_produce_block(&mut wal_l, &w_wal.slh, None, &empty_txs_w, CONSENSUS_KIND_POR, &cp_w5, 1789000300u64).unwrap();
+        let sr_h5 = ledger_state_root(&wal_l);
+        let mut b5_pl: Vec<u8> = Vec::new();
+        encode_block(&mut b5_pl, &blk_w5);
+        let full_b5_rec = encode_wal_record(99u64, WAL_KIND_BLOCK_DELTA, &b5_pl);
+        let mut wal_torn = wal_orig.clone();
+        // Append only the first half of block #5's WAL record (power loss mid-write!)
+        let half_len = Vec::len(&full_b5_rec) / 2usize;
+        for(0..half_len) { k => Vec::push(&mut wal_torn, full_b5_rec[k]) };
+        check_dt(match(write_file_atomic(wal_p.clone(), wal_torn)) { Ok(_) => true, Err(_) => false },
+            "[Item 20] Injected simulated torn/partial final WAL record");
+        let rec_h4 = match(storage_load_chain_strict_ckpt(wal_dir.as_str())) {
+            Some(l) => l,
+            None => check_dt(false, "[Item 20] Recover cleanly from torn final WAL record"); exit(1i32)
+        };
+        check_dt(rec_h4.height == 4u64 and { ct_eq_32(&ledger_state_root(&rec_h4), &sr_h4) },
+            "[Item 20] Torn final WAL record cleanly truncated & recovered to exact last committed block #4!");
+        let wal_after_trunc = match(read(wal_p.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+        check_dt(Vec::len(&wal_after_trunc) == Vec::len(&wal_orig),
+            "[Item 20] wal.bin physically truncated back to exact last valid QWAL boundary + fsync!");
+
+        // 13b. Crash AFTER WAL fsync BEFORE segment/index update -> replay block #5 directly from WAL!
+        check_dt(wal_append_block_delta(wal_dir.as_str(), &blk_w5).is_some(),
+            "[Item 20] Persisted block #5 to wal.bin (+ fsync) without touching blocks/index.bin");
+        let rec_h5 = match(storage_load_chain_strict_ckpt(wal_dir.as_str())) {
+            Some(l) => l,
+            None => check_dt(false, "[Item 20] WAL replay recovered block #5 committed prior to segment write"); exit(1i32)
+        };
+        check_dt(rec_h5.height == 5u64 and { ct_eq_32(&ledger_state_root(&rec_h5), &sr_h5) },
+            "[Item 20] WAL replay recovered block #5 with bit-exact SMT state_root!");
+
+        // 13c. Mid-file WAL bit-flip corruption -> 100% DETECTED & REJECTED!
+        let wal_with_5 = match(read(wal_p.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+        let mut wal_mid_bad = wal_with_5.clone();
+        wal_mid_bad[25] = int_xor(wal_mid_bad[25], 0x01u8); // flip 1 bit inside earlier WAL record #1
+        check_dt(match(write_file_atomic(wal_p.clone(), wal_mid_bad)) { Ok(_) => true, Err(_) => false },
+            "[Item 20] Injected 1-bit flip into mid-file WAL record");
+        check_dt(load_chain_from_disk(wal_dir.as_str()).is_none()
+            and { storage_load_chain_strict_ckpt(wal_dir.as_str()).is_none() },
+            "[Item 20] Mid-file WAL bit-flip corruption 100% DETECTED & REJECTED!");
+        // Restore clean WAL
+        check_dt(match(write_file_atomic(wal_p.clone(), wal_with_5)) { Ok(_) => true, Err(_) => false },
+            "[Item 20] Restored clean WAL");
+
+        // 13d. Checkpoint (`state_ckpt.bin`) 1-bit flip corruption -> 100% REJECTED by strict loader!
+        let ckpt_p_w = wal_dir.clone() + "/state_ckpt.bin";
+        let ckpt_orig = match(read(ckpt_p_w.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+        let mut ckpt_bad = ckpt_orig.clone();
+        ckpt_bad[40] = int_xor(ckpt_bad[40], 0x01u8);
+        check_dt(match(write_file_atomic(ckpt_p_w.clone(), ckpt_bad)) { Ok(_) => true, Err(_) => false },
+            "[Item 20] Injected 1-bit flip into state_ckpt.bin");
+        check_dt(storage_load_chain_strict_ckpt(wal_dir.as_str()).is_none(),
+            "[Item 20] Checkpoint bit-flip corruption 100% DETECTED & REJECTED!");
+        check_dt(match(write_file_atomic(ckpt_p_w.clone(), ckpt_orig)) { Ok(_) => true, Err(_) => false },
+            "[Item 20] Restored clean state_ckpt.bin");
+
+        // 13e. `schema.meta` 1-bit flip corruption -> 100% REJECTED!
+        let sch_p_w = wal_dir.clone() + "/schema.meta";
+        let sch_orig = match(read(sch_p_w.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+        let mut sch_bad = sch_orig.clone();
+        sch_bad[12] = int_xor(sch_bad[12], 0x01u8);
+        check_dt(match(write_file_atomic(sch_p_w.clone(), sch_bad)) { Ok(_) => true, Err(_) => false },
+            "[Item 20] Injected 1-bit flip into schema.meta");
+        check_dt(load_chain_from_disk(wal_dir.as_str()).is_none(),
+            "[Item 20] Corrupted schema.meta 100% DETECTED & REJECTED!");
+        check_dt(match(write_file_atomic(sch_p_w.clone(), sch_orig)) { Ok(_) => true, Err(_) => false },
+            "[Item 20] Restored clean schema.meta");
+
+        // 13f. Periodic atomic checkpoint compaction + WAL rotation + cold reload!
+        check_dt(save_chain_to_disk_force(wal_dir.as_str(), &wal_l), "[Item 20] Synced segments to height 5");
+        check_dt(storage_wal_compact_now(wal_dir.as_str(), &wal_l), "[Item 20] Atomic checkpoint compaction + WAL rotation succeeded");
+        let wal_post_cmp = match(read(wal_p.as_str())) { Ok(v) => v, Err(_) => exit(1i32) };
+        check_dt(Vec::len(&wal_post_cmp) == 0usize, "[Item 20] wal.bin truncated/rotated to 0 bytes after atomic checkpoint compaction!");
+        let rec_cold = match(storage_load_chain_strict_ckpt(wal_dir.as_str())) {
+            Some(l) => l,
+            None => check_dt(false, "[Item 20] Cold reload after checkpoint compaction succeeded"); exit(1i32)
+        };
+        check_dt(rec_cold.height == 5u64 and { ct_eq_32(&ledger_state_root(&rec_cold), &sr_h5) },
+            "[Item 20] Post-compaction cold reload matches bit-exact SMT state_root!");
+
+        // 13g. Backward-compatible V1 (`blocks.bin` + `state.bin`, no schema.meta) -> V2 migration!
+        let v1_dir = wal_dir.clone() + "_v1";
+        check_dt(match(create_dir_all(v1_dir.as_str())) { Ok(_) => true, Err(_) => false }, "[Item 20] Created V1 legacy store dir");
+        let v1_b = serialize_blocks_log(&wal_l.blocks);
+        let v1_s = serialize_ledger_state(&wal_l);
+        check_dt(match(write_file_atomic(v1_dir.clone() + "/blocks.bin", v1_b)) { Ok(_) => true, Err(_) => false }
+            and { match(write_file_atomic(v1_dir.clone() + "/state.bin", v1_s)) { Ok(_) => true, Err(_) => false } },
+            "[Item 20] Wrote legacy V1 blocks.bin + state.bin");
+        check_dt(match(storage_read_schema_version(v1_dir.as_str())) { Some(v) => v == QUOD_STORE_SCHEMA_V1, None => false },
+            "[Item 20] Detected legacy QUOD_STORE_SCHEMA_V1 before migration");
+        let mig_l = match(storage_migrate_v1_to_v2(v1_dir.as_str())) {
+            Some(l) => l,
+            None => check_dt(false, "[Item 20] storage_migrate_v1_to_v2 migrated V1 -> V2 cleanly"); exit(1i32)
+        };
+        check_dt(match(storage_read_schema_version(v1_dir.as_str())) { Some(v) => v == QUOD_STORE_SCHEMA_V2, None => false }
+            and { mig_l.height == 5u64 }
+            and { ct_eq_32(&ledger_state_root(&mig_l), &sr_h5) },
+            "[Item 20] V1 -> V2 migration produced QUOD_STORE_SCHEMA_V2 with bit-exact SMT state_root!");
+
+        // 13h. Fast-sync snapshot export & import round-trip on WAL-compacted V2 store
+        let snap_f_13 = wal_dir.clone() + ".qsnp";
+        let snap_imp_13 = wal_dir.clone() + "_imported";
+        check_dt(storage_export_snapshot(v1_dir.as_str(), snap_f_13.as_str()).is_some(), "[Item 20] Exported snapshot from migrated V2 store");
+        let (ih13, _it13, isr13, _) = match(storage_import_snapshot(snap_f_13.as_str(), snap_imp_13.as_str())) {
+            Some(v) => v,
+            None => check_dt(false, "[Item 20] Imported verified snapshot"); (0u64, [0u8; 32], [0u8; 32], 0u64)
+        };
+        check_dt(ih13 == 5u64 and { ct_eq_32(&isr13, &sr_h5) }, "[Item 20] Snapshot import matches bit-exact SMT state_root!");
+        wallet_zeroize(&mut w_wal);
+    };
+    println("  [PASS] 13. [Item 20] Crash-safe QWAL + fsync, torn-tail recovery, mid-file/ckpt/schema corruption rejection, atomic checkpoint compaction & V1->V2 migration PASS");
+
     let elapsed = monotonic() - t0;
-    println(("  [OK]   Pure-Glorious Daemon + ALL 18 Red-Team B, Fable 5B & FP8-B Hardening Checks PASSED in " + fmt_dt_ms(elapsed).as_str()).as_str());
+    println(("  [OK]   Pure-Glorious Daemon + ALL 19 Red-Team B, Fable 5B, FP8-B & Item 20 WAL Checks PASSED in " + fmt_dt_ms(elapsed).as_str()).as_str());
     println("========================================================================")
 }

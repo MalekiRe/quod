@@ -49,6 +49,14 @@ extern "C" {
 }
 
 const STORAGE_VERSION: u8 = 5u8;
+pub const QUOD_STORE_SCHEMA_V1: u32 = 1u32;
+pub const QUOD_STORE_SCHEMA_V2: u32 = 2u32;
+pub const WAL_RECORD_OVERHEAD: usize = 49usize;             // 4 "QWAL" + 8 seq + 1 kind + 4 len + 32 BLAKE3
+pub const WAL_KIND_BLOCK_DELTA: u8 = 1u8;
+pub const WAL_KIND_CHECKPOINT_MARKER: u8 = 2u8;
+pub const MAX_WAL_RECORD_BYTES: usize = 2097152usize;       // 2 MiB max single WAL record
+const SCHEMA_META_BYTES: usize = 88usize;                   // 4 "QSCH" + 4 ver + 8 ckpt_seq + 8 ckpt_h + 32 tip + 32 BLAKE3
+const SNAPSHOT_VERSION_V1: u8 = 1u8;
 const POR_REGS_VERSION_V1: u8 = 1u8;
 const POR_REGS_VERSION_V2: u8 = 2u8;
 const MAX_POR_ENVELOPE_BYTES: usize = 131072usize;
@@ -1624,6 +1632,316 @@ fn reg_hash_file_path(dir: &str) -> String {
     String::from(dir) + "/blocks/reg_hash.bin"
 }
 
+fn schema_meta_file_path(dir: &str) -> String {
+    String::from(dir) + "/schema.meta"
+}
+
+fn wal_file_path(dir: &str) -> String {
+    String::from(dir) + "/wal.bin"
+}
+
+// ============================================================================
+// Crash-Safe Atomic WAL (`wal.bin`, "QWAL") & Schema V2 Header (`schema.meta`)
+// ============================================================================
+
+pub struct StoreSchemaMeta {
+    pub schema_version: u32,
+    pub checkpoint_seq: u64,
+    pub checkpoint_height: u64,
+    pub checkpoint_tip: [u8; 32],
+}
+
+fn encode_schema_meta(m: &StoreSchemaMeta) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SCHEMA_META_BYTES);
+    // Magic "QSCH" (81, 83, 67, 72)
+    Vec::push(&mut out, 81u8);
+    Vec::push(&mut out, 83u8);
+    Vec::push(&mut out, 67u8);
+    Vec::push(&mut out, 72u8);
+    push_u32_le_buf(&mut out, m.schema_version);
+    push_u64_le_buf(&mut out, m.checkpoint_seq);
+    push_u64_le_buf(&mut out, m.checkpoint_height);
+    push_bytes32(&mut out, &m.checkpoint_tip);
+    let chk = b3_hash(Vec::as_slice(&out));
+    push_bytes32(&mut out, &chk);
+    out
+}
+
+fn decode_schema_meta(raw: &Vec<u8>) -> Option<StoreSchemaMeta> {
+    if(Vec::len(raw) != SCHEMA_META_BYTES) {
+        return(None, @decode_schema_meta)
+    };
+    if(raw[0] != 81u8 or { raw[1] != 83u8 } or { raw[2] != 67u8 } or { raw[3] != 72u8 }) {
+        return(None, @decode_schema_meta)
+    };
+    let mut body = Vec::with_capacity(56usize);
+    for(0..56usize) { i => Vec::push(&mut body, raw[i]) };
+    let exp = b3_hash(Vec::as_slice(&body));
+    let stored = read_bytes32_buf(raw, 56usize);
+    if(not(ct_eq_32(&exp, &stored))) {
+        return(None, @decode_schema_meta)
+    };
+    let ver = read_u32_le_buf(raw, 4usize);
+    if(ver != QUOD_STORE_SCHEMA_V2) {
+        return(None, @decode_schema_meta)
+    };
+    Some(StoreSchemaMeta {
+        schema_version: ver,
+        checkpoint_seq: read_u64_le_buf(raw, 8usize),
+        checkpoint_height: read_u64_le_buf(raw, 16usize),
+        checkpoint_tip: read_bytes32_buf(raw, 24usize),
+    })
+}
+
+fn write_schema_meta_atomic(dir: &str, m: &StoreSchemaMeta) -> Bool {
+    let enc = encode_schema_meta(m);
+    let sp = schema_meta_file_path(dir);
+    posix_write_file_atomic(sp.as_str(), &enc)
+}
+
+pub fn storage_read_schema_version(dir: &str) -> Option<u32> {
+    let sp = schema_meta_file_path(dir);
+    match(posix_read_all_classified(sp.as_str())) {
+        PosixReadResult::Bytes(raw) =>
+            match(decode_schema_meta(&raw)) {
+                Some(m) => Some(m.schema_version),
+                None => None
+            },
+        PosixReadResult::NotFound =>
+            if(posix_file_exists(index_file_path(dir).as_str())
+                or { posix_file_exists((String::from(dir) + "/blocks.bin").as_str()) }) {
+                Some(QUOD_STORE_SCHEMA_V1)
+            } else {
+                None
+            },
+        PosixReadResult::IoError => None
+    }
+}
+
+pub fn encode_wal_record(seq: u64, kind: u8, payload: &Vec<u8>) -> Vec<u8> {
+    let plen = Vec::len(payload);
+    let mut rec = Vec::with_capacity(WAL_RECORD_OVERHEAD + plen);
+    // Magic "QWAL" (81, 87, 65, 76) | seq(8B LE) | kind(1B) | payload_len(4B LE) | payload | BLAKE3(32B)
+    Vec::push(&mut rec, 81u8);
+    Vec::push(&mut rec, 87u8);
+    Vec::push(&mut rec, 65u8);
+    Vec::push(&mut rec, 76u8);
+    push_u64_le_buf(&mut rec, seq);
+    Vec::push(&mut rec, kind);
+    push_u32_le_buf(&mut rec, plen as u32);
+    for(0..plen) { i => Vec::push(&mut rec, payload[i]) };
+    let chk = b3_hash(Vec::as_slice(&rec));
+    push_bytes32(&mut rec, &chk);
+    rec
+}
+
+fn wal_record_valid_at(buf: &Vec<u8>, off: usize) -> Option<(u64, u8, Vec<u8>, usize)> {
+    let total = Vec::len(buf);
+    if(off > total or { total - off < WAL_RECORD_OVERHEAD }) {
+        return(None, @wal_record_valid_at)
+    };
+    if(buf[off] != 81u8 or { buf[off + 1usize] != 87u8 }
+        or { buf[off + 2usize] != 65u8 } or { buf[off + 3usize] != 76u8 }) {
+        return(None, @wal_record_valid_at)
+    };
+    let seq = read_u64_le_buf(buf, off + 4usize);
+    let kind = buf[off + 12usize];
+    let plen = read_u32_le_buf(buf, off + 13usize) as usize;
+    if((kind != WAL_KIND_BLOCK_DELTA and { kind != WAL_KIND_CHECKPOINT_MARKER })
+        or { plen > MAX_WAL_RECORD_BYTES }
+        or { plen + WAL_RECORD_OVERHEAD > total - off }) {
+        return(None, @wal_record_valid_at)
+    };
+    let body_len = 17usize + plen;
+    let mut body = Vec::with_capacity(body_len);
+    for(0..body_len) { i => Vec::push(&mut body, buf[off + i]) };
+    let exp = b3_hash(Vec::as_slice(&body));
+    let stored = read_bytes32_buf(buf, off + body_len);
+    if(not(ct_eq_32(&exp, &stored))) {
+        return(None, @wal_record_valid_at)
+    };
+    let mut payload = Vec::with_capacity(plen);
+    for(0..plen) { i => Vec::push(&mut payload, buf[off + 17usize + i]) };
+    Some((seq, kind, payload, off + WAL_RECORD_OVERHEAD + plen))
+}
+
+fn wal_has_valid_record_from(buf: &Vec<u8>, start_off: usize) -> Bool {
+    let total = Vec::len(buf);
+    if(start_off >= total or { total - start_off < WAL_RECORD_OVERHEAD }) {
+        return(false, @wal_has_valid_record_from)
+    };
+    let lim = total - WAL_RECORD_OVERHEAD + 1usize;
+    let mut pos = start_off;
+    while({ pos < lim }) {
+        if(buf[pos] == 81u8 and { buf[pos + 1usize] == 87u8 }
+            and { buf[pos + 2usize] == 65u8 } and { buf[pos + 3usize] == 76u8 }) {
+            if(wal_record_valid_at(buf, pos).is_some()) {
+                return(true, @wal_has_valid_record_from)
+            };
+        };
+        pos = pos + 1usize
+    };
+    false
+}
+
+pub enum WalScanStatus {
+    Clean(Vec<(u64, u8, Vec<u8>)>, u64, u64),
+    TornTail(Vec<(u64, u8, Vec<u8>)>, u64, u64),
+    Corrupt,
+}
+
+// Scan `<dir>/wal.bin` bytes sequentially:
+//   - Valid records -> appended in order, enforcing strictly monotonic `seq`.
+//   - Truncated / partially written FINAL record at EOF (with ZERO valid records after it) -> `TornTail(recs, valid_off, last_seq)`.
+//   - Mid-file bit-flip corruption (corrupted record followed by more records, non-monotonic seq, or corrupted complete record) -> `Corrupt`!
+pub fn wal_scan_bytes(buf: &Vec<u8>, min_seq: u64) -> WalScanStatus {
+    let total = Vec::len(buf);
+    let mut recs: Vec<(u64, u8, Vec<u8>)> = Vec::new();
+    let mut pos = 0usize;
+    let mut last_seq = min_seq;
+    while({ pos < total }) {
+        if(total - pos < WAL_RECORD_OVERHEAD) {
+            // Partial header at very end of WAL -> torn write crash tail
+            return(WalScanStatus::TornTail(recs, pos as u64, last_seq), @wal_scan_bytes)
+        };
+        let is_qwal = buf[pos] == 81u8 and { buf[pos + 1usize] == 87u8 }
+            and { buf[pos + 2usize] == 65u8 } and { buf[pos + 3usize] == 76u8 };
+        if(not(is_qwal)) {
+            // Non-QWAL bytes: ALWAYS corrupt if any valid record follows or if >= full record size at start
+            return(WalScanStatus::Corrupt, @wal_scan_bytes)
+        };
+        let seq = read_u64_le_buf(buf, pos + 4usize);
+        let kind = buf[pos + 12usize];
+        let plen = read_u32_le_buf(buf, pos + 13usize) as usize;
+        if((kind != WAL_KIND_BLOCK_DELTA and { kind != WAL_KIND_CHECKPOINT_MARKER })
+            or { plen > MAX_WAL_RECORD_BYTES }) {
+            return(WalScanStatus::Corrupt, @wal_scan_bytes)
+        };
+        if(plen + WAL_RECORD_OVERHEAD > total - pos) {
+            // Truncated payload or checksum at EOF -> classic torn final WAL record!
+            if(wal_has_valid_record_from(buf, pos + 4usize)) {
+                return(WalScanStatus::Corrupt, @wal_scan_bytes)
+            };
+            return(WalScanStatus::TornTail(recs, pos as u64, last_seq), @wal_scan_bytes)
+        };
+        let rec_end = pos + WAL_RECORD_OVERHEAD + plen;
+        match(wal_record_valid_at(buf, pos)) {
+            Some((rseq, rkind, rpl, next_pos)) =>
+                if(rseq == 0u64 or { rseq <= last_seq }) {
+                    return(WalScanStatus::Corrupt, @wal_scan_bytes)
+                };
+                last_seq = rseq;
+                Vec::push(&mut recs, (rseq, rkind, rpl));
+                pos = next_pos,
+            None =>
+                // Checksum mismatch on a full-length record!
+                // If ANY bytes follow `rec_end`, this is mid-file corruption -> REJECT!
+                // Even if `rec_end == total`, a full-length record with a flipped bit is corruption (NOT truncation)!
+                return(WalScanStatus::Corrupt, @wal_scan_bytes)
+        }
+    };
+    WalScanStatus::Clean(recs, pos as u64, last_seq)
+}
+
+fn posix_append_raw_and_sync(path: &str, data: &Vec<u8>) -> Bool {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_append_raw_and_sync) };
+    let existed_before = posix_file_exists(path);
+    // O_WRONLY | O_CREAT | O_APPEND = 1 | 64 | 1024 = 1089, mode = 0o600 (384)
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 1089i32, 384u32) };
+    if(fd < 0i32) {
+        return(false, @posix_append_raw_and_sync)
+    };
+    let ok_w = posix_write_all_fd(fd, data);
+    let ok_s = if(ok_w) { unsafe { fsync(fd) } == 0i32 } else { false };
+    let ok_c = unsafe { close(fd) } == 0i32;
+    if(not(ok_w) or { not(ok_s) } or { not(ok_c) }) {
+        return(false, @posix_append_raw_and_sync)
+    };
+    if(not(existed_before)) {
+        return(fsync_parent_dir(path), @posix_append_raw_and_sync)
+    };
+    true
+}
+
+fn posix_reset_empty_and_sync(path: &str) -> Bool {
+    let pbuf = match(c_path_bytes(path)) { Some(v) => v, None => return(false, @posix_reset_empty_and_sync) };
+    let existed_before = posix_file_exists(path);
+    // O_RDWR | O_CREAT = 2 | 64 = 66, mode = 0o600 (384)
+    let fd = unsafe { openat(-100i32, ptr_address(ptr_const(Vec::as_mut_ptr(&pbuf))), 66i32, 384u32) };
+    if(fd < 0i32) {
+        return(false, @posix_reset_empty_and_sync)
+    };
+    let rc_t = unsafe { ftruncate(fd, 0i64) };
+    let rc_s = if(rc_t == 0i32) { unsafe { fsync(fd) } } else { -1i32 };
+    let rc_c = unsafe { close(fd) };
+    if(rc_t != 0i32 or { rc_s != 0i32 } or { rc_c != 0i32 }) {
+        return(false, @posix_reset_empty_and_sync)
+    };
+    if(not(existed_before)) {
+        return(fsync_parent_dir(path), @posix_reset_empty_and_sync)
+    };
+    true
+}
+
+fn wal_next_seq_for_dir(dir: &str) -> u64 {
+    let mut base_seq = 0u64;
+    match(posix_read_all(schema_meta_file_path(dir).as_str())) {
+        Some(raw) => match(decode_schema_meta(&raw)) {
+            Some(m) => base_seq = m.checkpoint_seq,
+            None => ()
+        },
+        None => ()
+    };
+    match(posix_read_all(wal_file_path(dir).as_str())) {
+        Some(wraw) =>
+            match(wal_scan_bytes(&wraw, base_seq)) {
+                WalScanStatus::Clean(_, _, ls) => if(ls > base_seq) { ls + 1u64 } else { base_seq + 1u64 },
+                WalScanStatus::TornTail(_, _, ls) => if(ls > base_seq) { ls + 1u64 } else { base_seq + 1u64 },
+                WalScanStatus::Corrupt => base_seq + 1u64
+            },
+        None => base_seq + 1u64
+    }
+}
+
+// Append a single length-prefixed BLAKE3-checksummed block delta record to `<dir>/wal.bin` + fsync!
+pub fn wal_append_block_delta(dir: &str, blk: &Block) -> Option<u64> {
+    let seq = wal_next_seq_for_dir(dir);
+    let mut payload = Vec::with_capacity(512usize);
+    encode_block(&mut payload, blk);
+    let rec = encode_wal_record(seq, WAL_KIND_BLOCK_DELTA, &payload);
+    let wpath = wal_file_path(dir);
+    if(posix_append_raw_and_sync(wpath.as_str(), &rec)) {
+        Some(seq)
+    } else {
+        None
+    }
+}
+
+// Periodic atomic checkpoint compaction:
+//   1. Write new checkpoint temp file -> fsync -> atomic rename -> fsync(dir_fd)
+//   2. Write updated `schema.meta` (QUOD_STORE_SCHEMA_V2) atomically -> fsync -> rename -> fsync(dir_fd)
+//   3. Truncate/rotate `<dir>/wal.bin` to 0 bytes + fsync!
+fn wal_compact_checkpoint_atomic(dir: &str, ledger: &Ledger, ckpt_seq: u64) -> Bool {
+    if(not(write_state_checkpoint_atomic(dir, ledger))) {
+        return(false, @wal_compact_checkpoint_atomic)
+    };
+    let meta = StoreSchemaMeta {
+        schema_version: QUOD_STORE_SCHEMA_V2,
+        checkpoint_seq: ckpt_seq,
+        checkpoint_height: ledger.height,
+        checkpoint_tip: ledger.tip_hash,
+    };
+    if(not(write_schema_meta_atomic(dir, &meta))) {
+        return(false, @wal_compact_checkpoint_atomic)
+    };
+    posix_reset_empty_and_sync(wal_file_path(dir).as_str())
+}
+
+pub fn storage_wal_compact_now(dir: &str, ledger: &Ledger) -> Bool {
+    let seq = wal_next_seq_for_dir(dir);
+    wal_compact_checkpoint_atomic(dir, ledger, seq)
+}
+
 fn encode_segment_record(blk: &Block) -> Vec<u8> {
     let mut payload = Vec::with_capacity(512);
     encode_block(&mut payload, blk);
@@ -1924,6 +2242,12 @@ pub fn append_block_to_disk(
             (next_seg, next_off, (count * INDEX_RECORD_BYTES) as u64)
     };
 
+    // 0. Write length-prefixed BLAKE3-checksummed WAL record (`QWAL`) + POSIX fsync FIRST!
+    let wal_seq = match(wal_append_block_delta(dir, blk)) {
+        Some(s) => s,
+        None => return(false, @append_block_to_disk)
+    };
+
     // 1. Append framed & BLAKE3-checksummed block record to segment file (O(1) + fsync!)
     let seg_path = segment_file_path(dir, seg_id);
     if(not(posix_append_and_sync(seg_path.as_str(), byte_offset, &rec))) {
@@ -1944,13 +2268,15 @@ pub fn append_block_to_disk(
         return(false, @append_block_to_disk)
     };
 
-    // 3. Periodic atomic state checkpoint every CHECKPOINT_INTERVAL (64) blocks (or genesis/registry update)
+    // 3. Periodic atomic state checkpoint compaction every CHECKPOINT_INTERVAL (64) blocks
+    //    (writes temp checkpoint -> fsync -> rename -> fsync(dir_fd) -> updates schema.meta -> truncates WAL!)
     let need_ckpt = (blk.header.height == 0u64)
         or { (blk.header.height % CHECKPOINT_INTERVAL) == 0u64 }
         or { not(posix_file_exists(ckpt_file_path(dir).as_str())) }
+        or { not(posix_file_exists(schema_meta_file_path(dir).as_str())) }
         or { registries_changed_since_ckpt(dir, ledger) };
     if(need_ckpt and { blk.header.height == ledger.height }) {
-        if(not(write_state_checkpoint_atomic(dir, ledger))) {
+        if(not(wal_compact_checkpoint_atomic(dir, ledger, wal_seq))) {
             return(false, @append_block_to_disk)
         };
     };
@@ -2012,7 +2338,8 @@ fn write_full_segmented_chain(dir: &str, ledger: &Ledger) -> Bool / {FileWrite, 
     if(not(posix_write_file_atomic(ipath.as_str(), &idx_buf))) {
         return(false, @write_full_segmented_chain)
     };
-    write_state_checkpoint_atomic(dir, ledger)
+    let next_seq = wal_next_seq_for_dir(dir);
+    wal_compact_checkpoint_atomic(dir, ledger, next_seq)
 }
 
 // ---- Atomic Disk Save & Cold-Restart Reload ----
@@ -2105,8 +2432,9 @@ pub fn save_chain_to_disk(
     match(read_index_tail_o1(dir)) {
         Some((disk_count, last_idx)) =>
             if(disk_count == nb and { ct_eq_32(&last_idx.block_hash, &ledger.tip_hash) }) {
-                // Already persisted up to exact tip; refresh checkpoint on shutdown/explicit save if behind!
+                // Already persisted up to exact tip; refresh atomic checkpoint & rotate WAL if behind!
                 let need_ckpt = not(posix_file_exists(ckpt_file_path(dir).as_str()))
+                    or { not(posix_file_exists(schema_meta_file_path(dir).as_str())) }
                     or { registries_changed_since_ckpt(dir, ledger) }
                     or { match(posix_read_all(ckpt_file_path(dir).as_str())) {
                         Some(cb) => match(ckpt_blob_height(&cb)) {
@@ -2115,7 +2443,10 @@ pub fn save_chain_to_disk(
                         },
                         None => true
                     } };
-                if(need_ckpt) { write_state_checkpoint_atomic(dir, ledger) } else { true }
+                if(need_ckpt) {
+                    let next_seq = wal_next_seq_for_dir(dir);
+                    wal_compact_checkpoint_atomic(dir, ledger, next_seq)
+                } else { true }
             } else if(disk_count + 1usize == nb
                 and { ct_eq_32(&ledger.blocks[nb - 1].header.parent_hash, &last_idx.block_hash) }) {
                 // O(1) fast-path: single-block append!
@@ -2200,7 +2531,59 @@ fn load_chain_from_disk_inner(
     genesis_opt: Option<&Ledger>,
     boot_models: &Vec<LedgerPorModel>,
     boot_replicas: &Vec<LedgerPorReplica>,
+    strict_ckpt: Bool,
 ) -> Option<Ledger> / {FileRead} {
+    // 0. Validate explicit `QUOD_STORE_SCHEMA_V2` header (`schema.meta`) if present.
+    //    Corrupted `schema.meta` ALWAYS fails closed!
+    let mut schema_ckpt_seq = 0u64;
+    let schema_path = schema_meta_file_path(dir);
+    match(posix_read_all_classified(schema_path.as_str())) {
+        PosixReadResult::Bytes(sraw) =>
+            match(decode_schema_meta(&sraw)) {
+                Some(m) => schema_ckpt_seq = m.checkpoint_seq,
+                None => return(None, @load_chain_from_disk_inner)
+            },
+        PosixReadResult::IoError => return(None, @load_chain_from_disk_inner),
+        PosixReadResult::NotFound => ()
+    };
+
+    // 0b. Scan & recover `<dir>/wal.bin` if present:
+    //     - Mid-file bit-flip corruption -> FAIL CLOSED (`None`)!
+    //     - Torn/partial final WAL record -> cleanly truncate to last valid boundary + fsync!
+    let mut wal_blocks: Vec<Block> = Vec::new();
+    let wpath = wal_file_path(dir);
+    match(posix_read_all_classified(wpath.as_str())) {
+        PosixReadResult::Bytes(wraw) =>
+            if(Vec::len(&wraw) > 0usize) {
+                let (recs, need_trunc, trunc_off) = match(wal_scan_bytes(&wraw, schema_ckpt_seq)) {
+                    WalScanStatus::Clean(r, _, _) => (r, false, 0u64),
+                    WalScanStatus::TornTail(r, toff, _) => (r, true, toff),
+                    WalScanStatus::Corrupt => return(None, @load_chain_from_disk_inner)
+                };
+                if(need_trunc) {
+                    if(not(posix_truncate_and_sync(wpath.as_str(), trunc_off))) {
+                        return(None, @load_chain_from_disk_inner)
+                    };
+                };
+                for(0..Vec::len(&recs)) { ri =>
+                    if(recs[ri].1 == WAL_KIND_BLOCK_DELTA) {
+                        let rec_pl = &recs[ri].2;
+                        let rec_plen = Vec::len(rec_pl);
+                        match(decode_block(rec_pl, 0usize)) {
+                            Some((blk, end_p)) =>
+                                if(end_p != rec_plen) {
+                                    return(None, @load_chain_from_disk_inner)
+                                };
+                                Vec::push(&mut wal_blocks, blk),
+                            None => return(None, @load_chain_from_disk_inner)
+                        }
+                    };
+                };
+            };,
+        PosixReadResult::IoError => return(None, @load_chain_from_disk_inner),
+        PosixReadResult::NotFound => ()
+    };
+
     // [Astra M8] Stream `index.bin` in 64 KiB batches (1024 entries/read) with sanity cap
     // `MAX_INDEX_ENTRIES = 100_000_000` (~190 years of 1-minute blocks), eliminating the 1M cliff!
     let ipath = index_file_path(dir);
@@ -2471,6 +2854,26 @@ fn load_chain_from_disk_inner(
         };
     };
 
+    // Reconcile committed WAL blocks that landed in `wal.bin` (+ fsync!) prior to a crash
+    // before `blocks/blkNNNNN.dat` or `blocks/index.bin` was updated — ONLY when the segment/index
+    // store itself did NOT just truncate a corrupt/interrupted tail at that height!
+    if(not(hit_corrupt_tail) and { not(single_pending_tail) }) {
+        for(0..Vec::len(&wal_blocks)) { wi =>
+            let wb = &wal_blocks[wi];
+            let wbh = wb.header.height;
+            if(wbh == (valid_n as u64) and { ct_eq_32(&wb.header.parent_hash, &prev_hash) }) {
+                let n_bh = block_header_hash(&wb.header);
+                prev_hash = n_bh;
+                Vec::push(&mut blocks, clone_block(wb));
+                valid_n = valid_n + 1usize
+            };
+        };
+    } else if(Vec::len(&wal_blocks) > 0usize) {
+        // Segment/index tail was just rolled back to `valid_n`: reset stale WAL tail cleanly
+        // so subsequent appends at height `valid_n` start with a consistent WAL!
+        let _ = posix_reset_empty_and_sync(wpath.as_str());
+    } else { () };
+
     // Fast reload: load latest valid `state_ckpt.bin`, register bootstrap PoR models & replicas
     // BEFORE replaying tail blocks `(H_ckpt + 1)..valid_n`!
     let cpath = ckpt_file_path(dir);
@@ -2506,18 +2909,31 @@ fn load_chain_from_disk_inner(
                                     loaded_opt = Some(l)
                                 };
                                 (),
-                            None => ()
+                            None =>
+                                if(strict_ckpt) {
+                                    return(None, @load_chain_from_disk_inner)
+                                };
                         }
+                    } else if(strict_ckpt) {
+                        return(None, @load_chain_from_disk_inner)
+                    } else { () },
+                None =>
+                    if(strict_ckpt) {
+                        return(None, @load_chain_from_disk_inner)
                     };
-                    (),
-                None => ()
             },
-        None => ()
+        None =>
+            if(strict_ckpt) {
+                return(None, @load_chain_from_disk_inner)
+            };
     };
 
     let ledger = match(loaded_opt) {
         Some(l) => l,
         None =>
+            if(strict_ckpt) {
+                return(None, @load_chain_from_disk_inner)
+            };
             let fallback_nid = match(&ckpt_opt) {
                 Some(c_raw) => match(state_blob_network_id(c_raw)) { Some(n) => n, None => 0u64 },
                 None => 0u64
@@ -2543,13 +2959,266 @@ pub fn load_chain_from_disk_with_por(
     boot_models: &Vec<LedgerPorModel>,
     boot_replicas: &Vec<LedgerPorReplica>,
 ) -> Option<Ledger> / {FileRead} {
-    load_chain_from_disk_inner(chain_dir, Some(genesis_ledger), boot_models, boot_replicas)
+    load_chain_from_disk_inner(chain_dir, Some(genesis_ledger), boot_models, boot_replicas, false)
 }
 
 pub fn load_chain_from_disk(dir: &str) -> Option<Ledger> / {FileRead} {
     let empty_m: Vec<LedgerPorModel> = Vec::new();
     let empty_r: Vec<LedgerPorReplica> = Vec::new();
-    load_chain_from_disk_inner(dir, None, &empty_m, &empty_r)
+    load_chain_from_disk_inner(dir, None, &empty_m, &empty_r, false)
+}
+
+// Strict checkpoint + WAL integrity loader: FAILS CLOSED on any checkpoint bit-flip, schema corruption,
+// or mid-file WAL corruption while still recovering a cleanly torn final WAL record!
+pub fn storage_load_chain_strict_ckpt(dir: &str) -> Option<Ledger> / {FileRead} {
+    let empty_m: Vec<LedgerPorModel> = Vec::new();
+    let empty_r: Vec<LedgerPorReplica> = Vec::new();
+    load_chain_from_disk_inner(dir, None, &empty_m, &empty_r, true)
+}
+
+// Backward-compatible V1 -> V2 schema migration:
+// Loads a verified V1 store (`blocks.bin` + `state.bin` or pre-V2 segmented store),
+// writes atomic `QUOD_STORE_SCHEMA_V2` (`schema.meta` + checkpoint + segments + clean `wal.bin`),
+// and returns the verified `Ledger` with bit-exact SMT `state_root`!
+pub fn storage_migrate_v1_to_v2(dir: &str) -> Option<Ledger> / {FileRead, FileWrite, FileChange, FileMetadata} {
+    let ledger = match(load_chain_from_disk(dir)) {
+        Some(l) => l,
+        None => return(None, @storage_migrate_v1_to_v2)
+    };
+    if(not(save_chain_to_disk_force(dir, &ledger))) {
+        return(None, @storage_migrate_v1_to_v2)
+    };
+    Some(ledger)
+}
+
+// ============================================================================
+// Verified SMT-Anchored Fast-Sync State Snapshots ("QSNP")
+//   - Exports canonical serialized Ledger state + tip BlockHeader + exact SMT
+//     state_root + auxiliary consensus state digest + BLAKE3 integrity checksum.
+//   - On import, recomputes the full Sparse Merkle Tree `state_root` from scratch
+//     over all imported UTXOs/bonds/providers/work/nullifiers and REJECTS on any
+//     1-bit tamper or `recomputed_state_root != tip_header.state_root`!
+// ============================================================================
+
+fn compute_snapshot_aux_digest(ledger: &Ledger) -> [u8; 32] {
+    let tag = "QUOD-SNAPSHOT-AUX-V1".as_bytes();
+    let mut buf = Vec::with_capacity(512usize);
+    for(0..tag.len()) { i => Vec::push(&mut buf, tag[i]) };
+    push_u64_le_buf(&mut buf, ledger.network_id);
+    push_u64_le_buf(&mut buf, ledger.height);
+    push_bytes32(&mut buf, &ledger.tip_hash);
+    push_bytes32(&mut buf, &ledger.beacon_eta);
+    push_u128_le_buf(&mut buf, ledger.total_minted);
+    push_u128_le_buf(&mut buf, ledger.total_burned);
+    push_u128_le_buf(&mut buf, ledger.cumulative_work);
+    push_u64_le_buf(&mut buf, ledger.slash_seq);
+    push_u64_le_buf(&mut buf, ledger.por_eligibility_target);
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.consumed_slash_nullifiers) as u32);
+    for(0..Vec::len(&ledger.consumed_slash_nullifiers)) { i =>
+        let x = ledger.consumed_slash_nullifiers[i];
+        push_bytes32(&mut buf, &x)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.consumed_req_nullifiers) as u32);
+    for(0..Vec::len(&ledger.consumed_req_nullifiers)) { i =>
+        let x = ledger.consumed_req_nullifiers[i];
+        push_bytes32(&mut buf, &x)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.registered_por_models) as u32);
+    for(0..Vec::len(&ledger.registered_por_models)) { i =>
+        let pm = &ledger.registered_por_models[i];
+        push_bytes32(&mut buf, &pm.model_id)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.registered_por_replicas) as u32);
+    for(0..Vec::len(&ledger.registered_por_replicas)) { i =>
+        let pr = &ledger.registered_por_replicas[i];
+        push_bytes32(&mut buf, &pr.replica_id);
+        push_bytes32(&mut buf, &pr.replica_root)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.provider_work) as u32);
+    for(0..Vec::len(&ledger.provider_work)) { i =>
+        let pw = &ledger.provider_work[i];
+        push_bytes32(&mut buf, &pw.provider_pk);
+        push_u64_le_buf(&mut buf, pw.credited_gflops_day);
+        push_u128_le_buf(&mut buf, pw.burned_coins_day)
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.work_sessions) as u32);
+    for(0..Vec::len(&ledger.work_sessions)) { i =>
+        let ws = &ledger.work_sessions[i];
+        push_bytes32(&mut buf, &ws.provider_pk);
+        push_bytes32(&mut buf, &ws.session_state_root);
+        push_u64_le_buf(&mut buf, ws.fresh_gflops);
+        Vec::push(&mut buf, if(ws.audited) { 1u8 } else { 0u8 })
+    };
+    push_u32_le_buf(&mut buf, Vec::len(&ledger.audit_challenges) as u32);
+    for(0..Vec::len(&ledger.audit_challenges)) { i =>
+        let ac = &ledger.audit_challenges[i];
+        push_bytes32(&mut buf, &ac.challenge_id);
+        Vec::push(&mut buf, ac.status)
+    };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn encode_fast_sync_snapshot(ledger: &Ledger) -> Option<Vec<u8>> {
+    let nb = Vec::len(&ledger.blocks);
+    if(nb == 0usize) {
+        return(None, @encode_fast_sync_snapshot)
+    };
+    let sr = ledger_state_root(ledger);
+    if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &sr))) {
+        return(None, @encode_fast_sync_snapshot)
+    };
+    let tip_hdr = &ledger.blocks[nb - 1usize].header;
+    let state_blob = serialize_ledger_state(ledger);
+    let blocks_blob = serialize_blocks_log(&ledger.blocks);
+    let aux_digest = compute_snapshot_aux_digest(ledger);
+
+    let slen = Vec::len(&state_blob);
+    let blen = Vec::len(&blocks_blob);
+    let mut out = Vec::with_capacity(5usize + HEADER_SERIALIZED_BYTES + 64usize + 8usize + slen + blen + 32usize);
+    // Magic "QSNP" (81, 83, 78, 80) | version(1B) | tip_header(212B) | state_root(32B) | aux_digest(32B)
+    // | state_blob_len(4B) | state_blob | blocks_blob_len(4B) | blocks_blob | BLAKE3(32B)
+    Vec::push(&mut out, 81u8);
+    Vec::push(&mut out, 83u8);
+    Vec::push(&mut out, 78u8);
+    Vec::push(&mut out, 80u8);
+    Vec::push(&mut out, SNAPSHOT_VERSION_V1);
+    encode_header(&mut out, tip_hdr);
+    push_bytes32(&mut out, &sr);
+    push_bytes32(&mut out, &aux_digest);
+    push_u32_le_buf(&mut out, slen as u32);
+    for(0..slen) { i => Vec::push(&mut out, state_blob[i]) };
+    push_u32_le_buf(&mut out, blen as u32);
+    for(0..blen) { i => Vec::push(&mut out, blocks_blob[i]) };
+    let chk = b3_hash(Vec::as_slice(&out));
+    push_bytes32(&mut out, &chk);
+    Some(out)
+}
+
+pub fn decode_and_verify_fast_sync_snapshot(raw: &Vec<u8>) -> Option<Ledger> {
+    let total = Vec::len(raw);
+    let min_len = 5usize + HEADER_SERIALIZED_BYTES + 64usize + 8usize + 32usize;
+    if(total < min_len) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    if(raw[0] != 81u8 or { raw[1] != 83u8 } or { raw[2] != 78u8 }
+        or { raw[3] != 80u8 } or { raw[4] != SNAPSHOT_VERSION_V1 }) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    // 1. Constant-time BLAKE3 outer integrity check over full snapshot file
+    let body_len = total - 32usize;
+    let mut body = Vec::with_capacity(body_len);
+    for(0..body_len) { i => Vec::push(&mut body, raw[i]) };
+    let exp_chk = b3_hash(Vec::as_slice(&body));
+    let stored_chk = read_bytes32_buf(raw, body_len);
+    if(not(ct_eq_32(&exp_chk, &stored_chk))) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+
+    // 2. Decode committed tip header, declared state_root, and aux state digest
+    let (tip_hdr, c1) = match(decode_header(&body, 5usize)) {
+        Some(v) => v,
+        None => return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    let declared_sr = read_bytes32_buf(&body, c1);
+    let declared_aux = read_bytes32_buf(&body, c1 + 32usize);
+    if(not(ct_eq_32(&declared_sr, &tip_hdr.state_root))) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    let mut cur = c1 + 64usize;
+    if(body_len - cur < 4usize) { return(None, @decode_and_verify_fast_sync_snapshot) };
+    let slen = read_u32_le_buf(&body, cur) as usize;
+    cur = cur + 4usize;
+    if(slen > body_len - cur) { return(None, @decode_and_verify_fast_sync_snapshot) };
+    let mut state_blob = Vec::with_capacity(slen);
+    for(0..slen) { i => Vec::push(&mut state_blob, body[cur + i]) };
+    cur = cur + slen;
+
+    if(body_len - cur < 4usize) { return(None, @decode_and_verify_fast_sync_snapshot) };
+    let blen = read_u32_le_buf(&body, cur) as usize;
+    cur = cur + 4usize;
+    if(blen != body_len - cur) { return(None, @decode_and_verify_fast_sync_snapshot) };
+    let mut blocks_blob = Vec::with_capacity(blen);
+    for(0..blen) { i => Vec::push(&mut blocks_blob, body[cur + i]) };
+
+    let blocks = match(deserialize_blocks_log(&blocks_blob)) {
+        Some(b) => b,
+        None => return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+
+    // 3. Reconstruct full 256-bit BLAKE3 SMT from scratch over ALL imported UTXOs/bonds/state!
+    //    `deserialize_ledger_state` rebuilds the SMT leaf-by-leaf, checks supply conservation,
+    //    rejects duplicate outpoints, and verifies rebuilt_root == saved_state_root == tip_block.state_root!
+    let ledger = match(deserialize_ledger_state(&state_blob, blocks)) {
+        Some(l) => l,
+        None => return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+
+    // 4. Independent scratch SMT recomputation + strict tip header & aux state digest verification!
+    let mut verify_smt = SparseMerkleTree::new();
+    for(0..Vec::len(&ledger.utxos)) { i =>
+        let u = &ledger.utxos[i];
+        let k = utxo_smt_key(&u.txid, u.vout);
+        let v = serialize_txout(&u.out);
+        smt_insert(&mut verify_smt, &k, Vec::as_slice(&v))
+    };
+    let recomputed_sr = smt_root(&verify_smt);
+    if(not(ct_eq_32(&recomputed_sr, &tip_hdr.state_root))
+        or { not(ct_eq_32(&recomputed_sr, &declared_sr)) }
+        or { not(ct_eq_32(&recomputed_sr, &ledger_state_root(&ledger))) }) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    let tip_hdr_hash = block_header_hash(&tip_hdr);
+    if(ledger.height != tip_hdr.height
+        or { not(ct_eq_32(&ledger.tip_hash, &tip_hdr_hash)) }
+        or { not(ct_eq_32(&ledger.beacon_eta, &tip_hdr.beacon_eta)) }) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    let actual_aux = compute_snapshot_aux_digest(&ledger);
+    if(not(ct_eq_32(&actual_aux, &declared_aux))) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    if(not(verify_canonical_block_linkage(&ledger.blocks, ledger.height, &ledger.tip_hash, &recomputed_sr))) {
+        return(None, @decode_and_verify_fast_sync_snapshot)
+    };
+    Some(ledger)
+}
+
+pub fn storage_export_snapshot(
+    chain_dir: &str,
+    snapshot_path: &str
+) -> Option<(u64, [u8; 32], [u8; 32])> / {FileRead, FileWrite, FileChange, FileMetadata} {
+    let ledger = match(load_chain_from_disk(chain_dir)) {
+        Some(l) => l,
+        None => return(None, @storage_export_snapshot)
+    };
+    let snap_bytes = match(encode_fast_sync_snapshot(&ledger)) {
+        Some(b) => b,
+        None => return(None, @storage_export_snapshot)
+    };
+    if(not(posix_write_file_atomic(snapshot_path, &snap_bytes))) {
+        return(None, @storage_export_snapshot)
+    };
+    let sr = ledger_state_root(&ledger);
+    Some((ledger.height, ledger.tip_hash, sr))
+}
+
+pub fn storage_import_snapshot(
+    snapshot_path: &str,
+    target_chain_dir: &str
+) -> Option<(u64, [u8; 32], [u8; 32], u64)> / {FileRead, FileWrite, FileChange, FileMetadata} {
+    let raw = match(posix_read_all_classified(snapshot_path)) {
+        PosixReadResult::Bytes(v) => v,
+        _ => return(None, @storage_import_snapshot)
+    };
+    let ledger = match(decode_and_verify_fast_sync_snapshot(&raw)) {
+        Some(l) => l,
+        None => return(None, @storage_import_snapshot)
+    };
+    if(not(save_chain_to_disk_force(target_chain_dir, &ledger))) {
+        return(None, @storage_import_snapshot)
+    };
+    let sr = ledger_state_root(&ledger);
+    Some((ledger.height, ledger.tip_hash, sr, ledger.network_id))
 }
 
 // ---- Wallet Transaction History Reconstruction Across Cold Restarts ----

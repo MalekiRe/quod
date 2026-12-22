@@ -9,9 +9,10 @@
 //   Suite 6: Competing Fork Choice, Atomic Reorg, Invalid-Fork Rejection & Cold Disk Reload
 // ============================================================================
 
+use std::fs::{read_file, write_file_atomic};
 use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock, FileRead, FileWrite, FileChange, FileMetadata};
 use std::intrinsics::{int_and, int_shr, int_xor};
-use std::net::{Net};
+use std::net::{SocketAddr, Net};
 use std::vec::{Vec};
 
 use hash::{b3_hash, bytes32_zero, ct_eq_32, hex_32};
@@ -47,7 +48,7 @@ use ledger::{
     ONE_QOD, TX_VERSION, BLOCK_MAX_SUBSIDY, COINBASE_MATURITY_BLOCKS, MIN_BOND_UNBOND_LOCK_BLOCKS,
     MAX_BLOCK_TIME_DRIFT_SECS, SLASH_REASON_SPOTZK, SLASH_REASON_EQUIVOCATION,
     CONSENSUS_KIND_POR, CONSENSUS_KIND_BONDED_VRF,
-    TxIn, TxOut, Transaction, SlashRecord, Block, BlockHeader, GenesisConfig, Ledger,
+    TxIn, TxOut, Transaction, SlashRecord, Block, BlockHeader, GenesisConfig, Ledger, Mempool,
     ChainManager, ChainSubmitResult,
     ledger_new_genesis, ledger_from_genesis, ledger_state_root, ledger_balance,
     ledger_active_bond, ledger_block_max_subsidy, ledger_find_bond_utxo, ledger_utxos_for_owner,
@@ -55,19 +56,27 @@ use ledger::{
     ledger_register_por_model, ledger_register_por_replica, ledger_register_vrf_key,
     ledger_copy_registries,
     ledger_produce_block, ledger_produce_block_with_slashes, ledger_apply_block,
-    validate_spend_tx,
+    validate_spend_tx, mempool_new, mempool_drain, estimate_tx_serialized_bytes, tx_fee_rate_gt,
+    build_submit_inference_work_gov_op, build_open_audit_challenge_gov_op, gov_op_to_block_record,
+    compute_audit_challenge_id_v2,
     encode_por_consensus_proof, sign_vrf_proposer_pop, encode_bonded_vrf_consensus_proof,
     sign_xmss_slash_pop, encode_xmss_equivocation_evidence,
     encode_spotzk_receipt_violation_evidence, verify_spotzk_fraud_evidence_bytes,
     chain_manager_new, chain_submit_block, clone_genesis_config, clone_block, clone_tx,
     tx_id, compute_tx_root, compute_block_tx_root, block_header_hash, next_beacon_eta,
-    sign_block_header, sign_transaction_all_inputs, push_u32_le_buf, push_bytes32,
+    sign_block_header, sign_transaction_all_inputs, push_u32_le_buf, push_u64_le_buf, push_bytes32,
+    read_u32_le_buf,
 };
 use audit_rules::{
     MODE_UNSUBSIDIZED, issue_unsubsidized_commitment_v33, issue_v33_receipt,
     compute_prompt_commit_v33,
 };
-use storage::{save_chain_to_disk, load_chain_from_disk, deserialize_blocks_log, serialize_ledger_state, deserialize_ledger_state};
+use storage::{
+    save_chain_to_disk, load_chain_from_disk, deserialize_blocks_log,
+    serialize_ledger_state, deserialize_ledger_state,
+    encode_fast_sync_snapshot, decode_and_verify_fast_sync_snapshot,
+    storage_export_snapshot, storage_import_snapshot,
+};
 use genesis_config::{genesis_build_testnet, genesis_serialize_json, genesis_parse_json, genesis_verify_manifest, u64_to_decimal_string};
 use wallet::{Wallet, wallet_generate, wallet_build_signed_tx, wallet_build_self_bond_tx};
 use iroh_endpoint::{
@@ -75,18 +84,29 @@ use iroh_endpoint::{
     router_resolve,
 };
 use p2p::{
-    MAX_P2P_FRAME_BYTES, MAX_BINDING_TTL,
+    MAX_P2P_FRAME_BYTES, MAX_BINDING_TTL, UDP_FRAG_PAYLOAD_MAX, UDP_FRAG_HEADER_BYTES,
     quod_alpn_gossip, quod_alpn_por, quod_alpn_infer,
     QUOD_ALPN_TAG_GOSSIP, QUOD_ALPN_TAG_POR, QUOD_ALPN_TAG_INFER,
     default_quod_iroh_router,
-    P2pAuditMsg, TopicTracker,
+    P2pAuditMsg, P2pGetHeadersMsg, TopicTracker, UdpFragSlot, UdpReasmResult,
     vec_to_bytes32, make_node_ticket,
     p2p_topic_mainnet, p2p_topic_infer, p2p_topic_por,
     topic_tracker_new, topic_tracker_with_limits,
     topic_tracker_announce, topic_tracker_query,
     topic_tracker_check_rate_limit,
+    encode_p2p_getheaders, decode_p2p_getheaders,
+    p2p_validate_header_chain_work, p2p_plan_parallel_block_batches, p2p_verify_block_matches_plan,
+    mempool_total_bytes, mempool_add_tx_bounded_with_limits,
+    p2p_encode_qnac, p2p_decode_qnac, udp_frag_ingest, udp_frag_collect_due_nacks,
     iroh_live_udp_sync_chain, iroh_live_udp_test_oversized_frame,
     iroh_sim_wan_sync_chain,
+};
+use p2p_daemon::{
+    P2P_PEER_BW_BURST_BYTES, P2P_PEER_CPU_BURST_OPS, P2P_DOS_BAN_DURATION_NS,
+    P2P_SCORE_DECAY_INTERVAL_NS,
+    p2p_daemon_new, p2p_daemon_zeroize, p2p_upsert_peer_dir,
+    p2p_subnet16_allows_peer, p2p_peer_consume_bw_tokens, p2p_peer_consume_cpu_tokens,
+    p2p_penalize_peer, p2p_decay_peer_scores, p2p_ban_addr, p2p_escalated_ban_duration_ns,
 };
 
 fn p2p_seed32(tag: &str, ctr: u64) -> [u8; 32] {
@@ -1410,7 +1430,522 @@ pub fn run_p2p_fork_test() / {Console, Process, Clock, Net, FileRead, FileWrite,
     println(("  [PASS] Suite 10: Red-Team A Exploit Suite (" + fmt_p2p_ms(monotonic() - t10).as_str() + ")").as_str());
     println("         rejected: forged-beacon/vocab-slash, dummy-4KiB/unreg-PoR, 1-slot/unreg-VRF, partial/dup/cross-blk-slash-replay, state-beacon-mismatch, pre-est-1RTT-TX!");
 
+    // ========================================================================
+    // SUITE 11 (Item 18): P2P DoS & Eclipse Hardening, Mempool Fee-Rate Priority,
+    //   Headers-First Parallel Block Sync, & Selective-NACK (`QNAC`) Validation
+    // ========================================================================
+    let t11 = monotonic();
+
+    // 11a. Anti-Eclipse `/16` IPv4 subnet diversity cap (max 2 outbound / 4 inbound per `/16`;
+    //      loopback exempt ONLY when local daemon is loopback!)
+    let mut pub_p2p = p2p_daemon_new("198.51.100.1:4001", srv_ticket.as_str(), NETWORK_DEVNET, false);
+    let t_s11 = 100000000000i64;
+    let out1 = SocketAddr::parse("203.0.1.10:4001").unwrap();
+    let out2 = SocketAddr::parse("203.0.2.20:4001").unwrap();
+    let out3_same16 = SocketAddr::parse("203.0.99.30:4001").unwrap();
+    let out4_diff16 = SocketAddr::parse("192.0.2.40:4001").unwrap();
+    check_p2p(p2p_upsert_peer_dir(&mut pub_p2p, out1, t_s11, true, true).is_some(),
+        "Suite 11a: Outbound peer #1 in 203.0.0.0/16 admitted");
+    check_p2p(p2p_upsert_peer_dir(&mut pub_p2p, out2, t_s11, true, true).is_some(),
+        "Suite 11a: Outbound peer #2 in 203.0.0.0/16 admitted");
+    check_p2p(p2p_upsert_peer_dir(&mut pub_p2p, out3_same16, t_s11, true, true).is_none(),
+        "Suite 11a: 3rd outbound peer in SAME 203.0.0.0/16 REJECTED (anti-Eclipse cap == 2!)");
+    check_p2p(p2p_upsert_peer_dir(&mut pub_p2p, out4_diff16, t_s11, true, true).is_some(),
+        "Suite 11a: Outbound peer in DIFFERENT 192.0.0.0/16 admitted");
+    // Inbound /16 cap == 4
+    let in1 = SocketAddr::parse("198.51.1.1:4001").unwrap();
+    let in2 = SocketAddr::parse("198.51.2.2:4001").unwrap();
+    let in3 = SocketAddr::parse("198.51.3.3:4001").unwrap();
+    let in4 = SocketAddr::parse("198.51.4.4:4001").unwrap();
+    let in5 = SocketAddr::parse("198.51.5.5:4001").unwrap();
+    check_p2p(p2p_upsert_peer_dir(&mut pub_p2p, in1, t_s11, true, false).is_some()
+        and { p2p_upsert_peer_dir(&mut pub_p2p, in2, t_s11, true, false).is_some() }
+        and { p2p_upsert_peer_dir(&mut pub_p2p, in3, t_s11, true, false).is_some() }
+        and { p2p_upsert_peer_dir(&mut pub_p2p, in4, t_s11, true, false).is_some() }
+        and { p2p_upsert_peer_dir(&mut pub_p2p, in5, t_s11, true, false).is_none() },
+        "Suite 11a: Inbound /16 subnet cap admits 4 distinct peers and rejects 5th!");
+    // Loopback rejected on public daemon, exempted on localhost daemon
+    check_p2p(not(p2p_subnet16_allows_peer(&pub_p2p, "127.0.0.1:4002", true)),
+        "Suite 11a: Loopback peer rejected on public-IP daemon");
+    let lo_p2p = p2p_daemon_new("127.0.0.1:4001", srv_ticket.as_str(), NETWORK_DEVNET, false);
+    check_p2p(p2p_subnet16_allows_peer(&lo_p2p, "127.0.0.1:4002", true),
+        "Suite 11a: Loopback peer exempted on local loopback testnet daemon");
+
+    // 11b. Per-peer token-bucket bandwidth & CPU limits + exponential score decay + repeat-offender ban escalation
+    check_p2p(p2p_peer_consume_bw_tokens(&mut pub_p2p, 0usize, P2P_PEER_BW_BURST_BYTES, t_s11),
+        "Suite 11b: Full bandwidth burst succeeds");
+    check_p2p(not(p2p_peer_consume_bw_tokens(&mut pub_p2p, 0usize, 1024u64, t_s11)),
+        "Suite 11b: Exhausted bandwidth bucket throttles excess traffic");
+    check_p2p(p2p_peer_consume_bw_tokens(&mut pub_p2p, 0usize, 1048576u64, t_s11 + 1000000000i64),
+        "Suite 11b: Bandwidth token bucket refills after 1s");
+    check_p2p(p2p_peer_consume_cpu_tokens(&mut pub_p2p, 0usize, P2P_PEER_CPU_BURST_OPS, t_s11),
+        "Suite 11b: Full CPU verify burst succeeds");
+    check_p2p(not(p2p_peer_consume_cpu_tokens(&mut pub_p2p, 0usize, 1u64, t_s11)),
+        "Suite 11b: Exhausted CPU verify bucket throttles excess crypto verifications");
+    check_p2p(p2p_peer_consume_cpu_tokens(&mut pub_p2p, 0usize, 16u64, t_s11 + 500000000i64),
+        "Suite 11b: CPU token bucket refills after 500ms");
+    // Exponential score decay: 80 -> 40 -> 20
+    let _ = p2p_penalize_peer(&mut pub_p2p, 0usize, 80u32, t_s11);
+    check_p2p(pub_p2p.peers[0].misbehavior_score == 80u32, "Suite 11b: Initial misbehavior_score == 80");
+    p2p_decay_peer_scores(&mut pub_p2p, t_s11 + P2P_SCORE_DECAY_INTERVAL_NS);
+    check_p2p(pub_p2p.peers[0].misbehavior_score == 40u32, "Suite 11b: Score halves exponentially after 60s (80 -> 40)");
+    p2p_decay_peer_scores(&mut pub_p2p, t_s11 + P2P_SCORE_DECAY_INTERVAL_NS * 2i64);
+    check_p2p(pub_p2p.peers[0].misbehavior_score == 20u32, "Suite 11b: Score halves exponentially after 120s (40 -> 20)");
+    // Repeat-offender ban escalation: 600s -> 1200s -> 2400s
+    let repeat_ip = "203.0.113.77:4001";
+    p2p_ban_addr(&mut pub_p2p, repeat_ip, t_s11);
+    let dur1 = p2p_escalated_ban_duration_ns(1u32);
+    let dur2 = p2p_escalated_ban_duration_ns(2u32);
+    let dur3 = p2p_escalated_ban_duration_ns(3u32);
+    check_p2p(dur1 == P2P_DOS_BAN_DURATION_NS and { dur2 == P2P_DOS_BAN_DURATION_NS * 2i64 } and { dur3 == P2P_DOS_BAN_DURATION_NS * 4i64 },
+        "Suite 11b: Repeat-offender ban escalation 600s -> 1200s -> 2400s exact");
+    p2p_ban_addr(&mut pub_p2p, repeat_ip, t_s11 + dur1 + 1000i64);
+    let mut escalated_ok = false;
+    for(0..Vec::len(&pub_p2p.banned_addrs)) { bi =>
+        if(pub_p2p.banned_addrs[bi].addr_str.as_str() == "203.0.113.77"
+            and { pub_p2p.banned_addrs[bi].offense_count == 2u32 }
+            and { pub_p2p.banned_addrs[bi].banned_until_ns == t_s11 + dur1 + 1000i64 + dur2 }) {
+            escalated_ok = true
+        };
+    };
+    check_p2p(escalated_ok, "Suite 11b: Second offense persisted escalated 1200s ban duration");
+    p2p_daemon_zeroize(&mut pub_p2p);
+
+    // 11c. Mempool fee-rate-per-byte priority eviction & byte cap!
+    let genesis_funded = GenesisConfig {
+        network_id: NETWORK_DEVNET,
+        fair_launch: false,
+        founder_pk: wallet_a.slh.pk,
+        founder_vest_days: 1u64,
+        founder_vest_interval_blocks: 0u64,
+        initial_beacon: p2p_seed32("quod-s11c-funded-genesis", 11u64),
+    };
+    let mut mp_l = ledger_from_genesis(&genesis_funded);
+    ledger_copy_registries(&mut mp_l, &src_ledger);
+    // Split wallet_a's genesis balance into 6 independent UTXOs in Block 1 so we can build 6 independent mempool txs!
+    let wa_utxos_0 = ledger_utxos_for_owner(&mp_l, &wallet_a.slh.pk);
+    check_p2p(Vec::len(&wa_utxos_0) >= 1usize, "Suite 11c: wallet_a has genesis UTXO");
+    let mut split_outs: Vec<TxOut> = Vec::with_capacity(6);
+    for(0..6usize) { _ =>
+        Vec::push(&mut split_outs, TxOut {
+            amount: 50u128 * ONE_QOD,
+            owner_pk: wallet_a.slh.pk,
+            unlock_height: 0u64,
+            is_bond: false,
+            bond_workload_id: bytes32_zero(),
+        })
+    };
+    let rem_change = wa_utxos_0[0].out.amount - (300u128 * ONE_QOD);
+    if(rem_change > 0u128) {
+        Vec::push(&mut split_outs, TxOut {
+            amount: rem_change,
+            owner_pk: wallet_a.slh.pk,
+            unlock_height: 0u64,
+            is_bond: false,
+            bond_workload_id: bytes32_zero(),
+        })
+    };
+    let mut split_ins: Vec<TxIn> = Vec::with_capacity(1);
+    Vec::push(&mut split_ins, TxIn { prev_txid: wa_utxos_0[0].txid, prev_vout: wa_utxos_0[0].vout, sig: Vec::new() });
+    let mut split_tx = Transaction {
+        version: TX_VERSION, network_id: NETWORK_DEVNET, is_coinbase: false,
+        inputs: split_ins, outputs: split_outs, burn: 0u128, nonce: 1101u64,
+    };
+    sign_transaction_all_inputs(&mut split_tx, &wallet_a.slh, &p2p_seed16("s11c-split", 1u64));
+    let mut mp_b1_txs: Vec<Transaction> = Vec::with_capacity(1);
+    Vec::push(&mut mp_b1_txs, split_tx);
+    let cp_11c = make_por_cp(&rep_a, &mtree, &synth_model, &mp_l.beacon_eta);
+    check_p2p(ledger_produce_block(&mut mp_l, &wallet_a.slh, None, &mp_b1_txs, CONSENSUS_KIND_POR, &cp_11c, 5000u64).is_some(),
+        "Suite 11c: Produced UTXO-split block");
+    let wa_utxos_6 = ledger_utxos_for_owner(&mp_l, &wallet_a.slh.pk);
+    check_p2p(Vec::len(&wa_utxos_6) >= 6usize, "Suite 11c: 6 independent spendable UTXOs ready");
+    // Helper closure-free inline construction of 6 independent txs with distinct fees:
+    //   tx0..tx2 = 10 atto (dust), tx3 = 5 atto (even lower dust), tx4 = 10000 atto (medium), tx5 = 500000 atto (high)
+    let mut mp_txs_built: Vec<Transaction> = Vec::with_capacity(6);
+    let fees_11c: Vec<u128> = Vec::from_array([10u128, 10u128, 10u128, 5u128, 10000u128, 500000u128]);
+    let wb_pk_11c = wallet_b.slh.pk;
+    for(0..6usize) { ti =>
+        let mut ins_i: Vec<TxIn> = Vec::with_capacity(1);
+        Vec::push(&mut ins_i, TxIn { prev_txid: wa_utxos_6[ti].txid, prev_vout: wa_utxos_6[ti].vout, sig: Vec::new() });
+        let mut outs_i: Vec<TxOut> = Vec::with_capacity(1);
+        Vec::push(&mut outs_i, TxOut {
+            amount: wa_utxos_6[ti].out.amount - fees_11c[ti],
+            owner_pk: wb_pk_11c,
+            unlock_height: 0u64,
+            is_bond: false,
+            bond_workload_id: bytes32_zero(),
+        });
+        let mut tx_i = Transaction {
+            version: TX_VERSION, network_id: NETWORK_DEVNET, is_coinbase: false,
+            inputs: ins_i, outputs: outs_i, burn: fees_11c[ti], nonce: 1110u64 + (ti as u64),
+        };
+        sign_transaction_all_inputs(&mut tx_i, &wallet_a.slh, &p2p_seed16("s11c-tx", ti as u64));
+        Vec::push(&mut mp_txs_built, tx_i)
+    };
+    let single_tx_bytes = estimate_tx_serialized_bytes(&mp_txs_built[0]);
+    let mut mp_test = mempool_new();
+    // Cap at max_txs = 3, max_bytes = 3 * single_tx_bytes + 64
+    let byte_cap_3 = single_tx_bytes * 3usize + 64usize;
+    check_p2p(mempool_add_tx_bounded_with_limits(&mut mp_test, &mp_l, &mp_txs_built[0], 3usize, byte_cap_3)
+        and { mempool_add_tx_bounded_with_limits(&mut mp_test, &mp_l, &mp_txs_built[1], 3usize, byte_cap_3) }
+        and { mempool_add_tx_bounded_with_limits(&mut mp_test, &mp_l, &mp_txs_built[2], 3usize, byte_cap_3) },
+        "Suite 11c: Filled mempool to exact 3-tx cap with dust txs");
+    // Minimum-fee dust (5 atto < 10 atto) MUST be rejected!
+    check_p2p(not(mempool_add_tx_bounded_with_limits(&mut mp_test, &mp_l, &mp_txs_built[3], 3usize, byte_cap_3)),
+        "Suite 11c: Lower-fee-rate dust tx REJECTED when mempool is full");
+    // Medium-fee tx (10,000 atto) MUST evict a 10-atto dust tx!
+    check_p2p(mempool_add_tx_bounded_with_limits(&mut mp_test, &mp_l, &mp_txs_built[4], 3usize, byte_cap_3),
+        "Suite 11c: Medium-fee-rate tx evicted lowest-fee-rate dust tx");
+    // High-fee tx (500,000 atto) under tight 2-tx BYTE cap MUST evict 2 dust txs to satisfy BOTH byte cap & keep medium+high txs!
+    let byte_cap_2 = single_tx_bytes * 2usize + 64usize;
+    check_p2p(mempool_add_tx_bounded_with_limits(&mut mp_test, &mp_l, &mp_txs_built[5], 10usize, byte_cap_2),
+        "Suite 11c: High-fee-rate tx evicted dust txs to respect tight MAX_MEMPOOL_BYTES cap");
+    check_p2p(mempool_total_bytes(&mp_test) <= byte_cap_2 and { Vec::len(&mp_test.txs) == 2usize },
+        "Suite 11c: Mempool strictly <= MAX_MEMPOOL_BYTES with 2 highest-fee-rate txs retained");
+    let drained_mp = mempool_drain(&mut mp_test);
+    check_p2p(Vec::len(&drained_mp) == 2usize
+        and { drained_mp[0].burn == 500000u128 }
+        and { drained_mp[1].burn == 10000u128 },
+        "Suite 11c: mempool_drain ordered highest-fee-rate-per-byte first (500k -> 10k)!");
+
+    // 11d. Headers-first parallel block sync (`GETHEADERS` -> work selection -> parallel peer batches -> SMT match!)
+    let gh_msg = P2pGetHeadersMsg { requester_iroh_id: cli_nid_arr, start_height: 1u64, max_count: 64u32 };
+    let gh_dec = match(decode_p2p_getheaders(&encode_p2p_getheaders(&gh_msg))) { Some(v) => v, None => exit(1i32) };
+    check_p2p(ct_eq_32(&gh_dec.requester_iroh_id, &cli_nid_arr) and { gh_dec.start_height == 1u64 } and { gh_dec.max_count == 64u32 },
+        "Suite 11d: MSG_P2P_GETHEADERS wire codec round-trip exact");
+    let mut hf_src = ledger_from_genesis(&genesis);
+    ledger_copy_registries(&mut hf_src, &src_ledger);
+    for(1u64..9u64) { h =>
+        let cp_h = make_por_cp(&rep_a, &mtree, &synth_model, &hf_src.beacon_eta);
+        check_p2p(ledger_produce_block(&mut hf_src, &wallet_a.slh, None, &empty_txs, CONSENSUS_KIND_POR, &cp_h, 6000u64 + h * 60u64).is_some(),
+            "Suite 11d: Produce 8-block chain for headers-first parallel sync")
+    };
+    let mut short_hdrs: Vec<BlockHeader> = Vec::with_capacity(4);
+    for(1usize..5usize) { i =>
+        let bh_ref = &hf_src.blocks[i].header;
+        Vec::push(&mut short_hdrs, ledger::clone_header(bh_ref))
+    };
+    let mut full_hdrs: Vec<BlockHeader> = Vec::with_capacity(8);
+    for(1usize..9usize) { i =>
+        let bh_ref = &hf_src.blocks[i].header;
+        Vec::push(&mut full_hdrs, ledger::clone_header(bh_ref))
+    };
+    let mut broken_hdrs: Vec<BlockHeader> = Vec::with_capacity(8);
+    for(1usize..9usize) { i =>
+        let bh_ref = &hf_src.blocks[i].header;
+        Vec::push(&mut broken_hdrs, ledger::clone_header(bh_ref))
+    };
+    broken_hdrs[3].parent_hash[0] = int_xor(broken_hdrs[3].parent_hash[0], 0xFFu8);
+
+    let mut hf_dst_cm = chain_manager_new(clone_genesis_config(&genesis));
+    ledger_copy_registries(&mut hf_dst_cm.active, &src_ledger);
+    check_p2p(p2p_validate_header_chain_work(hf_dst_cm.active.height, &hf_dst_cm.active.tip_hash, hf_dst_cm.active.last_timestamp, hf_dst_cm.active.cumulative_work, &broken_hdrs).is_none(),
+        "Suite 11d: Broken header chain parent_hash 100% REJECTED before block download");
+    let (_, _, work_short) = p2p_validate_header_chain_work(hf_dst_cm.active.height, &hf_dst_cm.active.tip_hash, hf_dst_cm.active.last_timestamp, hf_dst_cm.active.cumulative_work, &short_hdrs).unwrap();
+    let (_, _, work_full)  = p2p_validate_header_chain_work(hf_dst_cm.active.height, &hf_dst_cm.active.tip_hash, hf_dst_cm.active.last_timestamp, hf_dst_cm.active.cumulative_work, &full_hdrs).unwrap();
+    check_p2p(work_full > work_short, "Suite 11d: Heavier header chain selected over shorter chain");
+    let peers_3: Vec<usize> = Vec::from_array([0usize, 1usize, 2usize]);
+    let plan = p2p_plan_parallel_block_batches(hf_dst_cm.active.height, &hf_dst_cm.active.tip_hash, hf_dst_cm.active.last_timestamp, hf_dst_cm.active.cumulative_work, &full_hdrs, &peers_3, 2usize);
+    check_p2p(plan.ok and { Vec::len(&plan.batches) == 4usize }
+        and { plan.batches[0].peer_idx == 0usize }
+        and { plan.batches[1].peer_idx == 1usize }
+        and { plan.batches[2].peer_idx == 2usize }
+        and { plan.batches[3].peer_idx == 0usize },
+        "Suite 11d: Missing blocks partitioned into 4 parallel batches across 3 peers");
+    // Tampered block mismatched with committed header plan -> REJECTED!
+    let mut bad_blk_11d = clone_block(&hf_src.blocks[4]);
+    bad_blk_11d.header.timestamp = bad_blk_11d.header.timestamp + 1u64;
+    check_p2p(not(p2p_verify_block_matches_plan(&plan, &bad_blk_11d)),
+        "Suite 11d: Block mismatching committed header hash 100% REJECTED");
+    // Execute parallel batches and verify bit-exact SMT state_root convergence!
+    for(0..Vec::len(&plan.batches)) { bi =>
+        let st_h = plan.batches[bi].start_height as usize;
+        let cnt = plan.batches[bi].count as usize;
+        for(st_h..(st_h + cnt)) { hi =>
+            let blk_h = clone_block(&hf_src.blocks[hi]);
+            check_p2p(p2p_verify_block_matches_plan(&plan, &blk_h), "Suite 11d: Downloaded block matches header plan");
+            check_p2p(match(chain_submit_block(&mut hf_dst_cm, blk_h)) { ChainSubmitResult::Applied => true, _ => false },
+                "Suite 11d: Downloaded block applied cleanly")
+        };
+    };
+    check_p2p(hf_dst_cm.active.height == 8u64
+        and { ct_eq_32(&ledger_state_root(&hf_dst_cm.active), &ledger_state_root(&hf_src)) },
+        "Suite 11d: Headers-first parallel block sync converged to bit-exact SMT state_root!");
+
+    // 11e. Selective-NACK (`QNAC`) codec & missing-chunk bitmask detection
+    let qn_in: Vec<u16> = Vec::from_array([2u16, 7u16, 15u16]);
+    let qn_pkt = p2p_encode_qnac(424242u64, &qn_in);
+    let (qn_mid, qn_out) = match(p2p_decode_qnac(&qn_pkt)) { Some(v) => v, None => exit(1i32) };
+    check_p2p(qn_mid == 424242u64 and { Vec::len(&qn_out) == 3usize } and { qn_out[0] == 2u16 } and { qn_out[1] == 7u16 } and { qn_out[2] == 15u16 },
+        "Suite 11e: QNAC selective-NACK round-trip exact");
+    // Unsorted / duplicate QNAC indices MUST be rejected!
+    let mut bad_qn_pkt = p2p_encode_qnac(424242u64, &Vec::from_array([5u16, 5u16]));
+    check_p2p(p2p_decode_qnac(&bad_qn_pkt).is_none(), "Suite 11e: Duplicate QNAC chunk indices REJECTED");
+    bad_qn_pkt = p2p_encode_qnac(424242u64, &Vec::from_array([9u16, 3u16]));
+    check_p2p(p2p_decode_qnac(&bad_qn_pkt).is_none(), "Suite 11e: Unsorted QNAC chunk indices REJECTED");
+    // Feed 3 of 5 QFRG chunks (drop indices 1 and 3) -> verify `udp_frag_collect_due_nacks` requests EXACTLY [1, 3]!
+    let mut qslots: Vec<UdpFragSlot> = Vec::new();
+    let tot_f_len = UDP_FRAG_PAYLOAD_MAX * 4usize + 200usize;
+    for(0..5usize) { ci =>
+        if(ci != 1usize and { ci != 3usize }) {
+            let clen = if(ci == 4usize) { 200usize } else { UDP_FRAG_PAYLOAD_MAX };
+            let mut cpkt = Vec::with_capacity(UDP_FRAG_HEADER_BYTES + clen);
+            Vec::push(&mut cpkt, 81u8); Vec::push(&mut cpkt, 70u8); Vec::push(&mut cpkt, 82u8); Vec::push(&mut cpkt, 71u8);
+            push_u64_le_buf(&mut cpkt, 7777u64);
+            Vec::push(&mut cpkt, ci as u8); Vec::push(&mut cpkt, 0u8);
+            Vec::push(&mut cpkt, 5u8); Vec::push(&mut cpkt, 0u8);
+            push_u32_le_buf(&mut cpkt, tot_f_len as u32);
+            for(0..clen) { _ => Vec::push(&mut cpkt, 0x55u8) };
+            let _ = udp_frag_ingest(&mut qslots, "203.0.113.1:4001", true, &cpkt, 1000000000i64);
+        };
+    };
+    let due_nacks = udp_frag_collect_due_nacks(&mut qslots, 1300000000i64);
+    check_p2p(Vec::len(&due_nacks) == 1usize
+        and { due_nacks[0].1 == 7777u64 }
+        and { Vec::len(&due_nacks[0].2) == 2usize }
+        and { due_nacks[0].2[0] == 1u16 }
+        and { due_nacks[0].2[1] == 3u16 },
+        "Suite 11e: udp_frag_collect_due_nacks requests ONLY exact missing chunk indices [1, 3]!");
+
+    println(("  [PASS] Suite 11 (Item 18): P2P DoS & Eclipse Hardening, Mempool Fee-Rate, Headers-First Parallel Sync & QNAC (" + fmt_p2p_ms(monotonic() - t11).as_str() + ")").as_str());
+
+    // ========================================================================
+    // SUITE 12 (Item 19): 10-Block Deep Fork Reorg Stress Test (UTXOs, Bonds,
+    //   work_sessions, consumed_slash_nullifiers, audit_challenges) +
+    //   Verified SMT-Anchored Fast-Sync State Snapshots (`QSNP`)!
+    // ========================================================================
+    let t12 = monotonic();
+
+    // Common base chain (height 2): fund & bond wallet_a (200 QOD bond) and wallet_b (200 QOD bond),
+    // leaving ample spendable liquid UTXOs for both wallets + approved model for work_sessions!
+    let mut base_12 = ledger_from_genesis(&genesis_funded);
+    ledger_copy_registries(&mut base_12, &src_ledger);
+    let mid_12 = mtree.model_id.bytes;
+    check_p2p(ledger_register_approved_model(&mut base_12, &mid_12, 32000u32, mtree.total_bytes),
+        "Suite 12: Register approved model for work_sessions");
+    let mut w12_a = wallet_generate("quod-node-a", NETWORK_DEVNET, &p2p_seed32("m3-wallet-a", 1u64));
+    let mut w12_b = wallet_generate("quod-node-b", NETWORK_DEVNET, &p2p_seed32("m3-wallet-b", 2u64));
+    let mut w12_c = wallet_generate("quod-node-c", NETWORK_DEVNET, &p2p_seed32("m3-wallet-c", 3u64));
+
+    // Block 1 (common): fund w12_b with 350 QOD from w12_a
+    let f_b = wallet_build_signed_tx(&mut w12_a, &base_12, &w12_b.slh.pk, 350u128 * ONE_QOD, 0u64, false, 0u128).unwrap();
+    let mut b1_12_txs: Vec<Transaction> = Vec::with_capacity(1); Vec::push(&mut b1_12_txs, f_b);
+    let cp_12_1 = make_por_cp(&rep_a, &mtree, &synth_model, &base_12.beacon_eta);
+    check_p2p(ledger_produce_block(&mut base_12, &w12_a.slh, None, &b1_12_txs, CONSENSUS_KIND_POR, &cp_12_1, 7000u64).is_some(),
+        "Suite 12: Common Block 1 funded wallet_b");
+    // Block 2 (common): self-bond w12_a (200 QOD) and w12_b (200 QOD)
+    let sb_a = wallet_build_self_bond_tx(&mut w12_a, &base_12, 200u128 * ONE_QOD, 500u64, 0u128).unwrap();
+    let sb_b = wallet_build_self_bond_tx(&mut w12_b, &base_12, 200u128 * ONE_QOD, 500u64, 0u128).unwrap();
+    let mut b2_12_txs: Vec<Transaction> = Vec::with_capacity(2);
+    Vec::push(&mut b2_12_txs, sb_a);
+    Vec::push(&mut b2_12_txs, sb_b);
+    let cp_12_2 = make_por_cp(&rep_a, &mtree, &synth_model, &base_12.beacon_eta);
+    check_p2p(ledger_produce_block(&mut base_12, &w12_a.slh, None, &b2_12_txs, CONSENSUS_KIND_POR, &cp_12_2, 7060u64).is_some(),
+        "Suite 12: Common Block 2 bonded wallet_a & wallet_b (200 QOD each)");
+    check_p2p(ledger_active_bond(&base_12, &w12_a.slh.pk) == 200u128 * ONE_QOD
+        and { ledger_active_bond(&base_12, &w12_b.slh.pk) == 200u128 * ONE_QOD },
+        "Suite 12: Common base height 2 bonds active");
+
+    // Prepare XMSS equivocation evidence against w12_b (used ONLY on Branch A -> rolled back on Branch B!)
+    let xmss_12b = xmss_keygen_at_epoch(&p2p_seed32("s12-xmss-b", 1u64), 4u32, 30u32);
+    let xmss_12b_pop = sign_xmss_slash_pop(&w12_b.slh, &xmss_12b.xmss_root, &xmss_12b.pub_seed, xmss_12b.reg_epoch, xmss_12b.num_leaves as u32, &p2p_seed16("s12-xpop", 1u64));
+    let x12_pre1 = CheckpointPreimage { epoch: 30u32, block_hash: p2p_seed32("s12-ck1", 1u64), state_root: p2p_seed32("s12-sr1", 1u64), prev_ckpt_hash: bytes32_zero() };
+    let x12_pre2 = CheckpointPreimage { epoch: 30u32, block_hash: p2p_seed32("s12-ck2", 2u64), state_root: p2p_seed32("s12-sr2", 2u64), prev_ckpt_hash: bytes32_zero() };
+    let x12_s1 = xmss_sign_leaf_adversarial_equivocation_test(&xmss_12b, 0u32, &compute_checkpoint_digest(&x12_pre1)).unwrap();
+    let x12_s2 = xmss_sign_leaf_adversarial_equivocation_test(&xmss_12b, 0u32, &compute_checkpoint_digest(&x12_pre2)).unwrap();
+    let x12_ev = encode_xmss_equivocation_evidence(
+        &xmss_12b.xmss_root, &xmss_12b.pub_seed, xmss_12b.reg_epoch, xmss_12b.num_leaves as u32,
+        &x12_pre1, &x12_s1, &x12_pre2, &x12_s2, &xmss_12b_pop,
+    );
+    let x12_ev_h = b3_hash(Vec::as_slice(&x12_ev));
+
+    // ---- Build Branch A (10 blocks deep: heights 3..12) ----
+    let mut branch_a = ledger_from_genesis(&genesis_funded);
+    ledger_copy_registries(&mut branch_a, &base_12);
+    for(1usize..3usize) { bi => check_p2p(ledger_apply_block(&mut branch_a, &base_12.blocks[bi]), "Suite 12: seed branch A") };
+    let ssr_a = p2p_seed32("s12-branch-a-work", 1u64);
+    let w12_b_pk = w12_b.slh.pk;
+    let w12_c_pk = w12_c.slh.pk;
+    let mut blocks_a: Vec<Block> = Vec::with_capacity(10);
+    for(0u64..10u64) { step =>
+        let ts_a = 7120u64 + step * 60u64;
+        let cp_a = make_por_cp(&rep_a, &mtree, &synth_model, &branch_a.beacon_eta);
+        let blk_a = if(step == 0u64) {
+            // Height 3 (Branch A): Transfer 15 QOD w12_a -> w12_c + GOV_OP_SUBMIT_INFERENCE_WORK by w12_a!
+            let tx_a = wallet_build_signed_tx(&mut w12_a, &branch_a, &w12_c_pk, 15u128 * ONE_QOD, 0u64, false, ONE_QOD / 100u128).unwrap();
+            let mut txs_a: Vec<Transaction> = Vec::with_capacity(1); Vec::push(&mut txs_a, tx_a);
+            let op_wa = build_submit_inference_work_gov_op(&w12_a.slh, NETWORK_DEVNET, &mid_12, &ssr_a, 10u64, ONE_QOD, &p2p_seed16("s12-wa", 1u64));
+            let mut sl_a: Vec<SlashRecord> = Vec::with_capacity(1); Vec::push(&mut sl_a, gov_op_to_block_record(&op_wa));
+            ledger_produce_block_with_slashes(&mut branch_a, &w12_a.slh, None, &txs_a, &sl_a, CONSENSUS_KIND_POR, &cp_a, ts_a).unwrap()
+        } else if(step == 1u64) {
+            // Height 4 (Branch A): GOV_OP_OPEN_AUDIT_CHALLENGE by w12_c on w12_a's work_session + XMSS slash on w12_b!
+            let op_ca = build_open_audit_challenge_gov_op(&w12_c.slh, NETWORK_DEVNET, &w12_a.slh.pk, &mid_12, &ssr_a, &Vec::new(), &p2p_seed16("s12-ca", 1u64));
+            let mut sl_a: Vec<SlashRecord> = Vec::with_capacity(2);
+            Vec::push(&mut sl_a, SlashRecord {
+                provider_pk: w12_b_pk, requester_pk: w12_c_pk,
+                slash_amount: 200u128 * ONE_QOD,
+                evidence_hash: x12_ev_h, reason_code: SLASH_REASON_EQUIVOCATION,
+                evidence_bytes: slice_bytes(&x12_ev, 0, x12_ev.len()),
+            });
+            Vec::push(&mut sl_a, gov_op_to_block_record(&op_ca));
+            ledger_produce_block_with_slashes(&mut branch_a, &w12_a.slh, None, &empty_txs, &sl_a, CONSENSUS_KIND_POR, &cp_a, ts_a).unwrap()
+        } else {
+            ledger_produce_block(&mut branch_a, &w12_a.slh, None, &empty_txs, CONSENSUS_KIND_POR, &cp_a, ts_a).unwrap()
+        };
+        Vec::push(&mut blocks_a, blk_a)
+    };
+    check_p2p(branch_a.height == 12u64
+        and { ledger_active_bond(&branch_a, &w12_b.slh.pk) == 0u128 }
+        and { Vec::len(&branch_a.consumed_slash_nullifiers) == 2usize }
+        and { Vec::len(&branch_a.work_sessions) == 1usize }
+        and { Vec::len(&branch_a.audit_challenges) == 1usize },
+        "Suite 12: Branch A (depth 10) has UTXO transfer, work_session, audit_challenge, and XMSS slash nullifiers");
+
+    // ---- Build Branch B (12 blocks deep: heights 3..14, strictly heavier cumulative work!) ----
+    let mut branch_b = ledger_from_genesis(&genesis_funded);
+    ledger_copy_registries(&mut branch_b, &base_12);
+    for(1usize..3usize) { bi => check_p2p(ledger_apply_block(&mut branch_b, &base_12.blocks[bi]), "Suite 12: seed branch B") };
+    let ssr_b = p2p_seed32("s12-branch-b-work", 2u64);
+    let mut blocks_b: Vec<Block> = Vec::with_capacity(12);
+    for(0u64..12u64) { step =>
+        let ts_b = 7125u64 + step * 60u64;
+        let cp_b = make_por_cp(&rep_b, &mtree, &synth_model, &branch_b.beacon_eta);
+        let blk_b = if(step == 0u64) {
+            // Height 3 (Branch B): Transfer 40 QOD w12_a -> w12_b + GOV_OP_SUBMIT_INFERENCE_WORK by w12_b!
+            let tx_b = wallet_build_signed_tx(&mut w12_a, &branch_b, &w12_b.slh.pk, 40u128 * ONE_QOD, 0u64, false, ONE_QOD / 50u128).unwrap();
+            let mut txs_b: Vec<Transaction> = Vec::with_capacity(1); Vec::push(&mut txs_b, tx_b);
+            let op_wb = build_submit_inference_work_gov_op(&w12_b.slh, NETWORK_DEVNET, &mid_12, &ssr_b, 20u64, 2u128 * ONE_QOD, &p2p_seed16("s12-wb", 1u64));
+            let mut sl_b: Vec<SlashRecord> = Vec::with_capacity(1); Vec::push(&mut sl_b, gov_op_to_block_record(&op_wb));
+            ledger_produce_block_with_slashes(&mut branch_b, &w12_b.slh, None, &txs_b, &sl_b, CONSENSUS_KIND_POR, &cp_b, ts_b).unwrap()
+        } else if(step == 1u64) {
+            // Height 4 (Branch B): Additional +30 QOD self-bond for w12_b + GOV_OP_OPEN_AUDIT_CHALLENGE by w12_c on w12_b!
+            let sb_b2 = wallet_build_self_bond_tx(&mut w12_b, &branch_b, 30u128 * ONE_QOD, 600u64, 0u128).unwrap();
+            let mut txs_b: Vec<Transaction> = Vec::with_capacity(1); Vec::push(&mut txs_b, sb_b2);
+            let op_cb = build_open_audit_challenge_gov_op(&w12_c.slh, NETWORK_DEVNET, &w12_b.slh.pk, &mid_12, &ssr_b, &Vec::new(), &p2p_seed16("s12-cb", 1u64));
+            let mut sl_b: Vec<SlashRecord> = Vec::with_capacity(1); Vec::push(&mut sl_b, gov_op_to_block_record(&op_cb));
+            ledger_produce_block_with_slashes(&mut branch_b, &w12_b.slh, None, &txs_b, &sl_b, CONSENSUS_KIND_POR, &cp_b, ts_b).unwrap()
+        } else {
+            ledger_produce_block(&mut branch_b, &w12_b.slh, None, &empty_txs, CONSENSUS_KIND_POR, &cp_b, ts_b).unwrap()
+        };
+        Vec::push(&mut blocks_b, blk_b)
+    };
+    check_p2p(branch_b.height == 14u64 and { branch_b.cumulative_work > branch_a.cumulative_work },
+        "Suite 12: Branch B (depth 12) strictly heavier than Branch A (depth 10)");
+
+    // Sync Node 1 onto common base + all 10 blocks of Branch A
+    let mut cm_reorg = chain_manager_new(clone_genesis_config(&genesis_funded));
+    ledger_copy_registries(&mut cm_reorg.active, &base_12);
+    for(1usize..3usize) { bi =>
+        check_p2p(match(chain_submit_block(&mut cm_reorg, clone_block(&base_12.blocks[bi]))) { ChainSubmitResult::Applied => true, _ => false },
+            "Suite 12: Node 1 applied common base")
+    };
+    for(0usize..10usize) { bi =>
+        check_p2p(match(chain_submit_block(&mut cm_reorg, clone_block(&blocks_a[bi]))) { ChainSubmitResult::Applied => true, _ => false },
+            "Suite 12: Node 1 applied Branch A block")
+    };
+    check_p2p(cm_reorg.active.height == 12u64
+        and { ct_eq_32(&ledger_state_root(&cm_reorg.active), &ledger_state_root(&branch_a)) },
+        "Suite 12: Node 1 matches Branch A state_root before 10-block reorg");
+
+    // Feed all 12 blocks of Branch B to Node 1 -> MUST trigger exact 10-block deep reorg!
+    let mut reorg_depth_12 = 0u64;
+    for(0usize..12usize) { bi =>
+        match(chain_submit_block(&mut cm_reorg, clone_block(&blocks_b[bi]))) {
+            ChainSubmitResult::Reorged(d) => reorg_depth_12 = d,
+            ChainSubmitResult::StoredFork => (),
+            ChainSubmitResult::Applied => (),
+            _ => check_p2p(false, "Suite 12: Branch B block unexpectedly rejected during 10-block reorg!")
+        }
+    };
+    check_p2p(reorg_depth_12 == 10u64, "Suite 12: Executed EXACT 10-block deep fork reorg (depth == 10)!");
+
+    // Sync fresh Node 2 directly onto Branch B and assert 100% bit-exact equivalence!
+    let mut cm_fresh_b = chain_manager_new(clone_genesis_config(&genesis_funded));
+    ledger_copy_registries(&mut cm_fresh_b.active, &base_12);
+    for(1usize..3usize) { bi =>
+        let _ = chain_submit_block(&mut cm_fresh_b, clone_block(&base_12.blocks[bi]));
+    };
+    for(0usize..12usize) { bi =>
+        let _ = chain_submit_block(&mut cm_fresh_b, clone_block(&blocks_b[bi]));
+    };
+    let sr_reorg = ledger_state_root(&cm_reorg.active);
+    let sr_fresh = ledger_state_root(&cm_fresh_b.active);
+    check_p2p(cm_reorg.active.height == 14u64
+        and { ct_eq_32(&cm_reorg.active.tip_hash, &cm_fresh_b.active.tip_hash) }
+        and { ct_eq_32(&sr_reorg, &sr_fresh) }
+        and { cm_reorg.active.total_minted == cm_fresh_b.active.total_minted }
+        and { cm_reorg.active.total_burned == cm_fresh_b.active.total_burned }
+        and { ledger_active_bond(&cm_reorg.active, &w12_b.slh.pk) == 230u128 * ONE_QOD }
+        and { ledger_balance(&cm_reorg.active, &w12_a.slh.pk).total == ledger_balance(&cm_fresh_b.active, &w12_a.slh.pk).total }
+        and { ledger_balance(&cm_reorg.active, &w12_b.slh.pk).total == ledger_balance(&cm_fresh_b.active, &w12_b.slh.pk).total }
+        and { ledger_balance(&cm_reorg.active, &w12_c.slh.pk).total == ledger_balance(&cm_fresh_b.active, &w12_c.slh.pk).total }
+        and { Vec::len(&cm_reorg.active.consumed_slash_nullifiers) == 0usize }
+        and { Vec::len(&cm_reorg.active.work_sessions) == 1usize }
+        and { ct_eq_32(&cm_reorg.active.work_sessions[0].session_state_root, &ssr_b) }
+        and { Vec::len(&cm_reorg.active.audit_challenges) == 1usize }
+        and { ct_eq_32(&cm_reorg.active.audit_challenges[0].challenge_id, &compute_audit_challenge_id_v2(&w12_b.slh.pk, &ssr_b)) },
+        "Suite 12: 10-block deep reorg rolled back Branch A & replayed Branch B to 100% BIT-EXACT SMT state_root, UTXOs, bonds, nullifiers, work_sessions & audit_challenges!");
+
+    // ---- Verified SMT-Anchored Fast-Sync State Snapshot Export / Tamper Rejection / Import ----
+    let snap_src_dir = "/tmp/quod-s12-snap-src";
+    let snap_dst_dir = "/tmp/quod-s12-snap-dst";
+    let snap_file    = "/tmp/quod-s12-state.qsnp";
+    let snap_bad_f   = "/tmp/quod-s12-tampered.qsnp";
+    check_p2p(save_chain_to_disk(snap_src_dir, &cm_reorg.active), "Suite 12: Persist post-reorg chain for snapshot export");
+    let (ex_h, ex_tip, ex_sr) = match(storage_export_snapshot(snap_src_dir, snap_file)) {
+        Some(v) => v,
+        None => check_p2p(false, "Suite 12: storage_export_snapshot succeeded"); (0u64, bytes32_zero(), bytes32_zero())
+    };
+    check_p2p(ex_h == 14u64 and { ct_eq_32(&ex_tip, &cm_reorg.active.tip_hash) } and { ct_eq_32(&ex_sr, &sr_reorg) },
+        "Suite 12: Exported snapshot metadata matches exact post-reorg tip & SMT state_root");
+    // 1-bit tamper in snapshot file bytes -> 100% REJECTED!
+    let mut raw_snap = match(read_file(String::from(snap_file))) { Ok(v) => v, Err(_) => exit(1i32) };
+    let mut flipped_snap = raw_snap.clone();
+    flipped_snap[100] = int_xor(flipped_snap[100], 0x01u8);
+    check_p2p(decode_and_verify_fast_sync_snapshot(&flipped_snap).is_none(),
+        "Suite 12: 1-bit flip in QSNP snapshot file 100% REJECTED!");
+    let _ = write_file_atomic(String::from(snap_bad_f), flipped_snap);
+    check_p2p(storage_import_snapshot(snap_bad_f, snap_dst_dir).is_none(),
+        "Suite 12: storage_import_snapshot 100% REJECTS tampered snapshot file!");
+    // Crafted UTXO tamper WITH validly recomputed inner GSTA + outer QSNP BLAKE3 checksums (mismatching tip_header.state_root) -> 100% REJECTED!
+    let mut crafted_snap = raw_snap.clone();
+    let st_off = 5usize + 212usize + 64usize + 4usize; // start of state_blob ("GSTA")
+    let st_len = read_u32_le_buf(&crafted_snap, st_off - 4usize) as usize;
+    // Flip 1 bit inside the first UTXO payload inside state_blob, then recompute inner GSTA BLAKE3 AND outer QSNP BLAKE3!
+    let utxo_bit_pos = st_off + 5usize + 148usize + 40usize;
+    crafted_snap[utxo_bit_pos] = int_xor(crafted_snap[utxo_bit_pos], 0x01u8);
+    let mut inner_body = Vec::with_capacity(st_len - 32usize);
+    for(0..(st_len - 32usize)) { k => Vec::push(&mut inner_body, crafted_snap[st_off + k]) };
+    let new_inner_chk = b3_hash(Vec::as_slice(&inner_body));
+    for(0..32usize) { k => crafted_snap[st_off + st_len - 32usize + k] = new_inner_chk[k] };
+    let outer_body_len = Vec::len(&crafted_snap) - 32usize;
+    let mut outer_body = Vec::with_capacity(outer_body_len);
+    for(0..outer_body_len) { k => Vec::push(&mut outer_body, crafted_snap[k]) };
+    let new_outer_chk = b3_hash(Vec::as_slice(&outer_body));
+    for(0..32usize) { k => crafted_snap[outer_body_len + k] = new_outer_chk[k] };
+    check_p2p(decode_and_verify_fast_sync_snapshot(&crafted_snap).is_none(),
+        "Suite 12: Crafted UTXO tamper with recomputed file checksums 100% REJECTED by scratch SMT state_root check!");
+    // Valid snapshot import into fresh datadir -> bit-exact SMT state_root & full state!
+    let (im_h, im_tip, im_sr, _) = match(storage_import_snapshot(snap_file, snap_dst_dir)) {
+        Some(v) => v,
+        None => check_p2p(false, "Suite 12: storage_import_snapshot valid QSNP succeeded"); (0u64, bytes32_zero(), bytes32_zero(), 0u64)
+    };
+    let snap_loaded = match(load_chain_from_disk(snap_dst_dir)) {
+        Some(l) => l,
+        None => check_p2p(false, "Suite 12: Cold reload of imported snapshot chain dir succeeded"); ledger_from_genesis(&genesis)
+    };
+    check_p2p(im_h == 14u64
+        and { ct_eq_32(&im_tip, &cm_reorg.active.tip_hash) }
+        and { ct_eq_32(&im_sr, &sr_reorg) }
+        and { ct_eq_32(&ledger_state_root(&snap_loaded), &sr_reorg) }
+        and { ledger_active_bond(&snap_loaded, &w12_b.slh.pk) == 230u128 * ONE_QOD }
+        and { Vec::len(&snap_loaded.work_sessions) == 1usize }
+        and { Vec::len(&snap_loaded.audit_challenges) == 1usize },
+        "Suite 12: Imported fast-sync snapshot matches bit-exact SMT state_root, bonds, work_sessions & audit_challenges!");
+
+    println(("  [PASS] Suite 12 (Item 19): 10-Block Deep Fork Reorg Stress Test + Verified Fast-Sync Snapshots (" + fmt_p2p_ms(monotonic() - t12).as_str() + ")").as_str());
+
     println("============================================================================");
-    println(("  ALL 10 QUOD P2P, FORK-CHOICE & MILESTONE 5B/5C/5D/6C-1 SUITES PASSED (" + fmt_p2p_ms(monotonic() - t_all).as_str() + ")").as_str());
+    println(("  ALL 12 QUOD P2P, FORK-CHOICE, DOS/ECLIPSE & SNAPSHOT SUITES PASSED (" + fmt_p2p_ms(monotonic() - t_all).as_str() + ")").as_str());
     println("============================================================================")
 }

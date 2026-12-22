@@ -35,7 +35,7 @@ use ledger::{
     LedgerPorModel, LedgerPorReplica, GovernanceOp,
     ChainManager, ChainSubmitResult, chain_submit_block,
     block_header_hash, next_beacon_eta, ledger_apply_block, mempool_add_tx,
-    encode_governance_op, decode_governance_op, tx_id, clone_tx,
+    encode_governance_op, decode_governance_op, tx_id, clone_tx, tx_fee_rate_gt,
 };
 use seal::{SEAL_LAYERS, compute_replica_id};
 use sidecar::{
@@ -82,6 +82,8 @@ pub const MSG_P2P_PROV_ADV: u8   = 19u8;
 pub const MSG_P2P_INFER_REQ: u8  = 20u8;
 pub const MSG_P2P_INFER_RESP: u8 = 21u8;
 pub const MSG_P2P_PEERS: u8      = 22u8;
+pub const MSG_P2P_HELLO_ACK: u8  = 23u8;
+pub const MSG_P2P_GETHEADERS: u8 = 24u8;
 
 pub const INV_KIND_BLOCK: u8   = 1u8;
 pub const INV_KIND_TX: u8      = 2u8;
@@ -89,10 +91,11 @@ pub const INV_KIND_POR: u8     = 3u8;
 pub const INV_KIND_AUDIT: u8   = 4u8;
 
 // Hard P2P Framing & Resource Caps (prevents OOM / DoS amplification)
-pub const MAX_P2P_FRAME_BYTES: usize      = 1048576usize; // 1 MiB max wire frame
+pub const MAX_P2P_FRAME_BYTES: usize      = 1048576usize;  // 1 MiB max wire frame
 pub const MAX_PEERS: usize                = 128usize;
-pub const DAEMON_MAX_PEERS: usize         = 64usize;      // Live daemon peer table cap
-pub const MAX_MEMPOOL_TXS: usize          = 1024usize;    // Bounded mempool cap w/ fee-floor eviction
+pub const DAEMON_MAX_PEERS: usize         = 64usize;       // Live daemon peer table cap
+pub const MAX_MEMPOOL_TXS: usize          = 1024usize;     // Bounded mempool tx count cap
+pub const MAX_MEMPOOL_BYTES: usize        = 16777216usize; // 16 MiB bounded mempool byte cap w/ fee-rate eviction
 pub const MAX_PEER_MSGS_PER_WINDOW: u64   = 1024u64;
 pub const MAX_BINDING_TTL: u64            = 1024u64;
 pub const MAX_PEER_TOPICS: usize          = 16usize;
@@ -464,6 +467,213 @@ pub fn verify_header_chain(dst: &Ledger, headers: &Vec<BlockHeader>) -> Bool {
     let mut cur_hash = dst.tip_hash;
     let mut cur_eta = dst.beacon_eta;
     verify_header_chain_cursor(&mut cur_height, &mut cur_hash, &mut cur_eta, headers)
+}
+
+// ============================================================================
+// Headers-First Parallel Block Sync Coordinator (GETHEADERS -> Work Check -> Parallel Batches)
+// ============================================================================
+
+pub struct P2pHelloAckMsg {
+    pub sender_iroh_id: [u8; 32],
+    pub peer_eph_x25519_pk: [u8; 32],
+    pub need_reply: u8,
+}
+
+pub fn encode_p2p_hello_ack(msg: &P2pHelloAckMsg) -> Vec<u8> {
+    let mut p = Vec::with_capacity(65usize);
+    push_bytes32(&mut p, &msg.sender_iroh_id);
+    push_bytes32(&mut p, &msg.peer_eph_x25519_pk);
+    Vec::push(&mut p, msg.need_reply);
+    wrap_frame(MSG_P2P_HELLO_ACK, &p)
+}
+
+pub fn decode_p2p_hello_ack(frame: &Vec<u8>) -> Option<P2pHelloAckMsg> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_hello_ack)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_HELLO_ACK)) {
+        None => return(None, @decode_p2p_hello_ack),
+        Some(v) => v
+    };
+    if(Vec::len(&p) != 65usize) {
+        return(None, @decode_p2p_hello_ack)
+    };
+    if(p[64] > 1u8) {
+        return(None, @decode_p2p_hello_ack)
+    };
+    Some(P2pHelloAckMsg {
+        sender_iroh_id: read_bytes32_buf(&p, 0usize),
+        peer_eph_x25519_pk: read_bytes32_buf(&p, 32usize),
+        need_reply: p[64],
+    })
+}
+
+pub struct P2pGetHeadersMsg {
+    pub requester_iroh_id: [u8; 32],
+    pub start_height: u64,
+    pub max_count: u32,
+}
+
+pub fn encode_p2p_getheaders(msg: &P2pGetHeadersMsg) -> Vec<u8> {
+    let mut p = Vec::with_capacity(44usize);
+    push_bytes32(&mut p, &msg.requester_iroh_id);
+    push_u64_le_buf(&mut p, msg.start_height);
+    push_u32_le_buf(&mut p, msg.max_count);
+    wrap_frame(MSG_P2P_GETHEADERS, &p)
+}
+
+pub fn decode_p2p_getheaders(frame: &Vec<u8>) -> Option<P2pGetHeadersMsg> {
+    if(Vec::len(frame) > MAX_P2P_FRAME_BYTES) {
+        return(None, @decode_p2p_getheaders)
+    };
+    let p = match(unwrap_frame(frame, MSG_P2P_GETHEADERS)) {
+        None => return(None, @decode_p2p_getheaders),
+        Some(v) => v
+    };
+    if(Vec::len(&p) != 44usize) {
+        return(None, @decode_p2p_getheaders)
+    };
+    Some(P2pGetHeadersMsg {
+        requester_iroh_id: read_bytes32_buf(&p, 0usize),
+        start_height: read_u64_le_buf(&p, 32usize),
+        max_count: read_u32_le_buf(&p, 40usize),
+    })
+}
+
+pub struct ParallelBlockBatch {
+    pub peer_idx: usize,
+    pub start_height: u64,
+    pub count: u32,
+    pub expected_hashes: Vec<[u8; 32]>,
+}
+
+pub struct HeadersFirstSyncPlan {
+    pub ok: Bool,
+    pub base_height: u64,
+    pub tip_height: u64,
+    pub tip_hash: [u8; 32],
+    pub cumulative_header_work: u128,
+    pub batches: Vec<ParallelBlockBatch>,
+}
+
+// Validate a candidate header chain extending `(base_height, base_hash, base_ts)` and compute
+// cumulative fork-choice header work (1 unit per validated linked header on top of `base_work`,
+// rejecting broken height/parent linkage, zero beacon_eta, zero proposer_pk, or regressing timestamps).
+pub fn p2p_validate_header_chain_work(
+    base_height: u64,
+    base_hash: &[u8; 32],
+    base_ts: u64,
+    base_work: u128,
+    headers: &Vec<BlockHeader>
+) -> Option<(u64, [u8; 32], u128)> {
+    let n = Vec::len(headers);
+    if(n == 0usize or { n > MAX_HEADERS_PER_BATCH }) {
+        return(None, @p2p_validate_header_chain_work)
+    };
+    let mut cur_h = base_height;
+    let mut cur_hash = *base_hash;
+    let mut cur_ts = base_ts;
+    let mut work = base_work;
+    let z = bytes32_zero();
+    for(0..n) { i =>
+        let h = &headers[i];
+        if(cur_h == 18446744073709551615u64) {
+            return(None, @p2p_validate_header_chain_work)
+        };
+        let exp_h = cur_h + 1u64;
+        if(h.height != exp_h) {
+            return(None, @p2p_validate_header_chain_work)
+        };
+        if(not(ct_eq_32(&h.parent_hash, &cur_hash))) {
+            return(None, @p2p_validate_header_chain_work)
+        };
+        if(ct_eq_32(&h.beacon_eta, &z) or { ct_eq_32(&h.proposer_pk, &z) } or { ct_eq_32(&h.state_root, &z) }) {
+            return(None, @p2p_validate_header_chain_work)
+        };
+        if(cur_ts > 0u64 and { h.timestamp > 0u64 } and { h.timestamp < cur_ts }) {
+            return(None, @p2p_validate_header_chain_work)
+        };
+        cur_h = exp_h;
+        cur_hash = block_header_hash(h);
+        if(h.timestamp > 0u64) { cur_ts = h.timestamp };
+        work = work + 1u128
+    };
+    Some((cur_h, cur_hash, work))
+}
+
+// Plan headers-first parallel block downloads across multiple healthy peers in disjoint height batches!
+pub fn p2p_plan_parallel_block_batches(
+    base_height: u64,
+    base_hash: &[u8; 32],
+    base_ts: u64,
+    base_work: u128,
+    headers: &Vec<BlockHeader>,
+    healthy_peers: &Vec<usize>,
+    batch_size: usize
+) -> HeadersFirstSyncPlan {
+    let empty_plan = HeadersFirstSyncPlan {
+        ok: false,
+        base_height: base_height,
+        tip_height: base_height,
+        tip_hash: *base_hash,
+        cumulative_header_work: base_work,
+        batches: Vec::new(),
+    };
+    let np = Vec::len(healthy_peers);
+    if(np == 0usize or { batch_size == 0usize }) {
+        return(empty_plan, @p2p_plan_parallel_block_batches)
+    };
+    let (tip_h, tip_hash, tot_work) = match(p2p_validate_header_chain_work(base_height, base_hash, base_ts, base_work, headers)) {
+        Some(v) => v,
+        None => return(empty_plan, @p2p_plan_parallel_block_batches)
+    };
+    let nh = Vec::len(headers);
+    let mut batches: Vec<ParallelBlockBatch> = Vec::new();
+    let mut off = 0usize;
+    let mut p_turn = 0usize;
+    while({ off < nh }) {
+        let end = if(off + batch_size > nh) { nh } else { off + batch_size };
+        let cnt = end - off;
+        let mut exp_hashes: Vec<[u8; 32]> = Vec::with_capacity(cnt);
+        for(off..end) { k =>
+            Vec::push(&mut exp_hashes, block_header_hash(&headers[k]))
+        };
+        Vec::push(&mut batches, ParallelBlockBatch {
+            peer_idx: healthy_peers[p_turn % np],
+            start_height: headers[off].height,
+            count: cnt as u32,
+            expected_hashes: exp_hashes,
+        });
+        off = end;
+        p_turn = p_turn + 1usize
+    };
+    HeadersFirstSyncPlan {
+        ok: true,
+        base_height: base_height,
+        tip_height: tip_h,
+        tip_hash: tip_hash,
+        cumulative_header_work: tot_work,
+        batches: batches,
+    }
+}
+
+// Verify a downloaded block matches the exact header hash committed in a validated `HeadersFirstSyncPlan`!
+pub fn p2p_verify_block_matches_plan(plan: &HeadersFirstSyncPlan, blk: &Block) -> Bool {
+    if(not(plan.ok)) {
+        return(false, @p2p_verify_block_matches_plan)
+    };
+    let bh = blk.header.height;
+    let bhash = block_header_hash(&blk.header);
+    for(0..Vec::len(&plan.batches)) { bi =>
+        let b = &plan.batches[bi];
+        if(bh >= b.start_height and { bh < b.start_height + (b.count as u64) }) {
+            let idx = (bh - b.start_height) as usize;
+            if(idx < Vec::len(&b.expected_hashes)) {
+                return(ct_eq_32(&b.expected_hashes[idx], &bhash), @p2p_verify_block_matches_plan)
+            };
+        };
+    };
+    false
 }
 
 // Full Bitcoin-style `inv` -> `getdata` -> header-first `headers` -> `block` sync
@@ -1700,7 +1910,8 @@ pub fn iroh_sim_wan_sync_chain(
 }
 
 // ============================================================================
-// Bounded Mempool Admission (MAX_MEMPOOL_TXS = 1024 with Fee-Floor Eviction)
+// Bounded Mempool Admission (MAX_MEMPOOL_TXS = 1024 & MAX_MEMPOOL_BYTES = 16 MiB
+// with Lowest-Fee-Rate-Per-Byte Priority Eviction)
 // ============================================================================
 
 pub fn mempool_has_tx(mp: &Mempool, tid: &[u8; 32]) -> Bool {
@@ -1711,6 +1922,14 @@ pub fn mempool_has_tx(mp: &Mempool, tid: &[u8; 32]) -> Bool {
         };
     };
     false
+}
+
+pub fn mempool_total_bytes(mp: &Mempool) -> usize {
+    let mut tot = 0usize;
+    for(0..Vec::len(&mp.txs)) { i =>
+        tot = tot + estimate_tx_serialized_bytes(&mp.txs[i])
+    };
+    tot
 }
 
 fn mempool_rebuild_spent_index(mp: &mut Mempool) {
@@ -1727,40 +1946,99 @@ fn mempool_rebuild_spent_index(mp: &mut Mempool) {
     mp.spent_vouts = s_vouts
 }
 
-pub fn mempool_add_tx_bounded(mp: &mut Mempool, ledger: &Ledger, tx: &Transaction) -> Bool {
+pub fn mempool_add_tx_bounded_with_limits(
+    mp: &mut Mempool,
+    ledger: &Ledger,
+    tx: &Transaction,
+    max_txs: usize,
+    max_bytes: usize
+) -> Bool {
     // [Astra M7] Enforce consensus serialized transaction size cap upfront in mempool admission!
-    if(estimate_tx_serialized_bytes(tx) > MAX_CONSENSUS_TX_BYTES) {
-        return(false, @mempool_add_tx_bounded)
+    let tx_bytes = estimate_tx_serialized_bytes(tx);
+    if(tx_bytes > MAX_CONSENSUS_TX_BYTES or { tx_bytes > max_bytes } or { max_txs == 0usize }) {
+        return(false, @mempool_add_tx_bounded_with_limits)
     };
     let tid = tx_id(tx);
     if(mempool_has_tx(mp, &tid)) {
-        return(false, @mempool_add_tx_bounded)
+        return(false, @mempool_add_tx_bounded_with_limits)
     };
-    if(Vec::len(&mp.txs) < MAX_MEMPOOL_TXS) {
-        return(mempool_add_tx(mp, ledger, tx), @mempool_add_tx_bounded)
+    let cur_len = Vec::len(&mp.txs);
+    let cur_bytes = mempool_total_bytes(mp);
+    if(cur_len < max_txs and { cur_bytes + tx_bytes <= max_bytes }) {
+        return(mempool_add_tx(mp, ledger, tx), @mempool_add_tx_bounded_with_limits)
     };
-    // Mempool is at capacity: evict lowest-fee (burn) tx ONLY if incoming tx strictly beats fee floor!
-    let mut min_idx = 0usize;
-    let mut min_fee = mp.txs[0].burn;
-    for(1..Vec::len(&mp.txs)) { i =>
-        if(mp.txs[i].burn < min_fee) {
-            min_fee = mp.txs[i].burn;
-            min_idx = i
+
+    // Mempool is at count OR byte capacity:
+    // Select lowest fee-rate-per-byte txs strictly beaten by incoming `tx` until both count & byte caps fit!
+    let mut victim_mask: Vec<Bool> = Vec::filled(cur_len, false);
+    let mut sim_len = cur_len;
+    let mut sim_bytes = cur_bytes;
+    let mut feasible = true;
+    while({ feasible and { (sim_len >= max_txs) or { sim_bytes + tx_bytes > max_bytes } } }) {
+        let mut min_opt: Option<usize> = None;
+        let mut min_burn = 0u128;
+        let mut min_sz = 1usize;
+        for(0..cur_len) { i =>
+            if(not(victim_mask[i])) {
+                let ib = mp.txs[i].burn;
+                let isz = estimate_tx_serialized_bytes(&mp.txs[i]);
+                match(min_opt) {
+                    None =>
+                        min_opt = Some(i);
+                        min_burn = ib;
+                        min_sz = isz,
+                    Some(_) =>
+                        // Pick candidate with strictly lower fee-rate-per-byte (tie-break: larger byte size first)
+                        if(tx_fee_rate_gt(min_burn, min_sz, ib, isz)
+                            or { not(tx_fee_rate_gt(ib, isz, min_burn, min_sz)) and { isz > min_sz } }) {
+                            min_opt = Some(i);
+                            min_burn = ib;
+                            min_sz = isz
+                        };
+                }
+            };
         };
+        match(min_opt) {
+            None => feasible = false,
+            Some(vi) =>
+                // Incoming tx MUST strictly beat the victim's fee-rate-per-byte!
+                if(not(tx_fee_rate_gt(tx.burn, tx_bytes, min_burn, min_sz))) {
+                    feasible = false
+                } else {
+                    victim_mask[vi] = true;
+                    sim_len = sim_len - 1usize;
+                    sim_bytes = if(sim_bytes > min_sz) { sim_bytes - min_sz } else { 0usize }
+                }
+        }
     };
-    if(tx.burn <= min_fee) {
-        return(false, @mempool_add_tx_bounded)
+    if(not(feasible)) {
+        return(false, @mempool_add_tx_bounded_with_limits)
     };
-    let evicted = clone_tx(&mp.txs[min_idx]);
-    Vec::swap_remove(&mut mp.txs, min_idx);
+
+    let mut evicted: Vec<Transaction> = Vec::new();
+    let mut kept: Vec<Transaction> = Vec::with_capacity(sim_len + 1usize);
+    for(0..cur_len) { i =>
+        if(victim_mask[i]) {
+            Vec::push(&mut evicted, clone_tx(&mp.txs[i]))
+        } else {
+            Vec::push(&mut kept, clone_tx(&mp.txs[i]))
+        }
+    };
+    mp.txs = kept;
     mempool_rebuild_spent_index(mp);
     if(mempool_add_tx(mp, ledger, tx)) {
         true
     } else {
-        // Restore evicted tx if incoming tx failed validation or double-spent another queued tx
-        let _ = mempool_add_tx(mp, ledger, &evicted);
+        // Restore ALL evicted txs atomically if incoming tx failed validation or double-spent a kept tx!
+        for(0..Vec::len(&evicted)) { ei =>
+            let _ = mempool_add_tx(mp, ledger, &evicted[ei]);
+        };
         false
     }
+}
+
+pub fn mempool_add_tx_bounded(mp: &mut Mempool, ledger: &Ledger, tx: &Transaction) -> Bool {
+    mempool_add_tx_bounded_with_limits(mp, ledger, tx, MAX_MEMPOOL_TXS, MAX_MEMPOOL_BYTES)
 }
 
 pub fn chain_mempool_add_tx_bounded(cm: &mut ChainManager, tx: &Transaction) -> Bool {
@@ -2344,11 +2622,21 @@ pub fn decode_p2p_peers(frame: &Vec<u8>) -> Option<P2pPeersMsg> {
 pub const UDP_FRAG_PAYLOAD_MAX: usize         = 1100usize;
 pub const UDP_FRAG_HEADER_BYTES: usize        = 20usize;
 pub const UDP_FRAG_MAX_CHUNKS: usize          = 1024usize;
-pub const UDP_FRAG_MAX_INFLIGHT: usize        = 32usize;
-pub const UDP_FRAG_MAX_UNAUTH_INFLIGHT: usize = 16usize; // Reserve half of global slots for authenticated peers!
+pub const UDP_FRAG_MAX_INFLIGHT: usize        = 64usize;
+pub const UDP_FRAG_MAX_UNAUTH_INFLIGHT: usize = 16usize; // Reserve 48 global slots exclusively for authenticated peers!
 pub const UDP_FRAG_MAX_PER_PEER_UNAUTH: usize = 2usize;
-pub const UDP_FRAG_MAX_PER_PEER_AUTH: usize   = 4usize;
+pub const UDP_FRAG_MAX_PER_PEER_AUTH: usize   = 16usize; // Hold full 8-block GETDATA batch + PoR regs during QNAC recovery!
 pub const UDP_FRAG_MAX_UNAUTH_BYTES: usize    = 24576usize;
+pub const UDP_FRAG_SLOT_TTL_NS: i64           = 12000000000i64; // 12s reassembly TTL
+pub const UDP_QNAC_HEADER_BYTES: usize        = 14usize;        // "QNAC"(4) + msg_id(8) + count(2)
+pub const UDP_QNAC_MAX_INDICES: usize         = 32usize;        // Max missing chunks requested per QNAC datagram (<= 78B!)
+pub const UDP_QNAC_INITIAL_DELAY_NS: i64      = 250000000i64;   // 250ms initial wait before first NACK
+pub const UDP_QNAC_REPEAT_DELAY_NS: i64       = 300000000i64;   // 300ms repeat NACK cadence
+pub const UDP_QNAC_MAX_ROUNDS: u32            = 16u32;
+pub const UDP_TX_CACHE_TTL_NS: i64            = 15000000000i64; // 15s sender multi-fragment ring TTL
+pub const UDP_TX_CACHE_MAX_ENTRIES: usize     = 64usize;
+pub const UDP_TX_CACHE_MAX_BYTES: usize       = 4194304usize;   // 4 MiB hard cap on cached outbound multi-chunk frames
+pub const UDP_TX_CACHE_RETRANS_MIN_NS: i64    = 150000000i64;   // 150ms min interval between retransmits of same msg_id
 
 // Stateless Address Cookie (`QUODCOOK`) & Keyed Session MAC (`QP2M`) Constants
 pub const QUODCOOK_CHALLENGE: u8              = 1u8;
@@ -2652,6 +2940,256 @@ pub fn is_qfrg_packet(pkt: &Vec<u8>) -> Bool {
     Vec::len(pkt) >= 4usize and { pkt[0] == 81u8 } and { pkt[1] == 70u8 } and { pkt[2] == 82u8 } and { pkt[3] == 71u8 }
 }
 
+pub fn is_qnac_packet(pkt: &Vec<u8>) -> Bool {
+    Vec::len(pkt) >= UDP_QNAC_HEADER_BYTES
+        and { pkt[0] == 81u8 } and { pkt[1] == 78u8 }
+        and { pkt[2] == 65u8 } and { pkt[3] == 67u8 }
+}
+
+pub fn p2p_encode_qnac(msg_id: u64, missing: &Vec<u16>) -> Vec<u8> {
+    let raw_n = Vec::len(missing);
+    let n = if(raw_n > UDP_QNAC_MAX_INDICES) { UDP_QNAC_MAX_INDICES } else { raw_n };
+    let mut pkt = Vec::with_capacity(UDP_QNAC_HEADER_BYTES + n * 2usize);
+    Vec::push(&mut pkt, 81u8); // Q
+    Vec::push(&mut pkt, 78u8); // N
+    Vec::push(&mut pkt, 65u8); // A
+    Vec::push(&mut pkt, 67u8); // C
+    push_u64_le_buf(&mut pkt, msg_id);
+    push_u16_le_p2p(&mut pkt, n as u16);
+    for(0..n) { i => push_u16_le_p2p(&mut pkt, missing[i]) };
+    pkt
+}
+
+// Decode a selective-NACK (`QNAC`) datagram, rejecting empty, oversized, unsorted, or duplicate chunk indices!
+pub fn p2p_decode_qnac(pkt: &Vec<u8>) -> Option<(u64, Vec<u16>)> {
+    if(not(is_qnac_packet(pkt))) {
+        return(None, @p2p_decode_qnac)
+    };
+    let msg_id = read_u64_le_buf(pkt, 4usize);
+    let n = read_u16_le_p2p(pkt, 12usize) as usize;
+    if(n == 0usize or { n > UDP_QNAC_MAX_INDICES }
+        or { Vec::len(pkt) != UDP_QNAC_HEADER_BYTES + n * 2usize }) {
+        return(None, @p2p_decode_qnac)
+    };
+    let mut out: Vec<u16> = Vec::with_capacity(n);
+    let mut prev = 0u16;
+    for(0..n) { i =>
+        let ci = read_u16_le_p2p(pkt, UDP_QNAC_HEADER_BYTES + i * 2usize);
+        if((ci as usize) >= UDP_FRAG_MAX_CHUNKS) {
+            return(None, @p2p_decode_qnac)
+        };
+        if(i > 0usize and { ci <= prev }) {
+            return(None, @p2p_decode_qnac)
+        };
+        prev = ci;
+        Vec::push(&mut out, ci)
+    };
+    Some((msg_id, out))
+}
+
+pub struct UdpTxFragEntry {
+    pub peer_key: String,
+    pub msg_id: u64,
+    pub frame: Vec<u8>,
+    pub total_chunks: usize,
+    pub created_ns: i64,
+    pub last_retrans_ns: i64,
+    pub retrans_chunks: u32,
+}
+
+pub struct UdpTxFragCache {
+    pub entries: Vec<UdpTxFragEntry>,
+    pub total_bytes: usize,
+}
+
+pub fn udp_tx_cache_new() -> UdpTxFragCache {
+    UdpTxFragCache {
+        entries: Vec::new(),
+        total_bytes: 0usize,
+    }
+}
+
+pub fn udp_tx_cache_evict_expired(cache: &mut UdpTxFragCache, now_ns: i64) {
+    let mut i = 0usize;
+    while({ i < Vec::len(&cache.entries) }) {
+        if(now_ns - cache.entries[i].created_ns > UDP_TX_CACHE_TTL_NS) {
+            let fl = Vec::len(&cache.entries[i].frame);
+            cache.total_bytes = if(cache.total_bytes > fl) { cache.total_bytes - fl } else { 0usize };
+            Vec::swap_remove(&mut cache.entries, i);
+            ()
+        } else {
+            i = i + 1usize
+        }
+    }
+}
+
+pub fn udp_tx_cache_put(
+    cache: &mut UdpTxFragCache,
+    peer_key: &str,
+    msg_id: u64,
+    frame: &Vec<u8>,
+    total_chunks: usize,
+    now_ns: i64
+) {
+    udp_tx_cache_evict_expired(cache, now_ns);
+    let flen = Vec::len(frame);
+    if(flen == 0usize or { flen > UDP_TX_CACHE_MAX_BYTES }) {
+        return((), @udp_tx_cache_put)
+    };
+    while({ Vec::len(&cache.entries) >= UDP_TX_CACHE_MAX_ENTRIES
+        or { (cache.total_bytes + flen > UDP_TX_CACHE_MAX_BYTES) and { Vec::len(&cache.entries) > 0usize } } }) {
+        let mut oldest = 0usize;
+        for(1..Vec::len(&cache.entries)) { k =>
+            if(cache.entries[k].created_ns < cache.entries[oldest].created_ns) {
+                oldest = k
+            };
+        };
+        let ol = Vec::len(&cache.entries[oldest].frame);
+        cache.total_bytes = if(cache.total_bytes > ol) { cache.total_bytes - ol } else { 0usize };
+        Vec::swap_remove(&mut cache.entries, oldest);
+        ()
+    };
+    Vec::push(&mut cache.entries, UdpTxFragEntry {
+        peer_key: String::from(peer_key),
+        msg_id: msg_id,
+        frame: frame.clone(),
+        total_chunks: total_chunks,
+        created_ns: now_ns,
+        last_retrans_ns: 0i64,
+        retrans_chunks: 0u32,
+    });
+    cache.total_bytes = cache.total_bytes + flen
+}
+
+fn p2p_udp_send_single_qfrg_chunk(
+    udp: &UdpSocket,
+    peer: SocketAddr,
+    msg_id: u64,
+    ci: usize,
+    n_chunks: usize,
+    frame: &Vec<u8>
+) -> Bool / {Net} {
+    let flen = Vec::len(frame);
+    let start = ci * UDP_FRAG_PAYLOAD_MAX;
+    if(start >= flen) { return(false, @p2p_udp_send_single_qfrg_chunk) };
+    let end = if(start + UDP_FRAG_PAYLOAD_MAX > flen) { flen } else { start + UDP_FRAG_PAYLOAD_MAX };
+    let clen = end - start;
+    let mut pkt = Vec::with_capacity(UDP_FRAG_HEADER_BYTES + clen);
+    Vec::push(&mut pkt, 81u8); // Q
+    Vec::push(&mut pkt, 70u8); // F
+    Vec::push(&mut pkt, 82u8); // R
+    Vec::push(&mut pkt, 71u8); // G
+    push_u64_le_buf(&mut pkt, msg_id);
+    push_u16_le_p2p(&mut pkt, ci as u16);
+    push_u16_le_p2p(&mut pkt, n_chunks as u16);
+    push_u32_le_buf(&mut pkt, flen as u32);
+    for(start..end) { k => Vec::push(&mut pkt, frame[k]) };
+    match(UdpSocket::send_to(udp, Vec::as_slice(&pkt), peer)) {
+        Ok(_) => true,
+        Err(_) => false
+    }
+}
+
+// Send a framed P2P message over UDP using "QP2P" (single datagram) or "QFRG" (MTU-safe chunks),
+// caching multi-chunk frames in `cache` for bounded selective-NACK (`QNAC`) retransmission!
+pub fn p2p_udp_send_frame_cached(
+    udp: &UdpSocket,
+    peer: SocketAddr,
+    peer_key: &str,
+    frame: &Vec<u8>,
+    cache: &mut UdpTxFragCache,
+    now_ns: i64
+) -> Bool / {Net} {
+    let flen = Vec::len(frame);
+    if(flen == 0usize or { flen > MAX_P2P_FRAME_BYTES }) {
+        return(false, @p2p_udp_send_frame_cached)
+    };
+    if(flen <= UDP_FRAG_PAYLOAD_MAX) {
+        let mut pkt = Vec::with_capacity(4 + flen);
+        Vec::push(&mut pkt, 81u8); // Q
+        Vec::push(&mut pkt, 80u8); // P
+        Vec::push(&mut pkt, 50u8); // 2
+        Vec::push(&mut pkt, 80u8); // P
+        for(0..flen) { i => Vec::push(&mut pkt, frame[i]) };
+        match(UdpSocket::send_to(udp, Vec::as_slice(&pkt), peer)) {
+            Ok(_) => true,
+            Err(_) => false
+        }
+    } else {
+        let n_chunks = (flen + UDP_FRAG_PAYLOAD_MAX - 1usize) / UDP_FRAG_PAYLOAD_MAX;
+        if(n_chunks > UDP_FRAG_MAX_CHUNKS) {
+            return(false, @p2p_udp_send_frame_cached)
+        };
+        let r32 = os_csprng_32();
+        let rv = Vec::from_array(r32);
+        let msg_id = read_u64_le_buf(&rv, 0);
+        udp_tx_cache_put(cache, peer_key, msg_id, frame, n_chunks, now_ns);
+        let mut all_ok = true;
+        for(0..n_chunks) { ci =>
+            if(not(p2p_udp_send_single_qfrg_chunk(udp, peer, msg_id, ci, n_chunks, frame))) {
+                all_ok = false
+            };
+        };
+        all_ok
+    }
+}
+
+// Retransmit ONLY the requested missing chunk indices for a `(peer_key, msg_id)` entry in `cache`,
+// enforcing strict per-entry and per-peer anti-amplification rate/count caps!
+pub fn p2p_udp_retransmit_chunks(
+    udp: &UdpSocket,
+    peer: SocketAddr,
+    peer_key: &str,
+    msg_id: u64,
+    indices: &Vec<u16>,
+    cache: &mut UdpTxFragCache,
+    max_chunks_allowed: usize,
+    now_ns: i64
+) -> usize / {Net} {
+    udp_tx_cache_evict_expired(cache, now_ns);
+    if(max_chunks_allowed == 0usize) {
+        return(0usize, @p2p_udp_retransmit_chunks)
+    };
+    let mut found_idx: Option<usize> = None;
+    for(0..Vec::len(&cache.entries)) { i =>
+        if(cache.entries[i].msg_id == msg_id and { cache.entries[i].peer_key.as_str() == peer_key }) {
+            found_idx = Some(i)
+        };
+    };
+    let idx = match(found_idx) {
+        Some(i) => i,
+        None => return(0usize, @p2p_udp_retransmit_chunks)
+    };
+    if(cache.entries[idx].last_retrans_ns != 0i64
+        and { now_ns - cache.entries[idx].last_retrans_ns < UDP_TX_CACHE_RETRANS_MIN_NS }) {
+        return(0usize, @p2p_udp_retransmit_chunks)
+    };
+    let n_chunks = cache.entries[idx].total_chunks;
+    let entry_cap = if(n_chunks * 2usize > 128usize) { 128u32 } else { (n_chunks * 2usize) as u32 };
+    if(cache.entries[idx].retrans_chunks >= entry_cap) {
+        return(0usize, @p2p_udp_retransmit_chunks)
+    };
+    let mut sent = 0usize;
+    let rem_entry = (entry_cap - cache.entries[idx].retrans_chunks) as usize;
+    let lim = if(max_chunks_allowed < rem_entry) { max_chunks_allowed } else { rem_entry };
+    for(0..Vec::len(indices)) { k =>
+        if(sent < lim) {
+            let ci = indices[k] as usize;
+            if(ci < n_chunks) {
+                let ent_frame = &cache.entries[idx].frame;
+                if(p2p_udp_send_single_qfrg_chunk(udp, peer, msg_id, ci, n_chunks, ent_frame)) {
+                    sent = sent + 1usize
+                };
+            };
+        };
+    };
+    if(sent > 0usize) {
+        cache.entries[idx].last_retrans_ns = now_ns;
+        cache.entries[idx].retrans_chunks = cache.entries[idx].retrans_chunks + (sent as u32)
+    };
+    sent
+}
+
 // Send a framed P2P message over UDP using "QP2P" (single datagram) or "QFRG" (MTU-safe chunks).
 pub fn p2p_udp_send_frame(udp: &UdpSocket, peer: SocketAddr, frame: &Vec<u8>) -> Bool / {Net} {
     let flen = Vec::len(frame);
@@ -2679,23 +3217,9 @@ pub fn p2p_udp_send_frame(udp: &UdpSocket, peer: SocketAddr, frame: &Vec<u8>) ->
         let msg_id = read_u64_le_buf(&rv, 0);
         let mut all_ok = true;
         for(0..n_chunks) { ci =>
-            let start = ci * UDP_FRAG_PAYLOAD_MAX;
-            let end = if(start + UDP_FRAG_PAYLOAD_MAX > flen) { flen } else { start + UDP_FRAG_PAYLOAD_MAX };
-            let clen = end - start;
-            let mut pkt = Vec::with_capacity(UDP_FRAG_HEADER_BYTES + clen);
-            Vec::push(&mut pkt, 81u8); // Q
-            Vec::push(&mut pkt, 70u8); // F
-            Vec::push(&mut pkt, 82u8); // R
-            Vec::push(&mut pkt, 71u8); // G
-            push_u64_le_buf(&mut pkt, msg_id);
-            push_u16_le_p2p(&mut pkt, ci as u16);
-            push_u16_le_p2p(&mut pkt, n_chunks as u16);
-            push_u32_le_buf(&mut pkt, flen as u32);
-            for(start..end) { k => Vec::push(&mut pkt, frame[k]) };
-            match(UdpSocket::send_to(udp, Vec::as_slice(&pkt), peer)) {
-                Ok(_) => (),
-                Err(_) => all_ok = false
-            }
+            if(not(p2p_udp_send_single_qfrg_chunk(udp, peer, msg_id, ci, n_chunks, frame))) {
+                all_ok = false
+            };
         };
         all_ok
     }
@@ -2714,6 +3238,8 @@ pub struct UdpFragSlot {
     pub total_len: usize,
     pub chunks: Vec<UdpFragChunk>,
     pub created_ns: i64,
+    pub last_nack_ns: i64,
+    pub nack_count: u32,
 }
 
 pub enum UdpReasmResult {
@@ -2721,13 +3247,14 @@ pub enum UdpReasmResult {
     Complete(Vec<u8>),
     Malformed,
     Oversized,
+    OversizedHard,
 }
 
 pub fn udp_frag_evict_expired(slots: &mut Vec<UdpFragSlot>, now_ns: i64) -> Vec<String> {
     let mut expired_peers: Vec<String> = Vec::new();
     let mut si = 0usize;
     while({ si < Vec::len(slots) }) {
-        if(now_ns - slots[si].created_ns > 10000000000i64) {
+        if(now_ns - slots[si].created_ns > UDP_FRAG_SLOT_TTL_NS) {
             Vec::push(&mut expired_peers, slots[si].peer_key.clone());
             Vec::swap_remove(slots, si);
             ()
@@ -2738,6 +3265,38 @@ pub fn udp_frag_evict_expired(slots: &mut Vec<UdpFragSlot>, now_ns: i64) -> Vec<
     expired_peers
 }
 
+// Collect bounded selective-NACK (`QNAC`) requests for incomplete in-flight multi-chunk slots.
+pub fn udp_frag_collect_due_nacks(slots: &mut Vec<UdpFragSlot>, now_ns: i64) -> Vec<(String, u64, Vec<u16>)> {
+    let _ = udp_frag_evict_expired(slots, now_ns);
+    let mut out: Vec<(String, u64, Vec<u16>)> = Vec::new();
+    for(0..Vec::len(slots)) { si =>
+        let tc = slots[si].total_chunks;
+        if(tc > 1usize
+            and { Vec::len(&slots[si].chunks) < tc }
+            and { slots[si].nack_count < UDP_QNAC_MAX_ROUNDS }
+            and { now_ns - slots[si].created_ns >= UDP_QNAC_INITIAL_DELAY_NS }
+            and { slots[si].last_nack_ns == 0i64 or { now_ns - slots[si].last_nack_ns >= UDP_QNAC_REPEAT_DELAY_NS } }) {
+            let mut present: Vec<Bool> = Vec::filled(tc, false);
+            for(0..Vec::len(&slots[si].chunks)) { ci =>
+                let idx = slots[si].chunks[ci].idx as usize;
+                if(idx < tc) { present[idx] = true };
+            };
+            let mut missing: Vec<u16> = Vec::new();
+            for(0..tc) { k =>
+                if(not(present[k]) and { Vec::len(&missing) < UDP_QNAC_MAX_INDICES }) {
+                    Vec::push(&mut missing, k as u16)
+                };
+            };
+            if(Vec::len(&missing) > 0usize) {
+                slots[si].last_nack_ns = now_ns;
+                slots[si].nack_count = slots[si].nack_count + 1u32;
+                Vec::push(&mut out, (slots[si].peer_key.clone(), slots[si].msg_id, missing))
+            };
+        };
+    };
+    out
+}
+
 pub fn udp_frag_ingest(
     slots: &mut Vec<UdpFragSlot>,
     peer_key: &str,
@@ -2745,7 +3304,7 @@ pub fn udp_frag_ingest(
     pkt: &Vec<u8>,
     now_ns: i64
 ) -> UdpReasmResult {
-    // Evict stale slots (> 10s old)
+    // Evict stale slots (> 12s old)
     let _ = udp_frag_evict_expired(slots, now_ns);
 
     let max_frame_for_peer = if(is_authenticated) { MAX_P2P_FRAME_BYTES } else { UDP_FRAG_MAX_UNAUTH_BYTES };
@@ -2756,6 +3315,9 @@ pub fn udp_frag_ingest(
             return(UdpReasmResult::Malformed, @udp_frag_ingest)
         };
         let flen = plen - 4usize;
+        if(flen > MAX_P2P_FRAME_BYTES) {
+            return(UdpReasmResult::OversizedHard, @udp_frag_ingest)
+        };
         if(flen > max_frame_for_peer) {
             return(UdpReasmResult::Oversized, @udp_frag_ingest)
         };
@@ -2772,7 +3334,10 @@ pub fn udp_frag_ingest(
     let total_chunks = read_u16_le_p2p(pkt, 14) as usize;
     let total_len = read_u32_le_buf(pkt, 16) as usize;
 
-    if(total_len == 0usize or { total_len > max_frame_for_peer }) {
+    if(total_len == 0usize or { total_len > MAX_P2P_FRAME_BYTES }) {
+        return(UdpReasmResult::OversizedHard, @udp_frag_ingest)
+    };
+    if(total_len > max_frame_for_peer) {
         return(UdpReasmResult::Oversized, @udp_frag_ingest)
     };
     let expected_chunks = (total_len + UDP_FRAG_PAYLOAD_MAX - 1usize) / UDP_FRAG_PAYLOAD_MAX;
@@ -2884,6 +3449,8 @@ pub fn udp_frag_ingest(
                 total_len: total_len,
                 chunks: Vec::new(),
                 created_ns: now_ns,
+                last_nack_ns: 0i64,
+                nack_count: 0u32,
             });
             Vec::len(slots) - 1usize
     };
