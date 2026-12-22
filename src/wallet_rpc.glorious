@@ -48,13 +48,14 @@ use keyring::{
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, MAX_BLOCK_TIME_DRIFT_SECS, MIN_BOND_UNBOND_LOCK_BLOCKS,
     COINBASE_MATURITY_BLOCKS, CONSENSUS_KIND_POR, CONSENSUS_KIND_INFERENCE_VRF, MIN_PROPOSER_BOND,
-    ONCHAIN_KAPPA_ATTO_PER_GFLOP, TX_VERSION, MAX_CHAIN_BLOCKS,
+    ONCHAIN_KAPPA_ATTO_PER_GFLOP, INFERENCE_WORK_WINDOW_BLOCKS, TX_VERSION, MAX_CHAIN_BLOCKS,
     MAX_CONSENSUS_BLOCK_BYTES, MAX_CONSENSUS_TXS_PER_BLOCK, MAX_CONSENSUS_TX_BYTES,
     MAX_TX_INPUTS_WALLET, MAX_ONCHAIN_REG_ENTRIES, TXOUT_SERIALIZED_BYTES, MAX_GOV_OP_BYTES,
     ONCHAIN_MIN_CURATOR_BOND, ONCHAIN_WL_UNBOND_DELAY,
     ONCHAIN_WL_STATUS_ACTIVE, ONCHAIN_WL_STATUS_INVALIDATED, ONCHAIN_WL_STATUS_RETIRED,
     GOV_OP_PROPOSE_WORKLOAD, GOV_OP_CHALLENGE_WORKLOAD, GOV_OP_RETIRE_WORKLOAD, GOV_OP_REGISTER_POR_REPLICA,
-    GOV_OP_SUBMIT_INFERENCE_WORK, GOV_OP_OPEN_AUDIT_CHALLENGE, GOV_OP_TIMEOUT_AUDIT_CHALLENGE, GOV_OP_REGISTER_VRF_KEY,
+    GOV_OP_SUBMIT_INFERENCE_WORK, GOV_OP_FINALIZE_INFERENCE_WORK,
+    GOV_OP_OPEN_AUDIT_CHALLENGE, GOV_OP_ANSWER_AUDIT_CHALLENGE, GOV_OP_TIMEOUT_AUDIT_CHALLENGE, GOV_OP_REGISTER_VRF_KEY,
     AUDIT_STATUS_OPEN, AUDIT_STATUS_PASSED, AUDIT_STATUS_SLASHED_FRAUD_100, AUDIT_STATUS_SLASHED_TIMEOUT_75,
     FRAUD_HASH_MISMATCH, FRAUD_LOW_RANK, FRAUD_SPARSITY, SLASH_REASON_SPOTZK,
     GenesisConfig, Ledger, Block, Transaction, TxIn, TxOut, OutPoint, BalanceSummary, UtxoEntry,
@@ -71,9 +72,9 @@ use ledger::{
     ledger_utxos_for_owner, sign_transaction_all_inputs,
     sign_governance_op, verify_governance_op_sig, encode_governance_op,
     build_register_por_replica_gov_op, build_register_vrf_key_gov_op,
-    build_submit_inference_work_gov_op, build_submit_verified_inference_work_gov_op,
-    build_open_audit_challenge_gov_op, build_timeout_audit_challenge_gov_op,
-    ledger_is_recent_beacon,
+    build_submit_inference_work_gov_op, build_finalize_inference_work_gov_op,
+    build_open_audit_challenge_gov_op, build_canonical_answer_audit_challenge_gov_op, build_timeout_audit_challenge_gov_op,
+    ledger_is_recent_beacon, ledger_beacon_at_height,
     sign_inference_request_commit_v3, verify_inference_request_commit_v3,
     encode_canonical_onchain_audit_payload,
     sign_session_state_commit_v2, compute_audit_challenge_id_v2,
@@ -106,6 +107,7 @@ use binius_cpu_verify::{
     cpu_bb_is_canonical, cpu_decode_fp8_proof, cpu_fp8_matmul_v4_verify,
 };
 use layer_link_zk::{
+    PreBeaconSession,
     derive_canonical_prompt_embeddings,
     run_full_transformer_prebeacon_session,
     prove_prebeacon_session_spot,
@@ -132,12 +134,12 @@ use wallet::{
 };
 use sidecar::{
     SidecarState, SidecarResponse, sidecar_state_new, local_deterministic_backend,
-    json_escape_utf8, sidecar_handle_pq_request,
+    json_escape_utf8, sidecar_handle_pq_request, sidecar_session_embed_salt,
     sidecar_begin_pq_session, sidecar_finish_pq_session, sidecar_finish_pq_session_with_commits,
     encode_infer_request, encode_token_frame, encode_inference_receipt,
 };
 use client::{
-    VerifiedProviderCandidate, client_open_pq_tunnel,
+    VerifiedProviderCandidate, client_open_pq_tunnel, client_session_embed_salt,
     client_decrypt_and_verify_response, client_tunnel_zeroize,
 };
 
@@ -435,7 +437,27 @@ pub struct PendingClientInferReq {
     pub seq_len: u32,
     pub embed_tree_root: [u8; 32],
     pub client_req_sig: Vec<u8>,
+    pub client_salt: [u8; 32],
     pub prompt_bytes: Vec<u8>,
+}
+
+// Bounded pre-beacon session cache (cap 16) for two-step commit->finalize (Attack 10)
+// and automatic live responder for open `GOV_OP_OPEN_AUDIT_CHALLENGE`s (Attack 15).
+// Stores ZERO raw prompt bytes and ZERO `client_salt` (both zeroized immediately after Phase 1!).
+pub struct PendingPreBeaconEntry {
+    pub model_id: [u8; 32],
+    pub session_state_root: [u8; 32],
+    pub client_pk: [u8; 32],
+    pub req_beacon: [u8; 32],
+    pub num_layers: u32,
+    pub seq_len: u32,
+    pub log_d: usize,
+    pub log_ff: usize,
+    pub embed_tree_root: [u8; 32],
+    pub client_req_sig: Vec<u8>,
+    pub pre_sess: PreBeaconSession,
+    pub finalized_beacon: [u8; 32],
+    pub answered_challenge_beacon: [u8; 32],
 }
 
 pub struct AuditReceiptEntry {
@@ -572,6 +594,8 @@ pub struct WalletRpcState {
     pub inference_vrf_blocks_total: u64,
     pub last_submitted_session_root: [u8; 32],
     pub pending_client_infer_req: Option<PendingClientInferReq>,
+    pub recent_prebeacon_sessions: Vec<PendingPreBeaconEntry>,
+    pub recent_prebeacon_cursor: usize,
     pub last_audited_epoch: u64,
     pub audits_passed_total: u64,
     pub audits_failed_total: u64,
@@ -2104,6 +2128,8 @@ pub fn wallet_rpc_state_init(
         inference_vrf_blocks_total: 0u64,
         last_submitted_session_root: bytes32_zero(),
         pending_client_infer_req: None,
+        recent_prebeacon_sessions: Vec::new(),
+        recent_prebeacon_cursor: 0usize,
         last_audited_epoch: init_epoch,
         audits_passed_total: 0u64,
         audits_failed_total: 0u64,
@@ -2941,9 +2967,16 @@ pub fn wallet_rpc_queue_gov_op(st: &mut WalletRpcState, op: &GovernanceOp) -> Bo
         if(ct_eq_32(&cur.signer_pk, &op.signer_pk)) {
             signer_count = signer_count + 1usize
         };
-        if(cur.op_kind == op.op_kind
+        let same_key = cur.op_kind == op.op_kind
             and { ct_eq_32(&cur.workload_id, &op.workload_id) }
-            and { ct_eq_32(&cur.signer_pk, &op.signer_pk) }) {
+            and { ct_eq_32(&cur.signer_pk, &op.signer_pk) };
+        let dup = if(op.op_kind == GOV_OP_SUBMIT_INFERENCE_WORK
+            or { op.op_kind == GOV_OP_FINALIZE_INFERENCE_WORK }) {
+            same_key and { ct_eq_32(&cur.manifest_hash, &op.manifest_hash) }
+        } else {
+            same_key
+        };
+        if(dup) {
             return(false, @wallet_rpc_queue_gov_op)
         };
     };
@@ -3179,6 +3212,8 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
         };
         let _ = try_queue_local_inference_work(st, &pk32, &ssr, 100u64);
     };
+    // Step 2 (Auto-finalize committed sessions using post-commit beacon `eta_H`) + auto-answer open challenges!
+    wallet_rpc_process_prebeacon_sessions(st);
 
     let next_h = st.chain.active.height + 1u64;
     let sub = ledger_block_max_subsidy(&st.chain.active);
@@ -5978,8 +6013,9 @@ fn run_local_provider_pq_inference(
                         if(not(ct_eq_32(&cli_pk, prov_slh_pk))
                             and { nl == 2u32 } and { sl == 2u32 }
                             and { ct_eq_32(&aud_mid, &st.por_tree.model_id.bytes) }) {
+                            let cli_salt = sidecar_session_embed_salt(&dec_sess);
                             let (calc_emb_root, _, _, _, _, _) =
-                                derive_canonical_prompt_embeddings(&dec_sess.prompt_plain, sl as usize, 3usize);
+                                derive_canonical_prompt_embeddings(&dec_sess.prompt_plain, &cli_salt, sl as usize, 3usize);
                             if(ct_eq_32(&calc_emb_root, &emb_root)
                                 and { verify_inference_request_commit_v3(
                                     st.chain.active.network_id, &cli_pk, prov_slh_pk, &aud_mid, &req_bcn, nl, sl, &emb_root, &cli_sig
@@ -5992,6 +6028,7 @@ fn run_local_provider_pq_inference(
                                     seq_len: sl,
                                     embed_tree_root: emb_root,
                                     client_req_sig: cli_sig,
+                                    client_salt: cli_salt,
                                     prompt_bytes: dec_sess.prompt_plain.clone(),
                                 })
                             };
@@ -6094,6 +6131,7 @@ fn run_provider_pq_inference_full(
     mode: &str,
     temp_text: &str,
     prompt_bytes: &[u8],
+    client_salt: &[u8; 32],
     req: &sidecar::PqInferRequest
 ) -> Option<(SidecarResponse, u64, u64, u64, String, u64, u64, Bool)> / {Net, Clock} {
     let remote_addr = st.providers[pidx].remote_addr.clone();
@@ -6120,7 +6158,7 @@ fn run_provider_pq_inference_full(
                     };
                     let mut p_vec = Vec::with_capacity(prompt_bytes.len());
                     for(0..prompt_bytes.len()) { i => Vec::push(&mut p_vec, prompt_bytes[i]) };
-                    let (emb_root, _, _, _, _, _) = derive_canonical_prompt_embeddings(&p_vec, 2usize, 3usize);
+                    let (emb_root, _, _, _, _, _) = derive_canonical_prompt_embeddings(&p_vec, client_salt, 2usize, 3usize);
                     zeroize_vec(&mut p_vec);
                     let req_bcn = st.chain.active.beacon_eta;
                     let opt_r = os_csprng_16();
@@ -6386,11 +6424,15 @@ fn handle_ai_chat(
     };
 
     let height = st.chain.active.height;
+    let mut cli_salt = client_session_embed_salt(&sess);
     let (sc_resp, real_surp, p_toks, c_toks, trace_id, audit_tl, audit_tp, has_audit_t) = match(run_provider_pq_inference_full(
-        st, pidx, &model_id, &prov_slh_pk, 64u32, mode.as_str(), temp_text.as_str(), prompt.as_bytes(), &sess.request
+        st, pidx, &model_id, &prov_slh_pk, 64u32, mode.as_str(), temp_text.as_str(), prompt.as_bytes(), &cli_salt, &sess.request
     )) {
-        Some(r) => r,
+        Some(r) =>
+            zeroize_32(&mut cli_salt);
+            r,
         None =>
+            zeroize_32(&mut cli_salt);
             client_tunnel_zeroize(&mut sess);
             send_json_error(stream, 502u32, "Inference backend unavailable or PQ provider execution failed", deadline_ns);
             return((), @handle_ai_chat)
@@ -6794,11 +6836,15 @@ fn handle_openai_chat_completions(
     };
 
     let prov_is_remote = st.providers[pidx].remote_addr.len() > 0usize;
+    let mut cli_salt = client_session_embed_salt(&sess);
     let (sc_resp, real_surp, p_toks, c_toks, trace_id, audit_tl, audit_tp, has_audit_t) = match(run_provider_pq_inference_full(
-        st, pidx, &model_id, &prov_slh_pk, max_toks, mode, temp_raw.as_str(), prompt.as_bytes(), &sess.request
+        st, pidx, &model_id, &prov_slh_pk, max_toks, mode, temp_raw.as_str(), prompt.as_bytes(), &cli_salt, &sess.request
     )) {
-        Some(r) => r,
+        Some(r) =>
+            zeroize_32(&mut cli_salt);
+            r,
         None =>
+            zeroize_32(&mut cli_salt);
             client_tunnel_zeroize(&mut sess);
             send_openai_error(stream, 502u32, "server_error", "backend_unavailable", "Inference backend unavailable or provider PQ execution failed", deadline_ns);
             return((), @handle_openai_chat_completions)
@@ -8434,30 +8480,17 @@ fn ensure_user_vrf_key(st: &mut WalletRpcState, pk32: &[u8; 32]) -> Bool {
     true
 }
 
-// Build real client-signed, full-transformer-layer `QAUD` v3 payload strictly from a verified inbound
-// remote client's decrypted prompt bytes — ZERO synthetic inputs & ZERO partial 8x8 matmul shortcuts!
-fn build_real_client_qaud_v3_rpc(
+// Phase 2 (Post-Beacon): Prove canonical spot `(l*, t*)` from an ALREADY-committed `PendingPreBeaconEntry`
+// using a strictly post-commit beacon (`eta_H` for finalize, or `c.audit_beacon` for open audit challenges)!
+fn build_qaud_v3_from_prebeacon_entry(
     por_tree: &MerkleTree,
     por_model_data: &Vec<u8>,
-    provider_pk: &[u8; 32],
     audit_beacon: &[u8; 32],
-    creq: &PendingClientInferReq,
+    cid: &[u8; 32],
+    entry: &PendingPreBeaconEntry,
 ) -> ([u8; 32], Vec<u8>) {
-    let nl = creq.num_layers as usize;
-    let sl = creq.seq_len as usize;
-    let log_d = 3usize;
-    let log_ff = 4usize;
     let tc = if(por_tree.total_chunks == 0usize) { 1usize } else { por_tree.total_chunks };
-    let mut layer_chunks: Vec<Vec<u8>> = Vec::with_capacity(nl);
-    for(0..nl) { ly =>
-        Vec::push(&mut layer_chunks, extract_chunk(por_model_data, ly % tc))
-    };
-    // Phase 1 (Pre-Beacon): execute FULL `(num_layers x seq_len)` transformer pass from real decrypted prompt!
-    let pre_sess = run_full_transformer_prebeacon_session(&layer_chunks, &creq.prompt_bytes, nl, sl, log_d, log_ff);
-    let ssr = pre_sess.session_state_root;
-    // Phase 2 (Post-Beacon): prove canonical post-beacon spot `(l*, t*)` with unified single-FRI `FullLayerZkProof`!
-    let cid = compute_audit_challenge_id_v2(provider_pk, &ssr);
-    let (l_star, _, full_pf) = prove_prebeacon_session_spot(&pre_sess, audit_beacon, &cid, CPU_MIN_FRI_QUERIES);
+    let (l_star, _, full_pf) = prove_prebeacon_session_spot(&entry.pre_sess, audit_beacon, cid, CPU_MIN_FRI_QUERIES);
     let exp_chk = l_star % tc;
     let chk_bytes = extract_chunk(por_model_data, exp_chk);
     let cp = prove_chunk(por_tree, exp_chk);
@@ -8465,10 +8498,10 @@ fn build_real_client_qaud_v3_rpc(
     for(0..Vec::len(&cp.siblings)) { si => Vec::push(&mut chunk_sibs, cp.siblings[si].bytes) };
     let full_wire = encode_full_layer_zk_proof(&full_pf);
     let payload = encode_canonical_onchain_audit_payload(
-        &creq.client_pk, &creq.req_beacon, creq.num_layers, creq.seq_len, log_d, log_ff,
-        &creq.embed_tree_root, &creq.client_req_sig, &chk_bytes, &chunk_sibs, &full_wire,
+        &entry.client_pk, &entry.req_beacon, entry.num_layers, entry.seq_len, entry.log_d, entry.log_ff,
+        &entry.embed_tree_root, &entry.client_req_sig, &chk_bytes, &chunk_sibs, &full_wire,
     );
-    (ssr, payload)
+    (full_pf.target_leaf.root_h_out, payload)
 }
 
 fn try_queue_local_inference_work(
@@ -8484,10 +8517,15 @@ fn try_queue_local_inference_work(
     if(active_b < MIN_PROPOSER_BOND) {
         return(false, @try_queue_local_inference_work)
     };
+    let next_h = st.chain.active.height + 1u64;
     let mut cur_gf = 0u64;
-    for(0..Vec::len(&st.chain.active.provider_work)) { i =>
-        if(ct_eq_32(&st.chain.active.provider_work[i].provider_pk, pk32)) {
-            cur_gf = st.chain.active.provider_work[i].credited_gflops_day
+    for(0..Vec::len(&st.chain.active.work_sessions)) { wi =>
+        let ws = &st.chain.active.work_sessions[wi];
+        if(ct_eq_32(&ws.provider_pk, pk32) and { ws.fresh_gflops > 0u64 }) {
+            if(next_h < ws.submitted_height
+                or { (next_h - ws.submitted_height) < INFERENCE_WORK_WINDOW_BLOCKS }) {
+                cur_gf = match(checked_add_u64(cur_gf, ws.fresh_gflops)) { Some(v) => v, None => cur_gf }
+            };
         };
     };
     let denom_80k = 80u128 * ONCHAIN_KAPPA_ATTO_PER_GFLOP;
@@ -8497,7 +8535,7 @@ fn try_queue_local_inference_work(
     };
 
     // STRICT: ONLY submit inference work backed by a REAL distinct-Client SLH-DSA signed prompt request!
-    let creq = match(&st.pending_client_infer_req) {
+    let mut creq = match(&st.pending_client_infer_req) {
         Some(c) =>
             if(not(ct_eq_32(&c.client_pk, pk32))
                 and { ledger_is_recent_beacon(&st.chain.active, &c.req_beacon) }
@@ -8505,7 +8543,8 @@ fn try_queue_local_inference_work(
                 PendingClientInferReq {
                     client_pk: c.client_pk, model_id: c.model_id, req_beacon: c.req_beacon,
                     num_layers: c.num_layers, seq_len: c.seq_len, embed_tree_root: c.embed_tree_root,
-                    client_req_sig: c.client_req_sig.clone(), prompt_bytes: c.prompt_bytes.clone(),
+                    client_req_sig: c.client_req_sig.clone(), client_salt: c.client_salt,
+                    prompt_bytes: c.prompt_bytes.clone(),
                 }
             } else { return(false, @try_queue_local_inference_work) },
         None => return(false, @try_queue_local_inference_work)
@@ -8515,13 +8554,14 @@ fn try_queue_local_inference_work(
     let mut add_gf = if(raw_gflops > rem_gf) { rem_gf } else { raw_gflops };
     if(add_gf > max_spec_gf) { add_gf = max_spec_gf };
     if(add_gf == 0u64) {
+        zeroize_vec(&mut creq.prompt_bytes);
+        zeroize_32(&mut creq.client_salt);
         return(false, @try_queue_local_inference_work)
     };
     let kf = (add_gf as u128) * ONCHAIN_KAPPA_ATTO_PER_GFLOP;
     let mut req_burn = (kf + 3u128) / 4u128;
     if(req_burn == 0u128) { req_burn = 1u128 };
 
-    let next_h = st.chain.active.height + 1u64;
     let mut avail_liq = 0u128;
     for(0..Vec::len(&st.chain.active.utxos)) { ui =>
         let u = &st.chain.active.utxos[ui].out;
@@ -8530,21 +8570,36 @@ fn try_queue_local_inference_work(
         };
     };
     if(avail_liq < req_burn) {
+        zeroize_vec(&mut creq.prompt_bytes);
+        zeroize_32(&mut creq.client_salt);
         return(false, @try_queue_local_inference_work)
     };
 
-    let bcn = st.chain.active.beacon_eta;
-    let (canon_ssr, qaud_payload) = build_real_client_qaud_v3_rpc(
-        &st.por_tree, &st.por_model_data, pk32, &bcn, &creq
+    // Phase 1 (Pre-Beacon, Attack 10): run FULL `(num_layers x seq_len)` transformer pass from real salted prompt,
+    // commit `session_state_root` on-chain with EMPTY `fraud_proof_bytes` (Step 1), and immediately zeroize prompt + salt!
+    let nl = creq.num_layers as usize;
+    let sl = creq.seq_len as usize;
+    let log_d = 3usize;
+    let log_ff = 4usize;
+    let tc = if(st.por_tree.total_chunks == 0usize) { 1usize } else { st.por_tree.total_chunks };
+    let mut layer_chunks: Vec<Vec<u8>> = Vec::with_capacity(nl);
+    for(0..nl) { ly =>
+        Vec::push(&mut layer_chunks, extract_chunk(&st.por_model_data, ly % tc))
+    };
+    let pre_sess = run_full_transformer_prebeacon_session(
+        &layer_chunks, &creq.prompt_bytes, &creq.client_salt, nl, sl, log_d, log_ff
     );
+    zeroize_vec(&mut creq.prompt_bytes);
+    zeroize_32(&mut creq.client_salt);
+    let canon_ssr = pre_sess.session_state_root;
     st.last_submitted_session_root = canon_ssr;
 
     let opt_r = os_csprng_16();
     let gop_opt = match(&st.unlocked_wallet) {
         Some(uw) =>
             if(ct_eq_32(&uw.slh.pk, pk32)) {
-                Some(build_submit_verified_inference_work_gov_op(
-                    &uw.slh, st.chain.active.network_id, &creq.model_id, &canon_ssr, add_gf, req_burn, qaud_payload, &opt_r
+                Some(build_submit_inference_work_gov_op(
+                    &uw.slh, st.chain.active.network_id, &creq.model_id, &canon_ssr, add_gf, req_burn, &opt_r
                 ))
             } else { None },
         None => None
@@ -8553,9 +8608,34 @@ fn try_queue_local_inference_work(
         Some(gop) =>
             if(wallet_rpc_queue_gov_op(st, &gop)) {
                 Vec::push(&mut st.p2p_outbox_gov_ops, gop);
-                // Zeroize decrypted client prompt immediately after proving & queuing!
+                // Save `PendingPreBeaconEntry` into bounded 16-slot ring for Step 2 finalize & live challenge response!
+                let pb_entry = PendingPreBeaconEntry {
+                    model_id: creq.model_id,
+                    session_state_root: canon_ssr,
+                    client_pk: creq.client_pk,
+                    req_beacon: creq.req_beacon,
+                    num_layers: creq.num_layers,
+                    seq_len: creq.seq_len,
+                    log_d: log_d,
+                    log_ff: log_ff,
+                    embed_tree_root: creq.embed_tree_root,
+                    client_req_sig: creq.client_req_sig,
+                    pre_sess: pre_sess,
+                    finalized_beacon: bytes32_zero(),
+                    answered_challenge_beacon: bytes32_zero(),
+                };
+                if(Vec::len(&st.recent_prebeacon_sessions) < 16usize) {
+                    Vec::push(&mut st.recent_prebeacon_sessions, pb_entry)
+                } else {
+                    let slot = st.recent_prebeacon_cursor % 16usize;
+                    st.recent_prebeacon_sessions[slot] = pb_entry;
+                    st.recent_prebeacon_cursor = st.recent_prebeacon_cursor + 1usize
+                };
+                // Zeroize pending client prompt & salt immediately!
                 match(&mut st.pending_client_infer_req) {
-                    Some(pc) => zeroize_vec(&mut pc.prompt_bytes),
+                    Some(pc) =>
+                        zeroize_vec(&mut pc.prompt_bytes);
+                        zeroize_32(&mut pc.client_salt),
                     None => ()
                 };
                 st.pending_client_infer_req = None;
@@ -8563,6 +8643,111 @@ fn try_queue_local_inference_work(
             } else { false },
         None => false
     }
+}
+
+// Live Daemon Two-Step Finalizer (Attack 10) + Automatic Audit Challenge Responder (Attack 15):
+//   1. For any local `PendingPreBeaconEntry` committed on-chain at `ws.submitted_height` with `not(ws.audited)`
+//      and post-commit beacon `eta_H = ledger_beacon_at_height(ws.submitted_height)`: prove post-commit spot
+//      and queue + gossip `GOV_OP_FINALIZE_INFERENCE_WORK`!
+//   2. For any open `GOV_OP_OPEN_AUDIT_CHALLENGE` targeting local `pk32` matching a cached pre-beacon session:
+//      prove `c.audit_beacon` spot and automatically queue + gossip `GOV_OP_ANSWER_AUDIT_CHALLENGE`!
+pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) {
+    if(st.storage_failed or { Vec::len(&st.recent_prebeacon_sessions) == 0usize }) {
+        return((), @wallet_rpc_process_prebeacon_sessions)
+    };
+    let pk32 = match(&st.unlocked_wallet) {
+        Some(uw) => uw.slh.pk,
+        None => return((), @wallet_rpc_process_prebeacon_sessions)
+    };
+    let net_id = st.chain.active.network_id;
+    let n_pb = Vec::len(&st.recent_prebeacon_sessions);
+
+    // 1. Auto-finalize committed unaudited `work_sessions` using strictly post-commit `eta_H`!
+    for(0..n_pb) { ei =>
+        let e_mid = st.recent_prebeacon_sessions[ei].model_id;
+        let e_ssr = st.recent_prebeacon_sessions[ei].session_state_root;
+        let e_fb  = st.recent_prebeacon_sessions[ei].finalized_beacon;
+        let mut target_bcn_opt: Option<[u8; 32]> = None;
+        for(0..Vec::len(&st.chain.active.work_sessions)) { wi =>
+            let ws = &st.chain.active.work_sessions[wi];
+            if(ct_eq_32(&ws.provider_pk, &pk32)
+                and { ct_eq_32(&ws.model_id, &e_mid) }
+                and { ct_eq_32(&ws.session_state_root, &e_ssr) }
+                and { not(ws.audited) }
+                and { ws.fresh_gflops > 0u64 }) {
+                match(ledger_beacon_at_height(&st.chain.active, ws.submitted_height)) {
+                    Some(pbcn) =>
+                        if(not(ct_eq_32(&e_fb, &pbcn))) {
+                            target_bcn_opt = Some(pbcn)
+                        };,
+                    None => ()
+                }
+            };
+        };
+        match(target_bcn_opt) {
+            Some(post_bcn) =>
+                let cid = compute_audit_challenge_id_v2(&pk32, &e_ssr);
+                let (_, qaud_payload) = build_qaud_v3_from_prebeacon_entry(
+                    &st.por_tree, &st.por_model_data, &post_bcn, &cid, &st.recent_prebeacon_sessions[ei]
+                );
+                let opt_r = os_csprng_16();
+                let fin_opt = match(&st.unlocked_wallet) {
+                    Some(uw) =>
+                        if(ct_eq_32(&uw.slh.pk, &pk32)) {
+                            Some(build_finalize_inference_work_gov_op(&uw.slh, net_id, &e_mid, &e_ssr, qaud_payload, &opt_r))
+                        } else { None },
+                    None => None
+                };
+                match(fin_opt) {
+                    Some(fin_op) =>
+                        if(wallet_rpc_queue_gov_op(st, &fin_op)) {
+                            Vec::push(&mut st.p2p_outbox_gov_ops, fin_op);
+                            st.recent_prebeacon_sessions[ei].finalized_beacon = post_bcn
+                        };,
+                    None => ()
+                },
+            None => ()
+        }
+    };
+
+    // 2. Auto-answer any open `GOV_OP_OPEN_AUDIT_CHALLENGE` targeting local `pk32`!
+    let n_ac = Vec::len(&st.chain.active.audit_challenges);
+    for(0..n_ac) { ci =>
+        let c_st  = st.chain.active.audit_challenges[ci].status;
+        let c_ppk = st.chain.active.audit_challenges[ci].provider_pk;
+        let c_ssr = st.chain.active.audit_challenges[ci].session_state_root;
+        let c_bcn = st.chain.active.audit_challenges[ci].audit_beacon;
+        let c_id  = st.chain.active.audit_challenges[ci].challenge_id;
+        let c_dl  = st.chain.active.audit_challenges[ci].deadline_height;
+        if(c_st == AUDIT_STATUS_OPEN
+            and { ct_eq_32(&c_ppk, &pk32) }
+            and { st.chain.active.height + 1u64 < c_dl }) {
+            for(0..n_pb) { ei =>
+                if(ct_eq_32(&st.recent_prebeacon_sessions[ei].session_state_root, &c_ssr)
+                    and { not(ct_eq_32(&st.recent_prebeacon_sessions[ei].answered_challenge_beacon, &c_bcn)) }) {
+                    let (root_y, qaud_payload) = build_qaud_v3_from_prebeacon_entry(
+                        &st.por_tree, &st.por_model_data, &c_bcn, &c_id, &st.recent_prebeacon_sessions[ei]
+                    );
+                    let opt_r = os_csprng_16();
+                    let ans_opt = match(&st.unlocked_wallet) {
+                        Some(uw) =>
+                            if(ct_eq_32(&uw.slh.pk, &pk32)) {
+                                Some(build_canonical_answer_audit_challenge_gov_op(&uw.slh, net_id, &c_id, &root_y, qaud_payload, &opt_r))
+                            } else { None },
+                        None => None
+                    };
+                    match(ans_opt) {
+                        Some(ans_op) =>
+                            if(wallet_rpc_queue_gov_op(st, &ans_op)) {
+                                Vec::push(&mut st.p2p_outbox_gov_ops, ans_op);
+                                st.recent_prebeacon_sessions[ei].answered_challenge_beacon = c_bcn
+                            };,
+                        None => ()
+                    }
+                };
+            };
+        };
+    };
 }
 
 fn hex_encode_bytes_rpc(bs: &Vec<u8>) -> String {
