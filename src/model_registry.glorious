@@ -59,6 +59,9 @@ extern "C" {
 pub const KV_BLOCK_TOKENS: u32 = 16u32;
 pub const KV_MAX_CTX_TOKENS_32K: u32 = 32768u32;
 pub const KV_MAX_BLOCKS_32K: u32 = 2048u32; // 32768 / 16
+pub const TP_MAX_BATCH_SEQS: u32 = 4096u32;
+pub const MAX_HIDDEN_SIZE: u64 = 65536u64;
+pub const MAX_INTERMEDIATE_SIZE: u64 = 262144u64;
 pub const BASEFOLD_WORKSPACE_BYTES: u64 = 268435456u64; // 256 MiB BaseFold FRI/PCS workspace per GPU
 pub const BYTES_PER_MIB: u64 = 1048576u64;
 
@@ -148,8 +151,10 @@ fn b3_stream_push_completed_chunk(h: &mut B3StreamHasher) {
 }
 
 pub fn b3_stream_update_vec(h: &mut B3StreamHasher, data: &Vec<u8>, data_len: usize) {
+    let vec_len = Vec::len(data);
+    let safe_len = if(data_len <= vec_len) { data_len } else { vec_len };
     let mut pos = 0usize;
-    while({ pos < data_len }) {
+    while({ pos < safe_len }) {
         if(h.chunk_buf_len == 64usize) {
             if(h.blocks_compressed == 15u8) {
                 b3_stream_push_completed_chunk(h)
@@ -163,7 +168,7 @@ pub fn b3_stream_update_vec(h: &mut B3StreamHasher, data: &Vec<u8>, data_len: us
             }
         };
         let space = 64usize - h.chunk_buf_len;
-        let rem = data_len - pos;
+        let rem = safe_len - pos;
         let take = if(rem < space) { rem } else { space };
         for(0..take) { k =>
             h.chunk_buf[h.chunk_buf_len + k] = data[pos + k]
@@ -289,7 +294,8 @@ fn parse_pos_json_scaled(raw: &str, target_exp10: i32) -> Option<u64> {
             saw_dot = true
         } else if(c >= 48u8 and { c <= 57u8 }) {
             let d = (c - 48u8) as u128;
-            if(mantissa <= 34028236692093846346337460743176821145u128) {
+            if(mantissa < 34028236692093846346337460743176821145u128
+                or { mantissa == 34028236692093846346337460743176821145u128 and { d <= 5u128 } }) {
                 mantissa = mantissa * 10u128 + d;
                 if(saw_dot) { frac_digits = frac_digits + 1i32 };
             } else if(not(saw_dot)) {
@@ -520,15 +526,31 @@ pub fn default_model_catalog() -> Vec<ModelArchSpec> {
     cat
 }
 
+pub fn checked_add_u64(a: u64, b: u64) -> Result<u64, String> {
+    if(a > 18446744073709551615u64 - b) {
+        Err(String::from("VRAM accounting overflow (add)"))
+    } else {
+        Ok(a + b)
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Result<u64, String> {
+    if(a != 0u64 and { b > 18446744073709551615u64 / a }) {
+        Err(String::from("VRAM accounting overflow (mul)"))
+    } else {
+        Ok(a * b)
+    }
+}
+
 pub fn validate_model_arch_spec(spec: &ModelArchSpec) -> Result<(), String> {
     if(spec.model_id.len() == 0usize) {
         return(Err(String::from("model_id must not be empty")), @validate_model_arch_spec)
     };
-    if(spec.hidden_size == 0u64 or { (spec.hidden_size % 64u64) != 0u64 }) {
-        return(Err(String::from("hidden_size must be a positive multiple of 64")), @validate_model_arch_spec)
+    if(spec.hidden_size == 0u64 or { (spec.hidden_size % 64u64) != 0u64 } or { spec.hidden_size > MAX_HIDDEN_SIZE }) {
+        return(Err(String::from("hidden_size must be a positive multiple of 64 and <= 65536")), @validate_model_arch_spec)
     };
-    if(spec.intermediate_size == 0u64 or { (spec.intermediate_size % 64u64) != 0u64 }) {
-        return(Err(String::from("intermediate_size must be a positive multiple of 64")), @validate_model_arch_spec)
+    if(spec.intermediate_size == 0u64 or { (spec.intermediate_size % 64u64) != 0u64 } or { spec.intermediate_size > MAX_INTERMEDIATE_SIZE }) {
+        return(Err(String::from("intermediate_size must be a positive multiple of 64 and <= 262144")), @validate_model_arch_spec)
     };
     if(spec.num_hidden_layers == 0u64 or { spec.num_hidden_layers > 512u64 }) {
         return(Err(String::from("num_hidden_layers must be in 1..=512")), @validate_model_arch_spec)
@@ -559,6 +581,18 @@ pub fn validate_model_arch_spec(spec: &ModelArchSpec) -> Result<(), String> {
     };
     if(spec.quant_bits != 8u32 and { spec.quant_bits != 16u32 }) {
         return(Err(String::from("quant_bits must be 8 (FP8) or 16 (BF16/FP16)")), @validate_model_arch_spec)
+    };
+    if((spec.bos_token_id as u64) >= spec.vocab_size) {
+        return(Err(String::from("bos_token_id must be < vocab_size")), @validate_model_arch_spec)
+    };
+    if((spec.eos_token_id as u64) >= spec.vocab_size) {
+        return(Err(String::from("eos_token_id must be < vocab_size")), @validate_model_arch_spec)
+    };
+    if((spec.im_start_token_id as u64) >= spec.vocab_size) {
+        return(Err(String::from("im_start_token_id must be < vocab_size")), @validate_model_arch_spec)
+    };
+    if((spec.im_end_token_id as u64) >= spec.vocab_size) {
+        return(Err(String::from("im_end_token_id must be < vocab_size")), @validate_model_arch_spec)
     };
     Ok(())
 }
@@ -715,28 +749,71 @@ pub fn parse_model_arch_from_json_str(json_str: &str, model_id_override: &str) -
         None => false
     };
 
-    // Inspect quantization_config to detect FP8 vs BF16 and whether lm_head is ignored
+    // Inspect quantization_config strictly:
+    //   - `quant_method == "fp8"` -> FP8 (unless weights explicitly declare non-float or num_bits != 8)
+    //   - `quant_method == "compressed-tensors"` -> ONLY FP8 when weights explicitly declare
+    //     `type == "float"` AND `num_bits == 8` (strictly rejects INT4/INT8 compressed-tensors!)
+    //   - Any other non-null quantization_config -> rejected as unsupported quantization scheme
     let mut quant_bits = 16u32;
     let mut dtype = String::from("bf16");
     let mut lm_head_fp8 = false;
     match(Json::get(&root, "quantization_config")) {
         Some(qc) => match(qc) {
+            Json::Null => (),
             Json::Object(_) =>
+                let qmethod = match(Json::get(qc, "quant_method")) {
+                    Some(qv) => match(Json::as_str(qv)) { Some(s) => String::from(s), None => String::new() },
+                    None => String::new()
+                };
+                let qfmt = match(Json::get(qc, "format")) {
+                    Some(fv) => match(Json::as_str(fv)) { Some(s) => String::from(s), None => String::new() },
+                    None => String::new()
+                };
+
                 let mut is_fp8 = false;
-                match(Json::get(qc, "format")) {
-                    Some(fv) => match(Json::as_str(fv)) {
-                        Some(fs) => if(fs == "float-quantized" or { fs == "fp8" }) { is_fp8 = true } else { () },
+                if(qmethod.as_str() == "compressed-tensors") {
+                    // Must verify config_groups.group_0.weights has type=="float" and num_bits==8
+                    let mut w_float8 = false;
+                    match(Json::get(qc, "config_groups")) {
+                        Some(cg) => match(Json::get(cg, "group_0")) {
+                            Some(g0) => match(Json::get(g0, "weights")) {
+                                Some(wobj) =>
+                                    let wtype_ok = match(Json::get(wobj, "type")) {
+                                        Some(tv) => match(Json::as_str(tv)) { Some(ts) => ts == "float", None => false },
+                                        None => false
+                                    };
+                                    let wbits_ok = match(json_opt_u64(wobj, "num_bits")) {
+                                        Ok(Some(nb)) => nb == 8u64,
+                                        _ => false
+                                    };
+                                    if(wtype_ok and { wbits_ok }) { w_float8 = true } else { () },
+                                None => ()
+                            },
+                            None => ()
+                        },
                         None => ()
-                    },
-                    None => ()
+                    };
+                    let fmt_ok = qfmt.len() == 0usize or { qfmt.as_str() == "float-quantized" } or { qfmt.as_str() == "fp8" };
+                    if(w_float8 and { fmt_ok }) {
+                        is_fp8 = true
+                    } else {
+                        return(Err(String::from("unsupported compressed-tensors quantization: weights must be 8-bit float (FP8), not INT4/INT8")), @parse_model_arch_from_json_str)
+                    }
+                } else if(qmethod.as_str() == "fp8" or { qfmt.as_str() == "fp8" }) {
+                    // Reject if an explicit non-8 num_bits or non-float type is declared
+                    let bad_bits = match(json_opt_u64(qc, "num_bits")) {
+                        Ok(Some(nb)) => nb != 8u64,
+                        Ok(None) => false,
+                        Err(_) => true
+                    };
+                    if(bad_bits) {
+                        return(Err(String::from("unsupported fp8 quantization_config with num_bits != 8")), @parse_model_arch_from_json_str)
+                    };
+                    is_fp8 = true
+                } else {
+                    return(Err(String::from("unsupported quantization_config method: only FP8 or unquantized BF16/FP16 supported")), @parse_model_arch_from_json_str)
                 };
-                match(Json::get(qc, "quant_method")) {
-                    Some(qv) => match(Json::as_str(qv)) {
-                        Some(qs) => if(qs == "fp8" or { qs == "compressed-tensors" }) { is_fp8 = true } else { () },
-                        None => ()
-                    },
-                    None => ()
-                };
+
                 if(is_fp8) {
                     quant_bits = 8u32;
                     dtype = String::from("fp8_e4m3");
@@ -755,20 +832,37 @@ pub fn parse_model_arch_from_json_str(json_str: &str, model_id_override: &str) -
                         None => ()
                     }
                 };,
-            _ => ()
+            _ => return(Err(String::from("quantization_config must be a JSON object or null")), @parse_model_arch_from_json_str)
         },
         None => ()
     };
 
-    let bos_token_id = match(json_opt_tok_id(&root, "bos_token_id", 151643u32)) {
+    // Family-aware defaults only when omitted/null; NEVER assign hardcoded Qwen IDs to non-Qwen models!
+    let default_bos = if(model_type.as_str() == "qwen2" and { vocab_size > 151643u64 }) {
+        151643u32
+    } else if(model_type.as_str() == "llama" and { vocab_size > 128000u64 }) {
+        128000u32
+    } else {
+        0u32
+    };
+    let default_eos = if(model_type.as_str() == "qwen2" and { vocab_size > 151645u64 }) {
+        151645u32
+    } else if(model_type.as_str() == "llama" and { vocab_size > 128009u64 }) {
+        128009u32
+    } else if(vocab_size > 1u64) {
+        1u32
+    } else {
+        0u32
+    };
+    let bos_token_id = match(json_opt_tok_id(&root, "bos_token_id", default_bos)) {
         Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
     };
-    let eos_token_id = match(json_opt_tok_id(&root, "eos_token_id", 151645u32)) {
+    let eos_token_id = match(json_opt_tok_id(&root, "eos_token_id", default_eos)) {
         Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
     };
-    let im_start_token_id = if(model_type.as_str() == "qwen2") {
+    let im_start_token_id = if(model_type.as_str() == "qwen2" and { vocab_size > 151644u64 }) {
         151644u32
-    } else if(model_type.as_str() == "llama") {
+    } else if(model_type.as_str() == "llama" and { vocab_size > 128006u64 }) {
         128006u32
     } else {
         bos_token_id
@@ -1088,14 +1182,31 @@ pub fn tp_apply_deterministic_reduce_i64(partials: &Vec<i64>, steps: &Vec<TpRedu
     Some(acc[0])
 }
 
+pub fn kv_bytes_per_block_checked(spec: &ModelArchSpec, tp_degree: u32) -> Result<u64, String> {
+    if(tp_degree == 0u32 or { (spec.num_key_value_heads % (tp_degree as u64)) != 0u64 }) {
+        return(Err(String::from("invalid tp_degree for KV cache sharding")), @kv_bytes_per_block_checked)
+    };
+    let kv_per_rank = spec.num_key_value_heads / (tp_degree as u64);
+    let a = match(checked_mul_u64(spec.num_hidden_layers, 2u64)) { Ok(v) => v, Err(e) => return(Err(e), @kv_bytes_per_block_checked) };
+    let b = match(checked_mul_u64(a, kv_per_rank)) { Ok(v) => v, Err(e) => return(Err(e), @kv_bytes_per_block_checked) };
+    let c = match(checked_mul_u64(b, spec.head_dim)) { Ok(v) => v, Err(e) => return(Err(e), @kv_bytes_per_block_checked) };
+    let d = match(checked_mul_u64(c, 2u64)) { Ok(v) => v, Err(e) => return(Err(e), @kv_bytes_per_block_checked) };
+    checked_mul_u64(d, KV_BLOCK_TOKENS as u64)
+}
+
 pub fn kv_bytes_per_block(spec: &ModelArchSpec) -> u64 {
     // 2 tensors (K + V) * 2 bytes/elem (BF16/FP16) * KV_BLOCK_TOKENS
-    spec.num_hidden_layers * 2u64 * spec.num_key_value_heads * spec.head_dim * 2u64 * (KV_BLOCK_TOKENS as u64)
+    match(kv_bytes_per_block_checked(spec, 1u32)) {
+        Ok(v) => v,
+        Err(_) => 18446744073709551615u64
+    }
 }
 
 pub fn kv_bytes_per_block_sharded(spec: &ModelArchSpec, tp_degree: u32) -> u64 {
-    let kv_per_rank = spec.num_key_value_heads / (tp_degree as u64);
-    spec.num_hidden_layers * 2u64 * kv_per_rank * spec.head_dim * 2u64 * (KV_BLOCK_TOKENS as u64)
+    match(kv_bytes_per_block_checked(spec, tp_degree)) {
+        Ok(v) => v,
+        Err(_) => 18446744073709551615u64
+    }
 }
 
 pub fn plan_tensor_parallel_shards(
@@ -1118,8 +1229,8 @@ pub fn plan_tensor_parallel_shards(
     if(max_ctx_len == 0u32 or { (max_ctx_len as u64) > spec.max_position_embeddings }) {
         return(Err(String::from("max_ctx_len out of model max_position_embeddings bounds")), @plan_tensor_parallel_shards)
     };
-    if(max_batch_seqs == 0u32) {
-        return(Err(String::from("max_batch_seqs must be >= 1")), @plan_tensor_parallel_shards)
+    if(max_batch_seqs == 0u32 or { max_batch_seqs > TP_MAX_BATCH_SEQS }) {
+        return(Err(String::from("max_batch_seqs must be in 1..=4096")), @plan_tensor_parallel_shards)
     };
 
     let tp = tp_degree as u64;
@@ -1139,10 +1250,19 @@ pub fn plan_tensor_parallel_shards(
     let w_elem_bytes = if(spec.quant_bits == 8u32) { 1u64 } else { 2u64 };
     let lm_head_elem_bytes = if(spec.quant_bits == 8u32 and { spec.lm_head_fp8 }) { 1u64 } else { 2u64 };
 
-    let blocks_per_seq = ((max_ctx_len + KV_BLOCK_TOKENS - 1u32) / KV_BLOCK_TOKENS) as u64;
-    let total_kv_blocks = blocks_per_seq * (max_batch_seqs as u64);
-    let kv_block_bytes_rank = kv_bytes_per_block_sharded(spec, tp_degree);
-    let kv_cache_bytes_rank = total_kv_blocks * kv_block_bytes_rank;
+    let ctx_plus_pad = match(checked_add_u64(max_ctx_len as u64, (KV_BLOCK_TOKENS - 1u32) as u64)) {
+        Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards)
+    };
+    let blocks_per_seq = ctx_plus_pad / (KV_BLOCK_TOKENS as u64);
+    let total_kv_blocks = match(checked_mul_u64(blocks_per_seq, max_batch_seqs as u64)) {
+        Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards)
+    };
+    let kv_block_bytes_rank = match(kv_bytes_per_block_checked(spec, tp_degree)) {
+        Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards)
+    };
+    let kv_cache_bytes_rank = match(checked_mul_u64(total_kv_blocks, kv_block_bytes_rank)) {
+        Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards)
+    };
 
     let mut shards: Vec<TpRankShard> = Vec::with_capacity(tp_degree as usize);
     let mut total_weight_bytes = 0u64;
@@ -1153,22 +1273,24 @@ pub fn plan_tensor_parallel_shards(
     for(0..tp_degree as usize) { ri =>
         let r = ri as u64;
         let gpu_vram = gpu_vram_mb_vec[ri];
-        let q_h0 = r * q_per_rank;
-        let q_h1 = (r + 1u64) * q_per_rank;
-        let q_r0 = q_h0 * spec.head_dim;
-        let q_r1 = q_h1 * spec.head_dim;
+        let q_h0 = match(checked_mul_u64(r, q_per_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let q_h1 = match(checked_mul_u64(r + 1u64, q_per_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let q_r0 = match(checked_mul_u64(q_h0, spec.head_dim)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let q_r1 = match(checked_mul_u64(q_h1, spec.head_dim)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
 
-        let kv_h0 = r * kv_per_rank;
-        let kv_h1 = (r + 1u64) * kv_per_rank;
-        let kv_r0 = kv_h0 * spec.head_dim;
-        let kv_r1 = kv_h1 * spec.head_dim;
+        let kv_h0 = match(checked_mul_u64(r, kv_per_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let kv_h1 = match(checked_mul_u64(r + 1u64, kv_per_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let kv_r0 = match(checked_mul_u64(kv_h0, spec.head_dim)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let kv_r1 = match(checked_mul_u64(kv_h1, spec.head_dim)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
 
-        let ff0 = r * ff_per_rank;
-        let ff1 = (r + 1u64) * ff_per_rank;
+        let ff0 = match(checked_mul_u64(r, ff_per_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let ff1 = match(checked_mul_u64(r + 1u64, ff_per_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
 
         // Vocab-parallel partitioning (handles both divisible & remainder cleanly)
-        let v0 = (r * spec.vocab_size) / tp;
-        let v1 = ((r + 1u64) * spec.vocab_size) / tp;
+        let v0_num = match(checked_mul_u64(r, spec.vocab_size)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let v1_num = match(checked_mul_u64(r + 1u64, spec.vocab_size)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let v0 = v0_num / tp;
+        let v1 = v1_num / tp;
         let v_r = v1 - v0;
 
         let d = spec.hidden_size;
@@ -1176,36 +1298,55 @@ pub fn plan_tensor_parallel_shards(
         let kv_rows_r = kv_r1 - kv_r0;
         let ff_r = ff1 - ff0;
 
-        // Per-layer weights on rank r:
+        // Per-layer weights on rank r (ALL checked against u64 overflow!):
         // Column-parallel: Q [q_rows_r, d], K [kv_rows_r, d], V [kv_rows_r, d], Gate [ff_r, d], Up [ff_r, d]
         // Row-parallel:    O [d, q_rows_r], Down [d, ff_r]
-        let per_layer_linear_elems =
-            (q_rows_r * d)
-            + (kv_rows_r * d)
-            + (kv_rows_r * d)
-            + (d * q_rows_r)
-            + (ff_r * d)
-            + (ff_r * d)
-            + (d * ff_r);
-        let per_layer_linear_bytes = per_layer_linear_elems * w_elem_bytes;
+        let q_elems  = match(checked_mul_u64(q_rows_r, d)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let kv_elems = match(checked_mul_u64(kv_rows_r, d)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let ff_elems = match(checked_mul_u64(ff_r, d)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let qo_elems = match(checked_mul_u64(q_elems, 2u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let kv2_elems = match(checked_mul_u64(kv_elems, 2u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let ff3_elems = match(checked_mul_u64(ff_elems, 3u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let lin_a = match(checked_add_u64(qo_elems, kv2_elems)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let per_layer_linear_elems = match(checked_add_u64(lin_a, ff3_elems)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let per_layer_linear_bytes = match(checked_mul_u64(per_layer_linear_elems, w_elem_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+
         // FP8 per-channel scales (f32 = 4B per output row) + replicated RMSNorm weights (2 * d * 2B BF16)
         let per_layer_scale_bytes = if(spec.quant_bits == 8u32) {
-            (q_rows_r + kv_rows_r + kv_rows_r + d + ff_r + ff_r + d) * 4u64
+            let s1 = match(checked_add_u64(q_rows_r, kv_rows_r)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+            let s2 = match(checked_add_u64(s1, kv_rows_r)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+            let s3 = match(checked_add_u64(s2, d)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+            let s4 = match(checked_add_u64(s3, ff_r)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+            let s5 = match(checked_add_u64(s4, ff_r)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+            let s6 = match(checked_add_u64(s5, d)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+            match(checked_mul_u64(s6, 4u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) }
         } else { 0u64 };
-        let per_layer_norm_bytes = 2u64 * d * 2u64;
-        let layers_bytes = spec.num_hidden_layers * (per_layer_linear_bytes + per_layer_scale_bytes + per_layer_norm_bytes);
+        let per_layer_norm_bytes = match(checked_mul_u64(d, 4u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let per_layer_a = match(checked_add_u64(per_layer_linear_bytes, per_layer_scale_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let per_layer_tot = match(checked_add_u64(per_layer_a, per_layer_norm_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let layers_bytes = match(checked_mul_u64(spec.num_hidden_layers, per_layer_tot)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
 
-        let final_norm_bytes = d * 2u64;
-        let embed_bytes = v_r * d * 2u64; // BF16 embeddings
-        let lm_head_bytes = if(spec.tie_word_embeddings) { 0u64 } else { v_r * d * lm_head_elem_bytes };
-        let weight_bytes = layers_bytes + final_norm_bytes + embed_bytes + lm_head_bytes;
+        let final_norm_bytes = match(checked_mul_u64(d, 2u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let embed_elems = match(checked_mul_u64(v_r, d)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let embed_bytes = match(checked_mul_u64(embed_elems, 2u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let lm_head_bytes = if(spec.tie_word_embeddings) { 0u64 } else {
+            match(checked_mul_u64(embed_elems, lm_head_elem_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) }
+        };
+        let w_a = match(checked_add_u64(layers_bytes, final_norm_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let w_b = match(checked_add_u64(w_a, embed_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let weight_bytes = match(checked_add_u64(w_b, lm_head_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
 
-        // BaseFold prover workspace + activation scratch
-        let act_scratch_bytes = (max_batch_seqs as u64) * (d * 16u64 + ff_r * 4u64);
-        let workspace_bytes = BASEFOLD_WORKSPACE_BYTES + act_scratch_bytes;
+        // BaseFold prover workspace + activation scratch (checked!)
+        let d_act = match(checked_mul_u64(d, 16u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let ff_act = match(checked_mul_u64(ff_r, 4u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let per_seq_act = match(checked_add_u64(d_act, ff_act)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let act_scratch_bytes = match(checked_mul_u64(max_batch_seqs as u64, per_seq_act)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let workspace_bytes = match(checked_add_u64(BASEFOLD_WORKSPACE_BYTES, act_scratch_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
 
-        let total_bytes = weight_bytes + kv_cache_bytes_rank + workspace_bytes;
-        let total_vram_mb = (total_bytes + BYTES_PER_MIB - 1u64) / BYTES_PER_MIB;
+        let tot_a = match(checked_add_u64(weight_bytes, kv_cache_bytes_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let total_bytes = match(checked_add_u64(tot_a, workspace_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let total_bytes_padded = match(checked_add_u64(total_bytes, BYTES_PER_MIB - 1u64)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        let total_vram_mb = total_bytes_padded / BYTES_PER_MIB;
 
         if(total_vram_mb > gpu_vram) {
             return(Err(
@@ -1216,8 +1357,8 @@ pub fn plan_tensor_parallel_shards(
         };
         let headroom = gpu_vram - total_vram_mb;
 
-        total_weight_bytes = total_weight_bytes + weight_bytes;
-        total_kv_cache_bytes = total_kv_cache_bytes + kv_cache_bytes_rank;
+        total_weight_bytes = match(checked_add_u64(total_weight_bytes, weight_bytes)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
+        total_kv_cache_bytes = match(checked_add_u64(total_kv_cache_bytes, kv_cache_bytes_rank)) { Ok(v) => v, Err(e) => return(Err(e), @plan_tensor_parallel_shards) };
         if(total_vram_mb > max_gpu_vram_mb) { max_gpu_vram_mb = total_vram_mb };
         if(headroom < min_headroom_mb) { min_headroom_mb = headroom };
 
@@ -1733,7 +1874,14 @@ pub fn kv_allocator_new(
         return(Err(String::from("max_seq_tokens exceeds model max_position_embeddings")), @kv_allocator_new)
     };
 
-    let bpb = kv_bytes_per_block_sharded(spec, tp_degree);
+    let bpb = match(kv_bytes_per_block_checked(spec, tp_degree)) {
+        Ok(v) => v,
+        Err(e) => return(Err(e), @kv_allocator_new)
+    };
+    match(checked_mul_u64(total_blocks as u64, bpb)) {
+        Ok(_) => (),
+        Err(e) => return(Err(e), @kv_allocator_new)
+    };
     let mut free_list: Vec<u32> = Vec::with_capacity(total_blocks as usize);
     // Push in reverse so pop yields 0, 1, 2, ... deterministically
     for(0..total_blocks as usize) { i =>
@@ -1979,12 +2127,26 @@ pub fn kv_used_blocks(alloc: &PagedKvAllocator) -> u32 {
     alloc.total_blocks - (Vec::len(&alloc.free_list) as u32)
 }
 
+pub fn kv_used_bytes_checked(alloc: &PagedKvAllocator) -> Result<u64, String> {
+    checked_mul_u64(kv_used_blocks(alloc) as u64, alloc.bytes_per_block)
+}
+
+pub fn kv_total_budget_bytes_checked(alloc: &PagedKvAllocator) -> Result<u64, String> {
+    checked_mul_u64(alloc.total_blocks as u64, alloc.bytes_per_block)
+}
+
 pub fn kv_used_bytes(alloc: &PagedKvAllocator) -> u64 {
-    (kv_used_blocks(alloc) as u64) * alloc.bytes_per_block
+    match(kv_used_bytes_checked(alloc)) {
+        Ok(v) => v,
+        Err(_) => 18446744073709551615u64
+    }
 }
 
 pub fn kv_total_budget_bytes(alloc: &PagedKvAllocator) -> u64 {
-    (alloc.total_blocks as u64) * alloc.bytes_per_block
+    match(kv_total_budget_bytes_checked(alloc)) {
+        Ok(v) => v,
+        Err(_) => 18446744073709551615u64
+    }
 }
 
 // Exhaustive refcount & zero-leak invariant verifier.
@@ -2141,15 +2303,54 @@ pub fn run_model_registry_tests() -> Bool / {Console, FileRead} {
             catalog_qwen25_7b_fp8()
     };
 
-    // Negative config validation tests: GQA indivisibility, bad eps, malformed JSON
+    // Negative config validation tests: GQA indivisibility, bad eps, malformed JSON, OOB token IDs, INT4/INT8 compressed-tensors
     let bad_gqa_json = "{\"hidden_size\":3584,\"intermediate_size\":18944,\"num_hidden_layers\":28,\"num_attention_heads\":28,\"num_key_value_heads\":5,\"vocab_size\":152064,\"max_position_embeddings\":32768,\"rope_theta\":1000000.0,\"rms_norm_eps\":1e-06}";
     let bad_eps_json = "{\"hidden_size\":3584,\"intermediate_size\":18944,\"num_hidden_layers\":28,\"num_attention_heads\":28,\"num_key_value_heads\":4,\"vocab_size\":152064,\"max_position_embeddings\":32768,\"rope_theta\":1000000.0,\"rms_norm_eps\":0}";
     if(parse_model_arch_from_json_str(bad_gqa_json, "bad-gqa").is_ok()) { t1_ok = false };
     if(parse_model_arch_from_json_str(bad_eps_json, "bad-eps").is_ok()) { t1_ok = false };
     if(parse_model_arch_from_json_str("{not valid json", "bad").is_ok()) { t1_ok = false };
 
+    // Non-Qwen Llama-3.3-70B 128K vocab config.json parsing (with array eos_token_id & fp8 quant_method)
+    let llama70_json = "{\"architectures\":[\"LlamaForCausalLM\"],\"model_type\":\"llama\",\"hidden_size\":8192,\"intermediate_size\":28672,\"num_hidden_layers\":80,\"num_attention_heads\":64,\"num_key_value_heads\":8,\"vocab_size\":128256,\"max_position_embeddings\":131072,\"rope_theta\":500000.0,\"rms_norm_eps\":1e-05,\"bos_token_id\":128000,\"eos_token_id\":[128001,128008,128009],\"quantization_config\":{\"quant_method\":\"fp8\",\"ignore\":[\"lm_head\"]}}";
+    match(parse_model_arch_from_json_str(llama70_json, LLAMA33_70B_MODEL_ID)) {
+        Ok(ls) =>
+            if(ls.hidden_size != 8192u64 or { ls.vocab_size != 128256u64 }
+                or { ls.bos_token_id != 128000u32 } or { ls.eos_token_id != 128001u32 }
+                or { ls.im_start_token_id != 128006u32 } or { ls.quant_bits != 8u32 }
+                or { ls.lm_head_fp8 } or { ls.rope_theta_milli != 500000000u64 }
+                or { ls.rms_norm_eps_e12 != 10000000u64 }) {
+                t1_ok = false
+            };,
+        Err(_) => t1_ok = false
+    };
+
+    // Small non-Qwen model (vocab=32000, omitted bos/eos): MUST NOT receive hardcoded Qwen 151643/151645 fallbacks!
+    let small_mistral_json = "{\"architectures\":[\"MistralForCausalLM\"],\"model_type\":\"mistral\",\"hidden_size\":4096,\"intermediate_size\":14336,\"num_hidden_layers\":32,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"vocab_size\":32000,\"max_position_embeddings\":32768,\"rope_theta\":1000000.0,\"rms_norm_eps\":1e-05}";
+    match(parse_model_arch_from_json_str(small_mistral_json, "Mistral-7B-BF16")) {
+        Ok(ms) =>
+            if((ms.bos_token_id as u64) >= ms.vocab_size or { (ms.eos_token_id as u64) >= ms.vocab_size }
+                or { ms.quant_bits != 16u32 }) {
+                t1_ok = false
+            };,
+        Err(_) => t1_ok = false
+    };
+
+    // Out-of-bounds token ID (`bos_token_id >= vocab_size`) MUST be rejected!
+    let oob_tok_json = "{\"model_type\":\"llama\",\"hidden_size\":4096,\"intermediate_size\":14336,\"num_hidden_layers\":32,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"vocab_size\":32000,\"max_position_embeddings\":32768,\"rope_theta\":500000.0,\"rms_norm_eps\":1e-05,\"bos_token_id\":151643,\"eos_token_id\":2}";
+    if(parse_model_arch_from_json_str(oob_tok_json, "bad-tok").is_ok()) { t1_ok = false };
+
+    // compressed-tensors INT4 & INT8 MUST be rejected (NOT misclassified as FP8!)
+    let int4_ct_json = "{\"model_type\":\"llama\",\"hidden_size\":8192,\"intermediate_size\":28672,\"num_hidden_layers\":80,\"num_attention_heads\":64,\"num_key_value_heads\":8,\"vocab_size\":128256,\"max_position_embeddings\":131072,\"rope_theta\":500000.0,\"rms_norm_eps\":1e-05,\"bos_token_id\":128000,\"eos_token_id\":128009,\"quantization_config\":{\"quant_method\":\"compressed-tensors\",\"format\":\"pack-quantized\",\"config_groups\":{\"group_0\":{\"weights\":{\"num_bits\":4,\"type\":\"int\"}}}}}";
+    let int8_ct_json = "{\"model_type\":\"llama\",\"hidden_size\":8192,\"intermediate_size\":28672,\"num_hidden_layers\":80,\"num_attention_heads\":64,\"num_key_value_heads\":8,\"vocab_size\":128256,\"max_position_embeddings\":131072,\"rope_theta\":500000.0,\"rms_norm_eps\":1e-05,\"bos_token_id\":128000,\"eos_token_id\":128009,\"quantization_config\":{\"quant_method\":\"compressed-tensors\",\"format\":\"int-quantized\",\"config_groups\":{\"group_0\":{\"weights\":{\"num_bits\":8,\"type\":\"int\"}}}}}";
+    if(parse_model_arch_from_json_str(int4_ct_json, "llama-int4").is_ok()) { t1_ok = false };
+    if(parse_model_arch_from_json_str(int8_ct_json, "llama-int8").is_ok()) { t1_ok = false };
+
+    // u128 off-by-one boundary guard in parse_pos_json_scaled (39-digit value > u128::MAX must return None without panic)
+    if(parse_pos_json_scaled("340282366920938463463374607431768211459", 0i32).is_some()) { t1_ok = false };
+    if(parse_pos_json_scaled("340282366920938463463374607431768211456", 0i32).is_some()) { t1_ok = false };
+
     if(t1_ok) {
-        println("  [PASS] Test 1: Multi-model catalog (7B/32B/70B) & live Qwen2.5-7B config.json loader + GQA validation");
+        println("  [PASS] Test 1: Multi-model catalog (7B/32B/70B), live Qwen2.5-7B + Llama-3.3-70B config.json, INT4/OOB-tok rejections");
         passed = passed + 1u32
     } else {
         eprintln("  [FAIL] Test 1: Multi-model catalog / live config.json loader");
@@ -2160,6 +2361,34 @@ pub fn run_model_registry_tests() -> Bool / {Console, FileRead} {
     // TEST 2: Pinned Canonical Tokenizer & Chat-Template Versioning + Drift Rejection
     // ------------------------------------------------------------------------
     let mut t2_ok = true;
+
+    // 2a. Explicit B3StreamHasher boundary KATs (0B, 1B, 63B, 64B, 65B, 1023B, 1024B, 1025B, 2048B, 2049B)
+    let kat_lens = [0usize, 1usize, 63usize, 64usize, 65usize, 1023usize, 1024usize, 1025usize, 2048usize, 2049usize];
+    for(0..10) { ki =>
+        let n = kat_lens[ki];
+        let mut msg: Vec<u8> = Vec::with_capacity(n);
+        for(0..n) { i => Vec::push(&mut msg, ((i * 251usize + 17usize) % 256usize) as u8) };
+        let ref_h = b3_hash(Vec::as_slice(&msg));
+
+        // Feed in one shot (including bounds-clamp check with data_len = n + 100!)
+        let mut h1 = b3_stream_new();
+        b3_stream_update_vec(&mut h1, &msg, n + 100usize);
+        let d1 = b3_stream_finalize(&h1);
+        if(not(ct_eq_32(&ref_h, &d1)) or { h1.total_bytes != (n as u64) }) { t2_ok = false };
+
+        // Feed in uneven 17-byte chunks to exercise every block & chunk boundary transition!
+        let mut h2 = b3_stream_new();
+        let mut off = 0usize;
+        while({ off < n }) {
+            let take = if(n - off > 17usize) { 17usize } else { n - off };
+            let mut chunk: Vec<u8> = Vec::with_capacity(take);
+            for(0..take) { j => Vec::push(&mut chunk, msg[off + j]) };
+            b3_stream_update_vec(&mut h2, &chunk, take);
+            off = off + take
+        };
+        let d2 = b3_stream_finalize(&h2);
+        if(not(ct_eq_32(&ref_h, &d2)) or { h2.total_bytes != (n as u64) }) { t2_ok = false };
+    };
     let pin_res = compute_tokenizer_pin(
         &q7_spec,
         QWEN25_7B_DEFAULT_DIR,
@@ -2355,8 +2584,23 @@ pub fn run_model_registry_tests() -> Bool / {Console, FileRead} {
     if(plan_tensor_parallel_shards(&s70, 3u32, &g4x24, 4096u32, 1u32).is_ok()) { t3_ok = false };
     if(plan_tensor_parallel_shards(&s7, 1u32, &g1x10, 65536u32, 1u32).is_ok()) { t3_ok = false };
 
+    // Adversarial u64 integer-overflow OOM-bypass rejections!
+    let g1x24 = Vec::filled(1, 24576u64);
+    if(plan_tensor_parallel_shards(&s70, 1u32, &g1x24, 4096u32, 3865448447u32).is_ok()) { t3_ok = false };
+    if(plan_tensor_parallel_shards(&s70, 1u32, &g1x24, 4096u32, TP_MAX_BATCH_SEQS + 1u32).is_ok()) { t3_ok = false };
+    let mut huge_hidden = catalog_llama33_70b_fp8();
+    huge_hidden.hidden_size = 131072u64;
+    if(validate_model_arch_spec(&huge_hidden).is_ok()) { t3_ok = false };
+    if(plan_tensor_parallel_shards(&huge_hidden, 1u32, &g1x24, 4096u32, 1u32).is_ok()) { t3_ok = false };
+    let mut huge_ffn = catalog_llama33_70b_fp8();
+    huge_ffn.intermediate_size = 524288u64;
+    if(validate_model_arch_spec(&huge_ffn).is_ok()) { t3_ok = false };
+    if(checked_add_u64(18446744073709551615u64, 1u64).is_ok()) { t3_ok = false };
+    if(checked_mul_u64(18446744073709551615u64, 2u64).is_ok()) { t3_ok = false };
+    if(checked_mul_u64(18446744073709551615u64, 1u64).is_err()) { t3_ok = false };
+
     if(t3_ok) {
-        println("  [PASS] Test 3: Multi-GPU TP sharding planner (7B/32B/70B, TP=1/2/4/8, OOM & divisibility rejections)");
+        println("  [PASS] Test 3: Multi-GPU TP sharding planner (7B/32B/70B, TP=1/2/4/8, OOM, overflow & divisibility rejections)");
         passed = passed + 1u32
     } else {
         eprintln("  [FAIL] Test 3: Multi-GPU TP sharding planner");
@@ -2425,6 +2669,44 @@ pub fn run_model_registry_tests() -> Bool / {Console, FileRead} {
         or { vram_total_used_mb(&mgr) != 4000u64 }
         or { not(vram_check_invariants(&mgr)) }) {
         t4_ok = false
+    };
+
+    // Multi-refcount pin test: acquire model-b a second time (refcount=2), release once (refcount=1) -> MUST stay Resident!
+    match(vram_request_model(&mut mgr, "model-b", 9600u64)) {
+        Ok(res) => if(not(res.cache_hit) or { res.active_refcount != 2u64 }) { t4_ok = false };,
+        Err(_) => t4_ok = false
+    };
+    match(vram_release_model(&mut mgr, "model-b", 9700u64)) {
+        Ok(rc) => if(rc != 1u64) { t4_ok = false };,
+        Err(_) => t4_ok = false
+    };
+    // Idle sweep well past timeout MUST NOT evict model-b while refcount==1!
+    let sw3 = vram_sweep_idle_models(&mut mgr, 50000u64);
+    if(Vec::len(&sw3) != 0usize or { vram_total_used_mb(&mgr) != 4000u64 }) { t4_ok = false };
+
+    // Atomic partial-eviction rollback test:
+    //   model-b (4000 MiB, pinned refcount=1) + model-a (4000 MiB, idle refcount=0) = 8000 MiB used on 10240 MiB GPU.
+    //   Register & request model-d (7000 MiB): evicting model-a would only yield 6240 MiB free (< 7000 MiB),
+    //   so request MUST fail ATOMICALLY while keeping model-a UNEVICTED in VRAM!
+    if(vram_register_model(&mut mgr, "model-d", 7000u64, 1u32, &c_c).is_err()) { t4_ok = false };
+    if(vram_request_model(&mut mgr, "model-a", 50100u64).is_err()) { t4_ok = false };
+    if(vram_release_model(&mut mgr, "model-a", 50200u64).is_err()) { t4_ok = false };
+    let ev_before = mgr.total_evictions;
+    if(vram_request_model(&mut mgr, "model-d", 50300u64).is_ok()) { t4_ok = false };
+    if(mgr.total_evictions != ev_before
+        or { vram_total_used_mb(&mgr) != 8000u64 }
+        or { state_code(&mgr.models[0].state) != 3u8 }
+        or { not(vram_check_invariants(&mgr)) }) {
+        t4_ok = false
+    };
+
+    // Release-underflow test: releasing already-idle model-a (refcount==0) or unloaded model-c MUST fail!
+    if(vram_release_model(&mut mgr, "model-a", 50400u64).is_ok()) { t4_ok = false };
+    if(vram_release_model(&mut mgr, "model-c", 50400u64).is_ok()) { t4_ok = false };
+    // Final release of model-b drops refcount to 0 -> transitions cleanly to IdleEvictable
+    match(vram_release_model(&mut mgr, "model-b", 50500u64)) {
+        Ok(rc) => if(rc != 0u64 or { state_code(&mgr.models[1].state) != 3u8 }) { t4_ok = false };,
+        Err(_) => t4_ok = false
     };
 
     // Multi-GPU TP=2 test on 2x10GB
@@ -2550,7 +2832,35 @@ pub fn run_model_registry_tests() -> Bool / {Console, FileRead} {
             };
             if(kv_free_seq(&mut cow, p2).is_err()) { t5_ok = false };
             if(kv_free_seq(&mut cow, c2).is_err()) { t5_ok = false };
+            // Double-free rejection test: freeing c2 a second time MUST return Err and preserve invariants!
+            if(kv_free_seq(&mut cow, c2).is_ok()) { t5_ok = false };
             if(kv_used_blocks(&cow) != 0u32 or { not(kv_verify_invariants(&cow)) }) { t5_ok = false };,
+        Err(_) => t5_ok = false
+    };
+
+    // 5c-bis. Deterministic atomic OOM during CoW partial tail block split!
+    // Pool has exact 3 physical blocks; parent uses 40 tokens (16+16+8 = 3 blocks, 0 free);
+    // fork child sharing all 3 blocks (still 0 free, tail block refcount == 2);
+    // appending 4 tokens to child requires 1 fresh block for CoW split -> MUST fail ATOMICALLY!
+    match(kv_allocator_new(&s7, 1u32, 3u32, 8u32, KV_MAX_CTX_TOKENS_32K)) {
+        Ok(mut oom_cow) =>
+            let p_oom = kv_alloc_seq(&mut oom_cow, 40u32).unwrap();
+            let c_oom = kv_fork_prefix_cow(&mut oom_cow, p_oom, 40u32).unwrap();
+            if(kv_free_blocks(&oom_cow) != 0u32 or { kv_used_blocks(&oom_cow) != 3u32 }) { t5_ok = false };
+            if(kv_append_tokens(&mut oom_cow, c_oom, 4u32).is_ok()) { t5_ok = false };
+            // Verify zero partial mutation: cow_copies_performed == 0, both seqs still 40 tokens, invariants hold!
+            if(oom_cow.cow_copies_performed != 0u64
+                or { kv_used_blocks(&oom_cow) != 3u32 }
+                or { kv_free_blocks(&oom_cow) != 0u32 }
+                or { not(kv_verify_invariants(&oom_cow)) }) {
+                t5_ok = false
+            };
+            if(kv_free_seq(&mut oom_cow, p_oom).is_err()) { t5_ok = false };
+            if(kv_free_seq(&mut oom_cow, c_oom).is_err()) { t5_ok = false };
+            if(kv_free_seq(&mut oom_cow, p_oom).is_ok()) { t5_ok = false }; // double-free rejected
+            if(kv_used_blocks(&oom_cow) != 0u32 or { kv_free_blocks(&oom_cow) != 3u32 } or { not(kv_verify_invariants(&oom_cow)) }) {
+                t5_ok = false
+            };,
         Err(_) => t5_ok = false
     };
 
