@@ -55,6 +55,7 @@ use keyring::{
 };
 use ledger::{
     QOD_DECIMALS, ONE_QOD, MAX_SUPPLY, FOUNDER_ALLOC, MAX_BLOCK_TIME_DRIFT_SECS, MIN_BOND_UNBOND_LOCK_BLOCKS,
+    NETWORK_MAINNET_ID, MAINNET_AUDIT_CELLS_K,
     COINBASE_MATURITY_BLOCKS, CONSENSUS_KIND_POR, CONSENSUS_KIND_INFERENCE_VRF, MIN_PROPOSER_BOND,
     ONCHAIN_KAPPA_ATTO_PER_GFLOP, INFERENCE_WORK_WINDOW_BLOCKS, TX_VERSION, MAX_CHAIN_BLOCKS,
     MAX_CONSENSUS_BLOCK_BYTES, MAX_CONSENSUS_TXS_PER_BLOCK, MAX_CONSENSUS_TX_BYTES,
@@ -76,13 +77,14 @@ use ledger::{
     ledger_new_genesis, ledger_state_root, ledger_balance, ledger_active_bond, ledger_total_slashable_bond,
     ledger_produce_block, ledger_produce_block_with_gov,
     ledger_register_por_model, ledger_register_por_replica, ledger_find_por_model, ledger_find_por_replica, ledger_copy_registries,
+    ledger_lookup_approved_model,
     ledger_find_vrf_key, ledger_provider_inference_weight, ledger_total_inference_weight,
     ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy, ledger_effective_block_subsidy,
     ledger_has_open_audit_challenges, ledger_min_bond_unbond_lock_blocks,
     ledger_utxos_for_owner, sign_transaction_all_inputs,
     sign_governance_op, verify_governance_op_sig, encode_governance_op,
     build_register_por_replica_gov_op, build_register_vrf_key_gov_op,
-    build_submit_inference_work_gov_op, build_finalize_inference_work_gov_op,
+    build_submit_inference_work_gov_op, build_finalize_inference_work_gov_op, build_finalize_inference_work_cell_gov_op,
     build_open_audit_challenge_gov_op, build_canonical_answer_audit_challenge_gov_op, build_timeout_audit_challenge_gov_op,
     ledger_is_recent_beacon, ledger_beacon_at_height,
     sign_inference_request_commit_v3, verify_inference_request_commit_v3,
@@ -122,6 +124,9 @@ use layer_link_zk::{
     run_full_transformer_prebeacon_session,
     prove_prebeacon_session_spot,
     encode_full_layer_zk_proof,
+};
+use qwen_compact_cpu_verify::{
+    Qcomp1AuditEnvelope, encode_qcomp1_audit_envelope,
 };
 use p2p::{
     P2P_REMOTE_INFER_CLIENT_TIMEOUT_MS, P2P_REMOTE_INFER_BACKEND_TIMEOUT_MS,
@@ -457,6 +462,7 @@ pub struct PendingClientInferReq {
 pub struct PendingPreBeaconEntry {
     pub model_id: [u8; 32],
     pub session_state_root: [u8; 32],
+    pub session_id_hex: String,
     pub client_pk: [u8; 32],
     pub req_beacon: [u8; 32],
     pub num_layers: u32,
@@ -467,6 +473,7 @@ pub struct PendingPreBeaconEntry {
     pub client_req_sig: Vec<u8>,
     pub pre_sess: PreBeaconSession,
     pub finalized_beacon: [u8; 32],
+    pub finalized_cells_mask: u32,
     pub answered_challenge_beacon: [u8; 32],
 }
 
@@ -2987,9 +2994,10 @@ pub fn wallet_rpc_queue_gov_op(st: &mut WalletRpcState, op: &GovernanceOp) -> Bo
         let same_key = cur.op_kind == op.op_kind
             and { ct_eq_32(&cur.workload_id, &op.workload_id) }
             and { ct_eq_32(&cur.signer_pk, &op.signer_pk) };
-        let dup = if(op.op_kind == GOV_OP_SUBMIT_INFERENCE_WORK
-            or { op.op_kind == GOV_OP_FINALIZE_INFERENCE_WORK }) {
+        let dup = if(op.op_kind == GOV_OP_SUBMIT_INFERENCE_WORK) {
             same_key and { ct_eq_32(&cur.manifest_hash, &op.manifest_hash) }
+        } else if(op.op_kind == GOV_OP_FINALIZE_INFERENCE_WORK) {
+            same_key and { ct_eq_32(&cur.manifest_hash, &op.manifest_hash) } and { cur.rows_m == op.rows_m }
         } else {
             same_key
         };
@@ -3193,7 +3201,7 @@ fn tx_paired_propose_gov_idx(tx: &Transaction, gov_ops: &Vec<GovernanceOp>, gov_
 //   - Drains valid transactions from `st.chain.mempool` and valid GovernanceOps from `st.pending_gov_ops`.
 //   - [Astra H6] Keeps `(curator_bond_tx, GOV_OP_PROPOSE_WORKLOAD)` pairs INDIVISIBLE across block selection!
 //   - [Astra H7] Pauses local block production if `st.storage_failed == true` and never broadcasts unpersisted blocks!
-pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Console, Clock, FileWrite, FileChange, FileMetadata} {
+pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Console, Clock, Net, FileWrite, FileChange, FileMetadata} {
     if(st.storage_failed or { not(st.auto_provide_enabled) } or { st.unlocked_wallet.is_none() } or { st.block_interval_secs == 0u64 }) {
         return(None, @wallet_rpc_proposer_tick)
     };
@@ -8673,6 +8681,7 @@ fn try_queue_local_inference_work(
                 let pb_entry = PendingPreBeaconEntry {
                     model_id: creq.model_id,
                     session_state_root: canon_ssr,
+                    session_id_hex: hex_32(&canon_ssr),
                     client_pk: creq.client_pk,
                     req_beacon: creq.req_beacon,
                     num_layers: creq.num_layers,
@@ -8683,6 +8692,7 @@ fn try_queue_local_inference_work(
                     client_req_sig: creq.client_req_sig,
                     pre_sess: pre_sess,
                     finalized_beacon: bytes32_zero(),
+                    finalized_cells_mask: 0u32,
                     answered_challenge_beacon: bytes32_zero(),
                 };
                 if(Vec::len(&st.recent_prebeacon_sessions) < 16usize) {
@@ -8706,13 +8716,125 @@ fn try_queue_local_inference_work(
     }
 }
 
-// Live Daemon Two-Step Finalizer (Attack 10) + Automatic Audit Challenge Responder (Attack 15):
-//   1. For any local `PendingPreBeaconEntry` committed on-chain at `ws.submitted_height` with `not(ws.audited)`
-//      and post-commit beacon `eta_H = ledger_beacon_at_height(ws.submitted_height)`: prove post-commit spot
-//      and queue + gossip `GOV_OP_FINALIZE_INFERENCE_WORK`!
-//   2. For any open `GOV_OP_OPEN_AUDIT_CHALLENGE` targeting local `pk32` matching a cached pre-beacon session:
-//      prove `c.audit_beacon` spot and automatically queue + gossip `GOV_OP_ANSWER_AUDIT_CHALLENGE`!
-pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) {
+fn derive_compact_proof_url(backend_url: &str) -> Option<String> {
+    if(not(backend_url.starts_with("http://127.0.0.1:"))) {
+        return(None, @derive_compact_proof_url)
+    };
+    let rest = backend_url.slice(7usize, backend_url.len());
+    let host_port = match(rest.find("/")) {
+        Some(sl) => String::from(rest.slice(0usize, sl)),
+        None => String::from(rest)
+    };
+    Some(String::from("http://") + host_port.as_str() + "/v1/compact-proof")
+}
+
+// Item 12: Request real `~765 KiB` `QCL6` compact proof from attached `quod serve-qwen` GPU backend
+// `/v1/compact-proof` endpoint and wrap into canonical L1 `"QCOMP1"` audit envelope!
+fn request_qcomp1_from_serve_qwen(
+    backend_url: &str,
+    network_id: u64,
+    provider_pk: &[u8; 32],
+    cid: &[u8; 32],
+    audit_beacon: &[u8; 32],
+    cell_idx: u32,
+    k_audit_cells: u32,
+    entry: &PendingPreBeaconEntry,
+) -> Option<([u8; 32], Vec<u8>)> / {Net} {
+    let url = match(derive_compact_proof_url(backend_url)) {
+        Some(u) => u,
+        None => return(None, @request_qcomp1_from_serve_qwen)
+    };
+    let rest = url.as_str().slice(7usize, url.len());
+    let (host_port, req_path) = match(rest.find("/")) {
+        Some(sl) => (String::from(rest.slice(0usize, sl)), String::from(rest.slice(sl, rest.len()))),
+        None => (String::from(rest), String::from("/v1/compact-proof"))
+    };
+    let mut stream = match(TcpStream::connect(host_port.as_str())) {
+        Ok(s) => s,
+        Err(_) => return(None, @request_qcomp1_from_serve_qwen)
+    };
+    let _ = TcpStream::set_read_timeout(&mut stream, Some(Duration::from_millis(60000u64)));
+    let _ = TcpStream::set_write_timeout(&mut stream, Some(Duration::from_millis(5000u64)));
+
+    let jbody = String::from("{\"session_id\":\"") + json_escape_utf8(entry.session_id_hex.as_str()).as_str()
+        + "\",\"session_state_root\":\"" + hex_32(&entry.session_state_root).as_str()
+        + "\",\"audit_beacon\":\"" + hex_32(audit_beacon).as_str()
+        + "\",\"challenge_id\":\"" + hex_32(cid).as_str()
+        + "\",\"provider_pk\":\"" + hex_32(provider_pk).as_str()
+        + "\",\"model_id\":\"" + hex_32(&entry.model_id).as_str()
+        + "\",\"cell_idx\":" + u64_to_decimal_string(cell_idx as u64).as_str()
+        + ",\"k_audit_cells\":" + u64_to_decimal_string(k_audit_cells as u64).as_str() + "}";
+    let req = String::from("POST ") + req_path.as_str() + " HTTP/1.1\r\n"
+        + "Host: " + host_port.as_str() + "\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Content-Length: " + u64_to_decimal_string(jbody.len() as u64).as_str() + "\r\n"
+        + "Connection: close\r\n\r\n" + jbody.as_str();
+    match(TcpStream::write(&mut stream, req.as_bytes())) {
+        Ok(_) => (),
+        Err(_) => return(None, @request_qcomp1_from_serve_qwen)
+    };
+    let mut raw: Vec<u8> = Vec::with_capacity(65536);
+    let mut reading = true;
+    while({ reading and { raw.len() < 2200000usize } }) {
+        match(TcpStream::read(&mut stream, 16384usize)) {
+            Ok(c) =>
+                if(c.len() == 0usize) { reading = false }
+                else { for(0..c.len()) { i => Vec::push(&mut raw, c[i]) } },
+            Err(_) => reading = false
+        }
+    };
+    let sep = "\r\n\r\n".as_bytes();
+    let he = match(find_bytes_sub(&raw, sep)) { Some(p) => p, None => return(None, @request_qcomp1_from_serve_qwen) };
+    let body_str = vec_slice_to_string(&raw, he + 4usize, raw.len());
+    let obj = match(Json::parse(body_str.as_str())) { Ok(j) => j, Err(_) => return(None, @request_qcomp1_from_serve_qwen) };
+    let ok_flag = json_get_bool(&obj, "ok", false);
+    if(not(ok_flag)) { return(None, @request_qcomp1_from_serve_qwen) };
+    let qcl6_hex = json_get_str(&obj, "qcl6_hex", "");
+    if(qcl6_hex.len() == 0usize) { return(None, @request_qcomp1_from_serve_qwen) };
+    let qcl6_bytes = match(hex_decode_vec(qcl6_hex.as_str())) { Some(b) => b, None => return(None, @request_qcomp1_from_serve_qwen) };
+    let r_ho_s = json_get_str(&obj, "root_h_out", "");
+    let root_h_out = match(hex_decode_32_strict(r_ho_s.as_str())) { Some(d) => d, None => return(None, @request_qcomp1_from_serve_qwen) };
+    let kv_s = json_get_str(&obj, "kv_layer_tree_root", "");
+    let kv_ltr = match(hex_decode_32_strict(kv_s.as_str())) { Some(d) => d, None => return(None, @request_qcomp1_from_serve_qwen) };
+    let lt_s = json_get_str(&obj, "logit_tree_root", "");
+    let logit_tr = match(hex_decode_32_strict(lt_s.as_str())) { Some(d) => d, None => return(None, @request_qcomp1_from_serve_qwen) };
+    let sid_s = json_get_str(&obj, "session_id", "");
+    let sid32 = match(hex_decode_32_strict(sid_s.as_str())) { Some(d) => d, None => entry.session_state_root };
+    let out_pos = json_get_u64(&obj, "out_pos", 0u64) as u32;
+    let tok_out = json_get_u64(&obj, "tok_out", 0u64) as u32;
+    let env = Qcomp1AuditEnvelope {
+        network_id: network_id,
+        client_pk: entry.client_pk,
+        req_beacon: entry.req_beacon,
+        num_layers: entry.num_layers,
+        seq_len: entry.seq_len,
+        cell_idx: cell_idx,
+        out_pos: out_pos,
+        tok_out: tok_out,
+        client_salt: bytes32_zero(),
+        session_state_root: entry.session_state_root,
+        embed_tree_root: entry.embed_tree_root,
+        kv_layer_tree_root: kv_ltr,
+        logit_tree_root: logit_tr,
+        session_id: sid32,
+        provider_pk: *provider_pk,
+        audit_beacon: *audit_beacon,
+        round3_l1_beacon: *audit_beacon,
+        chunk_commit_digest: *cid,
+        io_commit: entry.embed_tree_root,
+        client_req_sig: entry.client_req_sig.clone(),
+        qcl6_bytes: qcl6_bytes,
+    };
+    Some((root_h_out, encode_qcomp1_audit_envelope(&env)))
+}
+
+// Live Daemon Two-Step Finalizer (Attack 10, Item 6 `k`-cell, Item 12 `QCOMP1`)
+// + Automatic Audit Challenge Responder (Attack 15):
+//   - For Weight-PCS-registered models (`weight_pcs_reg_bytes.len() > 0`): requests REAL `~765 KiB`
+//     `QCOMP1` proofs from the attached `quod serve-qwen` GPU backend (`/v1/compact-proof`) for each
+//     unverified cell `cell_idx in 0..ws.required_cells_k` (NEVER generates synthetic `d=8` proofs!).
+//   - For legacy non-mainnet devnet test models: uses `build_qaud_v3_from_prebeacon_entry`.
+pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) / {Net} {
     if(st.storage_failed or { Vec::len(&st.recent_prebeacon_sessions) == 0usize }) {
         return((), @wallet_rpc_process_prebeacon_sessions)
     };
@@ -8721,6 +8843,7 @@ pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) {
         None => return((), @wallet_rpc_process_prebeacon_sessions)
     };
     let net_id = st.chain.active.network_id;
+    let backend_url = st.backend_url.clone();
     let n_pb = Vec::len(&st.recent_prebeacon_sessions);
 
     // 1. Auto-finalize committed unaudited `work_sessions` using strictly post-commit `eta_H`!
@@ -8728,7 +8851,12 @@ pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) {
         let e_mid = st.recent_prebeacon_sessions[ei].model_id;
         let e_ssr = st.recent_prebeacon_sessions[ei].session_state_root;
         let e_fb  = st.recent_prebeacon_sessions[ei].finalized_beacon;
-        let mut target_bcn_opt: Option<[u8; 32]> = None;
+        let e_fmask = st.recent_prebeacon_sessions[ei].finalized_cells_mask;
+        let has_wpcs = match(ledger_lookup_approved_model(&st.chain.active, &e_mid)) {
+            Some(am) => Vec::len(&am.weight_pcs_reg_bytes) > 0usize,
+            None => false
+        };
+        let mut target_opt: Option<([u8; 32], u32, u32)> = None; // (post_beacon, cell_idx, req_k)
         for(0..Vec::len(&st.chain.active.work_sessions)) { wi =>
             let ws = &st.chain.active.work_sessions[wi];
             if(ct_eq_32(&ws.provider_pk, &pk32)
@@ -8738,33 +8866,65 @@ pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) {
                 and { ws.fresh_gflops > 0u64 }) {
                 match(ledger_beacon_at_height(&st.chain.active, ws.submitted_height)) {
                     Some(pbcn) =>
-                        if(not(ct_eq_32(&e_fb, &pbcn))) {
-                            target_bcn_opt = Some(pbcn)
-                        };,
+                        let rk = if(ws.required_cells_k == 0u32) { 1u32 } else { ws.required_cells_k };
+                        let combined_mask = if(ct_eq_32(&e_fb, &pbcn)) {
+                            int_or(ws.verified_cells_mask, e_fmask)
+                        } else { ws.verified_cells_mask };
+                        let mut next_ci: Option<u32> = None;
+                        for(0..rk) { ci =>
+                            if(next_ci.is_none() and { int_and(combined_mask, int_shl(1u32, ci)) == 0u32 }) {
+                                next_ci = Some(ci)
+                            };
+                        };
+                        match(next_ci) {
+                            Some(ci) => target_opt = Some((pbcn, ci, rk)),
+                            None => ()
+                        },
                     None => ()
                 }
             };
         };
-        match(target_bcn_opt) {
-            Some(post_bcn) =>
+        match(target_opt) {
+            Some((post_bcn, cell_idx, req_k)) =>
                 let cid = compute_audit_challenge_id_v2(&pk32, &e_ssr);
-                let (_, qaud_payload) = build_qaud_v3_from_prebeacon_entry(
-                    &st.por_tree, &st.por_model_data, &post_bcn, &cid, &st.recent_prebeacon_sessions[ei]
-                );
-                let opt_r = os_csprng_16();
-                let fin_opt = match(&st.unlocked_wallet) {
-                    Some(uw) =>
-                        if(ct_eq_32(&uw.slh.pk, &pk32)) {
-                            Some(build_finalize_inference_work_gov_op(&uw.slh, net_id, &e_mid, &e_ssr, qaud_payload, &opt_r))
-                        } else { None },
-                    None => None
+                let payload_opt: Option<Vec<u8>> = if(has_wpcs) {
+                    match(request_qcomp1_from_serve_qwen(
+                        backend_url.as_str(), net_id, &pk32, &cid, &post_bcn, cell_idx, req_k,
+                        &st.recent_prebeacon_sessions[ei]
+                    )) {
+                        Some((_, p)) => Some(p),
+                        None => None
+                    }
+                } else if(net_id == NETWORK_MAINNET_ID) {
+                    None
+                } else {
+                    let (_, qaud_payload) = build_qaud_v3_from_prebeacon_entry(
+                        &st.por_tree, &st.por_model_data, &post_bcn, &cid, &st.recent_prebeacon_sessions[ei]
+                    );
+                    Some(qaud_payload)
                 };
-                match(fin_opt) {
-                    Some(fin_op) =>
-                        if(wallet_rpc_queue_gov_op(st, &fin_op)) {
-                            Vec::push(&mut st.p2p_outbox_gov_ops, fin_op);
-                            st.recent_prebeacon_sessions[ei].finalized_beacon = post_bcn
-                        };,
+                match(payload_opt) {
+                    Some(payload) =>
+                        let opt_r = os_csprng_16();
+                        let fin_opt = match(&st.unlocked_wallet) {
+                            Some(uw) =>
+                                if(ct_eq_32(&uw.slh.pk, &pk32)) {
+                                    Some(build_finalize_inference_work_cell_gov_op(
+                                        &uw.slh, net_id, &e_mid, &e_ssr, cell_idx, payload, &opt_r
+                                    ))
+                                } else { None },
+                            None => None
+                        };
+                        match(fin_opt) {
+                            Some(fin_op) =>
+                                if(wallet_rpc_queue_gov_op(st, &fin_op)) {
+                                    Vec::push(&mut st.p2p_outbox_gov_ops, fin_op);
+                                    let prev_m = if(ct_eq_32(&e_fb, &post_bcn)) { e_fmask } else { 0u32 };
+                                    st.recent_prebeacon_sessions[ei].finalized_beacon = post_bcn;
+                                    st.recent_prebeacon_sessions[ei].finalized_cells_mask = int_or(prev_m, int_shl(1u32, cell_idx))
+                                };,
+                            None => ()
+                        },
                     None => ()
                 },
             None => ()
@@ -8776,6 +8936,7 @@ pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) {
     for(0..n_ac) { ci =>
         let c_st  = st.chain.active.audit_challenges[ci].status;
         let c_ppk = st.chain.active.audit_challenges[ci].provider_pk;
+        let c_mid = st.chain.active.audit_challenges[ci].model_id;
         let c_ssr = st.chain.active.audit_challenges[ci].session_state_root;
         let c_bcn = st.chain.active.audit_challenges[ci].audit_beacon;
         let c_id  = st.chain.active.audit_challenges[ci].challenge_id;
@@ -8783,26 +8944,43 @@ pub fn wallet_rpc_process_prebeacon_sessions(st: &mut WalletRpcState) {
         if(c_st == AUDIT_STATUS_OPEN
             and { ct_eq_32(&c_ppk, &pk32) }
             and { st.chain.active.height + 1u64 < c_dl }) {
+            let has_wpcs = match(ledger_lookup_approved_model(&st.chain.active, &c_mid)) {
+                Some(am) => Vec::len(&am.weight_pcs_reg_bytes) > 0usize,
+                None => false
+            };
             for(0..n_pb) { ei =>
                 if(ct_eq_32(&st.recent_prebeacon_sessions[ei].session_state_root, &c_ssr)
                     and { not(ct_eq_32(&st.recent_prebeacon_sessions[ei].answered_challenge_beacon, &c_bcn)) }) {
-                    let (root_y, qaud_payload) = build_qaud_v3_from_prebeacon_entry(
-                        &st.por_tree, &st.por_model_data, &c_bcn, &c_id, &st.recent_prebeacon_sessions[ei]
-                    );
-                    let opt_r = os_csprng_16();
-                    let ans_opt = match(&st.unlocked_wallet) {
-                        Some(uw) =>
-                            if(ct_eq_32(&uw.slh.pk, &pk32)) {
-                                Some(build_canonical_answer_audit_challenge_gov_op(&uw.slh, net_id, &c_id, &root_y, qaud_payload, &opt_r))
-                            } else { None },
-                        None => None
+                    let ans_pair_opt: Option<([u8; 32], Vec<u8>)> = if(has_wpcs) {
+                        request_qcomp1_from_serve_qwen(
+                            backend_url.as_str(), net_id, &pk32, &c_id, &c_bcn, 0u32, 1u32,
+                            &st.recent_prebeacon_sessions[ei]
+                        )
+                    } else if(net_id == NETWORK_MAINNET_ID) {
+                        None
+                    } else {
+                        Some(build_qaud_v3_from_prebeacon_entry(
+                            &st.por_tree, &st.por_model_data, &c_bcn, &c_id, &st.recent_prebeacon_sessions[ei]
+                        ))
                     };
-                    match(ans_opt) {
-                        Some(ans_op) =>
-                            if(wallet_rpc_queue_gov_op(st, &ans_op)) {
-                                Vec::push(&mut st.p2p_outbox_gov_ops, ans_op);
-                                st.recent_prebeacon_sessions[ei].answered_challenge_beacon = c_bcn
-                            };,
+                    match(ans_pair_opt) {
+                        Some((root_y, payload)) =>
+                            let opt_r = os_csprng_16();
+                            let ans_opt = match(&st.unlocked_wallet) {
+                                Some(uw) =>
+                                    if(ct_eq_32(&uw.slh.pk, &pk32)) {
+                                        Some(build_canonical_answer_audit_challenge_gov_op(&uw.slh, net_id, &c_id, &root_y, payload, &opt_r))
+                                    } else { None },
+                                None => None
+                            };
+                            match(ans_opt) {
+                                Some(ans_op) =>
+                                    if(wallet_rpc_queue_gov_op(st, &ans_op)) {
+                                        Vec::push(&mut st.p2p_outbox_gov_ops, ans_op);
+                                        st.recent_prebeacon_sessions[ei].answered_challenge_beacon = c_bcn
+                                    };,
+                                None => ()
+                            },
                         None => ()
                     }
                 };

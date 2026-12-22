@@ -42,6 +42,13 @@ use layer_link_zk::{
     decode_full_layer_zk_proof,
     verify_full_transformer_layer_zk,
 };
+use qwen_compact_cpu_verify::{
+    QCV_QWEN_LAYERS, QCV_WEIGHT_PCS_REG_28L_BYTES,
+    QcvAuditContext,
+    decode_weight_pcs_registry, decode_qwen_compact_layer_proof,
+    verify_qwen_compact_layer_proof_lightweight_cpu,
+    is_qcomp1_payload, decode_qcomp1_audit_envelope,
+};
 
 pub const QOD_DECIMALS: u32               = 18u32;
 pub const ONE_QOD: u128                   = 1000000000000000000u128;              // 10^18 atto-QOD per 1 QOD
@@ -105,6 +112,9 @@ pub const GOV_OP_TIMEOUT_AUDIT_CHALLENGE: u8 = 8u8;
 pub const GOV_OP_REGISTER_VRF_KEY: u8         = 9u8;
 pub const GOV_OP_FINALIZE_INFERENCE_WORK: u8  = 10u8;
 pub const GOV_OP_SLASH_UNFINALIZED_WORK: u8   = 11u8;
+pub const GOV_OP_REGISTER_MODEL_WEIGHT_PCS: u8 = 12u8;
+pub const MAINNET_AUDIT_CELLS_K: u32          = 4u32;
+pub const MAX_AUDIT_CELLS_K: u32              = 16u32;
 pub const AUDIT_CHALLENGE_TIMEOUT_BLOCKS: u64 = 12u64;
 pub const INFERENCE_WORK_WINDOW_BLOCKS: u64   = 1440u64; // 24-hour rolling window (1 block/min); stale work decays to 0!
 pub const AUDIT_STATUS_OPEN: u8               = 0u8;
@@ -129,7 +139,7 @@ pub const ONCHAIN_MIN_CURATOR_BOND: u128    = 1000u128 * ONE_QOD;
 pub const ONCHAIN_WL_UNBOND_DELAY: u64      = 10080u64;
 pub const MAX_ONCHAIN_WORKLOADS: usize       = 256usize;
 pub const MAX_ONCHAIN_WORKLOADS_TOTAL: usize = 4096usize;
-pub const MAX_GOV_OP_BYTES: usize           = 786432usize;                         // 768 KiB max GovernanceOp payload (fits unified QAUD v3 FullLayerZkProof + client SLH-DSA sig < 900 KiB block cap!)
+pub const MAX_GOV_OP_BYTES: usize           = 851968usize;                         // 832 KiB max GovernanceOp payload (fits real ~776 KiB QCOMP1 + SLH-DSA wrapper < 900 KiB block cap!)
 pub const MAX_WL_FRAUD_PROOF_BYTES: usize   = 131072usize;                         // 128 KiB worst-case low-rank workload fraud proof cap
 pub const BOND_KIND_NONE: u8              = 0u8;
 pub const BOND_KIND_PROVIDER: u8          = 1u8;
@@ -461,6 +471,8 @@ pub struct OnChainApprovedModel {
     pub model_id: [u8; 32],
     pub vocab_size: u32,
     pub total_bytes: u64,
+    pub weight_pcs_reg_bytes: Vec<u8>,
+    pub k_audit_cells: u32,
 }
 
 pub struct LedgerPorModel {
@@ -569,6 +581,9 @@ pub struct OnChainWorkSession {
     pub submitted_height: u64,
     pub audited: Bool,
     pub audited_height: u64,
+    pub required_cells_k: u32,
+    pub verified_cells_mask: u32,
+    pub session_req_nullifier: [u8; 32],
 }
 
 pub struct Ledger {
@@ -774,10 +789,14 @@ pub fn ledger_copy_registries(dst: &mut Ledger, src: &Ledger) {
     };
     dst.approved_models = Vec::with_capacity(Vec::len(&src.approved_models));
     for(0..Vec::len(&src.approved_models)) { i =>
+        let am_s = &src.approved_models[i];
+        let wp_b = clone_u8_vec(&am_s.weight_pcs_reg_bytes);
         Vec::push(&mut dst.approved_models, OnChainApprovedModel {
-            model_id: src.approved_models[i].model_id,
-            vocab_size: src.approved_models[i].vocab_size,
-            total_bytes: src.approved_models[i].total_bytes,
+            model_id: am_s.model_id,
+            vocab_size: am_s.vocab_size,
+            total_bytes: am_s.total_bytes,
+            weight_pcs_reg_bytes: wp_b,
+            k_audit_cells: am_s.k_audit_cells,
         })
     };
     // [FP4 A-H2] Copy ONLY bootstrap PoR models (`src.bootstrap_por_model_ids`), NEVER
@@ -1057,6 +1076,9 @@ pub fn ledger_clone_state(ledger: &Ledger) -> Ledger {
             submitted_height: ws.submitted_height,
             audited: ws.audited,
             audited_height: ws.audited_height,
+            required_cells_k: ws.required_cells_k,
+            verified_cells_mask: ws.verified_cells_mask,
+            session_req_nullifier: ws.session_req_nullifier,
         })
     };
     out.provider_work = pw_c;
@@ -1444,21 +1466,82 @@ pub fn ledger_register_approved_model(
     if(Vec::len(&ledger.approved_models) >= MAX_ONCHAIN_REG_ENTRIES) {
         return(false, @ledger_register_approved_model)
     };
+    let default_k = if(ledger.network_id == NETWORK_MAINNET_ID) { MAINNET_AUDIT_CELLS_K } else { 1u32 };
     Vec::push(&mut ledger.approved_models, OnChainApprovedModel {
         model_id: *model_id,
         vocab_size: vocab_size,
         total_bytes: total_bytes,
+        weight_pcs_reg_bytes: Vec::new(),
+        k_audit_cells: default_k,
+    });
+    true
+}
+
+pub fn ledger_register_approved_model_with_weight_pcs(
+    ledger: &mut Ledger,
+    model_id: &[u8; 32],
+    vocab_size: u32,
+    total_bytes: u64,
+    weight_pcs_reg_bytes: &Vec<u8>,
+    k_audit_cells: u32,
+) -> Bool {
+    let z = bytes32_zero();
+    if(ct_eq_32(model_id, &z) or { vocab_size == 0u32 }
+        or { k_audit_cells == 0u32 } or { k_audit_cells > MAX_AUDIT_CELLS_K }
+        or { weight_pcs_reg_bytes.len() != QCV_WEIGHT_PCS_REG_28L_BYTES }) {
+        return(false, @ledger_register_approved_model_with_weight_pcs)
+    };
+    if(ledger.network_id == NETWORK_MAINNET_ID and { k_audit_cells < MAINNET_AUDIT_CELLS_K }) {
+        return(false, @ledger_register_approved_model_with_weight_pcs)
+    };
+    let reg = match(decode_weight_pcs_registry(weight_pcs_reg_bytes)) {
+        Some(r) => r,
+        None => return(false, @ledger_register_approved_model_with_weight_pcs)
+    };
+    if(not(ct_eq_32(&reg.model_id, model_id)) or { reg.num_layers != QCV_QWEN_LAYERS }) {
+        return(false, @ledger_register_approved_model_with_weight_pcs)
+    };
+    for(0..Vec::len(&ledger.approved_models)) { i =>
+        if(ct_eq_32(&ledger.approved_models[i].model_id, model_id)) {
+            if(Vec::len(&ledger.approved_models[i].weight_pcs_reg_bytes) > 0usize) {
+                // Immutable once Weight PCS registry is anchored on-chain; allow exact idempotent match only!
+                let cur_b = &ledger.approved_models[i].weight_pcs_reg_bytes;
+                let same = Vec::len(cur_b) == Vec::len(weight_pcs_reg_bytes)
+                    and { ct_eq_32(&b3_hash(Vec::as_slice(cur_b)), &b3_hash(Vec::as_slice(weight_pcs_reg_bytes))) }
+                    and { ledger.approved_models[i].k_audit_cells == k_audit_cells };
+                return(same, @ledger_register_approved_model_with_weight_pcs)
+            };
+            ledger.approved_models[i].vocab_size = vocab_size;
+            ledger.approved_models[i].total_bytes = total_bytes;
+            ledger.approved_models[i].weight_pcs_reg_bytes = clone_u8_vec(weight_pcs_reg_bytes);
+            ledger.approved_models[i].k_audit_cells = k_audit_cells;
+            return(true, @ledger_register_approved_model_with_weight_pcs)
+        };
+    };
+    if(Vec::len(&ledger.approved_models) >= MAX_ONCHAIN_REG_ENTRIES) {
+        return(false, @ledger_register_approved_model_with_weight_pcs)
+    };
+    Vec::push(&mut ledger.approved_models, OnChainApprovedModel {
+        model_id: *model_id,
+        vocab_size: vocab_size,
+        total_bytes: total_bytes,
+        weight_pcs_reg_bytes: clone_u8_vec(weight_pcs_reg_bytes),
+        k_audit_cells: k_audit_cells,
     });
     true
 }
 
 pub fn ledger_lookup_approved_model(ledger: &Ledger, model_id: &[u8; 32]) -> Option<OnChainApprovedModel> {
     for(0..Vec::len(&ledger.approved_models)) { i =>
-        if(ct_eq_32(&ledger.approved_models[i].model_id, model_id)) {
+        let am = &ledger.approved_models[i];
+        if(ct_eq_32(&am.model_id, model_id)) {
+            let wp_b = clone_u8_vec(&am.weight_pcs_reg_bytes);
             return(Some(OnChainApprovedModel {
-                model_id: ledger.approved_models[i].model_id,
-                vocab_size: ledger.approved_models[i].vocab_size,
-                total_bytes: ledger.approved_models[i].total_bytes,
+                model_id: am.model_id,
+                vocab_size: am.vocab_size,
+                total_bytes: am.total_bytes,
+                weight_pcs_reg_bytes: wp_b,
+                k_audit_cells: am.k_audit_cells,
             }), @ledger_lookup_approved_model)
         };
     };
@@ -4081,6 +4164,7 @@ pub fn ledger_produce_block_with_version_bits(
     ledger.supported_circuits = scratch.supported_circuits;
     ledger.versionbits_tracker = scratch.versionbits_tracker;
     ledger.epoch_beacons = scratch.epoch_beacons;
+    ledger.approved_models = scratch.approved_models;
     ledger.registered_por_models = scratch.registered_por_models;
     ledger.registered_por_replicas = scratch.registered_por_replicas;
     ledger.registered_vrf_keys = scratch.registered_vrf_keys;
@@ -4269,6 +4353,7 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
     ledger.supported_circuits = scratch.supported_circuits;
     ledger.versionbits_tracker = scratch.versionbits_tracker;
     ledger.epoch_beacons = scratch.epoch_beacons;
+    ledger.approved_models = scratch.approved_models;
     ledger.registered_por_models = scratch.registered_por_models;
     ledger.registered_por_replicas = scratch.registered_por_replicas;
     ledger.registered_vrf_keys = scratch.registered_vrf_keys;
@@ -4654,12 +4739,16 @@ pub fn ledger_sync_bootstrap_registries(dst: &mut Ledger, src: &Ledger) {
         };
     };
     for(0..Vec::len(&src.approved_models)) { i =>
-        let mid = src.approved_models[i].model_id;
+        let am_s = &src.approved_models[i];
+        let mid = am_s.model_id;
         if(ledger_lookup_approved_model(dst, &mid).is_none() and { Vec::len(&dst.approved_models) < MAX_ONCHAIN_REG_ENTRIES }) {
+            let wp_b = clone_u8_vec(&am_s.weight_pcs_reg_bytes);
             Vec::push(&mut dst.approved_models, OnChainApprovedModel {
                 model_id: mid,
-                vocab_size: src.approved_models[i].vocab_size,
-                total_bytes: src.approved_models[i].total_bytes,
+                vocab_size: am_s.vocab_size,
+                total_bytes: am_s.total_bytes,
+                weight_pcs_reg_bytes: wp_b,
+                k_audit_cells: am_s.k_audit_cells,
             })
         };
     };
@@ -7323,6 +7412,21 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         };
         ledger.total_burned = next_burned;
 
+        // Determine required audit cell count `k` (`MAINNET_AUDIT_CELLS_K = 4` on mainnet / Weight-PCS models; `1` on legacy devnet)
+        let req_cells_k = match(ledger_lookup_approved_model(ledger, model_id)) {
+            Some(am) =>
+                if(Vec::len(&am.weight_pcs_reg_bytes) > 0usize) {
+                    let ak = if(am.k_audit_cells == 0u32) { MAINNET_AUDIT_CELLS_K } else { am.k_audit_cells };
+                    if(ledger.network_id == NETWORK_MAINNET_ID and { ak < MAINNET_AUDIT_CELLS_K }) {
+                        MAINNET_AUDIT_CELLS_K
+                    } else { ak }
+                } else if(ledger.network_id == NETWORK_MAINNET_ID) {
+                    MAINNET_AUDIT_CELLS_K
+                } else { 1u32 },
+            None =>
+                if(ledger.network_id == NETWORK_MAINNET_ID) { MAINNET_AUDIT_CELLS_K } else { 1u32 }
+        };
+
         // Record work session on-chain (bounded ring; evict oldest entry if at cap)
         if(Vec::len(&ledger.work_sessions) >= MAX_ONCHAIN_REG_ENTRIES) {
             let mut shifted: Vec<OnChainWorkSession> = Vec::with_capacity(MAX_ONCHAIN_REG_ENTRIES);
@@ -7333,6 +7437,9 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
                     session_state_root: w0.session_state_root, fresh_gflops: w0.fresh_gflops,
                     burn_amount: w0.burn_amount, submitted_height: w0.submitted_height,
                     audited: w0.audited, audited_height: w0.audited_height,
+                    required_cells_k: w0.required_cells_k,
+                    verified_cells_mask: w0.verified_cells_mask,
+                    session_req_nullifier: w0.session_req_nullifier,
                 })
             };
             ledger.work_sessions = shifted
@@ -7346,6 +7453,9 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
             submitted_height: block_height,
             audited: false,
             audited_height: 0u64,
+            required_cells_k: req_cells_k,
+            verified_cells_mask: 0u32,
+            session_req_nullifier: z,
         });
 
         // Update legacy `provider_work` summary entry (consensus weight uses `work_sessions` directly!)
@@ -7400,34 +7510,66 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         let ws_idx = match(ws_idx_opt) { Some(i) => i, None => return(false, @ledger_apply_gov_op) };
         let sub_h = ledger.work_sessions[ws_idx].submitted_height;
         let claimed_gf = ledger.work_sessions[ws_idx].fresh_gflops;
+        let req_k = if(ledger.work_sessions[ws_idx].required_cells_k == 0u32) { 1u32 } else { ledger.work_sessions[ws_idx].required_cells_k };
+        let cur_mask = ledger.work_sessions[ws_idx].verified_cells_mask;
+        let bound_nul = ledger.work_sessions[ws_idx].session_req_nullifier;
         let post_commit_beacon = match(ledger_beacon_at_height(ledger, sub_h)) {
             Some(b) => b,
             None => return(false, @ledger_apply_gov_op)
         };
         let cid = compute_audit_challenge_id_v2(provider_pk, session_state_root);
-        let req_nullifier = match(verify_canonical_onchain_audit_payload_nullifier(
-            ledger, provider_pk, model_id, &cid, &post_commit_beacon, session_state_root, claimed_gf, None, &op.fraud_proof_bytes
-        )) {
-            Some(n) => n,
-            None => return(false, @ledger_apply_gov_op)
-        };
-        ledger.work_sessions[ws_idx].audited = true;
-        ledger.work_sessions[ws_idx].audited_height = block_height;
-        ledger_push_consumed_req_nullifier(ledger, req_nullifier);
-        for(0..Vec::len(&ledger.audit_challenges)) { ci =>
-            if(ct_eq_32(&ledger.audit_challenges[ci].challenge_id, &cid)
-                and { ledger.audit_challenges[ci].status == AUDIT_STATUS_OPEN }) {
-                ledger.audit_challenges[ci].status = AUDIT_STATUS_PASSED;
-                let _ = ledger_settle_challenger_bond_pass(ledger, &cid, provider_pk, block_height);
+        let (req_nullifier, cell_idx) = if(is_qcomp1_payload(&op.fraud_proof_bytes)) {
+            let b_opt = if(cur_mask != 0u32) { Some(&bound_nul) } else { None };
+            match(verify_qcomp1_onchain_audit_payload_cell(
+                ledger, provider_pk, model_id, &cid, &post_commit_beacon, session_state_root,
+                claimed_gf, req_k, b_opt, None, &op.fraud_proof_bytes
+            )) {
+                Some(pair) => pair,
+                None => return(false, @ledger_apply_gov_op)
+            }
+        } else {
+            if(req_k > 1u32 or { cur_mask != 0u32 }) {
+                return(false, @ledger_apply_gov_op)
             };
+            match(verify_canonical_onchain_audit_payload_nullifier(
+                ledger, provider_pk, model_id, &cid, &post_commit_beacon, session_state_root, claimed_gf, None, &op.fraud_proof_bytes
+            )) {
+                Some(n) => (n, 0u32),
+                None => return(false, @ledger_apply_gov_op)
+            }
         };
-        for(0..Vec::len(&ledger.provider_work)) { pi =>
-            if(ct_eq_32(&ledger.provider_work[pi].provider_pk, provider_pk)) {
-                let next_gf = match(checked_add_u64(ledger.provider_work[pi].credited_gflops_day, claimed_gf)) {
-                    Some(v) => v, None => ledger.provider_work[pi].credited_gflops_day
+        if(cell_idx >= req_k or { cell_idx >= 31u32 }) {
+            return(false, @ledger_apply_gov_op)
+        };
+        let cell_bit = int_shl(1u32, cell_idx);
+        if(int_and(cur_mask, cell_bit) != 0u32) {
+            return(false, @ledger_apply_gov_op)
+        };
+        if(cur_mask == 0u32) {
+            ledger.work_sessions[ws_idx].session_req_nullifier = req_nullifier;
+            ledger_push_consumed_req_nullifier(ledger, req_nullifier)
+        };
+        let next_mask = int_or(cur_mask, cell_bit);
+        ledger.work_sessions[ws_idx].verified_cells_mask = next_mask;
+        let full_mask = int_shl(1u32, req_k) - 1u32;
+        if(next_mask == full_mask) {
+            ledger.work_sessions[ws_idx].audited = true;
+            ledger.work_sessions[ws_idx].audited_height = block_height;
+            for(0..Vec::len(&ledger.audit_challenges)) { ci =>
+                if(ct_eq_32(&ledger.audit_challenges[ci].challenge_id, &cid)
+                    and { ledger.audit_challenges[ci].status == AUDIT_STATUS_OPEN }) {
+                    ledger.audit_challenges[ci].status = AUDIT_STATUS_PASSED;
+                    let _ = ledger_settle_challenger_bond_pass(ledger, &cid, provider_pk, block_height);
                 };
-                ledger.provider_work[pi].credited_gflops_day = next_gf;
-                ledger.provider_work[pi].last_work_height = block_height
+            };
+            for(0..Vec::len(&ledger.provider_work)) { pi =>
+                if(ct_eq_32(&ledger.provider_work[pi].provider_pk, provider_pk)) {
+                    let next_gf = match(checked_add_u64(ledger.provider_work[pi].credited_gflops_day, claimed_gf)) {
+                        Some(v) => v, None => ledger.provider_work[pi].credited_gflops_day
+                    };
+                    ledger.provider_work[pi].credited_gflops_day = next_gf;
+                    ledger.provider_work[pi].last_work_height = block_height
+                };
             };
         };
         true
@@ -7528,27 +7670,50 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         let oa_bcn = ledger.audit_challenges[c_idx].audit_beacon;
         let oa_ssr = ledger.audit_challenges[c_idx].session_state_root;
         let mut oa_claimed_gf = 0u64;
+        let mut oa_has_bound_nul = false;
+        let mut oa_bound_nul = z;
         for(0..Vec::len(&ledger.work_sessions)) { wi =>
             if(ct_eq_32(&ledger.work_sessions[wi].provider_pk, provider_pk)
                 and { ct_eq_32(&ledger.work_sessions[wi].session_state_root, &oa_ssr) }) {
-                oa_claimed_gf = ledger.work_sessions[wi].fresh_gflops
+                oa_claimed_gf = ledger.work_sessions[wi].fresh_gflops;
+                if(ledger.work_sessions[wi].verified_cells_mask != 0u32) {
+                    oa_has_bound_nul = true;
+                    oa_bound_nul = ledger.work_sessions[wi].session_req_nullifier
+                };
             };
         };
-        let req_nul_opt = verify_canonical_onchain_audit_payload_nullifier(
-            ledger, provider_pk, &oa_mid, cid, &oa_bcn, &oa_ssr, oa_claimed_gf, Some(expected_root_y), &op.fraud_proof_bytes
-        );
+        let req_nul_opt = if(is_qcomp1_payload(&op.fraud_proof_bytes)) {
+            let b_opt = if(oa_has_bound_nul) { Some(&oa_bound_nul) } else { None };
+            match(verify_qcomp1_onchain_audit_payload_cell(
+                ledger, provider_pk, &oa_mid, cid, &oa_bcn, &oa_ssr,
+                oa_claimed_gf, 1u32, b_opt, Some(expected_root_y), &op.fraud_proof_bytes
+            )) {
+                Some((n, _)) => Some(n),
+                None => None
+            }
+        } else {
+            verify_canonical_onchain_audit_payload_nullifier(
+                ledger, provider_pk, &oa_mid, cid, &oa_bcn, &oa_ssr, oa_claimed_gf, Some(expected_root_y), &op.fraud_proof_bytes
+            )
+        };
         match(req_nul_opt) {
             Some(req_nullifier) =>
                 ledger.audit_challenges[c_idx].status = AUDIT_STATUS_PASSED;
-                ledger_push_consumed_req_nullifier(ledger, req_nullifier);
+                if(not(oa_has_bound_nul)) {
+                    ledger_push_consumed_req_nullifier(ledger, req_nullifier)
+                };
                 let _ = ledger_settle_challenger_bond_pass(ledger, cid, provider_pk, block_height);
-                // Credit any unaudited `OnChainWorkSession` matching `(provider_pk, oa_ssr)`!
+                // Credit any unaudited 1-cell `OnChainWorkSession` matching `(provider_pk, oa_ssr)`!
+                // (Multi-cell `k > 1` sessions still require all `k` finalize cells before unlocking W_inf!)
                 for(0..Vec::len(&ledger.work_sessions)) { wi =>
                     if(ct_eq_32(&ledger.work_sessions[wi].provider_pk, provider_pk)
                         and { ct_eq_32(&ledger.work_sessions[wi].session_state_root, &oa_ssr) }
-                        and { not(ledger.work_sessions[wi].audited) }) {
+                        and { not(ledger.work_sessions[wi].audited) }
+                        and { ledger.work_sessions[wi].required_cells_k <= 1u32 }) {
                         ledger.work_sessions[wi].audited = true;
                         ledger.work_sessions[wi].audited_height = block_height;
+                        ledger.work_sessions[wi].verified_cells_mask = 1u32;
+                        ledger.work_sessions[wi].session_req_nullifier = req_nullifier;
                         let add_gf = ledger.work_sessions[wi].fresh_gflops;
                         for(0..Vec::len(&ledger.provider_work)) { pi =>
                             if(ct_eq_32(&ledger.provider_work[pi].provider_pk, provider_pk)) {
@@ -7719,6 +7884,21 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         ledger_close_and_refund_remaining_open_challenges(ledger, provider_pk, AUDIT_STATUS_SLASHED_TIMEOUT_100, block_height);
         ledger_zero_provider_work(ledger, provider_pk);
         true
+    } else if(op.op_kind == GOV_OP_REGISTER_MODEL_WEIGHT_PCS) {
+        // On-chain registration of exact `1,896 B` `QwenWeightPcsRegistry` + `k_audit_cells` for an approved model!
+        // Requires bonded signer (`>= MIN_PROPOSER_BOND`) and immutable registry once anchored.
+        let signer_pk = &op.signer_pk;
+        let model_id = &op.workload_id;
+        if(ct_eq_32(signer_pk, &z) or { ct_eq_32(model_id, &z) }
+            or { ledger_active_bond(ledger, signer_pk) < MIN_PROPOSER_BOND }) {
+            return(false, @ledger_apply_gov_op)
+        };
+        let vocab_size = if(op.rows_m == 0u64) { 152064u32 } else { op.rows_m as u32 };
+        let total_bytes = if(op.cols_n == 0u64) { 8700000000u64 } else { op.cols_n };
+        let k_cells = if(op.num_layers == 0u64) { MAINNET_AUDIT_CELLS_K } else { op.num_layers as u32 };
+        ledger_register_approved_model_with_weight_pcs(
+            ledger, model_id, vocab_size, total_bytes, &op.fraud_proof_bytes, k_cells
+        )
     } else {
         false
     }
@@ -8221,6 +8401,212 @@ pub fn derive_onchain_audit_targets(
     (chk, l_star as u32, t_star as u32)
 }
 
+// Item 6 — Deterministic Multi-Cell Auditing: derive `k` strictly distinct post-commit `(l_i, t_i)` cells!
+//   - Cell 0 matches `derive_audit_spot(eta_commit, cid, num_layers, seq_len)` identically.
+//   - Cells 1..k-1 sample collision-free distinct `(l_i, t_i)` via domain-separated BLAKE3!
+pub fn derive_k_audit_spots(
+    eta_commit: &[u8; 32],
+    cid: &[u8; 32],
+    num_layers: usize,
+    seq_len: usize,
+    k: u32,
+) -> Vec<(usize, usize)> {
+    let nl = if(num_layers == 0usize) { 1usize } else { num_layers };
+    let sl = if(seq_len == 0usize) { 1usize } else { seq_len };
+    let k_us = k as usize;
+    let mut spots: Vec<(usize, usize)> = Vec::with_capacity(k_us);
+    if(k_us == 0usize) { return(spots, @derive_k_audit_spots) };
+    let total_cells = nl * sl;
+    for(0..k_us) { ci =>
+        let mut chosen = (0usize, 0usize);
+        let mut found = false;
+        let mut attempt = 0u32;
+        while({ not(found) and { attempt < 64u32 } }) {
+            let cand = if(ci == 0usize and { attempt == 0u32 }) {
+                derive_audit_spot(eta_commit, cid, nl, sl)
+            } else {
+                let mut buf = Vec::with_capacity(96);
+                push_ascii_tag(&mut buf, "QUOD-AUDIT-SPOT-K-V1:");
+                push_bytes32(&mut buf, eta_commit);
+                push_bytes32(&mut buf, cid);
+                push_u32_le_buf(&mut buf, ci as u32);
+                push_u32_le_buf(&mut buf, attempt);
+                let h = b3_hash(Vec::as_slice(&buf));
+                let mut a = 0u64;
+                let mut b = 0u64;
+                for(0..8usize) { j =>
+                    a = int_or(a, int_shl(h[j] as u64, (j * 8usize) as u64));
+                    b = int_or(b, int_shl(h[8usize + j] as u64, (j * 8usize) as u64))
+                };
+                ((a % (nl as u64)) as usize, (b % (sl as u64)) as usize)
+            };
+            let mut dup = false;
+            if(spots.len() < total_cells) {
+                for(0..spots.len()) { si =>
+                    if(spots[si].0 == cand.0 and { spots[si].1 == cand.1 }) { dup = true };
+                }
+            };
+            if(not(dup)) {
+                chosen = cand;
+                found = true
+            } else {
+                attempt = attempt + 1u32
+            }
+        };
+        if(not(found)) {
+            let mut picked = false;
+            for(0..nl) { l =>
+                for(0..sl) { t =>
+                    if(not(picked)) {
+                        let mut used = false;
+                        for(0..spots.len()) { si =>
+                            if(spots[si].0 == l and { spots[si].1 == t }) { used = true };
+                        };
+                        if(not(used)) {
+                            chosen = (l, t);
+                            picked = true
+                        };
+                    };
+                }
+            }
+        };
+        Vec::push(&mut spots, chosen)
+    };
+    spots
+}
+
+// Canonical On-Chain Real Qwen2.5-7B-FP8 `QCOMP1` Verifier (ZERO GPU, ZERO 8.7 GB Weight File!)
+//   - Decodes `QwenWeightPcsRegistry` (`1,896 B`) from the model's on-chain `OnChainApprovedModel`.
+//   - Derives exact post-commit `(l*, t*)` for `cell_idx` via `derive_k_audit_spots`.
+//   - Verifies distinct-client SLH-DSA v3 request signature + recency + single-use nullifier.
+//   - Verifies embedded `"QCL6"` compact proof via `verify_qwen_compact_layer_proof_lightweight_cpu`!
+pub fn verify_qcomp1_onchain_audit_payload_cell(
+    ledger: &Ledger,
+    provider_pk: &[u8; 32],
+    model_id: &[u8; 32],
+    cid: &[u8; 32],
+    audit_beacon: &[u8; 32],
+    session_state_root: &[u8; 32],
+    claimed_gflops: u64,
+    expected_k: u32,
+    expected_req_nullifier_opt: Option<&[u8; 32]>,
+    expected_root_y_opt: Option<&[u8; 32]>,
+    pb: &Vec<u8>,
+) -> Option<([u8; 32], u32)> {
+    if(Vec::len(pb) > MAX_GOV_OP_BYTES or { not(is_qcomp1_payload(pb)) }
+        or { expected_k == 0u32 } or { expected_k > MAX_AUDIT_CELLS_K }) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    let env = match(decode_qcomp1_audit_envelope(pb)) {
+        Some(e) => e,
+        None => return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    if(env.network_id != ledger.network_id
+        or { not(ct_eq_32(&env.provider_pk, provider_pk)) }
+        or { not(ct_eq_32(&env.session_state_root, session_state_root)) }
+        or { not(ct_eq_32(&env.audit_beacon, audit_beacon)) }
+        or { env.cell_idx >= expected_k }
+        or { env.seq_len == 0u32 } or { env.seq_len > 64u32 }) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    let am = match(ledger_lookup_approved_model(ledger, model_id)) {
+        Some(m) => m,
+        None => return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    if(Vec::len(&am.weight_pcs_reg_bytes) != QCV_WEIGHT_PCS_REG_28L_BYTES) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    let reg = match(decode_weight_pcs_registry(&am.weight_pcs_reg_bytes)) {
+        Some(r) => r,
+        None => return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    if(not(ct_eq_32(&reg.model_id, model_id))
+        or { reg.num_layers != QCV_QWEN_LAYERS }
+        or { (env.num_layers as usize) != reg.num_layers }) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    let max_gflops = match(checked_mul_u64(env.seq_len as u64, 14u64)) {
+        Some(v) => v, None => return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    if(claimed_gflops > max_gflops) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+
+    // Distinct-client SLH-DSA v3 request signature + recent beacon + single-use / session-bound nullifier
+    let req_nullifier = compute_inference_request_commit_digest_v3(
+        ledger.network_id, &env.client_pk, provider_pk, model_id,
+        &env.req_beacon, env.num_layers, env.seq_len, &env.embed_tree_root
+    );
+    match(expected_req_nullifier_opt) {
+        Some(bound_nul) =>
+            if(not(ct_eq_32(&req_nullifier, bound_nul))) {
+                return(None, @verify_qcomp1_onchain_audit_payload_cell)
+            };,
+        None =>
+            if(ledger_is_req_nullifier_consumed(ledger, &req_nullifier)) {
+                return(None, @verify_qcomp1_onchain_audit_payload_cell)
+            };
+    };
+    if(not(ledger_is_recent_beacon(ledger, &env.req_beacon))) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    if(not(verify_inference_request_commit_v3(
+        ledger.network_id, &env.client_pk, provider_pk, model_id,
+        &env.req_beacon, env.num_layers, env.seq_len, &env.embed_tree_root, &env.client_req_sig
+    ))) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+
+    // Derive exact post-commit `(l*, t*)` for `env.cell_idx`
+    let spots = derive_k_audit_spots(audit_beacon, cid, env.num_layers as usize, env.seq_len as usize, expected_k);
+    if((env.cell_idx as usize) >= spots.len()) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    let (exp_l, exp_t) = spots[env.cell_idx as usize];
+
+    // Decode & verify embedded `"QCL6"` compact proof on CPU (ZERO GPU, ZERO 8.7 GB weight file!)
+    let proof = match(decode_qwen_compact_layer_proof(&env.qcl6_bytes)) {
+        Some(p) => p,
+        None => return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    if(proof.audit_layer != exp_l or { proof.audit_pos != exp_t }
+        or { proof.seq_len != (env.seq_len as usize) }
+        or { not(ct_eq_32(&proof.embed_tree_root, &env.embed_tree_root)) }
+        or { not(ct_eq_32(&proof.kv_layer_tree_root, &env.kv_layer_tree_root)) }
+        or { not(ct_eq_32(&proof.logit_tree_root, &env.logit_tree_root)) }) {
+        return(None, @verify_qcomp1_onchain_audit_payload_cell)
+    };
+    match(expected_root_y_opt) {
+        Some(ey) =>
+            if(not(ct_eq_32(&proof.state_proof_cur.leaf.root_h_out, ey))) {
+                return(None, @verify_qcomp1_onchain_audit_payload_cell)
+            };,
+        None => ()
+    };
+    let ctx = QcvAuditContext {
+        session_id: env.session_id,
+        provider_pk: *provider_pk,
+        model_id: *model_id,
+        loaded_weights_digest: *model_id,
+        audit_layer: exp_l,
+        audit_pos: exp_t,
+        com_kv: *session_state_root,
+        audit_beacon: *audit_beacon,
+        round3_l1_beacon: env.round3_l1_beacon,
+        expected_r2_heads_root: *session_state_root,
+        chunk_commit_digest: env.chunk_commit_digest,
+        io_commit: env.io_commit,
+    };
+    if(verify_qwen_compact_layer_proof_lightweight_cpu(
+        &reg, &ctx, &proof,
+        Some(&env.embed_tree_root), Some(env.out_pos as usize), Some(env.tok_out), true
+    )) {
+        Some((req_nullifier, env.cell_idx))
+    } else {
+        None
+    }
+}
+
 pub fn encode_canonical_onchain_audit_payload(
     client_pk: &[u8; 32],
     req_beacon: &[u8; 32],
@@ -8270,6 +8656,30 @@ pub fn verify_canonical_onchain_audit_payload_nullifier(
     expected_root_y_opt: Option<&[u8; 32]>,
     pb: &Vec<u8>,
 ) -> Option<[u8; 32]> {
+    // 0. Real Qwen2.5-7B-FP8 `QCOMP1` payloads dispatch directly to the zero-weight-file CPU verifier!
+    if(is_qcomp1_payload(pb)) {
+        return(match(verify_qcomp1_onchain_audit_payload_cell(
+            ledger, provider_pk, model_id, cid, audit_beacon, session_state_root,
+            claimed_gflops, 1u32, None, expected_root_y_opt, pb
+        )) {
+            Some((nul, _)) => Some(nul),
+            None => None
+        }, @verify_canonical_onchain_audit_payload_nullifier)
+    };
+    // STRICT RETIREMENT OF `d=8` TOY SURROGATE (`QAUD v3`):
+    //   - Mainnet (`NETWORK_MAINNET_ID`) STRICTLY REJECTS all `QAUD v3` `d=8` surrogate proofs!
+    //   - ANY model with an on-chain `QwenWeightPcsRegistry` (`weight_pcs_reg_bytes.len() > 0`)
+    //     STRICTLY REJECTS `QAUD v3` on EVERY network!
+    if(ledger.network_id == NETWORK_MAINNET_ID) {
+        return(None, @verify_canonical_onchain_audit_payload_nullifier)
+    };
+    match(ledger_lookup_approved_model(ledger, model_id)) {
+        Some(am) =>
+            if(Vec::len(&am.weight_pcs_reg_bytes) > 0usize) {
+                return(None, @verify_canonical_onchain_audit_payload_nullifier)
+            };,
+        None => ()
+    };
     let total = Vec::len(pb);
     let min_hdr = 5usize + 32usize + 32usize + 16usize + 32usize + SLH_SIG_BYTES + 12usize;
     if(total < min_hdr or { total > MAX_GOV_OP_BYTES }) {
@@ -8440,6 +8850,20 @@ pub fn build_finalize_inference_work_gov_op(
     canonical_audit_payload: Vec<u8>,
     opt_rand: &[u8; 16],
 ) -> GovernanceOp {
+    build_finalize_inference_work_cell_gov_op(
+        provider_kp, network_id, model_id, session_state_root, 0u32, canonical_audit_payload, opt_rand
+    )
+}
+
+pub fn build_finalize_inference_work_cell_gov_op(
+    provider_kp: &SlhKeypair,
+    network_id: u64,
+    model_id: &[u8; 32],
+    session_state_root: &[u8; 32],
+    cell_idx: u32,
+    canonical_audit_payload: Vec<u8>,
+    opt_rand: &[u8; 16],
+) -> GovernanceOp {
     let mut op = GovernanceOp {
         op_kind: GOV_OP_FINALIZE_INFERENCE_WORK,
         network_id: network_id,
@@ -8447,7 +8871,7 @@ pub fn build_finalize_inference_work_gov_op(
         workload_id: *model_id,
         manifest_hash: *session_state_root,
         arch_kind: 0u8, dtype: 0u16, total_chunks: 0u32,
-        rows_m: 0u64, cols_n: 0u64, num_layers: 0u64,
+        rows_m: cell_idx as u64, cols_n: 0u64, num_layers: 0u64,
         flops_per_unit: 0u64,
         bond_amount: 0u128,
         fraud_kind: 0u8,
@@ -8455,6 +8879,34 @@ pub fn build_finalize_inference_work_gov_op(
         sig: Vec::new(),
     };
     sign_governance_op(&mut op, provider_kp, opt_rand);
+    op
+}
+
+pub fn build_register_model_weight_pcs_gov_op(
+    signer_kp: &SlhKeypair,
+    network_id: u64,
+    model_id: &[u8; 32],
+    vocab_size: u32,
+    total_bytes: u64,
+    k_audit_cells: u32,
+    weight_pcs_reg_bytes: Vec<u8>,
+    opt_rand: &[u8; 16],
+) -> GovernanceOp {
+    let mut op = GovernanceOp {
+        op_kind: GOV_OP_REGISTER_MODEL_WEIGHT_PCS,
+        network_id: network_id,
+        signer_pk: signer_kp.pk,
+        workload_id: *model_id,
+        manifest_hash: b3_hash(Vec::as_slice(&weight_pcs_reg_bytes)),
+        arch_kind: 0u8, dtype: 0u16, total_chunks: 0u32,
+        rows_m: vocab_size as u64, cols_n: total_bytes, num_layers: k_audit_cells as u64,
+        flops_per_unit: 0u64,
+        bond_amount: 0u128,
+        fraud_kind: 0u8,
+        fraud_proof_bytes: weight_pcs_reg_bytes,
+        sig: Vec::new(),
+    };
+    sign_governance_op(&mut op, signer_kp, opt_rand);
     op
 }
 

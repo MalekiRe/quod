@@ -12,32 +12,60 @@
 // ============================================================================
 
 use std::cuda::{CudaCtx};
-use std::fs::{create_dir_all};
+use std::fs::{create_dir_all, write_file_atomic};
 use std::host::{println, eprintln, exit, monotonic, Console, Process, FileRead, FileWrite, FileChange, FileMetadata, Clock};
-use std::intrinsics::{int_and, int_shr, int_xor};
+use std::intrinsics::{int_and, int_shr, int_xor, ptr_address, ptr_const};
 use std::net::{Net};
 use std::vec::{Vec};
+
+extern "C" {
+    fn system(cmd: usize) -> i32;
+}
 
 use hash::{b3_hash, bytes32_zero, ct_eq_32, hex_32};
 use ml_kem::{MLKEM_CT_BYTES, validate_dk, ml_kem_decaps_internal};
 use aead::{xchacha20_poly1305_seal, xchacha20_poly1305_open, pq_derive_stream_keys};
-use slh_dsa::{NETWORK_DEVNET, slh_sign, sign_node_binding};
-use seal::{SEAL_LAYERS, seal_sector, replica_key_roots};
-use challenge::{prove_por_streaming};
+use slh_dsa::{NETWORK_DEVNET, SlhKeypair, slh_keygen, slh_sign, sign_node_binding};
+use b3::{Digest};
+use merkle::{compute_model_root, extract_chunk, prove_chunk};
+use seal::{SEAL_LAYERS, SECTOR_BYTES, extract_sector, seal_sector, replica_key_roots};
+use challenge::{prove_por, prove_por_streaming};
+use binius_cpu_verify::{CPU_MIN_FRI_QUERIES};
+use layer_link_zk::{
+    run_full_transformer_prebeacon_session, prove_prebeacon_session_spot, encode_full_layer_zk_proof,
+};
+use qwen_compact_cpu_verify::{
+    QCV_WEIGHT_PCS_REG_28L_BYTES,
+    QwenWeightPcsRegistry as CpuQwenWeightPcsRegistry,
+    Qcomp1AuditEnvelope,
+    encode_weight_pcs_registry, encode_qcomp1_audit_envelope,
+};
 use por_wire::{
     alpn_infer, default_spotzk_router, alpn_router_resolve, ALPN_TAG_INFER,
     loopback_open, loopback_write_frame, loopback_read_frame,
 };
 use ledger::{
-    ONE_QOD, CONSENSUS_KIND_POR, CONSENSUS_KIND_BONDED_VRF,
-    Transaction, SlashRecord, GenesisConfig, Ledger, Block, ChainManager,
-    ledger_new_genesis, ledger_clone_state, ledger_state_root, ledger_balance, ledger_active_bond,
-    ledger_block_max_subsidy,
-    ledger_archive_epoch_beacon, ledger_register_approved_model,
+    ONE_QOD, TX_VERSION, CONSENSUS_KIND_POR, CONSENSUS_KIND_BONDED_VRF,
+    NETWORK_MAINNET_ID, MAINNET_AUDIT_CELLS_K, MAINNET_MIN_BOND_UNBOND_LOCK_BLOCKS,
+    MAX_GOV_OP_BYTES, AUDIT_STATUS_SLASHED_FRAUD_100,
+    TxIn, TxOut, Transaction, SlashRecord, GovernanceOp, GenesisConfig, Ledger, Block, ChainManager,
+    ledger_new_genesis, ledger_from_genesis, ledger_clone_state, ledger_state_root, ledger_balance,
+    ledger_active_bond, ledger_total_slashable_bond, ledger_provider_inference_weight,
+    ledger_block_max_subsidy, ledger_utxos_for_owner, ledger_beacon_at_height,
+    ledger_archive_epoch_beacon, ledger_register_approved_model, ledger_lookup_approved_model,
     ledger_register_por_model, ledger_register_por_replica, ledger_register_vrf_key,
-    ledger_produce_block, ledger_produce_block_with_slashes, mempool_new, mempool_add_tx, mempool_drain,
+    ledger_produce_block, ledger_produce_block_with_slashes, ledger_produce_block_with_gov,
+    ledger_apply_block, ledger_apply_gov_op,
+    mempool_new, mempool_add_tx, mempool_drain,
     encode_por_consensus_proof, sign_vrf_proposer_pop, encode_bonded_vrf_consensus_proof,
-    sign_r3_submit_v33, format_qod_amount,
+    sign_transaction_all_inputs, sign_r3_submit_v33, format_qod_amount,
+    sign_inference_request_commit_v3, sign_session_state_commit_v2,
+    compute_audit_challenge_id_v2, derive_k_audit_spots,
+    encode_canonical_onchain_audit_payload,
+    build_register_model_weight_pcs_gov_op, build_submit_inference_work_gov_op,
+    build_submit_verified_inference_work_gov_op, build_finalize_inference_work_gov_op,
+    build_finalize_inference_work_cell_gov_op, build_open_audit_challenge_gov_op,
+    build_canonical_answer_audit_challenge_gov_op,
     push_bytes32, push_u32_le_buf, push_u64_le_buf, clone_tx, clone_u8_vec,
     clone_genesis_config, clone_block, block_header_hash,
 };
@@ -1537,4 +1565,444 @@ pub fn run_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, File
         println("  - Real RTX 3080 `glorious-binius` v4 FP8 proof (233.05M MACs) + v0.33 `adjudicate_gpu_binius_layer_audit_v33` PASS");
         println("  - Real Provider C INT4 & 1-bit cheat REJECTED 100% -> v0.33 atomic slash (10% bounty / 90% burn) synced via live OS UDP Iroh QUIC v1!");
         println("================================================================================")
+}
+
+fn run_shell_cmd_rc(cmd: &str) -> i32 {
+    let cb = cmd.as_bytes();
+    let mut cstr: Vec<u8> = Vec::with_capacity(cb.len() + 1usize);
+    for(0..cb.len()) { i => Vec::push(&mut cstr, cb[i]) };
+    Vec::push(&mut cstr, 0u8);
+    unsafe { system(ptr_address(ptr_const(Vec::as_mut_ptr(&mut cstr)))) }
+}
+
+fn mine_l1_e2e_block(
+    l: &mut Ledger,
+    peer: &mut Ledger,
+    proposer: &SlhKeypair,
+    mt: &merkle::MerkleTree,
+    sm: &Vec<u8>,
+    spends: &Vec<Transaction>,
+    gov_ops: &Vec<GovernanceOp>,
+    label: &str,
+) / {Console, Process} {
+    let sec = extract_sector(sm, 0u64);
+    let rep = seal_sector(&Digest { bytes: proposer.pk }, &mt.model_id, 0u64, &sec);
+    let cp = encode_por_consensus_proof(4u32, &prove_por(&rep, mt, sm, &Digest { bytes: l.beacon_eta }, 4u32));
+    let ts = if(l.last_timestamp == 0u64) { 1740000000u64 + l.height + 1u64 } else { l.last_timestamp + 60u64 };
+    let empty_sl: Vec<SlashRecord> = Vec::new();
+    let blk = match(ledger_produce_block_with_gov(l, proposer, None, spends, &empty_sl, gov_ops, CONSENSUS_KIND_POR, &cp, ts, 0u32)) {
+        Some(b) => b,
+        None => eprintln(("[L1-QWEN-E2E FAIL] Produce block failed: " + label).as_str()); exit(1i32)
+    };
+    check(ledger_apply_block(peer, &blk), (String::from("Peer CPU L1 replay verified block: ") + label).as_str());
+    check(ct_eq_32(&ledger_state_root(l), &ledger_state_root(peer)),
+        (String::from("Producer == Peer SMT state_root bit-exact after: ") + label).as_str())
+}
+
+pub fn run_l1_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, FileMetadata, Clock} {
+    let t_total0 = monotonic();
+    let model_dir = "/home/malek/Models/Qwen2.5-7B-Instruct-FP8-dynamic";
+
+    println("================================================================================");
+    println("  QUOD L1 QWEN2.5-7B-FP8 CONSENSUS E2E (`NETWORK_MAINNET_ID` + k=4 + CPU-ONLY)");
+    println("  - Real RTX 3080 Prover (`QCOMP1` ~773 KiB) + 1,896 B `QwenWeightPcsRegistry`");
+    println("  - ZERO GPU & ZERO 8.7 GB Weight File on L1 Validator & `quod-cpu verify-qcomp`");
+    println("================================================================================");
+
+    // 1. Initialize RTX 3080 CUDA context & load embedded sm_86 PTX
+    let ctx = CudaCtx::new(0i32) else { rc => eprintln(("CUDA init failed: " + (rc as i64)).as_str()); exit(1i32) };
+    let module = ctx.load_embedded() else { (rc, log) => eprintln(("PTX JIT failed: " + (rc as i64) + "\n" + log.as_str()).as_str()); exit(2i32) };
+    let pcs_funcs = load_pcs_gpu_funcs(&module);
+    let bb4_pcs_funcs = load_bb4_pcs_gpu_funcs(&module, &pcs_funcs);
+    let fm_funcs = load_fast_matmul_gpu_funcs(&module);
+    let md_funcs = load_multidtype_gpu_funcs(&module);
+    let wpcs_funcs = load_weight_pcs_gpu_funcs(&module);
+
+    // 2. Open real 8.7 GB Qwen2.5-7B-Instruct-FP8-dynamic + stream canonical model_id + register 1,896 B Weight PCS Registry
+    let weights = safetensors_open_qwen25(model_dir);
+    let model_idx = build_qwen_model_idx(&weights);
+    let qwen_tok = qwen_tokenizer_load(model_dir);
+    let model_tree = safetensors_stream_full_model_merkle(&weights, model_dir);
+    let model_id = arr_from_digest(&model_tree.model_id);
+    let t_reg0 = monotonic();
+    let weight_pcs_reg = register_qwen_weight_pcs_full_gpu(&ctx, &bb4_pcs_funcs, &wpcs_funcs, &weights, &model_idx, &model_id);
+    let mut cpu_layer_roots: Vec<[u8; 32]> = Vec::with_capacity(weight_pcs_reg.layer_wpcs_roots.len());
+    let mut cpu_layer_aux: Vec<[u8; 32]> = Vec::with_capacity(weight_pcs_reg.layer_aux_digests.len());
+    for(0..weight_pcs_reg.layer_wpcs_roots.len()) { i => Vec::push(&mut cpu_layer_roots, weight_pcs_reg.layer_wpcs_roots[i].bytes) };
+    for(0..weight_pcs_reg.layer_aux_digests.len()) { i => Vec::push(&mut cpu_layer_aux, weight_pcs_reg.layer_aux_digests[i].bytes) };
+    let cpu_reg = CpuQwenWeightPcsRegistry {
+        model_id: weight_pcs_reg.model_id,
+        num_layers: weight_pcs_reg.num_layers,
+        layer_wpcs_roots: cpu_layer_roots,
+        layer_aux_digests: cpu_layer_aux,
+        lm_head_pcs_root: weight_pcs_reg.lm_head_pcs_root.bytes,
+        final_norm_digest: weight_pcs_reg.final_norm_digest.bytes,
+    };
+    let reg_bytes = encode_weight_pcs_registry(&cpu_reg);
+    check(Vec::len(&reg_bytes) == QCV_WEIGHT_PCS_REG_28L_BYTES and { Vec::len(&reg_bytes) == 1896usize },
+        "Real Qwen2.5-7B-FP8 QwenWeightPcsRegistry serialized to EXACT 1,896 B!");
+    println(("[1/7] Registered real 28-layer + 152,064x3584 LM-Head QwenWeightPcsRegistry ("
+        + (Vec::len(&reg_bytes) as i64) + " B) in " + fmt_ms(monotonic() - t_reg0).as_str()).as_str());
+    println(("      model_id = " + hex_32(&model_id).as_str()).as_str());
+
+    // 3. Boot REAL `NETWORK_MAINNET_ID` L1 Producer + Independent CPU-Only Peer Validator!
+    let prov_b = slh_keygen(&seed_16("l1-qwen-prov-b", 1u64), &seed_16("l1-qwen-prov-b", 2u64), &seed_16("l1-qwen-prov-b", 3u64));
+    let client_d = slh_keygen(&seed_16("l1-qwen-client-d", 1u64), &seed_16("l1-qwen-client-d", 2u64), &seed_16("l1-qwen-client-d", 3u64));
+    let watcher_w = slh_keygen(&seed_16("l1-qwen-watcher-w", 1u64), &seed_16("l1-qwen-watcher-w", 2u64), &seed_16("l1-qwen-watcher-w", 3u64));
+    let por_miner = slh_keygen(&seed_16("l1-qwen-por-miner", 1u64), &seed_16("l1-qwen-por-miner", 2u64), &seed_16("l1-qwen-por-miner", 3u64));
+
+    let mn_cfg = GenesisConfig {
+        network_id: NETWORK_MAINNET_ID,
+        fair_launch: false,
+        founder_pk: prov_b.pk,
+        founder_vest_days: 1u64,
+        founder_vest_interval_blocks: 0u64,
+        initial_beacon: seed_32("l1-qwen-mainnet-beacon", 0u64),
+    };
+    let mut l = ledger_from_genesis(&mn_cfg);
+    let mut peer_l = ledger_from_genesis(&mn_cfg);
+
+    // Register 64 KiB PoR sector for bootstrap block production on both producer & peer
+    let mut por_sm: Vec<u8> = Vec::with_capacity(SECTOR_BYTES);
+    for(0..SECTOR_BYTES) { i => Vec::push(&mut por_sm, ((i * 73 + 19) % 251) as u8) };
+    let por_mt = compute_model_root(&por_sm);
+    let por_sec0 = extract_sector(&por_sm, 0u64);
+    let por_rep = seal_sector(&Digest { bytes: por_miner.pk }, &por_mt.model_id, 0u64, &por_sec0);
+    let por_krs_d = replica_key_roots(&por_rep);
+    let mut por_krs: Vec<[u8; 32]> = Vec::with_capacity(SEAL_LAYERS);
+    for(0..SEAL_LAYERS) { li => Vec::push(&mut por_krs, por_krs_d[li].bytes) };
+    let por_mid = por_mt.model_id.bytes;
+    let por_rroot = por_rep.replica_tree.model_id.bytes;
+    check(ledger_register_por_model(&mut l, &por_mid, por_mt.total_bytes, por_mt.total_chunks as u64)
+        and { ledger_register_por_replica(&mut l, &por_miner.pk, &por_mid, 0u64, &por_rroot, &por_krs).is_some() }
+        and { ledger_register_por_model(&mut peer_l, &por_mid, por_mt.total_bytes, por_mt.total_chunks as u64) }
+        and { ledger_register_por_replica(&mut peer_l, &por_miner.pk, &por_mid, 0u64, &por_rroot, &por_krs).is_some() },
+        "Bootstrap PoR model/replica registered on mainnet producer & peer");
+
+    // Block 1: Fund Provider B's 5,000 QOD mainnet bond (unlock >= 1 + 20,160) + Watcher W's 2,000 QOD liquid!
+    let z = bytes32_zero();
+    let prov_u = ledger_utxos_for_owner(&l, &prov_b.pk);
+    let bond_amt = 5000u128 * ONE_QOD;
+    let watch_amt = 2000u128 * ONE_QOD;
+    let mut fund_tx = Transaction {
+        version: TX_VERSION, network_id: NETWORK_MAINNET_ID, is_coinbase: false,
+        inputs: Vec::from_array([TxIn { prev_txid: prov_u[0].txid, prev_vout: prov_u[0].vout, sig: Vec::new() }]),
+        outputs: Vec::from_array([
+            TxOut { amount: bond_amt, owner_pk: prov_b.pk, unlock_height: MAINNET_MIN_BOND_UNBOND_LOCK_BLOCKS + 5000u64, is_bond: true, bond_workload_id: z },
+            TxOut { amount: watch_amt, owner_pk: watcher_w.pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z },
+            TxOut { amount: prov_u[0].out.amount - bond_amt - watch_amt, owner_pk: prov_b.pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z },
+        ]),
+        burn: 0u128, nonce: 1u64,
+    };
+    sign_transaction_all_inputs(&mut fund_tx, &prov_b, &seed_16("l1-qwen-fund", 1u64));
+    let empty_txs: Vec<Transaction> = Vec::new();
+    let empty_gov: Vec<GovernanceOp> = Vec::new();
+    mine_l1_e2e_block(&mut l, &mut peer_l, &por_miner, &por_mt, &por_sm, &Vec::from_array([fund_tx]), &empty_gov, "Block 1 fund mainnet bond + watcher");
+    check(ledger_active_bond(&l, &prov_b.pk) == bond_amt, "Provider B mainnet active bond == 5,000 QOD");
+
+    // Block 2: On-chain `GOV_OP_REGISTER_MODEL_WEIGHT_PCS` with exact 1,896 B registry & k_audit_cells = 4!
+    let reg_gov_op = build_register_model_weight_pcs_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &model_id, 152064u32, model_tree.total_bytes,
+        MAINNET_AUDIT_CELLS_K, clone_u8_vec(&reg_bytes), &seed_16("l1-qwen-regop", 1u64)
+    );
+    mine_l1_e2e_block(&mut l, &mut peer_l, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([reg_gov_op]), "Block 2 GOV_OP_REGISTER_MODEL_WEIGHT_PCS (1,896 B, k=4)");
+    let am_onchain = ledger_lookup_approved_model(&l, &model_id).unwrap();
+    check(am_onchain.k_audit_cells == MAINNET_AUDIT_CELLS_K and { Vec::len(&am_onchain.weight_pcs_reg_bytes) == 1896usize },
+        "Mainnet Ledger anchored exact 1,896 B QwenWeightPcsRegistry with k_audit_cells == 4!");
+    println("[2/7] Mainnet Block 2 anchored exact 1,896 B QwenWeightPcsRegistry (k_audit_cells=4) on Producer & CPU Peer!");
+
+    // 4. Run REAL Qwen2.5-7B-FP8 inference on RTX 3080 & build pre-beacon QwenSessionStateTree
+    let t_inf0 = monotonic();
+    let gpu_eng = qwen_gpu_engine_new(&module);
+    let prompt_str = "Explain why zero-knowledge proofs enable trustless verification of neural network inference in one concise sentence.";
+    let prompt_ids = qwen_encode_chat_prompt(&qwen_tok, prompt_str.as_bytes());
+    let gen = qwen_generate_greedy_full(&ctx, &gpu_eng, &weights, &model_idx, &prompt_ids, 16usize, 0u32);
+    qwen_gpu_engine_free(gpu_eng);
+    let ft_ref = &gen.full_trace;
+    let seq_len = if(ft_ref.num_positions >= 64usize) { 64usize } else { ft_ref.num_positions };
+    check(seq_len >= 16usize, "Real Qwen2.5-7B-FP8 full trace captured >= 16 positions");
+    let tok_out_0 = if(gen.generated_tokens.len() > 0usize) { gen.generated_tokens[0] } else { 151645u32 };
+    let out_pos_0 = if(ft_ref.output_positions.len() > 0usize) { ft_ref.output_positions[0] } else { 0usize };
+    let client_salt = seed_32("l1-qwen-client-salt", 1u64);
+    let state_tree = build_qwen_session_state_tree(&ctx, &bb4_pcs_funcs, ft_ref, seq_len, &client_salt);
+    let st_ref = &state_tree;
+    let ssr = st_ref.root;
+    let st_emb_root = st_ref.embed_tree_root;
+    let st_kv_root = st_ref.kv_layer_tree_root;
+    let st_logit_root = st_ref.logit_tree_root;
+    let req_beacon = l.beacon_eta;
+    let client_req_sig = sign_inference_request_commit_v3(
+        &client_d, NETWORK_MAINNET_ID, &prov_b.pk, &model_id, &req_beacon,
+        QWEN_LAYERS as u32, seq_len as u32, &st_emb_root, &seed_16("l1-qwen-clisig", 1u64)
+    );
+    let gen_text = qwen_decode_tokens_to_string(&qwen_tok, &gen.generated_tokens);
+    println(("[3/7] Real RTX 3080 Qwen2.5-7B-FP8 inference + pre-beacon StateTree (" + fmt_ms(monotonic() - t_inf0).as_str()
+        + ", seq_len=" + (seq_len as i64) + ", out_pos=" + (out_pos_0 as i64) + ", tok_out=" + (tok_out_0 as i64) + ")").as_str());
+    println(("      Qwen output: \"" + gen_text.as_str() + "\"").as_str());
+    println(("      session_state_root = " + hex_32(&ssr).as_str()).as_str());
+
+    // 5. Step 1 Commit at Height H: assert inline proof REJECTED, then commit pre-beacon ssr cleanly!
+    let claimed_gf = 50u64;
+    let burn_amt = ONE_QOD / 10u128; // 0.1 QOD -> 4*burn=0.4 >= kappa*50=0.05; 80*0.05=4 QOD <= 5,000 QOD bond
+    let inline_try = build_submit_verified_inference_work_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, claimed_gf, burn_amt,
+        Vec::filled(32usize, 0xAAu8), &seed_16("l1-qwen-inl", 1u64)
+    );
+    let mut l_inl = ledger_clone_state(&l);
+    check(not(ledger_apply_gov_op(&mut l_inl, &inline_try, l.height + 1u64)),
+        "Inline proof on GOV_OP_SUBMIT_INFERENCE_WORK REJECTED 100%!");
+    let commit_op = build_submit_inference_work_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, claimed_gf, burn_amt, &seed_16("l1-qwen-com", 1u64)
+    );
+    mine_l1_e2e_block(&mut l, &mut peer_l, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([commit_op]), "Block H commit pre-beacon session_state_root");
+    let h_commit = l.height;
+    let eta_commit = ledger_beacon_at_height(&l, h_commit).unwrap();
+    let cid = compute_audit_challenge_id_v2(&prov_b.pk, &ssr);
+    check(Vec::len(&l.work_sessions) == 1usize
+        and { not(l.work_sessions[0].audited) }
+        and { l.work_sessions[0].required_cells_k == 4u32 }
+        and { l.work_sessions[0].verified_cells_mask == 0u32 }
+        and { ledger_provider_inference_weight(&l, &prov_b.pk) == 0u128 },
+        "After commit block H: ws.audited==false, required_cells_k==4, W_inf==0!");
+
+    // 6. Assert d=8 toy `QAUD v3` surrogate is STRICTLY REJECTED 100% on mainnet / Weight-PCS model!
+    let mut toy_chunks: Vec<Vec<u8>> = Vec::with_capacity(2);
+    Vec::push(&mut toy_chunks, extract_chunk(&por_sm, 0usize));
+    Vec::push(&mut toy_chunks, extract_chunk(&por_sm, 1usize));
+    let toy_prompt = "d=8 toy surrogate attack".as_bytes().to_vec();
+    let toy_pre = run_full_transformer_prebeacon_session(&toy_chunks, &toy_prompt, &client_salt, 2usize, 2usize, 3usize, 4usize);
+    let (toy_l, _, toy_pf) = prove_prebeacon_session_spot(&toy_pre, &eta_commit, &cid, CPU_MIN_FRI_QUERIES);
+    let toy_chk = extract_chunk(&por_sm, toy_l % por_mt.total_chunks);
+    let toy_cp = prove_chunk(&por_mt, toy_l % por_mt.total_chunks);
+    let mut toy_sibs: Vec<[u8; 32]> = Vec::with_capacity(Vec::len(&toy_cp.siblings));
+    for(0..Vec::len(&toy_cp.siblings)) { si => Vec::push(&mut toy_sibs, toy_cp.siblings[si].bytes) };
+    let toy_cli_sig = sign_inference_request_commit_v3(
+        &client_d, NETWORK_MAINNET_ID, &prov_b.pk, &model_id, &req_beacon,
+        2u32, 2u32, &toy_pre.embed_tree_root, &seed_16("l1-qwen-toy", 1u64)
+    );
+    let toy_qaud = encode_canonical_onchain_audit_payload(
+        &client_d.pk, &req_beacon, 2u32, 2u32, 3usize, 4usize,
+        &toy_pre.embed_tree_root, &toy_cli_sig, &toy_chk, &toy_sibs, &encode_full_layer_zk_proof(&toy_pf)
+    );
+    let toy_fin_op = build_finalize_inference_work_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, toy_qaud, &seed_16("l1-qwen-toyf", 1u64)
+    );
+    let mut l_toy = ledger_clone_state(&l);
+    check(not(ledger_apply_gov_op(&mut l_toy, &toy_fin_op, h_commit + 1u64)),
+        "d=8 toy QAUD v3 surrogate STRICTLY REJECTED 100% on mainnet / Weight-PCS model!");
+    println(("[4/7] Block H=" + (h_commit as i64) + " committed ssr | Inline proof REJECTED | d=8 toy QAUD v3 surrogate REJECTED 100%!").as_str());
+
+    // 7. Multi-Cell `k = 4` Real RTX 3080 Proving + CPU-Only L1 Finalization Across Blocks H+1..H+4!
+    let spots = derive_k_audit_spots(&eta_commit, &cid, QWEN_LAYERS, seq_len, MAINNET_AUDIT_CELLS_K);
+    check(Vec::len(&spots) == 4usize, "derive_k_audit_spots returned 4 distinct cells");
+    let sess_id = seed_32("l1-qwen-sess-id", 1u64);
+    let round3_bcn = seed_32("l1-qwen-r3-bcn", 1u64);
+    let chunk_dig = seed_32("l1-qwen-chunk-dig", 1u64);
+    let io_comm = seed_32("l1-qwen-io-comm", 1u64);
+    let mut cell0_qcomp1_bytes: Vec<u8> = Vec::new();
+
+    for(0usize..4usize) { ci =>
+        let (exp_l, exp_t) = spots[ci];
+        let audit_ctx = QwenAuditContext {
+            session_id: sess_id,
+            provider_pk: prov_b.pk,
+            model_id: model_id,
+            loaded_weights_digest: model_id,
+            audit_layer: exp_l,
+            audit_pos: exp_t,
+            com_kv: ssr,
+            audit_beacon: eta_commit,
+            round3_l1_beacon: round3_bcn,
+            expected_r2_heads_root: ssr,
+            chunk_commit_digest: chunk_dig,
+            io_commit: io_comm,
+            claimed_surprisal_millibits: 0u64,
+            claimed_cone_start_t: 0usize,
+        };
+        let tp0 = monotonic();
+        let cpf = prove_qwen_compact_layer_proof_gpu(
+            &ctx, &bb4_pcs_funcs, &fm_funcs, &md_funcs, &wpcs_funcs,
+            &weights, &model_idx, &weight_pcs_reg,
+            ft_ref, st_ref, &audit_ctx, 0usize, tok_out_0, 64
+        );
+        let prove_ns = monotonic() - tp0;
+        let qcl6_bytes = encode_qwen_compact_layer_proof(&cpf);
+        let env = Qcomp1AuditEnvelope {
+            network_id: NETWORK_MAINNET_ID,
+            client_pk: client_d.pk,
+            req_beacon: req_beacon,
+            num_layers: QWEN_LAYERS as u32,
+            seq_len: seq_len as u32,
+            cell_idx: ci as u32,
+            out_pos: out_pos_0 as u32,
+            tok_out: tok_out_0,
+            client_salt: client_salt,
+            session_state_root: ssr,
+            embed_tree_root: st_emb_root,
+            kv_layer_tree_root: st_kv_root,
+            logit_tree_root: st_logit_root,
+            session_id: sess_id,
+            provider_pk: prov_b.pk,
+            audit_beacon: eta_commit,
+            round3_l1_beacon: round3_bcn,
+            chunk_commit_digest: chunk_dig,
+            io_commit: io_comm,
+            client_req_sig: clone_u8_vec(&client_req_sig),
+            qcl6_bytes: clone_u8_vec(&qcl6_bytes),
+        };
+        let qcomp1_bytes = encode_qcomp1_audit_envelope(&env);
+        check(Vec::len(&qcomp1_bytes) <= MAX_GOV_OP_BYTES,
+            ("QCOMP1 envelope fits cleanly <= MAX_GOV_OP_BYTES (851,968 B): got " + (Vec::len(&qcomp1_bytes) as i64) + " B").as_str());
+        if(ci == 0usize) { cell0_qcomp1_bytes = clone_u8_vec(&qcomp1_bytes) };
+
+        let fin_op = build_finalize_inference_work_cell_gov_op(
+            &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, ci as u32, qcomp1_bytes,
+            &seed_16("l1-qwen-fin", (ci + 1usize) as u64)
+        );
+        let tv0 = monotonic();
+        mine_l1_e2e_block(
+            &mut l, &mut peer_l, &por_miner, &por_mt, &por_sm, &empty_txs,
+            &Vec::from_array([fin_op]),
+            (String::from("Block H+") + ((ci + 1usize) as i64) + " QCOMP1 cell " + (ci as i64)).as_str()
+        );
+        let blk_ns = monotonic() - tv0;
+        let w_now = ledger_provider_inference_weight(&l, &prov_b.pk);
+        let w_peer = ledger_provider_inference_weight(&peer_l, &prov_b.pk);
+        let exp_mask = if(ci == 0usize) { 1u32 } else if(ci == 1usize) { 3u32 } else if(ci == 2usize) { 7u32 } else { 15u32 };
+        check(l.work_sessions[0].verified_cells_mask == exp_mask and { peer_l.work_sessions[0].verified_cells_mask == exp_mask },
+            "Multi-cell verified_cells_mask updated identically on Producer & CPU Peer");
+        if(ci < 3usize) {
+            check(not(l.work_sessions[0].audited) and { not(peer_l.work_sessions[0].audited) }
+                and { w_now == 0u128 } and { w_peer == 0u128 },
+                "Partial k=4 session MUST keep ws.audited==false and W_inf==0 until all 4 cells verified!");
+        } else {
+            check(l.work_sessions[0].audited and { peer_l.work_sessions[0].audited }
+                and { w_now > 0u128 } and { w_now == w_peer },
+                "All k=4 cells verified on CPU -> ws.audited==true and W_inf>0 unlocked on Producer & Peer!");
+        };
+        println(("  [5/7] Cell " + (ci as i64) + "/4 (l*=" + (exp_l as i64) + ", t*=" + (exp_t as i64)
+            + "): QCL6=" + (Vec::len(&qcl6_bytes) as i64) + " B | GPU prove=" + fmt_ms(prove_ns).as_str()
+            + " | L1 prod+peer CPU verify=" + fmt_ms(blk_ns).as_str()
+            + " | mask=" + (exp_mask as i64) + " | audited=" + (if(l.work_sessions[0].audited) { "true" } else { "false" })
+            + " | W_inf=" + format_qod_amount(w_now).as_str()).as_str())
+    };
+
+    // 8. Standalone CPU-Only Subprocess Interop: `./target/bin/quod-cpu verify-qcomp <reg.bin> <proof.bin>`!
+    let reg_file = "/tmp/quod_l1_qwen_e2e_reg.bin";
+    let pf_file = "/tmp/quod_l1_qwen_e2e_proof.bin";
+    let tam_file = "/tmp/quod_l1_qwen_e2e_tampered.bin";
+    check(match(write_file_atomic(String::from(reg_file), clone_u8_vec(&reg_bytes))) { Ok(_) => true, Err(_) => false },
+        "Exported 1,896 B QwenWeightPcsRegistry to /tmp/quod_l1_qwen_e2e_reg.bin");
+    check(match(write_file_atomic(String::from(pf_file), clone_u8_vec(&cell0_qcomp1_bytes))) { Ok(_) => true, Err(_) => false },
+        "Exported QCOMP1 proof to /tmp/quod_l1_qwen_e2e_proof.bin");
+    let mut tam_qcomp1 = clone_u8_vec(&cell0_qcomp1_bytes);
+    let tam_idx = Vec::len(&tam_qcomp1) - 128usize;
+    tam_qcomp1[tam_idx] = int_xor(tam_qcomp1[tam_idx] as u32, 0x01u32) as u8;
+    check(match(write_file_atomic(String::from(tam_file), tam_qcomp1)) { Ok(_) => true, Err(_) => false },
+        "Exported 1-byte tampered QCOMP1 proof to /tmp/quod_l1_qwen_e2e_tampered.bin");
+
+    let rc_valid = run_shell_cmd_rc("./target/bin/quod-cpu verify-qcomp /tmp/quod_l1_qwen_e2e_reg.bin /tmp/quod_l1_qwen_e2e_proof.bin");
+    check(rc_valid == 0i32, "CPU-ONLY `./target/bin/quod-cpu verify-qcomp` PASSED real RTX 3080 QCOMP1 proof (ZERO GPU, ZERO 8.7 GB weights!)");
+    let rc_tam = run_shell_cmd_rc("./target/bin/quod-cpu verify-qcomp /tmp/quod_l1_qwen_e2e_reg.bin /tmp/quod_l1_qwen_e2e_tampered.bin >/dev/null 2>&1");
+    check(rc_tam != 0i32, "CPU-ONLY `./target/bin/quod-cpu verify-qcomp` REJECTED 1-byte tampered QCOMP1 proof 100%!");
+    println("[6/7] Subprocess CPU-ONLY `./target/bin/quod-cpu verify-qcomp` PASSED valid QCOMP1 & REJECTED 1-byte tamper 100%!");
+
+    // 9. Deterministic 100% Bond Slash on 1-Bit Tampered `QCOMP1` via `GOV_OP_ANSWER_AUDIT_CHALLENGE`!
+    let client_salt2 = seed_32("l1-qwen-client-salt", 2u64);
+    let state_tree2 = build_qwen_session_state_tree(&ctx, &bb4_pcs_funcs, ft_ref, seq_len, &client_salt2);
+    let ssr2 = state_tree2.root;
+    let req_beacon2 = l.beacon_eta;
+    let client_req_sig2 = sign_inference_request_commit_v3(
+        &client_d, NETWORK_MAINNET_ID, &prov_b.pk, &model_id, &req_beacon2,
+        QWEN_LAYERS as u32, seq_len as u32, &state_tree2.embed_tree_root, &seed_16("l1-qwen-clisig", 2u64)
+    );
+    let commit_op2 = build_submit_inference_work_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr2, claimed_gf, burn_amt, &seed_16("l1-qwen-com", 2u64)
+    );
+    mine_l1_e2e_block(&mut l, &mut peer_l, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([commit_op2]), "Block H+5 commit 2nd session ssr2");
+
+    // Watcher W opens permissionless audit challenge on unaudited ssr2!
+    let dummy_sig2 = sign_session_state_commit_v2(&prov_b, NETWORK_MAINNET_ID, &model_id, &ssr2, &seed_16("l1-qwen-ch2", 1u64));
+    let open_ch_op = build_open_audit_challenge_gov_op(
+        &watcher_w, NETWORK_MAINNET_ID, &prov_b.pk, &model_id, &ssr2, &dummy_sig2, &seed_16("l1-qwen-op2", 1u64)
+    );
+    mine_l1_e2e_block(&mut l, &mut peer_l, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([open_ch_op]), "Block H+6 GOV_OP_OPEN_AUDIT_CHALLENGE on ssr2");
+    check(Vec::len(&l.audit_challenges) == 1usize, "Open audit challenge recorded on-chain");
+    let cid2 = l.audit_challenges[0].challenge_id;
+    let oa_bcn2 = l.audit_challenges[0].audit_beacon;
+    let ch_spots2 = derive_k_audit_spots(&oa_bcn2, &cid2, QWEN_LAYERS, seq_len, 1u32);
+    let (ch_l2, ch_t2) = ch_spots2[0];
+    let sess_id2 = seed_32("l1-qwen-sess-id", 2u64);
+    let audit_ctx2 = QwenAuditContext {
+        session_id: sess_id2,
+        provider_pk: prov_b.pk,
+        model_id: model_id,
+        loaded_weights_digest: model_id,
+        audit_layer: ch_l2,
+        audit_pos: ch_t2,
+        com_kv: ssr2,
+        audit_beacon: oa_bcn2,
+        round3_l1_beacon: round3_bcn,
+        expected_r2_heads_root: ssr2,
+        chunk_commit_digest: chunk_dig,
+        io_commit: io_comm,
+        claimed_surprisal_millibits: 0u64,
+        claimed_cone_start_t: 0usize,
+    };
+    let cpf2 = prove_qwen_compact_layer_proof_gpu(
+        &ctx, &bb4_pcs_funcs, &fm_funcs, &md_funcs, &wpcs_funcs,
+        &weights, &model_idx, &weight_pcs_reg,
+        ft_ref, &state_tree2, &audit_ctx2, 0usize, tok_out_0, 64
+    );
+    let root_y2 = cpf2.state_proof_cur.leaf.root_h_out.bytes;
+    let mut qcl6_bad = encode_qwen_compact_layer_proof(&cpf2);
+    // Flip 1 single bit inside the embedded QCL6 proof!
+    let bad_bit_pos = Vec::len(&qcl6_bad) - 256usize;
+    qcl6_bad[bad_bit_pos] = int_xor(qcl6_bad[bad_bit_pos] as u32, 0x01u32) as u8;
+    let env2_bad = Qcomp1AuditEnvelope {
+        network_id: NETWORK_MAINNET_ID,
+        client_pk: client_d.pk,
+        req_beacon: req_beacon2,
+        num_layers: QWEN_LAYERS as u32,
+        seq_len: seq_len as u32,
+        cell_idx: 0u32,
+        out_pos: out_pos_0 as u32,
+        tok_out: tok_out_0,
+        client_salt: client_salt2,
+        session_state_root: ssr2,
+        embed_tree_root: state_tree2.embed_tree_root,
+        kv_layer_tree_root: state_tree2.kv_layer_tree_root,
+        logit_tree_root: state_tree2.logit_tree_root,
+        session_id: sess_id2,
+        provider_pk: prov_b.pk,
+        audit_beacon: oa_bcn2,
+        round3_l1_beacon: round3_bcn,
+        chunk_commit_digest: chunk_dig,
+        io_commit: io_comm,
+        client_req_sig: client_req_sig2,
+        qcl6_bytes: qcl6_bad,
+    };
+    let bad_qcomp1 = encode_qcomp1_audit_envelope(&env2_bad);
+    let bad_ans_op = build_canonical_answer_audit_challenge_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &cid2, &root_y2, bad_qcomp1, &seed_16("l1-qwen-ans2", 1u64)
+    );
+    mine_l1_e2e_block(&mut l, &mut peer_l, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([bad_ans_op]), "Block H+7 1-bit tampered QCOMP1 -> 100% SLASH");
+    check(l.audit_challenges[0].status == AUDIT_STATUS_SLASHED_FRAUD_100
+        and { peer_l.audit_challenges[0].status == AUDIT_STATUS_SLASHED_FRAUD_100 }
+        and { ledger_total_slashable_bond(&l, &prov_b.pk) == 0u128 }
+        and { ledger_total_slashable_bond(&peer_l, &prov_b.pk) == 0u128 }
+        and { ledger_provider_inference_weight(&l, &prov_b.pk) == 0u128 },
+        "1-bit tampered QCOMP1 on GOV_OP_ANSWER_AUDIT_CHALLENGE triggered deterministic 100% bond slash on Producer & CPU Peer!");
+    println(("[7/7] 1-bit tampered QCOMP1 on GOV_OP_ANSWER_AUDIT_CHALLENGE -> DETERMINISTIC 100% BOND SLASH (5,000 QOD -> 0 QOD) on Producer & CPU Peer!").as_str());
+
+    let _ = run_shell_cmd_rc("rm -f /tmp/quod_l1_qwen_e2e_reg.bin /tmp/quod_l1_qwen_e2e_proof.bin /tmp/quod_l1_qwen_e2e_tampered.bin");
+    safetensors_close(&weights);
+    println("================================================================================");
+    println(("  [PASS] `quod l1-qwen-e2e` PASSED 100% LIVE ON RTX 3080 IN " + fmt_ms(monotonic() - t_total0).as_str() + "!").as_str());
+    println("  - Real 1,896 B QwenWeightPcsRegistry anchored on NETWORK_MAINNET_ID (k=4)");
+    println("  - Inline credit & d=8 toy QAUD v3 surrogate STRICTLY REJECTED 100%");
+    println("  - All k=4 beacon-selected cells proven on RTX 3080 & verified on CPU-ONLY L1 (W_inf unlocked ONLY after cell 4/4)");
+    println("  - Standalone CPU-ONLY `./target/bin/quod-cpu verify-qcomp` PASSED valid QCOMP1 & REJECTED 1-byte tamper");
+    println("  - 1-bit tampered QCOMP1 challenge answer triggered deterministic 100% bond slash!");
+    println("================================================================================")
 }

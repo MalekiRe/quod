@@ -11,24 +11,37 @@
 // ============================================================================
 
 use std::cuda::{CudaCtx};
+use std::fingerprint::{blake3};
 use std::host::{println, eprintln, exit, monotonic, Console, Process, ProcessEnvironment, Clock, FileRead};
+use std::intrinsics::{int_and, int_shr};
 use std::json::{Json};
 use std::net::{TcpListener, TcpStream, Net};
 use std::vec::{Vec};
 
-use hash::{b3_hash, hex_32};
+use hash::{b3_hash, bytes32_zero, hex_32};
 use safetensors::{safetensors_open_qwen25};
 use qwen_tok::{qwen_tokenizer_load, qwen_encode_chat_prompt, qwen_decode_tokens_to_string};
 use qwen_engine::{
-    QWEN_HIDDEN, QWEN_INTER, QWEN_LAYERS, QWEN_MAX_SEQ,
+    QWEN_HIDDEN, QWEN_INTER, QWEN_LAYERS, QWEN_MAX_SEQ, QwenFullTrace,
     build_qwen_model_idx, qwen_gpu_engine_new, qwen_generate_sampled_full,
 };
-use pcs::{load_pcs_gpu_funcs};
+use pcs::{MIN_FRI_QUERIES, load_pcs_gpu_funcs};
 use bb31::{os_csprng_seed256};
 use bb31_pcs::{load_bb4_pcs_gpu_funcs};
-use spot_audit::{build_qwen_session_state_tree};
+use fast_matmul::{load_fast_matmul_gpu_funcs};
+use multidtype::{load_multidtype_gpu_funcs};
+use weight_pcs::{
+    QwenWeightPcsRegistry, load_weight_pcs_gpu_funcs, register_qwen_single_layer_pcs_gpu,
+};
+use spot_audit::{
+    QwenAuditContext, QwenSessionStateTree, build_qwen_session_state_tree,
+};
+use qwen_compact_proof::{
+    prove_qwen_compact_layer_proof_gpu, encode_qwen_compact_layer_proof,
+};
+use ledger::{derive_k_audit_spots, MAINNET_AUDIT_CELLS_K, MAX_AUDIT_CELLS_K};
 use sidecar::{json_escape_utf8};
-use genesis_config::{u64_to_decimal_string, parse_u64_strict};
+use genesis_config::{u64_to_decimal_string, parse_u64_strict, hex_decode_32};
 use stories_server::{
     HttpReadResult, LayerActivationTrace, AuditTraceEntry,
     audit_ring_new, audit_ring_push,
@@ -39,6 +52,77 @@ use stories_server::{
     ss_send_sse_headers, ss_send_sse_role_chunk, ss_flush_stream_token,
     ss_flush_stream_trailing_utf8, ss_send_sse_final_chunk, ss_default_model_dir,
 };
+
+struct QwenCompactSessionCache {
+    session_id_hex: String,
+    ssr_hex: String,
+    session_id: [u8; 32],
+    full_trace: QwenFullTrace,
+    state_tree: QwenSessionStateTree,
+    out_tok_step_idx: usize,
+    out_pos: usize,
+    tok_out: u32,
+}
+
+fn qs_hex_encode_bytes(bs: &Vec<u8>) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let n = bs.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n * 2usize);
+    for(0..n) { i =>
+        let b = bs[i];
+        Vec::push(&mut out, digits[int_and(int_shr(b as u64, 4u64), 0xFu64) as usize]);
+        Vec::push(&mut out, digits[int_and(b as u64, 0xFu64) as usize])
+    };
+    match(String::from_utf8(out)) { Ok(s) => s, Err(_) => String::new() }
+}
+
+fn qs_send_json_large(stream: &mut TcpStream, status: u32, body: &str) / {Net} {
+    let reason = if(status == 200u32) { "OK" }
+        else if(status == 400u32) { "Bad Request" }
+        else if(status == 404u32) { "Not Found" }
+        else { "Internal Server Error" };
+    let resp = String::from("HTTP/1.1 ") + u64_to_decimal_string(status as u64).as_str() + " " + reason + "\r\n"
+        + "Content-Type: application/json; charset=utf-8\r\n"
+        + "Content-Length: " + u64_to_decimal_string(body.len() as u64).as_str() + "\r\n"
+        + "Connection: close\r\n\r\n" + body;
+    let raw = resp.as_bytes();
+    let mut off = 0usize;
+    let total = raw.len();
+    while({ off < total }) {
+        let mut end = off + 65536usize;
+        if(end > total) { end = total };
+        let mut chunk: Vec<u8> = Vec::with_capacity(end - off);
+        for(off..end) { i => Vec::push(&mut chunk, raw[i]) };
+        match(TcpStream::write(stream, Vec::as_slice(&chunk))) {
+            Ok(n) => if(n == 0usize) { off = total } else { off = off + n },
+            Err(_) => off = total
+        }
+    }
+}
+
+fn qs_json_str(obj: &Json, key: &str) -> String {
+    match(Json::get(obj, key)) {
+        Some(v) => match(Json::as_str(v)) { Some(s) => String::from(s), None => String::new() },
+        None => String::new()
+    }
+}
+
+fn qs_json_u64(obj: &Json, key: &str, fallback: u64) -> u64 {
+    match(Json::get(obj, key)) {
+        Some(v) => match(v) {
+            Json::Number(s) => match(parse_u64_strict(s.as_str())) { Some(n) => n, None => fallback },
+            Json::Text(s) => match(parse_u64_strict(s.as_str())) { Some(n) => n, None => fallback },
+            _ => fallback
+        },
+        None => fallback
+    }
+}
+
+fn qs_json_hex32(obj: &Json, key: &str, fallback: [u8; 32]) -> [u8; 32] {
+    let s = qs_json_str(obj, key);
+    if(s.len() == 0usize) { fallback }
+    else { match(hex_decode_32(s.as_str())) { Some(b) => b, None => fallback } }
+}
 
 fn qs_extract_max_tokens(obj: &Json) -> usize {
     match(Json::get(obj, "max_tokens")) {
@@ -90,6 +174,9 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
     let qwen_eng = qwen_gpu_engine_new(&module);
     let pcs_funcs = load_pcs_gpu_funcs(&module);
     let bb4_pcs_funcs = load_bb4_pcs_gpu_funcs(&module, &pcs_funcs);
+    let fm_funcs = load_fast_matmul_gpu_funcs(&module);
+    let md_funcs = load_multidtype_gpu_funcs(&module);
+    let wpcs_funcs = load_weight_pcs_gpu_funcs(&module);
     let load_ms = (monotonic() - t0) / 1000000i64;
 
     let tcp = match(TcpListener::bind(listen_addr.as_str())) {
@@ -102,9 +189,22 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
     println(("  Model Dir  : " + model_dir.as_str() + " (loaded in " + load_ms + " ms)").as_str());
     println(("  Endpoint   : http://" + listen_addr.as_str() + "/v1/chat/completions").as_str());
     println(("  Audit API  : http://" + listen_addr.as_str() + "/v1/audit-trace").as_str());
+    println(("  Proof API  : http://" + listen_addr.as_str() + "/v1/compact-proof").as_str());
     println("========================================================================");
 
     let mut audit_ring = audit_ring_new();
+    let mut compact_cache: Vec<QwenCompactSessionCache> = Vec::with_capacity(4);
+    let mut compact_cache_cursor = 0usize;
+    let z_dig = blake3(Vec::as_slice(&Vec::new()));
+    let mut cached_wpcs_reg = QwenWeightPcsRegistry {
+        model_id: bytes32_zero(),
+        num_layers: QWEN_LAYERS,
+        layer_wpcs_roots: Vec::filled(QWEN_LAYERS, z_dig),
+        layer_aux_digests: Vec::filled(QWEN_LAYERS, z_dig),
+        lm_head_pcs_root: z_dig,
+        final_norm_digest: z_dig,
+    };
+    let mut cached_layer_ready = Vec::filled(QWEN_LAYERS, false);
     let mut req_seq = 1u64;
 
     while({ true }) {
@@ -113,9 +213,109 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
                 match(ss_read_http(&mut stream)) {
                     HttpReadResult::Request(method, path, body) =>
                         if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
-                            ss_send_json(&mut stream, 200u32, "{\"ok\":true,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"audit_trace\":true,\"streaming\":true}")
+                            ss_send_json(&mut stream, 200u32, "{\"ok\":true,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"audit_trace\":true,\"compact_proof\":true,\"streaming\":true}")
                         } else if(method.as_str() == "POST" and { path.as_str() == "/v1/audit-trace" }) {
                             ss_handle_audit_trace_http(&mut stream, body.as_str(), &audit_ring)
+                        } else if(method.as_str() == "POST" and { path.as_str() == "/v1/compact-proof" }) {
+                            match(Json::parse(body.as_str())) {
+                                Ok(obj) =>
+                                    let req_sid_hex = qs_json_str(&obj, "session_id");
+                                    let req_ssr_hex = qs_json_str(&obj, "session_state_root");
+                                    let mut found_idx: Option<usize> = None;
+                                    for(0..compact_cache.len()) { ci =>
+                                        if((req_sid_hex.len() > 0usize and { compact_cache[ci].session_id_hex.as_str() == req_sid_hex.as_str() })
+                                            or { req_ssr_hex.len() > 0usize and { compact_cache[ci].ssr_hex.as_str() == req_ssr_hex.as_str() } }) {
+                                            found_idx = Some(ci)
+                                        };
+                                    };
+                                    match(found_idx) {
+                                        Some(ci) =>
+                                            let audit_beacon = qs_json_hex32(&obj, "audit_beacon", bytes32_zero());
+                                            let cid          = qs_json_hex32(&obj, "challenge_id", compact_cache[ci].session_id);
+                                            let provider_pk  = qs_json_hex32(&obj, "provider_pk", bytes32_zero());
+                                            let model_id     = qs_json_hex32(&obj, "model_id", bytes32_zero());
+                                            let cell_idx = qs_json_u64(&obj, "cell_idx", 0u64) as u32;
+                                            let k_cells_raw = qs_json_u64(&obj, "k_audit_cells", MAINNET_AUDIT_CELLS_K as u64) as u32;
+                                            let k_cells = if(k_cells_raw == 0u32) { 1u32 }
+                                                else if(k_cells_raw > MAX_AUDIT_CELLS_K) { MAX_AUDIT_CELLS_K }
+                                                else { k_cells_raw };
+                                            let seq_len = compact_cache[ci].state_tree.num_positions;
+                                            let spots = derive_k_audit_spots(&audit_beacon, &cid, QWEN_LAYERS, seq_len, k_cells);
+                                            if((cell_idx as usize) >= spots.len()) {
+                                                ss_send_json(&mut stream, 400u32, "{\"ok\":false,\"error\":\"cell_idx out of range\"}")
+                                            } else {
+                                                let (l_star, t_star) = spots[cell_idx as usize];
+                                                if(not(cached_layer_ready[l_star])) {
+                                                    let sreg = register_qwen_single_layer_pcs_gpu(
+                                                        &ctx, &bb4_pcs_funcs, &wpcs_funcs, &weights, &model_idx, &model_id, l_star
+                                                    );
+                                                    cached_wpcs_reg.layer_wpcs_roots[l_star] = sreg.layer_wpcs_roots[l_star];
+                                                    cached_wpcs_reg.layer_aux_digests[l_star] = sreg.layer_aux_digests[l_star];
+                                                    cached_wpcs_reg.lm_head_pcs_root = sreg.lm_head_pcs_root;
+                                                    cached_wpcs_reg.final_norm_digest = sreg.final_norm_digest;
+                                                    cached_layer_ready[l_star] = true
+                                                };
+                                                cached_wpcs_reg.model_id = model_id;
+                                                let audit_ctx = QwenAuditContext {
+                                                    session_id: compact_cache[ci].session_id,
+                                                    provider_pk: provider_pk,
+                                                    model_id: model_id,
+                                                    loaded_weights_digest: model_id,
+                                                    audit_layer: l_star,
+                                                    audit_pos: t_star,
+                                                    com_kv: compact_cache[ci].state_tree.root,
+                                                    audit_beacon: audit_beacon,
+                                                    round3_l1_beacon: audit_beacon,
+                                                    expected_r2_heads_root: compact_cache[ci].state_tree.root,
+                                                    chunk_commit_digest: cid,
+                                                    io_commit: compact_cache[ci].state_tree.embed_tree_root,
+                                                    claimed_surprisal_millibits: 0u64,
+                                                    claimed_cone_start_t: 0usize,
+                                                };
+                                                let ce = &compact_cache[ci];
+                                                let ce_ft = &ce.full_trace;
+                                                let ce_st = &ce.state_tree;
+                                                let ce_sid_hex = ce.session_id_hex.as_str();
+                                                let ce_ssr_hex = ce.ssr_hex.as_str();
+                                                let ce_emb_hex = hex_32(&ce_st.embed_tree_root);
+                                                let ce_kv_hex = hex_32(&ce_st.kv_layer_tree_root);
+                                                let ce_lt_hex = hex_32(&ce_st.logit_tree_root);
+                                                let tp0 = monotonic();
+                                                let pf = prove_qwen_compact_layer_proof_gpu(
+                                                    &ctx, &bb4_pcs_funcs, &fm_funcs, &md_funcs, &wpcs_funcs,
+                                                    &weights, &model_idx, &cached_wpcs_reg,
+                                                    ce_ft, ce_st,
+                                                    &audit_ctx, ce.out_tok_step_idx, ce.tok_out,
+                                                    MIN_FRI_QUERIES
+                                                );
+                                                let wire = encode_qwen_compact_layer_proof(&pf);
+                                                let prove_ms = (monotonic() - tp0) / 1000000i64;
+                                                let qcl6_hex = qs_hex_encode_bytes(&wire);
+                                                let r_ho_hex = hex_32(&pf.state_proof_cur.leaf.root_h_out.bytes);
+                                                let resp = String::from("{\"ok\":true,\"session_id\":\"") + ce_sid_hex
+                                                    + "\",\"audit_layer\":" + u64_to_decimal_string(l_star as u64).as_str()
+                                                    + ",\"audit_pos\":" + u64_to_decimal_string(t_star as u64).as_str()
+                                                    + ",\"cell_idx\":" + u64_to_decimal_string(cell_idx as u64).as_str()
+                                                    + ",\"seq_len\":" + u64_to_decimal_string(seq_len as u64).as_str()
+                                                    + ",\"out_pos\":" + u64_to_decimal_string(ce.out_pos as u64).as_str()
+                                                    + ",\"tok_out\":" + u64_to_decimal_string(ce.tok_out as u64).as_str()
+                                                    + ",\"prove_ms\":" + u64_to_decimal_string(prove_ms as u64).as_str()
+                                                    + ",\"wire_bytes\":" + u64_to_decimal_string(wire.len() as u64).as_str()
+                                                    + ",\"session_state_root\":\"" + ce_ssr_hex
+                                                    + "\",\"embed_tree_root\":\"" + ce_emb_hex.as_str()
+                                                    + "\",\"kv_layer_tree_root\":\"" + ce_kv_hex.as_str()
+                                                    + "\",\"logit_tree_root\":\"" + ce_lt_hex.as_str()
+                                                    + "\",\"root_h_out\":\"" + r_ho_hex.as_str()
+                                                    + "\",\"qcl6_hex\":\"" + qcl6_hex.as_str() + "\"}";
+                                                println(("[serve-qwen] /v1/compact-proof cell=" + (cell_idx as i64)
+                                                    + " (l*=" + (l_star as i64) + ", t*=" + (t_star as i64)
+                                                    + ") | wire=" + (wire.len() as i64) + " B | " + prove_ms + " ms").as_str());
+                                                qs_send_json_large(&mut stream, 200u32, resp.as_str())
+                                            },
+                                        None => ss_send_json(&mut stream, 404u32, "{\"ok\":false,\"error\":\"Session not found in compact proof cache\"}")
+                                    },
+                                Err(_) => ss_send_json(&mut stream, 400u32, "{\"ok\":false,\"error\":\"Invalid JSON\"}")
+                            }
                         } else if(method.as_str() == "POST" and { path.as_str() == "/v1/chat/completions" }) {
                             match(Json::parse(body.as_str())) {
                                 Ok(obj) =>
@@ -217,6 +417,31 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
 
                                             let inf_ms = (monotonic() - t_inf) / 1000000i64;
                                             println(("[serve-qwen] " + (tok_count as i64) + " tok in " + inf_ms + " ms | surp=" + (surp_mb as i64) + " mb | ssr=" + hex_32(&com_kv).as_str().slice(0, 16)).as_str());
+
+                                            // Cache real Qwen session trace + state_tree in bounded 4-slot ring for `/v1/compact-proof`!
+                                            let c_out_pos = if(gen.full_trace.output_positions.len() > 0usize) {
+                                                gen.full_trace.output_positions[0]
+                                            } else { audit_pos_srv };
+                                            let c_tok_out = if(gen.generated_tokens.len() > 0usize) {
+                                                gen.generated_tokens[0]
+                                            } else { 0u32 };
+                                            let cc_entry = QwenCompactSessionCache {
+                                                session_id_hex: sid_hex.clone(),
+                                                ssr_hex: hex_32(&com_kv),
+                                                session_id: sreq.session_id,
+                                                full_trace: gen.full_trace,
+                                                state_tree: st_tree,
+                                                out_tok_step_idx: 0usize,
+                                                out_pos: c_out_pos,
+                                                tok_out: c_tok_out,
+                                            };
+                                            if(compact_cache.len() < 4usize) {
+                                                Vec::push(&mut compact_cache, cc_entry)
+                                            } else {
+                                                let slot = compact_cache_cursor % 4usize;
+                                                compact_cache[slot] = cc_entry;
+                                                compact_cache_cursor = compact_cache_cursor + 1usize
+                                            };
 
                                             if(sreq.stream) {
                                                 ss_send_sse_headers(&mut stream);
