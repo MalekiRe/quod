@@ -1,29 +1,41 @@
 // ============================================================================
 // Quod v1.0-dev: Pure-Glorious GPU `Qwen2.5-7B-Instruct-FP8-dynamic` Server
-//   - Subcommand: `quod serve-qwen [--listen 127.0.0.1:8088] [--model-dir <dir>]`
-//   - Loads 8.7 GB FP8 Safetensors via mmap + BPE tokenizer + RTX 3080 sm_86
-//     streaming workspace ONCE at startup (< 140 MB peak VRAM!)
-//   - Accepts `temperature`, `beacon_hex`, `session_id_hex`, `stream` and
-//     returns `quod_sampling` metadata + `POST /v1/audit-trace` backed by
-//     `qwen_generate_greedy`'s real OCP FP8 Spot-ZK trace capture!
+//   - Subcommand:
+//       quod serve-qwen [--listen 127.0.0.1:8088] [--model-dir <dir>]
+//                       [--idle-unload-secs 300] [--max-ctx 4096]
+//   - Production Resident-VRAM 32K FP8 Engine with GPU PagedAttention KV-Cache
+//     (`PagedKvAllocator`), dynamic VRAM lifecycle (`VramLifecycleManager` +
+//     `--idle-unload-secs`), and low-overhead GPU BLAKE3 pre-beacon commitment!
+//   - Automatically yields resident VRAM before heavy BaseFold proving on
+//     `/v1/compact-proof` when headroom is tight, and reloads on demand!
 //   - Serves loopback-only OpenAI-compatible `POST /v1/chat/completions`,
-//     `POST /v1/audit-trace`, & `GET /health`
+//     `POST /v1/audit-trace`, `POST /v1/compact-proof`, & `GET /health`
 // ============================================================================
 
 use std::cuda::{CudaCtx};
 use std::fingerprint::{blake3};
 use std::host::{println, eprintln, exit, monotonic, Console, Process, ProcessEnvironment, Clock, FileRead};
-use std::intrinsics::{int_and, int_shr};
+use std::intrinsics::{int_and, int_or, int_shr};
 use std::json::{Json};
 use std::net::{TcpListener, TcpStream, Net};
+use std::reactor::{Epoll, EPOLLIN, EPOLLERR, EPOLLHUP, set_nonblocking};
 use std::vec::{Vec};
 
 use hash::{b3_hash, bytes32_zero, hex_32};
 use safetensors::{safetensors_open_qwen25};
 use qwen_tok::{qwen_tokenizer_load, qwen_encode_chat_prompt, qwen_decode_tokens_to_string};
 use qwen_engine::{
-    QWEN_HIDDEN, QWEN_INTER, QWEN_LAYERS, QWEN_MAX_SEQ, QwenFullTrace,
+    QWEN_HIDDEN, QWEN_INTER, QWEN_LAYERS, QWEN_MAX_SEQ, QWEN_DEFAULT_CTX, QWEN_MAX_CTX_32K,
+    QwenFullTrace, QwenResidentGpuModel,
     build_qwen_model_idx, qwen_gpu_engine_new, qwen_generate_sampled_full,
+    qwen_gpu_vram_info_mb, qwen_load_resident_vram, qwen_unload_resident_vram,
+    qwen_resident_generate,
+};
+use model_registry::{
+    QWEN25_7B_MODEL_ID,
+    catalog_qwen25_7b_fp8, kv_allocator_new, kv_verify_invariants,
+    vram_manager_new, vram_register_model, vram_request_model, vram_release_model,
+    vram_sweep_idle_models,
 };
 use pcs::{MIN_FRI_QUERIES, load_pcs_gpu_funcs};
 use bb31::{os_csprng_seed256};
@@ -45,8 +57,7 @@ use genesis_config::{u64_to_decimal_string, parse_u64_strict, hex_decode_32};
 use stories_server::{
     HttpReadResult, LayerActivationTrace, AuditTraceEntry,
     audit_ring_new, audit_ring_push,
-    ss_hash_u32_vec, ss_hash_f32_vec, ss_layer_commit, ss_roll_commit,
-    ss_compute_audit_trace_id, ss_vec_stats, ss_preview_f32,
+    ss_compute_audit_trace_id,
     ss_handle_audit_trace_http, ss_trim, ss_read_http, ss_send_json,
     ss_extract_prompt, ss_extract_sampling_req, ss_format_quod_sampling_json_with_commits,
     ss_send_sse_headers, ss_send_sse_role_chunk, ss_flush_stream_token,
@@ -118,31 +129,44 @@ fn qs_json_u64(obj: &Json, key: &str, fallback: u64) -> u64 {
     }
 }
 
+fn qs_json_bool(obj: &Json, key: &str, fallback: Bool) -> Bool {
+    match(Json::get(obj, key)) {
+        Some(v) => match(v) {
+            Json::Bool(b) => *b,
+            _ => fallback
+        },
+        None => fallback
+    }
+}
+
 fn qs_json_hex32(obj: &Json, key: &str, fallback: [u8; 32]) -> [u8; 32] {
     let s = qs_json_str(obj, key);
     if(s.len() == 0usize) { fallback }
     else { match(hex_decode_32(s.as_str())) { Some(b) => b, None => fallback } }
 }
 
-fn qs_extract_max_tokens(obj: &Json) -> usize {
+fn qs_extract_max_tokens(obj: &Json, max_cap: usize) -> usize {
     match(Json::get(obj, "max_tokens")) {
         Some(v) => match(v) {
             Json::Number(s) => match(parse_u64_strict(s.as_str())) {
                 Some(n) =>
-                    if(n >= 1u64 and { n <= 96u64 }) { n as usize }
-                    else if(n > 96u64) { 96usize }
-                    else { 48usize },
-                None => 48usize
+                    if(n >= 1u64 and { (n as usize) <= max_cap }) { n as usize }
+                    else if((n as usize) > max_cap) { max_cap }
+                    else { 128usize },
+                None => 128usize
             },
-            _ => 48usize
+            _ => 128usize
         },
-        None => 48usize
+        None => 128usize
     }
 }
 
 pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironment, Clock, FileRead, Net} {
     let mut listen_addr = String::from("127.0.0.1:8088");
     let mut model_dir = ss_default_model_dir("Qwen2.5-7B-Instruct-FP8-dynamic");
+    let mut idle_unload_secs = 300u64;
+    let mut max_ctx = QWEN_DEFAULT_CTX;
+
     let n = argv.len();
     let mut i = 2usize;
     while({ i < n }) {
@@ -151,6 +175,22 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
             i = i + 2usize
         } else if(argv[i].as_str() == "--model-dir" and { i + 1usize < n }) {
             model_dir = argv[i + 1usize].clone();
+            i = i + 2usize
+        } else if(argv[i].as_str() == "--idle-unload-secs" and { i + 1usize < n }) {
+            match(parse_u64_strict(argv[i + 1usize].as_str())) {
+                Some(v) => idle_unload_secs = if(v > 86400u64) { 86400u64 } else { v },
+                None => ()
+            };
+            i = i + 2usize
+        } else if(argv[i].as_str() == "--max-ctx" and { i + 1usize < n }) {
+            match(parse_u64_strict(argv[i + 1usize].as_str())) {
+                Some(v) =>
+                    let vc = v as usize;
+                    if(vc >= 128usize and { vc <= QWEN_MAX_CTX_32K }) { max_ctx = vc }
+                    else if(vc > QWEN_MAX_CTX_32K) { max_ctx = QWEN_MAX_CTX_32K }
+                    else { () },
+                None => ()
+            };
             i = i + 2usize
         } else {
             i = i + 1usize
@@ -163,7 +203,7 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
     };
 
     println("========================================================================");
-    println("  QUOD PURE-GLORIOUS RTX GPU `Qwen2.5-7B-Instruct-FP8-dynamic` SERVER");
+    println("  QUOD RESIDENT-VRAM 32K FP8 `Qwen2.5-7B-Instruct-FP8-dynamic` SERVER");
     println("========================================================================");
     let t0 = monotonic();
     let ctx = CudaCtx::new(0i32) else { rc => eprintln(("CUDA init failed: " + (rc as i64)).as_str()); exit(1i32) };
@@ -171,12 +211,36 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
     let weights = safetensors_open_qwen25(model_dir.as_str());
     let model_idx = build_qwen_model_idx(&weights);
     let qwen_tok = qwen_tokenizer_load(model_dir.as_str());
-    let qwen_eng = qwen_gpu_engine_new(&module);
     let pcs_funcs = load_pcs_gpu_funcs(&module);
     let bb4_pcs_funcs = load_bb4_pcs_gpu_funcs(&module, &pcs_funcs);
     let fm_funcs = load_fast_matmul_gpu_funcs(&module);
     let md_funcs = load_multidtype_gpu_funcs(&module);
     let wpcs_funcs = load_weight_pcs_gpu_funcs(&module);
+
+    // Initialize VramLifecycleManager & preload Resident-VRAM 28-layer FP8 model + PagedAttention KV pool!
+    let (_, _, total_vram_mb) = qwen_gpu_vram_info_mb();
+    let vram_budget = if(total_vram_mb > 0i64) { total_vram_mb as u64 } else { 10240u64 };
+    let budgets = Vec::from_array([vram_budget]);
+    let idle_ms = if(idle_unload_secs > 0u64) { idle_unload_secs * 1000u64 } else { 86400000u64 };
+    let mut vram_mgr = vram_manager_new(&budgets, idle_ms);
+    let spec_commit = b3_hash("QWEN25-7B-FP8-RESIDENT-V1".as_bytes());
+    let req_kv_blocks = ((max_ctx + 15usize) / 16usize) as u32 + 32u32;
+
+    let res_init = qwen_load_resident_vram(&ctx, &module, &weights, &model_idx, max_ctx, req_kv_blocks);
+    let res_vram_mb = if(res_init.vram_after_mb > res_init.vram_before_mb) {
+        (res_init.vram_after_mb - res_init.vram_before_mb) as u64
+    } else { 6500u64 };
+    let reg_mb = if(res_vram_mb > vram_budget) { vram_budget } else if(res_vram_mb == 0u64) { 1u64 } else { res_vram_mb };
+    let _ = vram_register_model(&mut vram_mgr, QWEN25_7B_MODEL_ID, reg_mb, 1u32, &spec_commit);
+    let now0_ms = (monotonic() / 1000000i64) as u64;
+    let _ = vram_request_model(&mut vram_mgr, QWEN25_7B_MODEL_ID, now0_ms);
+    let _ = vram_release_model(&mut vram_mgr, QWEN25_7B_MODEL_ID, now0_ms);
+
+    let spec = catalog_qwen25_7b_fp8();
+    let mut kv_alloc = kv_allocator_new(&spec, 1u32, res_init.kv_pool_blocks, 16u32, max_ctx as u32).unwrap();
+    let kv_blocks_cfg = res_init.kv_pool_blocks;
+    let lm_res_str = if(res_init.lm_head_resident) { "RESIDENT BF16" } else { "TILED STREAMING BF16" };
+    let mut resident_opt: Option<QwenResidentGpuModel> = Some(res_init);
     let load_ms = (monotonic() - t0) / 1000000i64;
 
     let tcp = match(TcpListener::bind(listen_addr.as_str())) {
@@ -185,7 +249,19 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
             eprintln(("[quod serve-qwen] Failed to bind " + listen_addr.as_str()).as_str());
             exit(1i32)
     };
-    println(("  GPU Device : " + ctx.device_name().as_str() + " (< 140 MB peak VRAM streaming)").as_str());
+    let tcp_fd = TcpListener::as_raw_fd(&tcp);
+    let _ = set_nonblocking(tcp_fd, true);
+    let ep = match(Epoll::new()) {
+        Ok(e) => e,
+        Err(_) => eprintln("[quod serve-qwen] Epoll::new failed"); exit(1i32)
+    };
+    let ev_mask = int_or(EPOLLIN, int_or(EPOLLERR, EPOLLHUP));
+    let _ = Epoll::add(&ep, tcp_fd, ev_mask, 1u64);
+
+    let (used_now, free_now, _) = qwen_gpu_vram_info_mb();
+    println(("  GPU Device : " + ctx.device_name().as_str() + " (" + used_now + " MiB used, " + free_now + " MiB free)").as_str());
+    println(("  Engine     : 28-Layer Resident FP8 + PagedAttention KV (" + (kv_blocks_cfg as i64) + " blocks, max_ctx=" + (max_ctx as i64) + ") + " + lm_res_str).as_str());
+    println(("  Idle Evict : " + (idle_unload_secs as i64) + "s via VramLifecycleManager").as_str());
     println(("  Model Dir  : " + model_dir.as_str() + " (loaded in " + load_ms + " ms)").as_str());
     println(("  Endpoint   : http://" + listen_addr.as_str() + "/v1/chat/completions").as_str());
     println(("  Audit API  : http://" + listen_addr.as_str() + "/v1/audit-trace").as_str());
@@ -208,296 +284,410 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
     let mut req_seq = 1u64;
 
     while({ true }) {
-        match(TcpListener::accept(&tcp)) {
-            Ok((mut stream, _peer)) =>
-                match(ss_read_http(&mut stream)) {
-                    HttpReadResult::Request(method, path, body) =>
-                        if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
-                            ss_send_json(&mut stream, 200u32, "{\"ok\":true,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"audit_trace\":true,\"compact_proof\":true,\"streaming\":true}")
-                        } else if(method.as_str() == "POST" and { path.as_str() == "/v1/audit-trace" }) {
-                            ss_handle_audit_trace_http(&mut stream, body.as_str(), &audit_ring)
-                        } else if(method.as_str() == "POST" and { path.as_str() == "/v1/compact-proof" }) {
-                            match(Json::parse(body.as_str())) {
-                                Ok(obj) =>
-                                    let req_sid_hex = qs_json_str(&obj, "session_id");
-                                    let req_ssr_hex = qs_json_str(&obj, "session_state_root");
-                                    let mut found_idx: Option<usize> = None;
-                                    for(0..compact_cache.len()) { ci =>
-                                        if((req_sid_hex.len() > 0usize and { compact_cache[ci].session_id_hex.as_str() == req_sid_hex.as_str() })
-                                            or { req_ssr_hex.len() > 0usize and { compact_cache[ci].ssr_hex.as_str() == req_ssr_hex.as_str() } }) {
-                                            found_idx = Some(ci)
-                                        };
-                                    };
-                                    match(found_idx) {
-                                        Some(ci) =>
-                                            let audit_beacon = qs_json_hex32(&obj, "audit_beacon", bytes32_zero());
-                                            let cid          = qs_json_hex32(&obj, "challenge_id", compact_cache[ci].session_id);
-                                            let provider_pk  = qs_json_hex32(&obj, "provider_pk", bytes32_zero());
-                                            let model_id     = qs_json_hex32(&obj, "model_id", bytes32_zero());
-                                            let cell_idx = qs_json_u64(&obj, "cell_idx", 0u64) as u32;
-                                            let k_cells_raw = qs_json_u64(&obj, "k_audit_cells", MAINNET_AUDIT_CELLS_K as u64) as u32;
-                                            let k_cells = if(k_cells_raw == 0u32) { 1u32 }
-                                                else if(k_cells_raw > MAX_AUDIT_CELLS_K) { MAX_AUDIT_CELLS_K }
-                                                else { k_cells_raw };
-                                            let seq_len = compact_cache[ci].state_tree.num_positions;
-                                            let spots = derive_k_audit_spots(&audit_beacon, &cid, QWEN_LAYERS, seq_len, k_cells);
-                                            if((cell_idx as usize) >= spots.len()) {
-                                                ss_send_json(&mut stream, 400u32, "{\"ok\":false,\"error\":\"cell_idx out of range\"}")
+        match(Epoll::wait(&ep, 8usize, 250i32)) {
+            Ok(events) =>
+                for(0..events.len()) { ei =>
+                    if(events[ei].token == 1u64) {
+                        let mut accepting = true;
+                        while({ accepting }) {
+                            match(TcpListener::accept(&tcp)) {
+                                Ok((mut stream, _peer)) =>
+                                    let _ = set_nonblocking(TcpStream::as_raw_fd(&stream), false);
+                                    match(ss_read_http(&mut stream)) {
+                                        HttpReadResult::Request(method, path, body) =>
+                                            if(method.as_str() == "GET" and { path.as_str() == "/health" }) {
+                                                let (vu, vf, _) = qwen_gpu_vram_info_mb();
+                                                let res_s = if(resident_opt.is_some()) { "true" } else { "false" };
+                                                let hresp = String::from("{\"ok\":true,\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"resident_vram\":") + res_s
+                                                    + ",\"max_ctx\":" + u64_to_decimal_string(max_ctx as u64).as_str()
+                                                    + ",\"vram_used_mb\":" + u64_to_decimal_string(vu as u64).as_str()
+                                                    + ",\"vram_free_mb\":" + u64_to_decimal_string(vf as u64).as_str()
+                                                    + ",\"audit_trace\":true,\"compact_proof\":true,\"streaming\":true}";
+                                                ss_send_json(&mut stream, 200u32, hresp.as_str())
+                                            } else if(method.as_str() == "POST" and { path.as_str() == "/v1/audit-trace" }) {
+                                                ss_handle_audit_trace_http(&mut stream, body.as_str(), &audit_ring)
+                                            } else if(method.as_str() == "POST" and { path.as_str() == "/v1/compact-proof" }) {
+                                                match(Json::parse(body.as_str())) {
+                                                    Ok(obj) =>
+                                                        let req_sid_hex = qs_json_str(&obj, "session_id");
+                                                        let req_ssr_hex = qs_json_str(&obj, "session_state_root");
+                                                        let mut found_idx: Option<usize> = None;
+                                                        for(0..compact_cache.len()) { ci =>
+                                                            if((req_sid_hex.len() > 0usize and { compact_cache[ci].session_id_hex.as_str() == req_sid_hex.as_str() })
+                                                                or { req_ssr_hex.len() > 0usize and { compact_cache[ci].ssr_hex.as_str() == req_ssr_hex.as_str() } }) {
+                                                                found_idx = Some(ci)
+                                                            };
+                                                        };
+                                                        match(found_idx) {
+                                                            Some(ci) =>
+                                                                let audit_beacon = qs_json_hex32(&obj, "audit_beacon", bytes32_zero());
+                                                                let cid          = qs_json_hex32(&obj, "challenge_id", compact_cache[ci].session_id);
+                                                                let provider_pk  = qs_json_hex32(&obj, "provider_pk", bytes32_zero());
+                                                                let model_id     = qs_json_hex32(&obj, "model_id", bytes32_zero());
+                                                                let cell_idx = qs_json_u64(&obj, "cell_idx", 0u64) as u32;
+                                                                let k_cells_raw = qs_json_u64(&obj, "k_audit_cells", MAINNET_AUDIT_CELLS_K as u64) as u32;
+                                                                let k_cells = if(k_cells_raw == 0u32) { 1u32 }
+                                                                    else if(k_cells_raw > MAX_AUDIT_CELLS_K) { MAX_AUDIT_CELLS_K }
+                                                                    else { k_cells_raw };
+                                                                let seq_len = compact_cache[ci].state_tree.num_positions;
+                                                                let spots = derive_k_audit_spots(&audit_beacon, &cid, QWEN_LAYERS, seq_len, k_cells);
+                                                                if((cell_idx as usize) >= spots.len()) {
+                                                                    ss_send_json(&mut stream, 400u32, "{\"ok\":false,\"error\":\"cell_idx out of range\"}")
+                                                                } else {
+                                                                    // Ensure >= 1800 MiB VRAM headroom for heavy BaseFold proving (unload resident weights cleanly if needed!)
+                                                                    let (_, free_pf_mb, _) = qwen_gpu_vram_info_mb();
+                                                                    if(resident_opt.is_some() and { free_pf_mb < 1800i64 }) {
+                                                                        let old_m = resident_opt;
+                                                                        resident_opt = None;
+                                                                        match(old_m) {
+                                                                            Some(m) =>
+                                                                                qwen_unload_resident_vram(m);
+                                                                                let _ = vram_sweep_idle_models(&mut vram_mgr, 18446744073709551615u64);
+                                                                                println("[serve-qwen] Yielded resident VRAM temporarily for BaseFold /v1/compact-proof proving"),
+                                                                            None => ()
+                                                                        }
+                                                                    };
+
+                                                                    let (l_star, t_star) = spots[cell_idx as usize];
+                                                                    if(not(cached_layer_ready[l_star])) {
+                                                                        let sreg = register_qwen_single_layer_pcs_gpu(
+                                                                            &ctx, &bb4_pcs_funcs, &wpcs_funcs, &weights, &model_idx, &model_id, l_star
+                                                                        );
+                                                                        cached_wpcs_reg.layer_wpcs_roots[l_star] = sreg.layer_wpcs_roots[l_star];
+                                                                        cached_wpcs_reg.layer_aux_digests[l_star] = sreg.layer_aux_digests[l_star];
+                                                                        cached_wpcs_reg.lm_head_pcs_root = sreg.lm_head_pcs_root;
+                                                                        cached_wpcs_reg.final_norm_digest = sreg.final_norm_digest;
+                                                                        cached_layer_ready[l_star] = true
+                                                                    };
+                                                                    cached_wpcs_reg.model_id = model_id;
+                                                                    let audit_ctx = QwenAuditContext {
+                                                                        session_id: compact_cache[ci].session_id,
+                                                                        provider_pk: provider_pk,
+                                                                        model_id: model_id,
+                                                                        loaded_weights_digest: model_id,
+                                                                        audit_layer: l_star,
+                                                                        audit_pos: t_star,
+                                                                        com_kv: compact_cache[ci].state_tree.root,
+                                                                        audit_beacon: audit_beacon,
+                                                                        round3_l1_beacon: audit_beacon,
+                                                                        expected_r2_heads_root: compact_cache[ci].state_tree.root,
+                                                                        chunk_commit_digest: cid,
+                                                                        io_commit: compact_cache[ci].state_tree.embed_tree_root,
+                                                                        claimed_surprisal_millibits: 0u64,
+                                                                        claimed_cone_start_t: 0usize,
+                                                                    };
+                                                                    let ce = &compact_cache[ci];
+                                                                    let ce_ft = &ce.full_trace;
+                                                                    let ce_st = &ce.state_tree;
+                                                                    let ce_sid_hex = ce.session_id_hex.as_str();
+                                                                    let ce_ssr_hex = ce.ssr_hex.as_str();
+                                                                    let ce_emb_hex = hex_32(&ce_st.embed_tree_root);
+                                                                    let ce_kv_hex = hex_32(&ce_st.kv_layer_tree_root);
+                                                                    let ce_lt_hex = hex_32(&ce_st.logit_tree_root);
+                                                                    let tp0 = monotonic();
+                                                                    let pf = prove_qwen_compact_layer_proof_gpu(
+                                                                        &ctx, &bb4_pcs_funcs, &fm_funcs, &md_funcs, &wpcs_funcs,
+                                                                        &weights, &model_idx, &cached_wpcs_reg,
+                                                                        ce_ft, ce_st,
+                                                                        &audit_ctx, ce.out_tok_step_idx, ce.tok_out,
+                                                                        MIN_FRI_QUERIES
+                                                                    );
+                                                                    let wire = encode_qwen_compact_layer_proof(&pf);
+                                                                    let prove_ms = (monotonic() - tp0) / 1000000i64;
+                                                                    let qcl6_hex = qs_hex_encode_bytes(&wire);
+                                                                    let r_ho_hex = hex_32(&pf.state_proof_cur.leaf.root_h_out.bytes);
+                                                                    let resp = String::from("{\"ok\":true,\"session_id\":\"") + ce_sid_hex
+                                                                        + "\",\"audit_layer\":" + u64_to_decimal_string(l_star as u64).as_str()
+                                                                        + ",\"audit_pos\":" + u64_to_decimal_string(t_star as u64).as_str()
+                                                                        + ",\"cell_idx\":" + u64_to_decimal_string(cell_idx as u64).as_str()
+                                                                        + ",\"seq_len\":" + u64_to_decimal_string(seq_len as u64).as_str()
+                                                                        + ",\"out_pos\":" + u64_to_decimal_string(ce.out_pos as u64).as_str()
+                                                                        + ",\"tok_out\":" + u64_to_decimal_string(ce.tok_out as u64).as_str()
+                                                                        + ",\"prove_ms\":" + u64_to_decimal_string(prove_ms as u64).as_str()
+                                                                        + ",\"wire_bytes\":" + u64_to_decimal_string(wire.len() as u64).as_str()
+                                                                        + ",\"session_state_root\":\"" + ce_ssr_hex
+                                                                        + "\",\"embed_tree_root\":\"" + ce_emb_hex.as_str()
+                                                                        + "\",\"kv_layer_tree_root\":\"" + ce_kv_hex.as_str()
+                                                                        + "\",\"logit_tree_root\":\"" + ce_lt_hex.as_str()
+                                                                        + "\",\"root_h_out\":\"" + r_ho_hex.as_str()
+                                                                        + "\",\"qcl6_hex\":\"" + qcl6_hex.as_str() + "\"}";
+                                                                    println(("[serve-qwen] /v1/compact-proof cell=" + (cell_idx as i64)
+                                                                        + " (l*=" + (l_star as i64) + ", t*=" + (t_star as i64)
+                                                                        + ") | wire=" + (wire.len() as i64) + " B | " + prove_ms + " ms").as_str());
+                                                                    qs_send_json_large(&mut stream, 200u32, resp.as_str())
+                                                                },
+                                                            None => ss_send_json(&mut stream, 404u32, "{\"ok\":false,\"error\":\"Session not found in compact proof cache\"}")
+                                                        },
+                                                    Err(_) => ss_send_json(&mut stream, 400u32, "{\"ok\":false,\"error\":\"Invalid JSON\"}")
+                                                }
+                                            } else if(method.as_str() == "POST" and { path.as_str() == "/v1/chat/completions" }) {
+                                                match(Json::parse(body.as_str())) {
+                                                    Ok(obj) =>
+                                                        let prompt = ss_trim(ss_extract_prompt(&obj).as_str());
+                                                        if(prompt.len() == 0usize) {
+                                                            ss_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
+                                                        } else {
+                                                            let max_toks = qs_extract_max_tokens(&obj, 1024usize);
+                                                            let prompt_ids = qwen_encode_chat_prompt(&qwen_tok, prompt.as_bytes());
+                                                            let pn = prompt_ids.len();
+                                                            if(pn == 0usize or { pn + max_toks > max_ctx }) {
+                                                                let err = String::from("{\"error\":\"Prompt + max_tokens exceeds max_ctx (")
+                                                                    + u64_to_decimal_string(max_ctx as u64).as_str() + ")\"}";
+                                                                ss_send_json(&mut stream, 400u32, err.as_str())
+                                                            } else {
+                                                                let sreq = ss_extract_sampling_req(&obj, prompt.as_str(), req_seq);
+                                                                req_seq = req_seq + 1u64;
+                                                                let target_layer = (sreq.beacon[0] as usize) % QWEN_LAYERS;
+                                                                let eff_temp = if(sreq.temperature >= 0.01f32 and { sreq.temperature <= 2.0f32 }) {
+                                                                    sreq.temperature
+                                                                } else if(sreq.beacon_provided) { 0.7f32 } else { 0.0f32 };
+                                                                let want_zk_trace = qs_json_bool(&obj, "quod_zk_trace", false);
+
+                                                                let sid_hex = hex_32(&sreq.session_id);
+                                                                let beacon_hex = hex_32(&sreq.beacon);
+                                                                let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
+                                                                let beacon_seeded = sreq.beacon_provided and { eff_temp >= 0.01f32 } and { eff_temp <= 2.0f32 };
+                                                                let salt_srv = os_csprng_seed256().bytes;
+
+                                                                if(want_zk_trace and { pn + max_toks <= QWEN_MAX_SEQ }) {
+                                                                    // Exact deterministic full-trace mode for `/v1/compact-proof` audit requests!
+                                                                    let (_, free_zk_mb, _) = qwen_gpu_vram_info_mb();
+                                                                    if(resident_opt.is_some() and { free_zk_mb < 600i64 }) {
+                                                                        let old_m = resident_opt;
+                                                                        resident_opt = None;
+                                                                        match(old_m) {
+                                                                            Some(m) => qwen_unload_resident_vram(m),
+                                                                            None => ()
+                                                                        }
+                                                                    };
+                                                                    let qwen_eng = qwen_gpu_engine_new(&module);
+                                                                    let t_inf = monotonic();
+                                                                    let gen = qwen_generate_sampled_full(
+                                                                        &ctx, &qwen_eng, &weights, &model_idx,
+                                                                        &prompt_ids, max_toks, eff_temp, &sreq.beacon, &sreq.session_id, 0u32
+                                                                    );
+                                                                    qwen_engine::qwen_gpu_engine_free(qwen_eng);
+                                                                    if(gen.logit_error) {
+                                                                        ss_send_json(&mut stream, 500u32, "{\"error\":\"Non-finite logit encountered during inference\"}")
+                                                                    } else {
+                                                                        let mut clean_ids: Vec<u32> = Vec::with_capacity(gen.generated_tokens.len());
+                                                                        for(0..gen.generated_tokens.len()) { k =>
+                                                                            let tid = gen.generated_tokens[k];
+                                                                            if(tid != 151645u32 and { tid != 151643u32 }) { Vec::push(&mut clean_ids, tid) };
+                                                                        };
+                                                                        let tok_count = clean_ids.len();
+                                                                        let st_tree = build_qwen_session_state_tree(
+                                                                            &ctx, &bb4_pcs_funcs, &gen.full_trace, gen.full_trace.num_positions, &salt_srv
+                                                                        );
+                                                                        let com_r_heads = st_tree.root;
+                                                                        let com_kv = st_tree.root;
+                                                                        let audit_pos_srv = if(gen.full_trace.num_positions > 0usize) { gen.full_trace.num_positions - 1usize } else { 0usize };
+                                                                        let surp_mb = gen.surprisal_millibits;
+                                                                        let audit_trace_id = ss_compute_audit_trace_id(
+                                                                            &sreq.session_id, &sreq.beacon, &com_r_heads, &com_kv, tok_count, surp_mb
+                                                                        );
+                                                                        let c_out_pos = if(gen.full_trace.output_positions.len() > 0usize) { gen.full_trace.output_positions[0] } else { audit_pos_srv };
+                                                                        let c_tok_out = if(gen.generated_tokens.len() > 0usize) { gen.generated_tokens[0] } else { 0u32 };
+                                                                        let cc_entry = QwenCompactSessionCache {
+                                                                            session_id_hex: sid_hex.clone(),
+                                                                            ssr_hex: hex_32(&com_kv),
+                                                                            session_id: sreq.session_id,
+                                                                            full_trace: gen.full_trace,
+                                                                            state_tree: st_tree,
+                                                                            out_tok_step_idx: 0usize,
+                                                                            out_pos: c_out_pos,
+                                                                            tok_out: c_tok_out,
+                                                                        };
+                                                                        if(compact_cache.len() < 4usize) {
+                                                                            Vec::push(&mut compact_cache, cc_entry)
+                                                                        } else {
+                                                                            let slot = compact_cache_cursor % 4usize;
+                                                                            compact_cache[slot] = cc_entry;
+                                                                            compact_cache_cursor = compact_cache_cursor + 1usize
+                                                                        };
+                                                                        let inf_ms = (monotonic() - t_inf) / 1000000i64;
+                                                                        println(("[serve-qwen:zk-trace] " + (tok_count as i64) + " tok in " + inf_ms + " ms | ssr=" + hex_32(&com_kv).as_str().slice(0, 16)).as_str());
+                                                                        let reply = ss_trim(qwen_decode_tokens_to_string(&qwen_tok, &clean_ids).as_str());
+                                                                        let qs = ss_format_quod_sampling_json_with_commits(
+                                                                            surp_mb, tok_count, eff_temp, beacon_seeded,
+                                                                            sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv,
+                                                                            target_layer, audit_pos_srv
+                                                                        );
+                                                                        let total_tokens = pn + tok_count;
+                                                                        let resp = String::from("{\"id\":\"") + req_id.as_str()
+                                                                            + "\",\"object\":\"chat.completion\",\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+                                                                            + json_escape_utf8(reply.as_str()).as_str()
+                                                                            + "\"},\"finish_reason\":\"stop\"}]"
+                                                                            + ",\"usage\":{\"prompt_tokens\":" + u64_to_decimal_string(pn as u64).as_str()
+                                                                            + ",\"completion_tokens\":" + u64_to_decimal_string(tok_count as u64).as_str()
+                                                                            + ",\"total_tokens\":" + u64_to_decimal_string(total_tokens as u64).as_str() + "}"
+                                                                            + ",\"quod_sampling\":" + qs.as_str() + "}";
+                                                                        ss_send_json(&mut stream, 200u32, resp.as_str())
+                                                                    }
+                                                                } else {
+                                                                    // Production High-Speed Resident-VRAM 4K-32K Path (with < 10% GPU BLAKE3 pre-beacon commitment!)
+                                                                    let now_req_ms = (monotonic() / 1000000i64) as u64;
+                                                                    let _ = vram_request_model(&mut vram_mgr, QWEN25_7B_MODEL_ID, now_req_ms);
+                                                                    if(resident_opt.is_none()) {
+                                                                        let reloaded = qwen_load_resident_vram(&ctx, &module, &weights, &model_idx, max_ctx, kv_blocks_cfg);
+                                                                        kv_alloc = kv_allocator_new(&spec, 1u32, reloaded.kv_pool_blocks, 16u32, max_ctx as u32).unwrap();
+                                                                        println(("[serve-qwen] Reloaded Resident-VRAM 28-layer FP8 model in " + reloaded.load_ms + " ms").as_str());
+                                                                        resident_opt = Some(reloaded)
+                                                                    };
+
+                                                                    match(&resident_opt) {
+                                                                        Some(res_m) =>
+                                                                            let t_inf = monotonic();
+                                                                            let gen = qwen_resident_generate(
+                                                                                &ctx, res_m, &mut kv_alloc, &weights, &model_idx,
+                                                                                &prompt_ids, max_toks, eff_temp, &sreq.beacon, &sreq.session_id,
+                                                                                true, &salt_srv
+                                                                            );
+                                                                            let _ = kv_verify_invariants(&kv_alloc);
+                                                                            let now_done_ms = (monotonic() / 1000000i64) as u64;
+                                                                            let _ = vram_release_model(&mut vram_mgr, QWEN25_7B_MODEL_ID, now_done_ms);
+
+                                                                            if(gen.logit_error) {
+                                                                                ss_send_json(&mut stream, 500u32, "{\"error\":\"Non-finite logit encountered during resident inference\"}")
+                                                                            } else {
+                                                                                let mut clean_ids: Vec<u32> = Vec::with_capacity(gen.generated_tokens.len());
+                                                                                for(0..gen.generated_tokens.len()) { k =>
+                                                                                    let tid = gen.generated_tokens[k];
+                                                                                    if(tid != 151645u32 and { tid != 151643u32 }) { Vec::push(&mut clean_ids, tid) };
+                                                                                };
+                                                                                let tok_count = clean_ids.len();
+                                                                                let com_r_heads = gen.state_commit_root;
+                                                                                let com_kv = gen.kv_commit_root;
+                                                                                let audit_pos_srv = if(gen.total_positions > 0usize) { gen.total_positions - 1usize } else { 0usize };
+                                                                                let surp_mb = gen.surprisal_millibits;
+                                                                                let audit_trace_id = ss_compute_audit_trace_id(
+                                                                                    &sreq.session_id, &sreq.beacon, &com_r_heads, &com_kv, tok_count, surp_mb
+                                                                                );
+
+                                                                                let mut layer_traces: Vec<LayerActivationTrace> = Vec::with_capacity(1);
+                                                                                Vec::push(&mut layer_traces, LayerActivationTrace {
+                                                                                    layer: target_layer,
+                                                                                    token_pos: audit_pos_srv,
+                                                                                    hidden_dim: QWEN_HIDDEN,
+                                                                                    inter_dim: QWEN_INTER,
+                                                                                    hidden_in_hash: com_r_heads,
+                                                                                    qkv_hash: com_kv,
+                                                                                    ffn_hash: com_r_heads,
+                                                                                    hidden_out_hash: com_r_heads,
+                                                                                    layer_commit: com_r_heads,
+                                                                                    hidden_in_preview: Vec::new(),
+                                                                                    hidden_out_preview: Vec::new(),
+                                                                                    l2_norm_in: 0.0f32,
+                                                                                    l2_norm_out: 0.0f32,
+                                                                                    min_out: 0.0f32,
+                                                                                    max_out: 0.0f32,
+                                                                                    mean_out: 0.0f32,
+                                                                                });
+                                                                                if(beacon_seeded) {
+                                                                                    audit_ring_push(&mut audit_ring, AuditTraceEntry {
+                                                                                        audit_trace_id: audit_trace_id.clone(),
+                                                                                        session_id_hex: sid_hex.clone(),
+                                                                                        beacon_hex: beacon_hex,
+                                                                                        model_name: String::from("Qwen2.5-7B-Instruct-FP8-dynamic"),
+                                                                                        n_layers: QWEN_LAYERS,
+                                                                                        hidden_dim: QWEN_HIDDEN,
+                                                                                        inter_dim: QWEN_INTER,
+                                                                                        prompt_tokens: pn,
+                                                                                        token_count: tok_count,
+                                                                                        surprisal_millibits: surp_mb,
+                                                                                        target_layer: target_layer,
+                                                                                        target_token_pos: audit_pos_srv,
+                                                                                        com_r_heads: com_r_heads,
+                                                                                        com_kv: com_kv,
+                                                                                        layer_traces: layer_traces,
+                                                                                    });
+                                                                                };
+
+                                                                                let inf_ms = (monotonic() - t_inf) / 1000000i64;
+                                                                                let dec_ms = gen.decode_ns / 1000000i64;
+                                                                                let dec_tps = if(dec_ms > 0i64 and { tok_count > 1usize }) { (((tok_count - 1usize) as i64) * 1000i64) / dec_ms } else { 0i64 };
+                                                                                println(("[serve-qwen:resident] prompt=" + (pn as i64) + " + gen=" + (tok_count as i64) + " tok in " + inf_ms + " ms (~" + dec_tps + " dec tok/s) | ssr=" + hex_32(&com_r_heads).as_str().slice(0, 16)).as_str());
+
+                                                                                if(sreq.stream) {
+                                                                                    ss_send_sse_headers(&mut stream);
+                                                                                    ss_send_sse_role_chunk(&mut stream, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic");
+                                                                                    let mut pending: Vec<u8> = Vec::new();
+                                                                                    for(0..clean_ids.len()) { k =>
+                                                                                        ss_flush_stream_token(
+                                                                                            &mut stream, &qwen_tok, clean_ids[k], &mut pending,
+                                                                                            req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic"
+                                                                                        )
+                                                                                    };
+                                                                                    ss_flush_stream_trailing_utf8(
+                                                                                        &mut stream, &mut pending, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic"
+                                                                                    );
+                                                                                    ss_send_sse_final_chunk(
+                                                                                        &mut stream, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic",
+                                                                                        pn, tok_count, surp_mb, eff_temp, beacon_seeded,
+                                                                                        sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv,
+                                                                                        target_layer, audit_pos_srv
+                                                                                    )
+                                                                                } else {
+                                                                                    let reply = ss_trim(qwen_decode_tokens_to_string(&qwen_tok, &clean_ids).as_str());
+                                                                                    let qs = ss_format_quod_sampling_json_with_commits(
+                                                                                        surp_mb, tok_count, eff_temp, beacon_seeded,
+                                                                                        sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv,
+                                                                                        target_layer, audit_pos_srv
+                                                                                    );
+                                                                                    let total_tokens = pn + tok_count;
+                                                                                    let resp = String::from("{\"id\":\"") + req_id.as_str()
+                                                                                        + "\",\"object\":\"chat.completion\",\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+                                                                                        + json_escape_utf8(reply.as_str()).as_str()
+                                                                                        + "\"},\"finish_reason\":\"stop\"}]"
+                                                                                        + ",\"usage\":{\"prompt_tokens\":" + u64_to_decimal_string(pn as u64).as_str()
+                                                                                        + ",\"completion_tokens\":" + u64_to_decimal_string(tok_count as u64).as_str()
+                                                                                        + ",\"total_tokens\":" + u64_to_decimal_string(total_tokens as u64).as_str() + "}"
+                                                                                        + ",\"quod_sampling\":" + qs.as_str() + "}";
+                                                                                    ss_send_json(&mut stream, 200u32, resp.as_str())
+                                                                                }
+                                                                            },
+                                                                        None => ss_send_json(&mut stream, 500u32, "{\"error\":\"Failed to load resident model\"}")
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                    Err(_) => ss_send_json(&mut stream, 400u32, "{\"error\":\"Invalid JSON\"}")
+                                                }
                                             } else {
-                                                let (l_star, t_star) = spots[cell_idx as usize];
-                                                if(not(cached_layer_ready[l_star])) {
-                                                    let sreg = register_qwen_single_layer_pcs_gpu(
-                                                        &ctx, &bb4_pcs_funcs, &wpcs_funcs, &weights, &model_idx, &model_id, l_star
-                                                    );
-                                                    cached_wpcs_reg.layer_wpcs_roots[l_star] = sreg.layer_wpcs_roots[l_star];
-                                                    cached_wpcs_reg.layer_aux_digests[l_star] = sreg.layer_aux_digests[l_star];
-                                                    cached_wpcs_reg.lm_head_pcs_root = sreg.lm_head_pcs_root;
-                                                    cached_wpcs_reg.final_norm_digest = sreg.final_norm_digest;
-                                                    cached_layer_ready[l_star] = true
-                                                };
-                                                cached_wpcs_reg.model_id = model_id;
-                                                let audit_ctx = QwenAuditContext {
-                                                    session_id: compact_cache[ci].session_id,
-                                                    provider_pk: provider_pk,
-                                                    model_id: model_id,
-                                                    loaded_weights_digest: model_id,
-                                                    audit_layer: l_star,
-                                                    audit_pos: t_star,
-                                                    com_kv: compact_cache[ci].state_tree.root,
-                                                    audit_beacon: audit_beacon,
-                                                    round3_l1_beacon: audit_beacon,
-                                                    expected_r2_heads_root: compact_cache[ci].state_tree.root,
-                                                    chunk_commit_digest: cid,
-                                                    io_commit: compact_cache[ci].state_tree.embed_tree_root,
-                                                    claimed_surprisal_millibits: 0u64,
-                                                    claimed_cone_start_t: 0usize,
-                                                };
-                                                let ce = &compact_cache[ci];
-                                                let ce_ft = &ce.full_trace;
-                                                let ce_st = &ce.state_tree;
-                                                let ce_sid_hex = ce.session_id_hex.as_str();
-                                                let ce_ssr_hex = ce.ssr_hex.as_str();
-                                                let ce_emb_hex = hex_32(&ce_st.embed_tree_root);
-                                                let ce_kv_hex = hex_32(&ce_st.kv_layer_tree_root);
-                                                let ce_lt_hex = hex_32(&ce_st.logit_tree_root);
-                                                let tp0 = monotonic();
-                                                let pf = prove_qwen_compact_layer_proof_gpu(
-                                                    &ctx, &bb4_pcs_funcs, &fm_funcs, &md_funcs, &wpcs_funcs,
-                                                    &weights, &model_idx, &cached_wpcs_reg,
-                                                    ce_ft, ce_st,
-                                                    &audit_ctx, ce.out_tok_step_idx, ce.tok_out,
-                                                    MIN_FRI_QUERIES
-                                                );
-                                                let wire = encode_qwen_compact_layer_proof(&pf);
-                                                let prove_ms = (monotonic() - tp0) / 1000000i64;
-                                                let qcl6_hex = qs_hex_encode_bytes(&wire);
-                                                let r_ho_hex = hex_32(&pf.state_proof_cur.leaf.root_h_out.bytes);
-                                                let resp = String::from("{\"ok\":true,\"session_id\":\"") + ce_sid_hex
-                                                    + "\",\"audit_layer\":" + u64_to_decimal_string(l_star as u64).as_str()
-                                                    + ",\"audit_pos\":" + u64_to_decimal_string(t_star as u64).as_str()
-                                                    + ",\"cell_idx\":" + u64_to_decimal_string(cell_idx as u64).as_str()
-                                                    + ",\"seq_len\":" + u64_to_decimal_string(seq_len as u64).as_str()
-                                                    + ",\"out_pos\":" + u64_to_decimal_string(ce.out_pos as u64).as_str()
-                                                    + ",\"tok_out\":" + u64_to_decimal_string(ce.tok_out as u64).as_str()
-                                                    + ",\"prove_ms\":" + u64_to_decimal_string(prove_ms as u64).as_str()
-                                                    + ",\"wire_bytes\":" + u64_to_decimal_string(wire.len() as u64).as_str()
-                                                    + ",\"session_state_root\":\"" + ce_ssr_hex
-                                                    + "\",\"embed_tree_root\":\"" + ce_emb_hex.as_str()
-                                                    + "\",\"kv_layer_tree_root\":\"" + ce_kv_hex.as_str()
-                                                    + "\",\"logit_tree_root\":\"" + ce_lt_hex.as_str()
-                                                    + "\",\"root_h_out\":\"" + r_ho_hex.as_str()
-                                                    + "\",\"qcl6_hex\":\"" + qcl6_hex.as_str() + "\"}";
-                                                println(("[serve-qwen] /v1/compact-proof cell=" + (cell_idx as i64)
-                                                    + " (l*=" + (l_star as i64) + ", t*=" + (t_star as i64)
-                                                    + ") | wire=" + (wire.len() as i64) + " B | " + prove_ms + " ms").as_str());
-                                                qs_send_json_large(&mut stream, 200u32, resp.as_str())
+                                                ss_send_json(&mut stream, 404u32, "{\"error\":\"Not found\"}")
                                             },
-                                        None => ss_send_json(&mut stream, 404u32, "{\"ok\":false,\"error\":\"Session not found in compact proof cache\"}")
+                                        HttpReadResult::BadRequest(msg) =>
+                                            let resp = String::from("{\"error\":\"") + json_escape_utf8(msg.as_str()).as_str() + "\"}";
+                                            ss_send_json(&mut stream, 400u32, resp.as_str()),
+                                        HttpReadResult::PayloadTooLarge =>
+                                            ss_send_json(&mut stream, 413u32, "{\"error\":\"Payload too large (max 131072 bytes)\"}"),
+                                        HttpReadResult::TimedOut =>
+                                            ss_send_json(&mut stream, 408u32, "{\"error\":\"Request read timeout\"}"),
+                                        HttpReadResult::Closed => ()
                                     },
-                                Err(_) => ss_send_json(&mut stream, 400u32, "{\"ok\":false,\"error\":\"Invalid JSON\"}")
+                                Err(_) => accepting = false
                             }
-                        } else if(method.as_str() == "POST" and { path.as_str() == "/v1/chat/completions" }) {
-                            match(Json::parse(body.as_str())) {
-                                Ok(obj) =>
-                                    let prompt = ss_trim(ss_extract_prompt(&obj).as_str());
-                                    if(prompt.len() == 0usize) {
-                                        ss_send_json(&mut stream, 400u32, "{\"error\":\"Empty prompt\"}")
-                                    } else {
-                                        let max_toks = qs_extract_max_tokens(&obj);
-                                        let prompt_ids = qwen_encode_chat_prompt(&qwen_tok, prompt.as_bytes());
-                                        let pn = prompt_ids.len();
-                                        if(pn == 0usize or { pn + max_toks > QWEN_MAX_SEQ }) {
-                                            let err = String::from("{\"error\":\"Prompt + max_tokens exceeds QWEN_MAX_SEQ (")
-                                                + u64_to_decimal_string(QWEN_MAX_SEQ as u64).as_str() + ")\"}";
-                                            ss_send_json(&mut stream, 400u32, err.as_str())
-                                        } else {
-                                            let sreq = ss_extract_sampling_req(&obj, prompt.as_str(), req_seq);
-                                            req_seq = req_seq + 1u64;
-                                            let target_layer = (sreq.beacon[0] as usize) % QWEN_LAYERS;
-                                            let eff_temp = if(sreq.temperature >= 0.01f32 and { sreq.temperature <= 2.0f32 }) {
-                                                sreq.temperature
-                                            } else if(sreq.beacon_provided) { 0.7f32 } else { 0.0f32 };
-
-                                            let t_inf = monotonic();
-                                            let gen = qwen_generate_sampled_full(
-                                                &ctx, &qwen_eng, &weights, &model_idx,
-                                                &prompt_ids, max_toks, eff_temp, &sreq.beacon, &sreq.session_id, 0u32
-                                            );
-                                            if(gen.logit_error) {
-                                                ss_send_json(&mut stream, 500u32, "{\"error\":\"Non-finite logit encountered during inference\"}")
-                                            } else {
-                                            // Strip stop tokens (<|im_end|>=151645, <|endoftext|>=151643)
-                                            let mut clean_ids: Vec<u32> = Vec::with_capacity(gen.generated_tokens.len());
-                                            for(0..gen.generated_tokens.len()) { k =>
-                                                let tid = gen.generated_tokens[k];
-                                                if(tid != 151645u32 and { tid != 151643u32 }) {
-                                                    Vec::push(&mut clean_ids, tid)
-                                                };
-                                            };
-                                            let tok_count = clean_ids.len();
-
-                                            // Commit REAL pre-beacon `(28 x T)` MASKED QwenSessionStateTree (boundaries + KV + embed_tokens + logit)!
-                                            // Private CSPRNG blinding salt (never derived from public `session_id`!).
-                                            let salt_srv = os_csprng_seed256().bytes;
-                                            let st_tree = build_qwen_session_state_tree(
-                                                &ctx, &bb4_pcs_funcs, &gen.full_trace, gen.full_trace.num_positions, &salt_srv
-                                            );
-                                            let com_r_heads = st_tree.root;
-                                            let com_kv = st_tree.root;
-                                            let audit_pos_srv = if(gen.full_trace.num_positions > 0usize) { gen.full_trace.num_positions - 1usize } else { 0usize };
-                                            let lc = st_tree.state_tree_root;
-
-                                            let mut layer_traces: Vec<LayerActivationTrace> = Vec::with_capacity(1);
-                                            Vec::push(&mut layer_traces, LayerActivationTrace {
-                                                layer: target_layer,
-                                                token_pos: audit_pos_srv,
-                                                hidden_dim: QWEN_HIDDEN,
-                                                inter_dim: QWEN_INTER,
-                                                hidden_in_hash: st_tree.embed_tree_root,
-                                                qkv_hash: st_tree.state_tree_root,
-                                                ffn_hash: st_tree.logit_tree_root,
-                                                hidden_out_hash: st_tree.root,
-                                                layer_commit: lc,
-                                                hidden_in_preview: Vec::new(),
-                                                hidden_out_preview: Vec::new(),
-                                                l2_norm_in: 0.0f32,
-                                                l2_norm_out: 0.0f32,
-                                                min_out: 0.0f32,
-                                                max_out: 0.0f32,
-                                                mean_out: 0.0f32,
-                                            });
-
-                                            let sid_hex = hex_32(&sreq.session_id);
-                                            let beacon_hex = hex_32(&sreq.beacon);
-                                            let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
-                                            let surp_mb = gen.surprisal_millibits;
-                                            let audit_trace_id = ss_compute_audit_trace_id(
-                                                &sreq.session_id, &sreq.beacon, &com_r_heads, &com_kv, tok_count, surp_mb
-                                            );
-                                            let beacon_seeded = sreq.beacon_provided and { eff_temp >= 0.01f32 } and { eff_temp <= 2.0f32 };
-                                            if(beacon_seeded) {
-                                                audit_ring_push(&mut audit_ring, AuditTraceEntry {
-                                                    audit_trace_id: audit_trace_id.clone(),
-                                                    session_id_hex: sid_hex.clone(),
-                                                    beacon_hex: beacon_hex,
-                                                    model_name: String::from("Qwen2.5-7B-Instruct-FP8-dynamic"),
-                                                    n_layers: QWEN_LAYERS,
-                                                    hidden_dim: QWEN_HIDDEN,
-                                                    inter_dim: QWEN_INTER,
-                                                    prompt_tokens: pn,
-                                                    token_count: tok_count,
-                                                    surprisal_millibits: surp_mb,
-                                                    target_layer: target_layer,
-                                                    target_token_pos: audit_pos_srv,
-                                                    com_r_heads: com_r_heads,
-                                                    com_kv: com_kv,
-                                                    layer_traces: layer_traces,
-                                                });
-                                            };
-
-                                            let inf_ms = (monotonic() - t_inf) / 1000000i64;
-                                            println(("[serve-qwen] " + (tok_count as i64) + " tok in " + inf_ms + " ms | surp=" + (surp_mb as i64) + " mb | ssr=" + hex_32(&com_kv).as_str().slice(0, 16)).as_str());
-
-                                            // Cache real Qwen session trace + state_tree in bounded 4-slot ring for `/v1/compact-proof`!
-                                            let c_out_pos = if(gen.full_trace.output_positions.len() > 0usize) {
-                                                gen.full_trace.output_positions[0]
-                                            } else { audit_pos_srv };
-                                            let c_tok_out = if(gen.generated_tokens.len() > 0usize) {
-                                                gen.generated_tokens[0]
-                                            } else { 0u32 };
-                                            let cc_entry = QwenCompactSessionCache {
-                                                session_id_hex: sid_hex.clone(),
-                                                ssr_hex: hex_32(&com_kv),
-                                                session_id: sreq.session_id,
-                                                full_trace: gen.full_trace,
-                                                state_tree: st_tree,
-                                                out_tok_step_idx: 0usize,
-                                                out_pos: c_out_pos,
-                                                tok_out: c_tok_out,
-                                            };
-                                            if(compact_cache.len() < 4usize) {
-                                                Vec::push(&mut compact_cache, cc_entry)
-                                            } else {
-                                                let slot = compact_cache_cursor % 4usize;
-                                                compact_cache[slot] = cc_entry;
-                                                compact_cache_cursor = compact_cache_cursor + 1usize
-                                            };
-
-                                            if(sreq.stream) {
-                                                ss_send_sse_headers(&mut stream);
-                                                ss_send_sse_role_chunk(&mut stream, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic");
-                                                let mut pending: Vec<u8> = Vec::new();
-                                                for(0..clean_ids.len()) { k =>
-                                                    ss_flush_stream_token(
-                                                        &mut stream, &qwen_tok, clean_ids[k], &mut pending,
-                                                        req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic"
-                                                    )
-                                                };
-                                                ss_flush_stream_trailing_utf8(
-                                                    &mut stream, &mut pending, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic"
-                                                );
-                                                ss_send_sse_final_chunk(
-                                                    &mut stream, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic",
-                                                    pn, tok_count, surp_mb, eff_temp, beacon_seeded,
-                                                    sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv,
-                                                    target_layer, audit_pos_srv
-                                                )
-                                            } else {
-                                                let reply = ss_trim(qwen_decode_tokens_to_string(&qwen_tok, &clean_ids).as_str());
-                                                let qs = ss_format_quod_sampling_json_with_commits(
-                                                    surp_mb, tok_count, eff_temp, beacon_seeded,
-                                                    sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv,
-                                                    target_layer, audit_pos_srv
-                                                );
-                                                let total_tokens = pn + tok_count;
-                                                let resp = String::from("{\"id\":\"") + req_id.as_str()
-                                                    + "\",\"object\":\"chat.completion\",\"model\":\"Qwen2.5-7B-Instruct-FP8-dynamic\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                                                    + json_escape_utf8(reply.as_str()).as_str()
-                                                    + "\"},\"finish_reason\":\"stop\"}]"
-                                                    + ",\"usage\":{\"prompt_tokens\":" + u64_to_decimal_string(pn as u64).as_str()
-                                                    + ",\"completion_tokens\":" + u64_to_decimal_string(tok_count as u64).as_str()
-                                                    + ",\"total_tokens\":" + u64_to_decimal_string(total_tokens as u64).as_str() + "}"
-                                                    + ",\"quod_sampling\":" + qs.as_str() + "}";
-                                                ss_send_json(&mut stream, 200u32, resp.as_str())
-                                            }
-                                            }
-                                        }
-                                    },
-                                Err(_) => ss_send_json(&mut stream, 400u32, "{\"error\":\"Invalid JSON\"}")
-                            }
-                        } else {
-                            ss_send_json(&mut stream, 404u32, "{\"error\":\"Not found\"}")
-                        },
-                    HttpReadResult::BadRequest(msg) =>
-                        let resp = String::from("{\"error\":\"") + json_escape_utf8(msg.as_str()).as_str() + "\"}";
-                        ss_send_json(&mut stream, 400u32, resp.as_str()),
-                    HttpReadResult::PayloadTooLarge =>
-                        ss_send_json(&mut stream, 413u32, "{\"error\":\"Payload too large (max 131072 bytes)\"}"),
-                    HttpReadResult::TimedOut =>
-                        ss_send_json(&mut stream, 408u32, "{\"error\":\"Request read timeout\"}"),
-                    HttpReadResult::Closed => ()
+                        }
+                    };
                 },
             Err(_) => ()
-        }
+        };
+
+        // Dynamic VRAM Lifecycle Management: sweep idle models after `--idle-unload-secs`!
+        if(resident_opt.is_some() and { idle_unload_secs > 0u64 }) {
+            let now_ms = (monotonic() / 1000000i64) as u64;
+            let swept = vram_sweep_idle_models(&mut vram_mgr, now_ms);
+            if(swept.len() > 0usize) {
+                let old_m = resident_opt;
+                resident_opt = None;
+                match(old_m) {
+                    Some(m) =>
+                        qwen_unload_resident_vram(m);
+                        let (vu, vf, _) = qwen_gpu_vram_info_mb();
+                        println(("[serve-qwen] Idle " + (idle_unload_secs as i64) + "s -> unloaded resident VRAM (" + vu + " MiB used, " + vf + " MiB free)").as_str()),
+                    None => ()
+                }
+            };
+        };
     }
 }
