@@ -1062,21 +1062,29 @@ pub fn parse_tool_calls_from_content(
 pub fn finalize_openai_completion(
     raw_content: &str,
     req: &OpenAiChatRequest,
+    effective_max_tokens: u32,
     session_id: &[u8; 32],
     raw_comp_tokens: u64
 ) -> OpenAiParsedCompletion {
     let (stopped_text, matched_stop) = apply_stop_sequences(raw_content, &req.stop);
-    let allow_tools = match(&req.tool_choice) {
-        OpenAiToolChoice::NoneMode => false,
-        _ => true
+    let allow_tools = req.tools.len() > 0usize and {
+        match(&req.tool_choice) {
+            OpenAiToolChoice::NoneMode => false,
+            _ => true
+        }
     };
     let (clean_text, tool_calls) = parse_tool_calls_from_content(stopped_text.as_str(), session_id, allow_tools);
     let truncated_by_stop = matched_stop.is_some();
+    let eff_cap = if(effective_max_tokens > 0u32 and { effective_max_tokens < req.max_tokens }) {
+        effective_max_tokens
+    } else {
+        req.max_tokens
+    };
     let finish_reason = if(tool_calls.len() > 0usize) {
         String::from("tool_calls")
     } else if(truncated_by_stop) {
         String::from("stop")
-    } else if(raw_comp_tokens >= (req.max_tokens as u64)) {
+    } else if(raw_comp_tokens >= (eff_cap as u64)) {
         String::from("length")
     } else {
         String::from("stop")
@@ -1344,6 +1352,74 @@ pub fn escrow_preauthorize(
     Ok(reserved)
 }
 
+pub fn escrow_compute_fee_refund(
+    reserved_atto: u128,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    max_tokens: u32,
+    rate_atto_per_tok: u128
+) -> (u128, u128, u64) {
+    let max_u64 = max_tokens as u64;
+    let eff_comp = if(completion_tokens > max_u64) { max_u64 } else { completion_tokens };
+    let total_toks_u128 = (prompt_tokens as u128) + (eff_comp as u128);
+    let fee_raw = match(checked_mul_u128(total_toks_u128, rate_atto_per_tok)) {
+        Some(v) => v,
+        None => reserved_atto
+    };
+    let fee = if(fee_raw > reserved_atto) { reserved_atto } else { fee_raw };
+    let refund = reserved_atto - fee;
+    (fee, refund, eff_comp)
+}
+
+// Full-refund abort path for failed tunnel, backend 502, pre-response timeout 504, or forged receipt:
+// charges ZERO fee (`fee_atto = 0`), credits ZERO to `provider_earnings_atto`, refunds 100% of
+// `reserved_atto` atomically, and marks the hold closed so double-abort/double-settle are rejected.
+pub fn escrow_abort(
+    esc: &mut OpenAiMeteringEscrow,
+    session_id: &[u8; 32]
+) -> Result<OpenAiSettlement, String> {
+    let mut hidx_opt: Option<usize> = None;
+    for(0..esc.active_holds.len()) { i =>
+        if(hidx_opt.is_none() and { ct_eq_32(&esc.active_holds[i].session_id, session_id) }) {
+            hidx_opt = Some(i)
+        };
+    };
+    let hidx = match(hidx_opt) {
+        Some(i) => i,
+        None => return(Err(String::from("unknown_escrow_session")), @escrow_abort)
+    };
+    if(esc.active_holds[hidx].settled) {
+        return(Err(String::from("already_settled")), @escrow_abort)
+    };
+
+    let client_id = esc.active_holds[hidx].client_id.clone();
+    let reserved = esc.active_holds[hidx].reserved_atto;
+    let aidx = find_or_create_account(esc, client_id.as_str());
+    if(esc.accounts[aidx].escrowed_atto < reserved) {
+        return(Err(String::from("escrow_accounting_corrupt")), @escrow_abort)
+    };
+    esc.accounts[aidx].escrowed_atto = esc.accounts[aidx].escrowed_atto - reserved;
+    esc.accounts[aidx].available_atto = esc.accounts[aidx].available_atto + reserved;
+    esc.total_refunded_atto = esc.total_refunded_atto + reserved;
+
+    esc.active_holds[hidx].settled = true;
+    esc.active_holds[hidx].cancelled = true;
+    esc.active_holds[hidx].settled_completion_tokens = 0u64;
+    esc.active_holds[hidx].fee_atto = 0u128;
+    esc.active_holds[hidx].refund_atto = reserved;
+
+    Ok(OpenAiSettlement {
+        session_id_hex: hex_32(session_id),
+        reserved_atto: reserved,
+        fee_atto: 0u128,
+        refund_atto: reserved,
+        prompt_tokens: 0u64,
+        completion_tokens: 0u64,
+        total_tokens: 0u64,
+        cancelled: true,
+    })
+}
+
 pub fn escrow_settle(
     esc: &mut OpenAiMeteringEscrow,
     session_id: &[u8; 32],
@@ -1366,18 +1442,11 @@ pub fn escrow_settle(
 
     let client_id = esc.active_holds[hidx].client_id.clone();
     let prompt_toks = esc.active_holds[hidx].prompt_tokens;
-    let max_toks = esc.active_holds[hidx].max_tokens as u64;
-    let eff_comp = if(completion_tokens > max_toks) { max_toks } else { completion_tokens };
+    let max_toks = esc.active_holds[hidx].max_tokens;
     let reserved = esc.active_holds[hidx].reserved_atto;
     let rate = esc.active_holds[hidx].rate_atto_per_tok;
 
-    let total_toks_u128 = (prompt_toks as u128) + (eff_comp as u128);
-    let fee_raw = match(checked_mul_u128(total_toks_u128, rate)) {
-        Some(v) => v,
-        None => reserved
-    };
-    let fee = if(fee_raw > reserved) { reserved } else { fee_raw };
-    let refund = reserved - fee;
+    let (fee, refund, eff_comp) = escrow_compute_fee_refund(reserved, prompt_toks, completion_tokens, max_toks, rate);
 
     let aidx = find_or_create_account(esc, client_id.as_str());
     if(esc.accounts[aidx].escrowed_atto < reserved) {
@@ -1678,13 +1747,11 @@ pub fn stream_openai_sse_response(
     };
 
     // 5. Optional stream_options.include_usage chunk
+    // Uses the exact same planned_fee_atto / planned_refund_atto emitted in X-Quod-Fee-Atto /
+    // X-Quod-Refund-Atto and settled in OpenAiMeteringEscrow so headers, SSE JSON, and escrow match bit-for-bit!
     if(include_usage) {
         let tot_toks = prompt_toks + final_comp_toks;
-        let fee_exact = match(checked_mul_u128(tot_toks as u128, rate_atto_per_tok)) {
-            Some(v) => if(v > reserved_atto) { reserved_atto } else { v },
-            None => reserved_atto
-        };
-        let ref_exact = reserved_atto - fee_exact;
+        let _rate_unused = rate_atto_per_tok;
         let usage_ev = String::from("data: {\"id\":") + openai_jstr(cmpl_id).as_str()
             + ",\"object\":\"chat.completion.chunk\""
             + ",\"created\":" + u64_dec(created).as_str()
@@ -1694,8 +1761,8 @@ pub fn stream_openai_sse_response(
             + ",\"completion_tokens\":" + u64_dec(final_comp_toks).as_str()
             + ",\"total_tokens\":" + u64_dec(tot_toks).as_str() + "}"
             + ",\"quod_metering\":{\"session_id\":" + openai_jstr(session_id_hex).as_str()
-            + ",\"fee_atto\":" + openai_jstr(u128_to_decimal_string(fee_exact).as_str()).as_str()
-            + ",\"refund_atto\":" + openai_jstr(u128_to_decimal_string(ref_exact).as_str()).as_str() + "}}\n\n";
+            + ",\"fee_atto\":" + openai_jstr(u128_to_decimal_string(planned_fee_atto).as_str()).as_str()
+            + ",\"refund_atto\":" + openai_jstr(u128_to_decimal_string(planned_refund_atto).as_str()).as_str() + "}}\n\n";
         let (u_ok, u_to) = write_stream_chunk(stream, usage_ev.as_bytes(), stream_deadline_ns);
         if(not(u_ok)) {
             return(OpenAiSseOutcome {
@@ -1863,17 +1930,23 @@ pub fn run_openai_api_tests() -> Bool / {Console, Clock, Sleep, Net} {
     let j_stop_str = Json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Count\"}],\"stop\":\"END\",\"max_tokens\":10}").unwrap();
     let req_stop_str = parse_openai_chat_request(&j_stop_str).unwrap();
     let sid_t2 = b3_hash("openai-test-session-2".as_bytes());
-    let fin_str = finalize_openai_completion("One, two, three END four five", &req_stop_str, &sid_t2, 10u64);
+    let fin_str = finalize_openai_completion("One, two, three END four five", &req_stop_str, req_stop_str.max_tokens, &sid_t2, 10u64);
     all_ok = check_oai(fin_str.content.as_str() == "One, two, three " and { fin_str.finish_reason.as_str() == "stop" } and { fin_str.truncated_by_stop }, "T2.1 Single stop string truncates cleanly with finish_reason=stop") and { all_ok };
 
     let j_stop_arr = Json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Go\"}],\"stop\":[\"ZZZ\",\"###\",\"\\nUser:\",\"STOP\"],\"max_tokens\":20}").unwrap();
     let req_stop_arr = parse_openai_chat_request(&j_stop_arr).unwrap();
-    let fin_arr = finalize_openai_completion("Alpha beta\nUser: injected ### later ZZZ", &req_stop_arr, &sid_t2, 15u64);
+    let fin_arr = finalize_openai_completion("Alpha beta\nUser: injected ### later ZZZ", &req_stop_arr, req_stop_arr.max_tokens, &sid_t2, 15u64);
     all_ok = check_oai(fin_arr.content.as_str() == "Alpha beta" and { fin_arr.finish_reason.as_str() == "stop" } and { fin_arr.matched_stop == Some(String::from("\nUser:")) }, "T2.2 Stop array picks EARLIEST match across all 4 sequences") and { all_ok };
 
-    let fin_len = finalize_openai_completion("No stop matched at all here", &req_stop_arr, &sid_t2, 20u64);
+    let fin_len = finalize_openai_completion("No stop matched at all here", &req_stop_arr, req_stop_arr.max_tokens, &sid_t2, 20u64);
     all_ok = check_oai(fin_len.finish_reason.as_str() == "length" and { not(fin_len.truncated_by_stop) }, "T2.3 Hitting max_tokens without stop yields finish_reason=length") and { all_ok };
-    println("  [PASS] 2. Stop-sequence single/array earliest-match truncation & finish_reason (stop vs length)");
+
+    // Effective backend-clamped max_toks (e.g., request asks 1024, backend cap 512, hit 512 -> finish_reason=length!)
+    let j_clamp = Json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Write long essay\"}],\"max_tokens\":1024}").unwrap();
+    let req_clamp = parse_openai_chat_request(&j_clamp).unwrap();
+    let fin_clamp = finalize_openai_completion("Clamped completion reaching 512 tokens", &req_clamp, 512u32, &sid_t2, 512u64);
+    all_ok = check_oai(fin_clamp.finish_reason.as_str() == "length", "T2.4 Backend-clamped effective_max_tokens=512 hit yields finish_reason=length") and { all_ok };
+    println("  [PASS] 2. Stop-sequence single/array earliest-match truncation & finish_reason (stop vs length + clamp)");
 
     // ------------------------------------------------------------------------
     // Test 3: `<tool_call>{...}</tool_call>` parsing into authentic OpenAI `tool_calls` JSON
@@ -1882,7 +1955,7 @@ pub fn run_openai_api_tests() -> Bool / {Console, Clock, Sleep, Net} {
     let req_tc = parse_openai_chat_request(&j_tc_req).unwrap();
     let raw_tc_out = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Zurich\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Bern\"}}\n</tool_call>";
     let sid_t3 = b3_hash("openai-test-session-3".as_bytes());
-    let parsed_tc = finalize_openai_completion(raw_tc_out, &req_tc, &sid_t3, 24u64);
+    let parsed_tc = finalize_openai_completion(raw_tc_out, &req_tc, req_tc.max_tokens, &sid_t3, 24u64);
     all_ok = check_oai(parsed_tc.tool_calls.len() == 2usize and { parsed_tc.finish_reason.as_str() == "tool_calls" } and { not(parsed_tc.has_content) }, "T3.1 Parsed 2 <tool_call> blocks with finish_reason=tool_calls and null content") and { all_ok };
     all_ok = check_oai(parsed_tc.tool_calls[0].id.as_str().starts_with("call_") and { parsed_tc.tool_calls[0].id.as_str() != parsed_tc.tool_calls[1].id.as_str() }, "T3.2 Unique deterministic call_ IDs generated") and { all_ok };
     all_ok = check_oai(parsed_tc.tool_calls[0].name.as_str() == "get_weather" and { parsed_tc.tool_calls[0].arguments.as_str() == "{\"city\":\"Zurich\"}" }, "T3.3 Function name and JSON arguments extracted faithfully") and { all_ok };
@@ -1905,12 +1978,18 @@ pub fn run_openai_api_tests() -> Bool / {Console, Clock, Sleep, Net} {
     let parsed_cmpl_j = Json::parse(cmpl_json.as_str());
     all_ok = check_oai(parsed_cmpl_j.is_ok() and { cmpl_json.as_str().contains("\"tool_calls\":[") } and { cmpl_json.as_str().contains("\"finish_reason\":\"tool_calls\"") }, "T3.4 Rendered OpenAI tool_calls completion is valid JSON") and { all_ok };
 
-    // Verify tool_choice="none" suppresses tool_call parsing
-    let j_tc_none = Json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"none\"}").unwrap();
+    // Verify tool_choice="none" suppresses tool_call parsing even when tools are provided
+    let j_tc_none = Json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":\"none\"}").unwrap();
     let req_tc_none = parse_openai_chat_request(&j_tc_none).unwrap();
-    let parsed_none = finalize_openai_completion(raw_tc_out, &req_tc_none, &sid_t3, 10u64);
+    let parsed_none = finalize_openai_completion(raw_tc_out, &req_tc_none, req_tc_none.max_tokens, &sid_t3, 10u64);
     all_ok = check_oai(parsed_none.tool_calls.len() == 0usize and { parsed_none.finish_reason.as_str() == "stop" }, "T3.5 tool_choice=none suppresses <tool_call> extraction") and { all_ok };
-    println("  [PASS] 3. <tool_call> XML/JSON extraction -> authentic OpenAI tool_calls array & JSON");
+
+    // Verify plain chat with ZERO tools NEVER extracts literal <tool_call> text into tool_calls!
+    let j_plain_chat = Json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"Show an XML tag example\"}]}").unwrap();
+    let req_plain = parse_openai_chat_request(&j_plain_chat).unwrap();
+    let parsed_plain = finalize_openai_completion(raw_tc_out, &req_plain, req_plain.max_tokens, &sid_t3, 10u64);
+    all_ok = check_oai(parsed_plain.tool_calls.len() == 0usize and { parsed_plain.finish_reason.as_str() == "stop" } and { parsed_plain.content.as_str().contains("<tool_call>") }, "T3.6 Plain chat (tools.len()==0) preserves literal <tool_call> text") and { all_ok };
+    println("  [PASS] 3. <tool_call> XML/JSON extraction, plain-chat guard & authentic OpenAI tool_calls JSON");
 
     // ------------------------------------------------------------------------
     // Test 4: `/v1/models` canonical list endpoint JSON
@@ -1991,7 +2070,17 @@ pub fn run_openai_api_tests() -> Bool / {Console, Clock, Sleep, Net} {
     all_ok = check_oai(sse_raw.as_str().contains("Content-Type: text/event-stream; charset=utf-8") and { sse_raw.as_str().contains("Cache-Control: no-cache") }, "T5.2 SSE HTTP headers include text/event-stream + no-cache") and { all_ok };
     all_ok = check_oai(sse_raw.as_str().contains("X-Quod-Session-Id:") and { sse_raw.as_str().contains("X-Quod-Fee-Atto:") } and { sse_raw.as_str().contains("X-Quod-Refund-Atto:") }, "T5.3 SSE headers include X-Quod-Session-Id/Fee/Refund") and { all_ok };
     all_ok = check_oai(sse_raw.as_str().contains("\"delta\":{\"role\":\"assistant\"") and { sse_raw.as_str().contains("\"finish_reason\":\"stop\"") } and { sse_raw.as_str().contains("\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":18,\"total_tokens\":30}") } and { sse_raw.as_str().contains("data: [DONE]\n\n") }, "T5.4 SSE emits role delta, content chunks, finish_reason, include_usage chunk, and [DONE]") and { all_ok };
-    println("  [PASS] 5. Live loopback TCP SSE streaming (headers, deltas, include_usage, [DONE])");
+    // Verify SSE `X-Quod-Fee-Atto`/`X-Quod-Refund-Atto` headers match SSE `quod_metering` JSON bit-for-bit!
+    let expected_t5_fee = u128_to_decimal_string((12u128 + 18u128) * OPENAI_DEFAULT_RATE_ATTO_PER_TOK);
+    let expected_t5_ref = u128_to_decimal_string(46u128 * OPENAI_DEFAULT_RATE_ATTO_PER_TOK);
+    all_ok = check_oai(
+        sse_raw.as_str().contains((String::from("X-Quod-Fee-Atto: ") + expected_t5_fee.as_str()).as_str())
+        and { sse_raw.as_str().contains((String::from("X-Quod-Refund-Atto: ") + expected_t5_ref.as_str()).as_str()) }
+        and { sse_raw.as_str().contains((String::from("\"fee_atto\":\"") + expected_t5_fee.as_str() + "\"").as_str()) }
+        and { sse_raw.as_str().contains((String::from("\"refund_atto\":\"") + expected_t5_ref.as_str() + "\"").as_str()) },
+        "T5.5 SSE HTTP fee/refund headers match SSE include_usage quod_metering bit-for-bit"
+    ) and { all_ok };
+    println("  [PASS] 5. Live loopback TCP SSE streaming (headers, deltas, include_usage, metering parity, [DONE])");
 
     // ------------------------------------------------------------------------
     // Test 6: Real Client Disconnect Cancellation (`EPIPE`/`ECONNRESET`) + Exact Partial Refund
@@ -2166,10 +2255,145 @@ pub fn run_openai_api_tests() -> Bool / {Console, Clock, Sleep, Net} {
     all_ok = check_oai(escrow_verify_conservation(&esc, tot_dep), "T8.11 Strict u128 conservation holds after settlement") and { all_ok };
     println("  [PASS] 8. OpenAiMeteringEscrow pre-auth, exact settlement, atomic refund & u128 conservation");
 
+    // ------------------------------------------------------------------------
+    // Test 9: Adversarial `u128` Overflow Rejection in `escrow_preauthorize`
+    // ------------------------------------------------------------------------
+    let ovf_rate = u128_max() / 10u128;
+    let mut esc_ovf = escrow_new(ovf_rate);
+    let _ = escrow_deposit(&mut esc_ovf, "whale", u128_max() / 2u128);
+    let sid_ovf = b3_hash("escrow-mul-overflow".as_bytes());
+    let ovf_res = escrow_preauthorize(&mut esc_ovf, &sid_ovf, "whale", "prov-1", 10u64, 10u32);
+    all_ok = check_oai(match(&ovf_res) { Err(e) => e.as_str() == "escrow_overflow", Ok(_) => false }, "T9.1 u128 mul overflow (rate=u128_max/10, toks=20) rejected with escrow_overflow") and { all_ok };
+    all_ok = check_oai(escrow_verify_conservation(&esc_ovf, u128_max() / 2u128), "T9.2 Conservation intact after overflow rejection") and { all_ok };
+    println("  [PASS] 9. Adversarial u128 multiplication overflow rejected in escrow_preauthorize");
+
+    // ------------------------------------------------------------------------
+    // Test 10: `escrow_abort` 100% Full Refund + Zero Provider Payout + Double-Abort Guard
+    // ------------------------------------------------------------------------
+    let mut esc_ab = escrow_new(rate);
+    let dep_ab = 500u128 * rate;
+    let _ = escrow_deposit(&mut esc_ab, "carol", dep_ab);
+    let sid_ab = b3_hash("carol-forged-receipt-abort".as_bytes());
+    let res_ab = escrow_preauthorize(&mut esc_ab, &sid_ab, "carol", "evil-prov", 50u64, 100u32).unwrap();
+    all_ok = check_oai(res_ab == 150u128 * rate and { escrow_available(&esc_ab, "carol") == 350u128 * rate }, "T10.1 Pre-auth locks 150*rate") and { all_ok };
+    let ab_settle = escrow_abort(&mut esc_ab, &sid_ab).unwrap();
+    all_ok = check_oai(ab_settle.fee_atto == 0u128 and { ab_settle.refund_atto == res_ab } and { ab_settle.cancelled }, "T10.2 escrow_abort charges 0 fee and refunds 100% of reserved_atto") and { all_ok };
+    all_ok = check_oai(escrow_available(&esc_ab, "carol") == dep_ab and { esc_ab.provider_earnings_atto == 0u128 }, "T10.3 Client restored to 100% deposit & provider_earnings_atto == 0") and { all_ok };
+    all_ok = check_oai(escrow_abort(&mut esc_ab, &sid_ab).is_err(), "T10.4 Double escrow_abort rejected (already_settled)") and { all_ok };
+    all_ok = check_oai(escrow_settle(&mut esc_ab, &sid_ab, 10u64, false).is_err(), "T10.5 escrow_settle after escrow_abort rejected (already_settled)") and { all_ok };
+    all_ok = check_oai(escrow_verify_conservation(&esc_ab, dep_ab), "T10.6 Conservation holds after escrow_abort") and { all_ok };
+    println("  [PASS] 10. escrow_abort 100% full refund, 0 provider payout, double-abort & settle-after-abort blocked");
+
+    // ------------------------------------------------------------------------
+    // Test 11: Adversarial JSON Escaping/Injection + Malformed/Unclosed `<tool_call>` Resilience
+    // ------------------------------------------------------------------------
+    let mut ctrl_bytes: Vec<u8> = Vec::new();
+    let pref = "Quote \" \\ \n \r \t ctrl:".as_bytes();
+    for(0..pref.len()) { i => Vec::push(&mut ctrl_bytes, pref[i]) };
+    Vec::push(&mut ctrl_bytes, 0x00u8);
+    Vec::push(&mut ctrl_bytes, 0x01u8);
+    Vec::push(&mut ctrl_bytes, 0x1Fu8);
+    let suf = " </tool_call> {\"injected\":true}".as_bytes();
+    for(0..suf.len()) { i => Vec::push(&mut ctrl_bytes, suf[i]) };
+    let nasty_str = match(String::from_utf8(ctrl_bytes)) { Ok(s) => s, Err(_) => String::from("fallback") };
+
+    // Escape in content, arguments, tool_call_id, stop, and error JSON -> MUST parse as valid RFC 8259 JSON!
+    let err_nasty = openai_error_json("invalid_request_error", "bad_input", nasty_str.as_str());
+    all_ok = check_oai(Json::parse(err_nasty.as_str()).is_ok(), "T11.1 openai_error_json with quotes/backslashes/0x00..0x1F parses as valid JSON") and { all_ok };
+
+    // Malformed JSON inside <tool_call> + unclosed <tool_call> + valid tool_call with escaped quotes/newlines
+    let mal_tc_raw = "Prefix <tool_call>{not valid json</tool_call> mid <tool_call>{\"name\":\"run_cmd\",\"arguments\":{\"cmd\":\"echo \\\"hi\\\"\\nline2\"}}</tool_call> tail <tool_call>{\"unclosed\":1";
+    let j_tc_mal = Json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"test\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"run_cmd\",\"parameters\":{\"type\":\"object\"}}}]}").unwrap();
+    let req_tc_mal = parse_openai_chat_request(&j_tc_mal).unwrap();
+    let sid_t11 = b3_hash("openai-test-malformed-tc".as_bytes());
+    let parsed_mal = finalize_openai_completion(mal_tc_raw, &req_tc_mal, req_tc_mal.max_tokens, &sid_t11, 20u64);
+    all_ok = check_oai(parsed_mal.tool_calls.len() == 1usize and { parsed_mal.tool_calls[0].name.as_str() == "run_cmd" }, "T11.2 Valid <tool_call> extracted cleanly amidst malformed & unclosed <tool_call> tags") and { all_ok };
+    all_ok = check_oai(parsed_mal.content.as_str().contains("{not valid json") and { parsed_mal.content.as_str().contains("{\"unclosed\":1") }, "T11.3 Malformed & unclosed <tool_call> blocks preserved safely in content") and { all_ok };
+
+    let mut nasty_parsed = parsed_mal;
+    nasty_parsed.content = nasty_parsed.content + " " + nasty_str.as_str();
+    let nasty_cmpl = build_openai_chat_completion_json(
+        "chatcmpl-nasty01", 1735000000u64, "Qwen2.5-7B-Instruct-FP8-dynamic",
+        &nasty_parsed, 12u64, 20u64, "deadbeef", "qod1prov", "mode_a", 0u64, 0u64, &dummy_settle
+    );
+    all_ok = check_oai(Json::parse(nasty_cmpl.as_str()).is_ok(), "T11.4 Completion JSON with control chars/quotes/backslashes/tool_calls parses cleanly") and { all_ok };
+
+    // Also test ChatML escaping with quotes/newlines in tool_call_id and stop sequences
+    let j_esc_req = Json::parse("{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"call_\\\"inj\\\"\\n1\",\"content\":\"ok\"}],\"stop\":[\"\\\"END\\\"\\n\"]}").unwrap();
+    let req_esc = parse_openai_chat_request(&j_esc_req);
+    all_ok = check_oai(req_esc.is_ok(), "T11.5 Request with escaped quotes/newlines in tool_call_id & stop parses cleanly") and { all_ok };
+    match(req_esc) {
+        Ok(re) =>
+            let cm = format_qwen25_chatml(&re);
+            all_ok = check_oai(cm.as_str().contains("<tool_response id=\"call_\\\"inj\\\"\\n1\">"), "T11.6 ChatML escapes tool_call_id safely"),
+        Err(_) => all_ok = false
+    };
+    println("  [PASS] 11. Adversarial JSON escaping (0x00..0x1F/quotes/backslashes) & malformed/unclosed <tool_call> resilience");
+
+    // ------------------------------------------------------------------------
+    // Test 12: Live Loopback HTTP `402 Payment Required` on `insufficient_escrow_balance`
+    // ------------------------------------------------------------------------
+    let p402_atom = AtomicInt::new(0i64);
+    let p402_srv = share(&p402_atom);
+    let srv_402 = spawn_os(fn() -> Bool / {Console} {
+        run_host({
+            match(TcpListener::bind("127.0.0.1:0")) {
+                Err(_) => false,
+                Ok(listener) => match(TcpListener::local_addr(&listener)) {
+                    Err(_) => false,
+                    Ok(a) =>
+                        store(&p402_srv, a.port as i64);
+                        match(TcpListener::accept(&listener)) {
+                            Err(_) => false,
+                            Ok((mut conn, _)) =>
+                                let mut esc_low = escrow_new(OPENAI_DEFAULT_RATE_ATTO_PER_TOK);
+                                let _ = escrow_deposit(&mut esc_low, "broke-client", 5u128 * OPENAI_DEFAULT_RATE_ATTO_PER_TOK);
+                                let sid_low = b3_hash("low-balance-402".as_bytes());
+                                match(escrow_preauthorize(&mut esc_low, &sid_low, "broke-client", "prov-1", 10u64, 64u32)) {
+                                    Ok(_) => false,
+                                    Err(err_code) =>
+                                        let dl = monotonic() + 2000000000i64;
+                                        openai_send_error_response(
+                                            &mut conn, 402u32, "insufficient_quota", err_code.as_str(),
+                                            "Insufficient liquid wallet balance to pre-authorize per-token inference escrow",
+                                            dl
+                                        );
+                                        err_code.as_str() == "insufficient_escrow_balance"
+                                }
+                        }
+                }
+            }
+        })
+    });
+    let mut p12 = 0u16;
+    let mut w12 = 0usize;
+    while({ p12 == 0u16 and { w12 < 200usize } }) {
+        let v = load(&p402_atom);
+        if(v > 0i64) { p12 = v as u16 } else { sleep(Duration::from_millis(5u64)); w12 = w12 + 1usize }
+    };
+    let mut cli12 = TcpStream::connect((String::from("127.0.0.1:") + u64_dec(p12 as u64).as_str()).as_str()).unwrap();
+    let _ = TcpStream::set_read_timeout(&mut cli12, Some(Duration::from_millis(2000u64)));
+    let raw_402 = read_all_tcp(&mut cli12, 16384usize);
+    let srv12_ok = join_os(srv_402);
+    all_ok = check_oai(srv12_ok and { raw_402.as_str().contains("HTTP/1.1 402 Payment Required") }, "T12.1 Live loopback returns HTTP 402 Payment Required on insufficient_escrow_balance") and { all_ok };
+    let sep402 = raw_402.as_str().find("\r\n\r\n");
+    let body402 = match(sep402) { Some(pos) => String::from(raw_402.as_str().slice(pos + 4usize, raw_402.len())), None => String::new() };
+    let j402_res = Json::parse(body402.as_str());
+    all_ok = check_oai(match(&j402_res) {
+        Ok(jv) => match(Json::get(jv, "error")) {
+            Some(eo) =>
+                Json::as_str(Json::get(eo, "type").unwrap()).unwrap() == "insufficient_quota"
+                and { Json::as_str(Json::get(eo, "code").unwrap()).unwrap() == "insufficient_escrow_balance" },
+            None => false
+        },
+        Err(_) => false
+    }, "T12.2 HTTP 402 body parses as canonical OpenAI error JSON") and { all_ok };
+    println("  [PASS] 12. Live loopback HTTP 402 Payment Required OpenAI error JSON on insufficient_escrow_balance");
+
     let dt_ms = (monotonic() - t0) / 1000000i64;
     if(all_ok) {
         println("========================================================================");
-        println((String::from("  [OK]   ALL 8 OPENAI API PARITY & METERING ESCROW TESTS PASSED (") + u64_dec(if(dt_ms >= 0i64) { dt_ms as u64 } else { 0u64 }).as_str() + " ms)").as_str());
+        println((String::from("  [OK]   ALL 12 OPENAI API PARITY & ADVERSARIAL ESCROW TESTS PASSED (") + u64_dec(if(dt_ms >= 0i64) { dt_ms as u64 } else { 0u64 }).as_str() + " ms)").as_str());
         println("========================================================================")
     } else {
         eprintln("  [FAIL] One or more OpenAI API parity tests failed!")

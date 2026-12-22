@@ -38,7 +38,8 @@ use openai_api::{
     openai_ignore_sigpipe, parse_openai_chat_request, format_qwen25_chatml,
     finalize_openai_completion, build_openai_models_json, build_openai_chat_completion_json,
     stream_openai_sse_response,
-    escrow_new, escrow_sync_available, escrow_preauthorize, escrow_settle,
+    escrow_new, escrow_sync_available, escrow_preauthorize, escrow_compute_fee_refund,
+    escrow_abort, escrow_settle,
 };
 use slh_dsa::{NETWORK_MAINNET, NETWORK_TESTNET, SLH_SIG_BYTES};
 use b3::{Digest};
@@ -6822,7 +6823,7 @@ fn handle_openai_chat_completions(
     let mut sess = match(sess_opt) {
         Some(s) => s,
         None =>
-            let _ = escrow_settle(&mut st.openai_escrow, &session_id, 0u64, true);
+            let _ = escrow_abort(&mut st.openai_escrow, &session_id);
             send_openai_error(stream, 500u32, "server_error", "pq_tunnel_failed", "ML-KEM-768 tunnel establishment failed", deadline_ns);
             return((), @handle_openai_chat_completions)
     };
@@ -6838,15 +6839,15 @@ fn handle_openai_chat_completions(
         None =>
             zeroize_32(&mut cli_salt);
             client_tunnel_zeroize(&mut sess);
-            let _ = escrow_settle(&mut st.openai_escrow, &session_id, 0u64, true);
+            let _ = escrow_abort(&mut st.openai_escrow, &session_id);
             send_openai_error(stream, 502u32, "server_error", "backend_unavailable", "Inference backend unavailable or provider PQ execution failed", deadline_ns);
             return((), @handle_openai_chat_completions)
     };
 
-    // Enforce per-request timeout bound cleanly after backend execution
+    // Enforce per-request timeout bound cleanly after backend execution (full escrow refund via escrow_abort)
     if(monotonic() > req_deadline_ns) {
         client_tunnel_zeroize(&mut sess);
-        let _ = escrow_settle(&mut st.openai_escrow, &session_id, 0u64, true);
+        let _ = escrow_abort(&mut st.openai_escrow, &session_id);
         send_openai_error(stream, 504u32, "timeout_error", "request_timeout", "Inference request exceeded timeout_ms bound", monotonic() + 2000000000i64);
         return((), @handle_openai_chat_completions)
     };
@@ -6865,7 +6866,7 @@ fn handle_openai_chat_completions(
     let dec_bytes = match(dec_opt) {
         Some(pt) => pt,
         None =>
-            let _ = escrow_settle(&mut st.openai_escrow, &session_id, 0u64, true);
+            let _ = escrow_abort(&mut st.openai_escrow, &session_id);
             send_openai_error(stream, 500u32, "server_error", "receipt_invalid", "SLH-DSA receipt or AEAD token verification failed", deadline_ns);
             return((), @handle_openai_chat_completions)
     };
@@ -6877,8 +6878,8 @@ fn handle_openai_chat_completions(
     let prompt_toks = if(p_toks > 0u64) { clamp_peer_tokens(p_toks) } else { prompt_toks_est };
     let raw_comp_toks = if(c_toks > 0u64) { clamp_peer_tokens(c_toks) } else { ((raw_content.len() as u64) + 3u64) / 4u64 };
 
-    // 4. Stop-sequence truncation + `<tool_call>` parsing + exact finish_reason
-    let parsed = finalize_openai_completion(raw_content.as_str(), &oai_req, &session_id, raw_comp_toks);
+    // 4. Stop-sequence truncation + `<tool_call>` parsing + exact finish_reason (using effective clamped `max_toks`)
+    let parsed = finalize_openai_completion(raw_content.as_str(), &oai_req, max_toks, &session_id, raw_comp_toks);
     let comp_toks = if(parsed.truncated_by_stop) {
         let cut_est = ((parsed.content.len() as u64) + 3u64) / 4u64;
         if(cut_est < raw_comp_toks) { cut_est } else { raw_comp_toks }
@@ -6905,19 +6906,22 @@ fn handle_openai_chat_completions(
         + "X-Quod-Verified: true\r\n";
 
     if(want_stream) {
-        // Real incremental SSE streaming with disconnect cancellation & exact partial-token escrow settlement
-        let eff_comp = if(comp_toks > (max_toks as u64)) { max_toks as u64 } else { comp_toks };
-        let planned_fee = ((prompt_toks_est as u128) + (eff_comp as u128)) * st.openai_escrow.rate_atto_per_tok;
-        let clamped_fee = if(planned_fee > reserved_atto) { reserved_atto } else { planned_fee };
-        let planned_refund = reserved_atto - clamped_fee;
+        // Real incremental SSE streaming with disconnect cancellation & bit-exact header/SSE/escrow parity
+        let (clamped_fee, planned_refund, eff_comp) = escrow_compute_fee_refund(
+            reserved_atto, prompt_toks_est, comp_toks, max_toks, st.openai_escrow.rate_atto_per_tok
+        );
         let sse_out = stream_openai_sse_response(
             stream, cmpl_id.as_str(), created, model_name.as_str(), &parsed,
             prompt_toks, eff_comp, sid_hex.as_str(),
             reserved_atto, clamped_fee, planned_refund, st.openai_escrow.rate_atto_per_tok,
             oai_req.stream_include_usage, base_hdrs.as_str(), req_deadline_ns
         );
-        let settled_comp = if(sse_out.completed) { eff_comp } else { sse_out.delivered_tokens };
-        let _ = escrow_settle(&mut st.openai_escrow, &session_id, settled_comp, sse_out.cancelled or { sse_out.timed_out });
+        if(sse_out.timed_out and { sse_out.delivered_chunks == 0usize }) {
+            let _ = escrow_abort(&mut st.openai_escrow, &session_id);
+        } else {
+            let settled_comp = if(sse_out.completed) { eff_comp } else { sse_out.delivered_tokens };
+            let _ = escrow_settle(&mut st.openai_escrow, &session_id, settled_comp, sse_out.cancelled or { sse_out.timed_out });
+        }
     } else {
         let settlement = match(escrow_settle(&mut st.openai_escrow, &session_id, comp_toks, false)) {
             Ok(s) => s,
