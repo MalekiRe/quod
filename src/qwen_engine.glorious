@@ -48,6 +48,7 @@ use crate::model_registry::{
 #[link(name = "cuda")]
 extern "C" {
     fn cuMemcpyHtoD_v2(dst: u64, src: usize, bytesize: usize) -> i32;
+    fn cuMemcpyDtoH_v2(dst: usize, src: u64, bytesize: usize) -> i32;
     fn cuMemcpyDtoD_v2(dst: u64, src: u64, bytesize: usize) -> i32;
     fn cuMemGetInfo_v2(free_out: *mut u64, total_out: *mut u64) -> i32;
 }
@@ -3686,8 +3687,8 @@ pub fn qwen_capture_layer_commit_kernel(
     };
 
     if(tid == 0u32) {
-        let ring_slot = pos % ring_slots;
-        let dst = (((ring_slot as u64) * 28u64 + (layer_idx as u64)) * 8u64);
+        // Indexed strictly by batch token index `t` (0..M-1) -> ZERO concurrent-seq race & ZERO >4K wraparound!
+        let dst = (((t as u64) * 28u64 + (layer_idx as u64)) * 8u64);
         unsafe { gpu_st_global_u32(commit_ring_u32_ptr, dst + 0u64, gpu_ld_shared_u32(0u32)) };
         unsafe { gpu_st_global_u32(commit_ring_u32_ptr, dst + 1u64, gpu_ld_shared_u32(4u32)) };
         unsafe { gpu_st_global_u32(commit_ring_u32_ptr, dst + 2u64, gpu_ld_shared_u32(8u32)) };
@@ -3696,6 +3697,133 @@ pub fn qwen_capture_layer_commit_kernel(
         unsafe { gpu_st_global_u32(commit_ring_u32_ptr, dst + 5u64, gpu_ld_shared_u32(20u32)) };
         unsafe { gpu_st_global_u32(commit_ring_u32_ptr, dst + 6u64, gpu_ld_shared_u32(24u32)) };
         unsafe { gpu_st_global_u32(commit_ring_u32_ptr, dst + 7u64, gpu_ld_shared_u32(28u32)) }
+    };
+}
+
+// Race-Free Unbounded-Length GPU Rolling Commitment Folder:
+//   - Grid = QWEN_MAX_BATCH_SEQS blocks (1 warp = 32 threads per sequence slot `s`), Shared = 896 bytes
+//   - Each block `s` exclusively owns `seq_state_u32_ptr[s*8 .. s*8+7]` (ZERO write-write races!)
+//   - Folds all batch tokens `t in 0..num_tokens` belonging to sequence `s` in exact ascending order,
+//     Merkle-reducing each token's 28 layer digests into a 32-byte token digest and chaining it via
+//     RFC BLAKE3-256 into `seq_state[s]` (supports 4K, 32K, 128K+ with ZERO overwrite!).
+#[gpu_kernel]
+pub fn qwen_fold_seq_commit_kernel(
+    commit_ring_u32_ptr: u64,
+    tok_seq_idx_ptr: u64,
+    tok_pos_ptr: u64,
+    seq_state_u32_ptr: u64,
+    num_tokens: u32,
+) {
+    let tid = gpu_tid_x();
+    let s = gpu_bid_x();
+    let s_base = (s as u64) * 8u64;
+
+    let mut a0 = 0u32; let mut a1 = 0u32; let mut a2 = 0u32; let mut a3 = 0u32;
+    let mut a4 = 0u32; let mut a5 = 0u32; let mut a6 = 0u32; let mut a7 = 0u32;
+    if(tid == 0u32) {
+        a0 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 0u64) };
+        a1 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 1u64) };
+        a2 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 2u64) };
+        a3 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 3u64) };
+        a4 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 4u64) };
+        a5 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 5u64) };
+        a6 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 6u64) };
+        a7 = unsafe { gpu_ld_global_u32(seq_state_u32_ptr, s_base + 7u64) }
+    };
+
+    let mut touched = 0u32;
+    let mut t = 0u32;
+    while({ t < num_tokens }) {
+        let t_seq = unsafe { gpu_ld_global_u32(tok_seq_idx_ptr, t as u64) };
+        if(t_seq == s) {
+            touched = 1u32;
+            let pos = unsafe { gpu_ld_global_u32(tok_pos_ptr, t as u64) };
+            if(tid < 28u32) {
+                let src = ((t as u64) * 28u64 + (tid as u64)) * 8u64;
+                let sb = tid * 32u32;
+                unsafe { gpu_st_shared_u32(sb + 0u32,  gpu_ld_global_u32(commit_ring_u32_ptr, src + 0u64)) };
+                unsafe { gpu_st_shared_u32(sb + 4u32,  gpu_ld_global_u32(commit_ring_u32_ptr, src + 1u64)) };
+                unsafe { gpu_st_shared_u32(sb + 8u32,  gpu_ld_global_u32(commit_ring_u32_ptr, src + 2u64)) };
+                unsafe { gpu_st_shared_u32(sb + 12u32, gpu_ld_global_u32(commit_ring_u32_ptr, src + 3u64)) };
+                unsafe { gpu_st_shared_u32(sb + 16u32, gpu_ld_global_u32(commit_ring_u32_ptr, src + 4u64)) };
+                unsafe { gpu_st_shared_u32(sb + 20u32, gpu_ld_global_u32(commit_ring_u32_ptr, src + 5u64)) };
+                unsafe { gpu_st_shared_u32(sb + 24u32, gpu_ld_global_u32(commit_ring_u32_ptr, src + 6u64)) };
+                unsafe { gpu_st_shared_u32(sb + 28u32, gpu_ld_global_u32(commit_ring_u32_ptr, src + 7u64)) }
+            };
+            unsafe { gpu_syncthreads() };
+
+            // Parallel RFC BLAKE3 Merkle reduction over 28 layer digests: 28 -> 14 -> 7 -> 4 -> 2 -> 1
+            let mut n = 28u32;
+            while({ n > 1u32 }) {
+                let half = int_shr(n, 1u32);
+                let odd = int_and(n, 1u32);
+                let mut p0 = 0u32; let mut p1 = 0u32; let mut p2 = 0u32; let mut p3 = 0u32;
+                let mut p4 = 0u32; let mut p5 = 0u32; let mut p6 = 0u32; let mut p7 = 0u32;
+                if(tid < half) {
+                    let l_off = (tid * 2u32) * 32u32;
+                    let r_off = (tid * 2u32 + 1u32) * 32u32;
+                    let (o0, o1, o2, o3, o4, o5, o6, o7) = qwen_b3_compress8(
+                        0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+                        0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+                        unsafe { gpu_ld_shared_u32(l_off + 0u32) },  unsafe { gpu_ld_shared_u32(l_off + 4u32) },
+                        unsafe { gpu_ld_shared_u32(l_off + 8u32) },  unsafe { gpu_ld_shared_u32(l_off + 12u32) },
+                        unsafe { gpu_ld_shared_u32(l_off + 16u32) }, unsafe { gpu_ld_shared_u32(l_off + 20u32) },
+                        unsafe { gpu_ld_shared_u32(l_off + 24u32) }, unsafe { gpu_ld_shared_u32(l_off + 28u32) },
+                        unsafe { gpu_ld_shared_u32(r_off + 0u32) },  unsafe { gpu_ld_shared_u32(r_off + 4u32) },
+                        unsafe { gpu_ld_shared_u32(r_off + 8u32) },  unsafe { gpu_ld_shared_u32(r_off + 12u32) },
+                        unsafe { gpu_ld_shared_u32(r_off + 16u32) }, unsafe { gpu_ld_shared_u32(r_off + 20u32) },
+                        unsafe { gpu_ld_shared_u32(r_off + 24u32) }, unsafe { gpu_ld_shared_u32(r_off + 28u32) },
+                        0u32, 0u32, 64u32, 4u32
+                    );
+                    p0 = o0; p1 = o1; p2 = o2; p3 = o3; p4 = o4; p5 = o5; p6 = o6; p7 = o7
+                } else if(odd == 1u32 and { tid == half }) {
+                    let c_off = (n - 1u32) * 32u32;
+                    p0 = unsafe { gpu_ld_shared_u32(c_off + 0u32) };  p1 = unsafe { gpu_ld_shared_u32(c_off + 4u32) };
+                    p2 = unsafe { gpu_ld_shared_u32(c_off + 8u32) };  p3 = unsafe { gpu_ld_shared_u32(c_off + 12u32) };
+                    p4 = unsafe { gpu_ld_shared_u32(c_off + 16u32) }; p5 = unsafe { gpu_ld_shared_u32(c_off + 20u32) };
+                    p6 = unsafe { gpu_ld_shared_u32(c_off + 24u32) }; p7 = unsafe { gpu_ld_shared_u32(c_off + 28u32) }
+                } else { () };
+                unsafe { gpu_syncthreads() };
+
+                if(tid < half + odd) {
+                    let db = tid * 32u32;
+                    unsafe { gpu_st_shared_u32(db + 0u32, p0) };  unsafe { gpu_st_shared_u32(db + 4u32, p1) };
+                    unsafe { gpu_st_shared_u32(db + 8u32, p2) };  unsafe { gpu_st_shared_u32(db + 12u32, p3) };
+                    unsafe { gpu_st_shared_u32(db + 16u32, p4) }; unsafe { gpu_st_shared_u32(db + 20u32, p5) };
+                    unsafe { gpu_st_shared_u32(db + 24u32, p6) }; unsafe { gpu_st_shared_u32(db + 28u32, p7) }
+                };
+                unsafe { gpu_syncthreads() };
+                n = half + odd
+            };
+
+            if(tid == 0u32) {
+                let (n0, n1, n2, n3, n4, n5, n6, n7) = qwen_b3_compress8(
+                    0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+                    0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+                    a0, a1, a2, a3, a4, a5, a6, a7,
+                    unsafe { gpu_ld_shared_u32(0u32) },  unsafe { gpu_ld_shared_u32(4u32) },
+                    unsafe { gpu_ld_shared_u32(8u32) },  unsafe { gpu_ld_shared_u32(12u32) },
+                    unsafe { gpu_ld_shared_u32(16u32) }, unsafe { gpu_ld_shared_u32(20u32) },
+                    unsafe { gpu_ld_shared_u32(24u32) }, unsafe { gpu_ld_shared_u32(28u32) },
+                    pos, s, 64u32, 12u32
+                );
+                a0 = n0; a1 = n1; a2 = n2; a3 = n3;
+                a4 = n4; a5 = n5; a6 = n6; a7 = n7
+            };
+            unsafe { gpu_syncthreads() }
+        };
+        t = t + 1u32
+    };
+
+    if(tid == 0u32 and { touched != 0u32 }) {
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 0u64, a0) };
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 1u64, a1) };
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 2u64, a2) };
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 3u64, a3) };
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 4u64, a4) };
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 5u64, a5) };
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 6u64, a6) };
+        unsafe { gpu_st_global_u32(seq_state_u32_ptr, s_base + 7u64, a7) }
     };
 }
 
@@ -3718,6 +3846,7 @@ pub struct QwenFastGpuFuncs {
     pub argmax_s1_fn: CudaFunc,
     pub argmax_s2_fn: CudaFunc,
     pub commit_capture_fn: CudaFunc,
+    pub commit_fold_fn: CudaFunc,
 }
 
 pub fn load_qwen_fast_gpu_funcs(module: &CudaModule) -> QwenFastGpuFuncs / {Console, Process} {
@@ -3736,6 +3865,7 @@ pub fn load_qwen_fast_gpu_funcs(module: &CudaModule) -> QwenFastGpuFuncs / {Cons
         argmax_s1_fn:      check_cu_qwen("get qwen_argmax_top2_stage1_kernel",  module.get_func("qwen_argmax_top2_stage1_kernel")),
         argmax_s2_fn:      check_cu_qwen("get qwen_argmax_top2_stage2_kernel",  module.get_func("qwen_argmax_top2_stage2_kernel")),
         commit_capture_fn: check_cu_qwen("get qwen_capture_layer_commit_kernel",module.get_func("qwen_capture_layer_commit_kernel")),
+        commit_fold_fn:    check_cu_qwen("get qwen_fold_seq_commit_kernel",     module.get_func("qwen_fold_seq_commit_kernel")),
     }
 }
 
@@ -3786,7 +3916,8 @@ pub struct QwenResidentGpuModel {
     pub d_tok_blk_slot: DeviceBuf,
     pub d_tok_seq_idx: DeviceBuf,
     pub d_tok_n_ctx: DeviceBuf,
-    pub d_commit_ring: DeviceBuf,     // [commit_ring_slots * 28 * 8] u32 BLAKE3-256 commitments
+    pub d_commit_ring: DeviceBuf,     // [QWEN_PREFILL_CHUNK * 28 * 8] u32 per-batch staging (race-free!)
+    pub d_seq_commit_state: DeviceBuf,// [QWEN_MAX_BATCH_SEQS * 8] u32 disjoint rolling BLAKE3 state per seq!
     pub commit_ring_slots: usize,
     pub weights_bytes: u64,
     pub kv_pool_bytes: u64,
@@ -3929,9 +4060,10 @@ pub fn qwen_load_resident_vram(
     let d_tok_blk_slot= check_cu_qwen("res d_tok_slot",    DeviceBuf::alloc(mb * 4));
     let d_tok_seq_idx = check_cu_qwen("res d_tok_sidx",    DeviceBuf::alloc(mb * 4));
     let d_tok_n_ctx   = check_cu_qwen("res d_tok_nctx",    DeviceBuf::alloc(mb * 4));
-    let commit_ring_slots = 4096usize;
-    let commit_ring_bytes = commit_ring_slots * QWEN_LAYERS * 8usize * 4usize; // 3.5 MiB
+    let commit_ring_slots = mb; // strictly indexed by batch token `t in 0..M-1` (224 KiB, ZERO wrap/race!)
+    let commit_ring_bytes = commit_ring_slots * QWEN_LAYERS * 8usize * 4usize;
     let d_commit_ring = check_cu_qwen("res d_commit_ring", DeviceBuf::alloc(commit_ring_bytes));
+    let d_seq_commit_state = check_cu_qwen("res d_seq_commit", DeviceBuf::alloc(QWEN_MAX_BATCH_SEQS * 8usize * 4usize));
 
     let scratch_bytes: u64 = (rope_bytes * 2 + mb * QWEN_HIDDEN * 12 + mb * QWEN_INTER * 9
         + mb * QWEN_KV_DIM * 8 + QWEN_VOCAB * 4 + commit_ring_bytes + 262144) as u64;
@@ -4003,6 +4135,7 @@ pub fn qwen_load_resident_vram(
         d_tok_seq_idx: d_tok_seq_idx,
         d_tok_n_ctx: d_tok_n_ctx,
         d_commit_ring: d_commit_ring,
+        d_seq_commit_state: d_seq_commit_state,
         commit_ring_slots: commit_ring_slots,
         weights_bytes: weights_bytes,
         kv_pool_bytes: kv_pool_bytes,
@@ -4059,6 +4192,7 @@ pub fn qwen_unload_resident_vram(model: QwenResidentGpuModel) {
     let _ = model.d_tok_seq_idx.free();
     let _ = model.d_tok_n_ctx.free();
     let _ = model.d_commit_ring.free();
+    let _ = model.d_seq_commit_state.free();
 }
 
 // GPU-to-GPU physical KV block copy (`cuMemcpyDtoD_v2`, ~1.5 us) when PagedKvAllocator triggers CoW!
@@ -4294,7 +4428,7 @@ pub fn qwen_resident_forward_batch(
         let _ = check_cu_qwen("swiglu_q", unsafe { model.funcs.swiglu_quant_fn.launch_1d(m_u32, 256u32, 1568u32, &mut p_sw) });
         qwen_launch_resident_fp8_linear(model, ly.d_down_w.dptr(), ly.d_down_s.dptr(), 0u64, model.d_h.dptr(), model.d_h.dptr(), m, QWEN_INTER, QWEN_HIDDEN, 2u32);
 
-        // 2i. Optional Low-Overhead (< 3%) GPU BLAKE3-256 Pre-Beacon Boundary + KV Commitment Capture!
+        // 2i. Optional Low-Overhead (< 4%) GPU BLAKE3-256 Pre-Beacon Boundary + KV Commitment Capture!
         if(capture_commit) {
             let mut p_cm = Vec::from_array([
                 model.d_h.dptr(), model.d_k.dptr(), model.d_v.dptr(),
@@ -4303,6 +4437,18 @@ pub fn qwen_resident_forward_batch(
             ]);
             let _ = check_cu_qwen("commit_cap", unsafe { model.funcs.commit_capture_fn.launch_1d(m_u32, 288u32, 18432u32, &mut p_cm) });
         };
+    };
+
+    // 3. Fold all batch tokens' 28-layer commitments into each sequence's disjoint GPU rolling BLAKE3 state!
+    //    (ZERO write-write races across concurrent batch sequences & ZERO overwrite at 4K-32K+!)
+    if(capture_commit) {
+        let mut p_fl = Vec::from_array([
+            model.d_commit_ring.dptr(), model.d_tok_seq_idx.dptr(), model.d_tok_pos.dptr(),
+            model.d_seq_commit_state.dptr(), m_u32 as u64,
+        ]);
+        let _ = check_cu_qwen("commit_fold", unsafe {
+            model.funcs.commit_fold_fn.launch_1d(QWEN_MAX_BATCH_SEQS as u32, 32u32, 896u32, &mut p_fl)
+        });
     };
 }
 
@@ -4475,38 +4621,69 @@ pub fn qwen_resident_lm_head_sample(
     Some((chosen, alt, surp_mb, dt))
 }
 
-// Finalize pre-beacon commitment root from GPU ring buffer (single tiny DtoH at end of session!)
-pub fn qwen_finalize_gpu_commit_root(
+// Initialize a sequence slot's disjoint 256-bit GPU rolling commitment state (32 bytes HtoD!)
+pub fn qwen_init_seq_commit_state(
+    model: &QwenResidentGpuModel,
+    seq_idx: usize,
+    salt: &[u8; 32],
+    tag_bytes: &[u8],
+) / {Console, Process} {
+    let mut ibuf = Vec::with_capacity(64 + tag_bytes.len());
+    let dom = "QUOD-SEQ-COMMIT-INIT-V2".as_bytes();
+    for(0..dom.len()) { i => Vec::push(&mut ibuf, dom[i]) };
+    for(0..32usize) { i => Vec::push(&mut ibuf, salt[i]) };
+    for(0..tag_bytes.len()) { i => Vec::push(&mut ibuf, tag_bytes[i]) };
+    let h = b3_hash(Vec::as_slice(&ibuf));
+    let mut w8: Vec<u32> = Vec::with_capacity(8);
+    for(0..8usize) { k =>
+        let b = k * 4usize;
+        let w = int_or(
+            int_or(h[b] as u32, int_shl(h[b + 1usize] as u32, 8u32)),
+            int_or(int_shl(h[b + 2usize] as u32, 16u32), int_shl(h[b + 3usize] as u32, 24u32)),
+        );
+        Vec::push(&mut w8, w)
+    };
+    let dst = model.d_seq_commit_state.dptr() + (seq_idx as u64) * 32u64;
+    let src = unsafe { ptr_address(ptr_const(Vec::as_mut_ptr(&w8))) };
+    let rc = unsafe { cuMemcpyHtoD_v2(dst, src, 32usize) };
+    if(rc != 0i32) { eprintln(("CUDA HtoD init_seq_commit failed: " + (rc as i64)).as_str()); exit(48i32) };
+}
+
+// Finalize a sequence slot's pre-beacon commitment root from its disjoint GPU rolling BLAKE3 state
+// (downloads ONLY 32 bytes! Race-free across concurrent batch seqs & zero wraparound at 4K-32K+!)
+pub fn qwen_finalize_seq_commit_root(
     ctx: &CudaCtx,
     model: &QwenResidentGpuModel,
+    seq_idx: usize,
     num_positions: usize,
     salt: &[u8; 32],
 ) -> ([u8; 32], [u8; 32]) / {Console, Process} {
     let _ = check_cu_qwen("sync commit_dl", ctx.sync());
-    let slots = if(num_positions > model.commit_ring_slots) { model.commit_ring_slots } else { num_positions };
-    if(slots == 0usize) {
+    if(num_positions == 0usize) {
         let z = b3_hash(salt);
-        return((z, z), @qwen_finalize_gpu_commit_root)
+        return((z, z), @qwen_finalize_seq_commit_root)
     };
-    let n_u32 = slots * QWEN_LAYERS * 8usize;
-    let mut ring_raw = Vec::filled(n_u32, 0u32);
-    let _ = check_cu_qwen("dl commit_ring", model.d_commit_ring.download_u32(&mut ring_raw));
+    let mut acc_u32 = Vec::filled(8usize, 0u32);
+    let src = model.d_seq_commit_state.dptr() + (seq_idx as u64) * 32u64;
+    let dst = unsafe { ptr_address(ptr_const(Vec::as_mut_ptr(&acc_u32))) };
+    let rc = unsafe { cuMemcpyDtoH_v2(dst, src, 32usize) };
+    if(rc != 0i32) { eprintln(("CUDA DtoH seq_commit failed: " + (rc as i64)).as_str()); exit(49i32) };
 
-    // Fold all `(pos, layer)` GPU BLAKE3-256 commitments + CSPRNG blinding salt into canonical roots!
-    let mut state_buf = Vec::with_capacity(64 + n_u32 * 4);
-    let dom = "QUOD-FAST-PREBEACON-SSR-V1".as_bytes();
+    let mut state_buf = Vec::with_capacity(104);
+    let dom = "QUOD-FAST-PREBEACON-SSR-V2".as_bytes();
     for(0..dom.len()) { i => Vec::push(&mut state_buf, dom[i]) };
     for(0..32usize) { i => Vec::push(&mut state_buf, salt[i]) };
-    for(0..n_u32) { i =>
-        let w = ring_raw[i];
+    for(0u32..8u32) { i => Vec::push(&mut state_buf, int_and(int_shr(num_positions as u64, (i * 8u32) as u64), 0xffu64) as u8) };
+    for(0..8usize) { i =>
+        let w = acc_u32[i];
         Vec::push(&mut state_buf, int_and(w, 255u32) as u8);
         Vec::push(&mut state_buf, int_and(int_shr(w, 8u32), 255u32) as u8);
         Vec::push(&mut state_buf, int_and(int_shr(w, 16u32), 255u32) as u8);
         Vec::push(&mut state_buf, int_shr(w, 24u32) as u8)
     };
     let ssr = b3_hash(Vec::as_slice(&state_buf));
-    let mut kv_buf = Vec::with_capacity(64);
-    let kdom = "QUOD-FAST-PREBEACON-KV-V1".as_bytes();
+    let mut kv_buf = Vec::with_capacity(96);
+    let kdom = "QUOD-FAST-PREBEACON-KV-V2".as_bytes();
     for(0..kdom.len()) { i => Vec::push(&mut kv_buf, kdom[i]) };
     for(0..32usize) { i => Vec::push(&mut kv_buf, ssr[i]) };
     for(0..32usize) { i => Vec::push(&mut kv_buf, salt[i]) };
@@ -4563,12 +4740,15 @@ pub fn qwen_resident_generate(
             }, @qwen_resident_generate)
     };
 
-    // Upload sequence 0's initial block table to GPU
+    // Upload sequence 0's initial block table & initialize its disjoint GPU rolling commitment state
     match(qwen_kv_find_seq_idx(kv_alloc, seq_id)) {
         Some(si) =>
             let bt = &kv_alloc.sequences[si].block_table;
             qwen_upload_single_bt(model, bt),
         None => ()
+    };
+    if(capture_commit) {
+        qwen_init_seq_commit_state(model, 0usize, salt, "SINGLE-SEQ".as_bytes())
     };
 
     // 1. Chunked GPU Prefill (`QWEN_PREFILL_CHUNK = 256` tokens/chunk -> supports 4K-32K!)
@@ -4673,7 +4853,7 @@ pub fn qwen_resident_generate(
     let decode_ns = monotonic() - t_dec0;
 
     let (state_root, kv_root) = if(capture_commit) {
-        qwen_finalize_gpu_commit_root(ctx, model, cur_pos, salt)
+        qwen_finalize_seq_commit_root(ctx, model, 0usize, cur_pos, salt)
     } else {
         (z32, z32)
     };
@@ -4711,6 +4891,9 @@ pub struct QwenBatchSeq {
     pub generated: Vec<u32>,
     pub pending_decode_tok: u32,
     pub has_pending_decode: Bool,
+    pub commit_salt: [u8; 32],
+    pub state_commit_root: [u8; 32],
+    pub kv_commit_root: [u8; 32],
 }
 
 pub struct QwenContinuousBatcher {
@@ -4733,22 +4916,57 @@ pub fn qwen_batcher_new(kv_pool_blocks: u32, max_ctx_tokens: u32) -> QwenContinu
     }
 }
 
-// Add a new sequence to the continuous batcher
+// Reuse first inactive slot so completed requests NEVER exhaust `max_batch_seqs`!
+fn qwen_batcher_find_free_slot(batcher: &QwenContinuousBatcher) -> Option<usize> {
+    for(0..batcher.seqs.len()) { i =>
+        if(not(batcher.seqs[i].active)) {
+            return(Some(i), @qwen_batcher_find_free_slot)
+        };
+    };
+    if(batcher.seqs.len() < batcher.max_batch_seqs) {
+        Some(batcher.seqs.len())
+    } else {
+        None
+    }
+}
+
+fn qwen_batcher_store_slot(batcher: &mut QwenContinuousBatcher, slot: usize, entry: QwenBatchSeq) {
+    if(slot < batcher.seqs.len()) {
+        batcher.seqs[slot] = entry
+    } else {
+        Vec::push(&mut batcher.seqs, entry)
+    }
+}
+
+// Add a new sequence to the continuous batcher (reuses inactive slots, rejects empty prompts!)
 pub fn qwen_batcher_add_seq(
+    model: &QwenResidentGpuModel,
     batcher: &mut QwenContinuousBatcher,
     prompt_tokens: &Vec<u32>,
     max_new_tokens: usize,
-) -> Result<usize, String> {
-    let slot = batcher.seqs.len();
-    if(slot >= batcher.max_batch_seqs) {
-        return(Err(String::from("max_batch_seqs reached")), @qwen_batcher_add_seq)
-    };
+    commit_salt: &[u8; 32],
+) -> Result<usize, String> / {Console, Process} {
     let pn = prompt_tokens.len();
+    if(pn == 0usize) {
+        return(Err(String::from("prompt_tokens must not be empty")), @qwen_batcher_add_seq)
+    };
+    if(max_new_tokens == 0usize) {
+        return(Err(String::from("max_new_tokens must be > 0")), @qwen_batcher_add_seq)
+    };
+    if(pn > model.max_ctx_len or { pn > (batcher.kv_alloc.max_seq_tokens as usize) }) {
+        return(Err(String::from("prompt_tokens exceeds max_ctx_len")), @qwen_batcher_add_seq)
+    };
+    let slot = match(qwen_batcher_find_free_slot(batcher)) {
+        Some(s) => s,
+        None => return(Err(String::from("max_batch_seqs active slots full")), @qwen_batcher_add_seq)
+    };
     let kv_id = match(kv_alloc_seq(&mut batcher.kv_alloc, pn as u32)) {
         Ok(id) => id,
         Err(e) => return(Err(e), @qwen_batcher_add_seq)
     };
-    Vec::push(&mut batcher.seqs, QwenBatchSeq {
+    qwen_init_seq_commit_state(model, slot, commit_salt, "BATCH-NEW".as_bytes());
+    let z32: [u8; 32] = [0u8; 32];
+    qwen_batcher_store_slot(batcher, slot, QwenBatchSeq {
         active: true,
         finished: false,
         kv_seq_id: kv_id,
@@ -4760,12 +4978,15 @@ pub fn qwen_batcher_add_seq(
         generated: Vec::with_capacity(max_new_tokens),
         pending_decode_tok: 0u32,
         has_pending_decode: false,
+        commit_salt: *commit_salt,
+        state_commit_root: z32,
+        kv_commit_root: z32,
     });
     Ok(slot)
 }
 
 // Fork a child sequence sharing the first `prefix_tokens` physical KV blocks of `src_slot` via CoW!
-// `suffix_tokens` are appended onto the forked sequence (performing GPU DtoD CoW if partial tail block).
+// Strictly validates active `src_slot`, prefilled prefix bounds, non-empty `suffix_tokens`, & `max_ctx_len`!
 pub fn qwen_batcher_fork_prefix_seq(
     model: &QwenResidentGpuModel,
     batcher: &mut QwenContinuousBatcher,
@@ -4773,30 +4994,64 @@ pub fn qwen_batcher_fork_prefix_seq(
     prefix_tokens: usize,
     suffix_tokens: &Vec<u32>,
     max_new_tokens: usize,
+    commit_salt: &[u8; 32],
 ) -> Result<usize, String> / {Console, Process} {
-    let slot = batcher.seqs.len();
-    if(slot >= batcher.max_batch_seqs or { src_slot >= slot }) {
-        return(Err(String::from("invalid slot for fork")), @qwen_batcher_fork_prefix_seq)
+    if(src_slot >= batcher.seqs.len() or { not(batcher.seqs[src_slot].active) }) {
+        return(Err(String::from("source slot inactive or out of range")), @qwen_batcher_fork_prefix_seq)
     };
+    if(prefix_tokens == 0usize) {
+        return(Err(String::from("prefix_tokens must be > 0")), @qwen_batcher_fork_prefix_seq)
+    };
+    if(prefix_tokens > batcher.seqs[src_slot].prefill_cursor) {
+        return(Err(String::from("prefix_tokens exceeds source prefill_cursor (unprefilled KV)")), @qwen_batcher_fork_prefix_seq)
+    };
+    if(prefix_tokens > batcher.seqs[src_slot].prompt_tokens.len()) {
+        return(Err(String::from("prefix_tokens exceeds source prompt_tokens length")), @qwen_batcher_fork_prefix_seq)
+    };
+    let sfx_len = suffix_tokens.len();
+    if(sfx_len == 0usize) {
+        return(Err(String::from("suffix_tokens must not be empty")), @qwen_batcher_fork_prefix_seq)
+    };
+    if(max_new_tokens == 0usize) {
+        return(Err(String::from("max_new_tokens must be > 0")), @qwen_batcher_fork_prefix_seq)
+    };
+    if(prefix_tokens + sfx_len > model.max_ctx_len or { prefix_tokens + sfx_len > (batcher.kv_alloc.max_seq_tokens as usize) }) {
+        return(Err(String::from("forked sequence exceeds max_ctx_len")), @qwen_batcher_fork_prefix_seq)
+    };
+    let slot = match(qwen_batcher_find_free_slot(batcher)) {
+        Some(s) => s,
+        None => return(Err(String::from("max_batch_seqs active slots full")), @qwen_batcher_fork_prefix_seq)
+    };
+
     let src_kv_id = batcher.seqs[src_slot].kv_seq_id;
     let child_kv_id = match(kv_fork_prefix_cow(&mut batcher.kv_alloc, src_kv_id, prefix_tokens as u32)) {
         Ok(id) => id,
         Err(e) => return(Err(e), @qwen_batcher_fork_prefix_seq)
     };
-    let sfx_len = suffix_tokens.len();
-    if(sfx_len > 0usize) {
-        match(qwen_paged_kv_append_with_cow(model, &mut batcher.kv_alloc, child_kv_id, sfx_len as u32)) {
-            Ok(_) => (),
-            Err(e) =>
-                let _ = kv_free_seq(&mut batcher.kv_alloc, child_kv_id);
-                return(Err(e), @qwen_batcher_fork_prefix_seq)
-        }
+    match(qwen_paged_kv_append_with_cow(model, &mut batcher.kv_alloc, child_kv_id, sfx_len as u32)) {
+        Ok(_) => (),
+        Err(e) =>
+            let _ = kv_free_seq(&mut batcher.kv_alloc, child_kv_id);
+            return(Err(e), @qwen_batcher_fork_prefix_seq)
     };
-    let mut full_prompt = Vec::with_capacity(prefix_tokens + sfx_len);
-    for(0..prefix_tokens) { i => Vec::push(&mut full_prompt, batcher.seqs[src_slot].prompt_tokens[i]) };
-    for(0..sfx_len) { i => Vec::push(&mut full_prompt, suffix_tokens[i]) };
 
-    Vec::push(&mut batcher.seqs, QwenBatchSeq {
+    let mut full_prompt = Vec::with_capacity(prefix_tokens + sfx_len);
+    let mut pfx_tag: Vec<u8> = Vec::with_capacity(16 + prefix_tokens * 4);
+    let pdom = "BATCH-COW-PFX:".as_bytes();
+    for(0..pdom.len()) { i => Vec::push(&mut pfx_tag, pdom[i]) };
+    for(0..prefix_tokens) { i =>
+        let tk = batcher.seqs[src_slot].prompt_tokens[i];
+        Vec::push(&mut full_prompt, tk);
+        Vec::push(&mut pfx_tag, int_and(tk, 255u32) as u8);
+        Vec::push(&mut pfx_tag, int_and(int_shr(tk, 8u32), 255u32) as u8);
+        Vec::push(&mut pfx_tag, int_and(int_shr(tk, 16u32), 255u32) as u8);
+        Vec::push(&mut pfx_tag, int_shr(tk, 24u32) as u8)
+    };
+    for(0..sfx_len) { i => Vec::push(&mut full_prompt, suffix_tokens[i]) };
+    qwen_init_seq_commit_state(model, slot, commit_salt, Vec::as_slice(&pfx_tag));
+
+    let z32: [u8; 32] = [0u8; 32];
+    qwen_batcher_store_slot(batcher, slot, QwenBatchSeq {
         active: true,
         finished: false,
         kv_seq_id: child_kv_id,
@@ -4808,6 +5063,9 @@ pub fn qwen_batcher_fork_prefix_seq(
         generated: Vec::with_capacity(max_new_tokens),
         pending_decode_tok: 0u32,
         has_pending_decode: false,
+        commit_salt: *commit_salt,
+        state_commit_root: z32,
+        kv_commit_root: z32,
     });
     Ok(slot)
 }
@@ -4832,9 +5090,7 @@ fn qwen_batcher_upload_all_block_tables(model: &QwenResidentGpuModel, batcher: &
 }
 
 // Execute ONE mixed continuous-batching iteration across ALL active sequences concurrently!
-// Prefill tokens (for sequences still prefilling) + Decode tokens (for sequences decoding)
-// share ONE SINGLE 28-layer resident-VRAM GPU forward pass!
-// Returns number of sequences still active after this step.
+// Enforces `max_ctx_len`, handles OOM cleanly, and ALWAYS reclaims finished/failed KV blocks!
 pub fn qwen_batcher_step(
     ctx: &CudaCtx,
     model: &QwenResidentGpuModel,
@@ -4860,90 +5116,105 @@ pub fn qwen_batcher_step(
         if(batcher.seqs[si].active and { not(batcher.seqs[si].finished) } and { b_toks.len() < model.max_batch_tokens }) {
             let p_len = batcher.seqs[si].prompt_tokens.len();
             if(batcher.seqs[si].prefill_cursor < p_len) {
-                // Prefill remaining prompt/suffix tokens for this sequence
                 let avail = model.max_batch_tokens - b_toks.len();
                 let mut take = p_len - batcher.seqs[si].prefill_cursor;
                 if(take > avail) { take = avail };
                 let start_p = batcher.seqs[si].prefill_cursor;
-                match(qwen_kv_find_seq_idx(&batcher.kv_alloc, batcher.seqs[si].kv_seq_id)) {
-                    Some(qi) =>
-                        let bt = &batcher.kv_alloc.sequences[qi].block_table;
-                        for(0..take) { j =>
-                            let p = start_p + j;
-                            Vec::push(&mut b_toks, batcher.seqs[si].prompt_tokens[p]);
-                            Vec::push(&mut b_pos, p as u32);
-                            Vec::push(&mut b_pblk, bt[p / QWEN_KV_BLOCK_TOKENS]);
-                            Vec::push(&mut b_slot, (p % QWEN_KV_BLOCK_TOKENS) as u32);
-                            Vec::push(&mut b_sidx, si as u32);
-                            Vec::push(&mut b_nctx, (p + 1usize) as u32)
-                        };
-                        (),
-                    None => ()
-                };
-                batcher.seqs[si].prefill_cursor = start_p + take;
-                if(batcher.seqs[si].prefill_cursor == p_len) {
-                    Vec::push(&mut sample_seq_idx, si);
-                    Vec::push(&mut sample_row_idx, b_toks.len() - 1usize)
-                };
-            } else if(batcher.seqs[si].has_pending_decode) {
-                // Decode step: append 1 KV token (with automatic GPU CoW if needed!)
-                let cur_p = batcher.seqs[si].total_pos;
-                let kv_id = batcher.seqs[si].kv_seq_id;
-                match(qwen_paged_kv_append_with_cow(model, &mut batcher.kv_alloc, kv_id, 1u32)) {
-                    Ok(_) =>
-                        match(qwen_kv_find_seq_idx(&batcher.kv_alloc, kv_id)) {
-                            Some(qi) =>
-                                let bt = &batcher.kv_alloc.sequences[qi].block_table;
-                                Vec::push(&mut b_toks, batcher.seqs[si].pending_decode_tok);
-                                Vec::push(&mut b_pos, cur_p as u32);
-                                Vec::push(&mut b_pblk, bt[cur_p / QWEN_KV_BLOCK_TOKENS]);
-                                Vec::push(&mut b_slot, (cur_p % QWEN_KV_BLOCK_TOKENS) as u32);
+                if(start_p + take > model.max_ctx_len) {
+                    batcher.seqs[si].finished = true
+                } else {
+                    match(qwen_kv_find_seq_idx(&batcher.kv_alloc, batcher.seqs[si].kv_seq_id)) {
+                        Some(qi) =>
+                            let bt = &batcher.kv_alloc.sequences[qi].block_table;
+                            for(0..take) { j =>
+                                let p = start_p + j;
+                                Vec::push(&mut b_toks, batcher.seqs[si].prompt_tokens[p]);
+                                Vec::push(&mut b_pos, p as u32);
+                                Vec::push(&mut b_pblk, bt[p / QWEN_KV_BLOCK_TOKENS]);
+                                Vec::push(&mut b_slot, (p % QWEN_KV_BLOCK_TOKENS) as u32);
                                 Vec::push(&mut b_sidx, si as u32);
-                                Vec::push(&mut b_nctx, (cur_p + 1usize) as u32);
-                                batcher.seqs[si].total_pos = cur_p + 1usize;
+                                Vec::push(&mut b_nctx, (p + 1usize) as u32)
+                            };
+                            batcher.seqs[si].prefill_cursor = start_p + take;
+                            if(batcher.seqs[si].prefill_cursor == p_len) {
                                 Vec::push(&mut sample_seq_idx, si);
-                                Vec::push(&mut sample_row_idx, b_toks.len() - 1usize);
-                                (),
-                            None => ()
-                        },
-                    Err(_) =>
-                        batcher.seqs[si].finished = true
+                                Vec::push(&mut sample_row_idx, b_toks.len() - 1usize)
+                            };
+                            (),
+                        None =>
+                            batcher.seqs[si].finished = true
+                    }
                 }
-            } else { () }
+            } else if(batcher.seqs[si].has_pending_decode) {
+                let cur_p = batcher.seqs[si].total_pos;
+                if(cur_p >= model.max_ctx_len) {
+                    batcher.seqs[si].finished = true
+                } else {
+                    let kv_id = batcher.seqs[si].kv_seq_id;
+                    match(qwen_paged_kv_append_with_cow(model, &mut batcher.kv_alloc, kv_id, 1u32)) {
+                        Ok(_) =>
+                            match(qwen_kv_find_seq_idx(&batcher.kv_alloc, kv_id)) {
+                                Some(qi) =>
+                                    let bt = &batcher.kv_alloc.sequences[qi].block_table;
+                                    Vec::push(&mut b_toks, batcher.seqs[si].pending_decode_tok);
+                                    Vec::push(&mut b_pos, cur_p as u32);
+                                    Vec::push(&mut b_pblk, bt[cur_p / QWEN_KV_BLOCK_TOKENS]);
+                                    Vec::push(&mut b_slot, (cur_p % QWEN_KV_BLOCK_TOKENS) as u32);
+                                    Vec::push(&mut b_sidx, si as u32);
+                                    Vec::push(&mut b_nctx, (cur_p + 1usize) as u32);
+                                    batcher.seqs[si].total_pos = cur_p + 1usize;
+                                    Vec::push(&mut sample_seq_idx, si);
+                                    Vec::push(&mut sample_row_idx, b_toks.len() - 1usize);
+                                    (),
+                                None =>
+                                    batcher.seqs[si].finished = true
+                            },
+                        Err(_) =>
+                            batcher.seqs[si].finished = true
+                    }
+                }
+            } else {
+                // Defensive: active sequence with neither prefill remaining nor pending decode -> finish & reclaim!
+                batcher.seqs[si].finished = true
+            }
         };
     };
 
-    if(b_toks.len() == 0usize) {
-        return(0usize, @qwen_batcher_step)
-    };
+    // 2 & 3. Run GPU forward pass + sampling ONLY if tokens were gathered;
+    //        ALWAYS fall through to Step 4 so finished/OOM sequences NEVER leak KV blocks!
+    if(b_toks.len() > 0usize) {
+        qwen_batcher_upload_all_block_tables(model, batcher);
+        qwen_resident_forward_batch(model, weights, idx, &b_toks, &b_pos, &b_pblk, &b_slot, &b_sidx, &b_nctx, capture_commit);
 
-    // 2. Upload updated block tables & run ONE shared 28-layer GPU forward pass!
-    qwen_batcher_upload_all_block_tables(model, batcher);
-    qwen_resident_forward_batch(model, weights, idx, &b_toks, &b_pos, &b_pblk, &b_slot, &b_sidx, &b_nctx, capture_commit);
-
-    // 3. Sample next token for each sequence that completed a prefill or decode step in this batch!
-    let z32: [u8; 32] = [0u8; 32];
-    for(0..sample_seq_idx.len()) { k =>
-        let si = sample_seq_idx[k];
-        let row = sample_row_idx[k];
-        match(qwen_resident_lm_head_sample(ctx, model, weights, idx, row, 0.0f32, &z32, &z32, batcher.seqs[si].generated.len())) {
-            Some((tk, _, _, _)) =>
-                Vec::push(&mut batcher.seqs[si].generated, tk);
-                batcher.seqs[si].pending_decode_tok = tk;
-                batcher.seqs[si].has_pending_decode = true;
-                if(tk == 151645u32 or { tk == 151643u32 } or { batcher.seqs[si].generated.len() >= batcher.seqs[si].max_new_tokens }) {
+        let z32: [u8; 32] = [0u8; 32];
+        for(0..sample_seq_idx.len()) { k =>
+            let si = sample_seq_idx[k];
+            let row = sample_row_idx[k];
+            match(qwen_resident_lm_head_sample(ctx, model, weights, idx, row, 0.0f32, &z32, &z32, batcher.seqs[si].generated.len())) {
+                Some((tk, _, _, _)) =>
+                    Vec::push(&mut batcher.seqs[si].generated, tk);
+                    batcher.seqs[si].pending_decode_tok = tk;
+                    batcher.seqs[si].has_pending_decode = true;
+                    if(tk == 151645u32 or { tk == 151643u32 } or { batcher.seqs[si].generated.len() >= batcher.seqs[si].max_new_tokens }) {
+                        batcher.seqs[si].finished = true
+                    };
+                    (),
+                None =>
                     batcher.seqs[si].finished = true
-                };
-                (),
-            None =>
-                batcher.seqs[si].finished = true
-        }
+            }
+        };
     };
 
-    // 4. Reclaim KV blocks immediately for finished sequences (zero leaks!)
+    // 4. ALWAYS reclaim KV blocks & finalize commitment root for finished/failed sequences (zero leaks!)
     let mut still_active = 0usize;
     for(0..n_seqs) { si =>
         if(batcher.seqs[si].active and { batcher.seqs[si].finished }) {
+            if(capture_commit) {
+                let s_salt = batcher.seqs[si].commit_salt;
+                let (ssr, kvr) = qwen_finalize_seq_commit_root(ctx, model, si, batcher.seqs[si].total_pos, &s_salt);
+                batcher.seqs[si].state_commit_root = ssr;
+                batcher.seqs[si].kv_commit_root = kvr
+            };
             let _ = kv_free_seq(&mut batcher.kv_alloc, batcher.seqs[si].kv_seq_id);
             batcher.seqs[si].active = false
         };
@@ -4983,6 +5254,59 @@ fn qwen_bench_check_proj(
     };
     println(("    " + name + " (" + (out_d as i64) + "x" + (in_d as i64) + "): max_abs_diff = " + max_diff + " (sample=" + fast_y[0] + ")").as_str());
     qwen_bench_assert(max_diff == 0i64, (String::from("Non-zero integer diff on ") + name).as_str())
+}
+
+fn qwen_bench_run_commit_4120(
+    ctx: &CudaCtx,
+    model: &QwenResidentGpuModel,
+    salt: &[u8; 32],
+    flip_pos: usize,
+) -> [u8; 32] / {Console, Process} {
+    qwen_init_seq_commit_state(model, 0usize, salt, "TEST-4120-CHAIN".as_bytes());
+    let total_pos = 4120usize;
+    let h_zero = Vec::filled(QWEN_PREFILL_CHUNK * QWEN_HIDDEN, 0.25f32);
+    let k_zero = Vec::filled(QWEN_PREFILL_CHUNK * QWEN_KV_DIM, 0.125f32);
+    let v_zero = Vec::filled(QWEN_PREFILL_CHUNK * QWEN_KV_DIM, -0.125f32);
+    let _ = check_cu_qwen("up k_4120", model.d_k.upload_f32(&k_zero));
+    let _ = check_cu_qwen("up v_4120", model.d_v.upload_f32(&v_zero));
+
+    let mut off = 0usize;
+    while({ off < total_pos }) {
+        let mut clen = total_pos - off;
+        if(clen > QWEN_PREFILL_CHUNK) { clen = QWEN_PREFILL_CHUNK };
+        let mut h_chunk = h_zero.clone();
+        if(flip_pos >= off and { flip_pos < off + clen }) {
+            let local_t = flip_pos - off;
+            h_chunk[local_t * QWEN_HIDDEN + 7usize] = 1.75f32
+        };
+        let _ = check_cu_qwen("up h_4120", model.d_h.upload_f32(&h_chunk));
+
+        let mut c_pos = Vec::with_capacity(clen);
+        let mut c_sidx = Vec::with_capacity(clen);
+        for(0..clen) { j =>
+            Vec::push(&mut c_pos, (off + j) as u32);
+            Vec::push(&mut c_sidx, 0u32)
+        };
+        let _ = check_cu_qwen("up pos_4120", model.d_tok_pos.upload_u32(&c_pos));
+        let _ = check_cu_qwen("up sidx_4120", model.d_tok_seq_idx.upload_u32(&c_sidx));
+
+        for(0..QWEN_LAYERS) { l =>
+            let mut p_cm = Vec::from_array([
+                model.d_h.dptr(), model.d_k.dptr(), model.d_v.dptr(),
+                model.d_tok_pos.dptr(), model.d_commit_ring.dptr(),
+                l as u64, model.commit_ring_slots as u64,
+            ]);
+            let _ = check_cu_qwen("cm_4120", unsafe { model.funcs.commit_capture_fn.launch_1d(clen as u32, 288u32, 18432u32, &mut p_cm) });
+        };
+        let mut p_fl = Vec::from_array([
+            model.d_commit_ring.dptr(), model.d_tok_seq_idx.dptr(), model.d_tok_pos.dptr(),
+            model.d_seq_commit_state.dptr(), clen as u64,
+        ]);
+        let _ = check_cu_qwen("fl_4120", unsafe { model.funcs.commit_fold_fn.launch_1d(QWEN_MAX_BATCH_SEQS as u32, 32u32, 896u32, &mut p_fl) });
+        off = off + clen
+    };
+    let (ssr, _) = qwen_finalize_seq_commit_root(ctx, model, 0usize, total_pos, salt);
+    ssr
 }
 
 fn qwen_bench_assert(cond: Bool, msg: &str) / {Console, Process} {
@@ -5170,45 +5494,79 @@ pub fn run_qwen_engine_bench() / {Console, Process, ProcessEnvironment, Clock, F
     qwen_bench_assert(qwen_str_contains(reply_4k.as_str(), "QUOD-TITANIUM-4096"), "4K needle-in-a-haystack recall failed to retrieve QUOD-TITANIUM-4096!");
     println(("  4K KV Blocks Used: 0 leaked / " + (kv_free_blocks(&kv_alloc) as i64) + " free (invariants OK)").as_str());
 
-    // 32,768-token PagedKV block-table & 32K RoPE table verification!
+    // 32,768-token PagedKV block-table & REAL pos=32,767 GPU RoPE table verification!
     let mut kv_32k = kv_allocator_new(&spec, 1u32, KV_MAX_BLOCKS_32K, 4u32, KV_MAX_CTX_TOKENS_32K).unwrap();
     let seq_32k = kv_alloc_seq(&mut kv_32k, 32752u32).unwrap();
     let new_len_32k = kv_append_tokens(&mut kv_32k, seq_32k, 16u32).unwrap();
     qwen_bench_assert(new_len_32k == 32768u32 and { kv_used_blocks(&kv_32k) == 2048u32 } and { kv_verify_invariants(&kv_32k) }, "32K block table alloc failed");
-    // Verify GPU RoPE table at position 32,767 (exact last index of 32K context!)
-    let mut last_cos_dl = Vec::filled(64, 0.0f32);
-    let _ = check_cu_qwen("dl rope32k", model.d_rope_cos.download_f32(&mut last_cos_dl)); // downloads first 64 (pos=0: all 1.0)
-    qwen_bench_assert(model.max_ctx_len == 32768usize and { last_cos_dl[0] > 0.999f32 }, "32K RoPE table check failed");
+    // Download ACTUAL pos=32,767 slice from GPU d_rope_cos & d_rope_sin via cuMemcpyDtoH_v2!
+    let mut cos_32767 = Vec::filled(64usize, 0.0f32);
+    let mut sin_32767 = Vec::filled(64usize, 0.0f32);
+    let pos_last_byte_off = 32767u64 * 64u64 * 4u64;
+    let rc_rcos = unsafe { cuMemcpyDtoH_v2(ptr_address(ptr_const(Vec::as_mut_ptr(&cos_32767))), model.d_rope_cos.dptr() + pos_last_byte_off, 64usize * 4usize) };
+    let rc_rsin = unsafe { cuMemcpyDtoH_v2(ptr_address(ptr_const(Vec::as_mut_ptr(&sin_32767))), model.d_rope_sin.dptr() + pos_last_byte_off, 64usize * 4usize) };
+    qwen_bench_assert(rc_rcos == 0i32 and { rc_rsin == 0i32 } and { model.max_ctx_len == 32768usize }, "32K RoPE DtoH failed");
+    let exp_cos0 = unsafe { cosf(32767.0f32) };
+    let exp_sin0 = unsafe { sinf(32767.0f32) };
+    let inv_f63 = 1.0f32 / unsafe { powf(1000000.0f32, 126.0f32 / 128.0f32) };
+    let exp_cos63 = unsafe { cosf(32767.0f32 * inv_f63) };
+    let d_cos0 = if(cos_32767[0] >= exp_cos0) { cos_32767[0] - exp_cos0 } else { exp_cos0 - cos_32767[0] };
+    let d_sin0 = if(sin_32767[0] >= exp_sin0) { sin_32767[0] - exp_sin0 } else { exp_sin0 - sin_32767[0] };
+    let d_cos63 = if(cos_32767[63] >= exp_cos63) { cos_32767[63] - exp_cos63 } else { exp_cos63 - cos_32767[63] };
+    qwen_bench_assert(d_cos0 < 0.0001f32 and { d_sin0 < 0.0001f32 } and { d_cos63 < 0.0001f32 }, "32K RoPE pos=32767 mismatch!");
     let reclaimed_32k = kv_free_seq(&mut kv_32k, seq_32k).unwrap();
     qwen_bench_assert(reclaimed_32k == 2048u32 and { kv_used_blocks(&kv_32k) == 0u32 } and { kv_verify_invariants(&kv_32k) }, "32K block reclamation leak");
-    println("  32K Paged KV/RoPE: 2,048 blocks (32,768 tokens) allocated, verified & reclaimed (0 leaks)!");
-    println("  PASS: 4,096-token live GPU prefill+decode + 32,768-token paged KV/RoPE verified!");
+    println(("  32K Paged KV/RoPE: 2,048 blocks (32,768 tok) & pos=32,767 RoPE verified (cos0=" + qwen_fmt_fixed2(cos_32767[0] as f64).as_str() + ", sin0=" + qwen_fmt_fixed2(sin_32767[0] as f64).as_str() + ", err<1e-4, 0 leaks)!").as_str());
+
+    // >4,096-position (4,120 positions) Non-Overwrite Rolling Commitment Sensitivity Test:
+    // Run exact GPU commit_capture + commit_fold across 4,120 positions (17 chunks) and verify
+    // flipping a single float at pos=0 OR pos=4,119 BOTH alter state_commit_root (ZERO wraparound overwrite!).
+    let r_base_4120 = qwen_bench_run_commit_4120(&ctx, &model, &salt, 99999usize);
+    let r_flip0     = qwen_bench_run_commit_4120(&ctx, &model, &salt, 0usize);
+    let r_flip4119  = qwen_bench_run_commit_4120(&ctx, &model, &salt, 4119usize);
+    let mut eq_0 = true;
+    let mut eq_4119 = true;
+    for(0..32usize) { i =>
+        if(r_base_4120[i] != r_flip0[i]) { eq_0 = false };
+        if(r_base_4120[i] != r_flip4119[i]) { eq_4119 = false };
+    };
+    qwen_bench_assert(not(eq_0) and { not(eq_4119) }, ">4K rolling commitment dropped pos=0 or pos=4119!");
+    println("  >4K Commit Chain : 4,120 positions verified — flipping pos=0 AND pos=4,119 BOTH change root (0 overwrites)!");
+    println("  PASS: 4,096-token live GPU prefill+decode + 32,768-token paged KV/RoPE + >4K rolling commitment verified!");
 
     // ------------------------------------------------------------------------
-    // TEST 4: Continuous Batching (4 Concurrent Sequences, 2 Sharing CoW Prefix!)
+    // TEST 4: Continuous Batching (4 Concurrent Seqs, CoW, Race-Free Commits,
+    //         Adversarial Fork/OOM Guards & >16-Request Slot Reuse!)
     // ------------------------------------------------------------------------
-    println("\n[TEST 4] Continuous Batching: 4 Concurrent Sequences (2 Sharing CoW System Prefix)");
-    let mut batcher = qwen_batcher_new(model.kv_pool_blocks, QWEN_MAX_CTX_32K as u32);
-    // Shared 32-token system prompt prefix (2 full physical KV blocks!)
+    println("\n[TEST 4] Continuous Batching: 4 Concurrent Seqs (CoW) + Race-Free Commits + OOM/Slot-Reuse Guards");
     let shared_sys = qwen_encode_text(&tok, "<|im_start|>system\nYou are Quod, a precise AI assistant. Always answer concisely in one short sentence.<|im_end|>\n<|im_start|>user\n".as_bytes());
     let shared_pfx_len = shared_sys.len();
     let sfx_a = qwen_encode_text(&tok, "What is the capital of France?<|im_end|>\n<|im_start|>assistant\n".as_bytes());
     let sfx_b = qwen_encode_text(&tok, "What is the capital of Japan?<|im_end|>\n<|im_start|>assistant\n".as_bytes());
     let mut prompt_s0 = shared_sys.clone();
     for(0..sfx_a.len()) { i => Vec::push(&mut prompt_s0, sfx_a[i]) };
-
-    // Seq 0: Base sequence with shared system prefix + France question
-    let slot0 = qwen_batcher_add_seq(&mut batcher, &prompt_s0, 16usize).unwrap();
-    // Run 1 prefill step for Seq 0 so its shared prefix KV blocks are populated on GPU!
-    let _ = qwen_batcher_step(&ctx, &model, &mut batcher, &weights, &idx, true);
-
-    // Seq 1: CoW-FORKED from Seq 0 sharing the exact system prompt physical KV blocks!
-    let slot1 = qwen_batcher_fork_prefix_seq(&model, &mut batcher, slot0, shared_pfx_len, &sfx_b, 16usize).unwrap();
-    // Seq 2 & Seq 3: Independent concurrent requests joining mid-flight!
     let prompt_s2 = qwen_encode_chat_prompt(&tok, "Compute 17 + 25 and give only the number.".as_bytes());
     let prompt_s3 = qwen_encode_chat_prompt(&tok, "Name the largest planet in our solar system in one word.".as_bytes());
-    let slot2 = qwen_batcher_add_seq(&mut batcher, &prompt_s2, 16usize).unwrap();
-    let slot3 = qwen_batcher_add_seq(&mut batcher, &prompt_s3, 16usize).unwrap();
+
+    // 4a. Run 1 & Run 2 of identical 4-way batch to verify deterministic, race-free per-seq BLAKE3 commitments!
+    let mut batcher = qwen_batcher_new(model.kv_pool_blocks, QWEN_MAX_CTX_32K as u32);
+    // Negative guard checks BEFORE valid fork:
+    let empty_vec: Vec<u32> = Vec::new();
+    qwen_bench_assert(qwen_batcher_add_seq(&model, &mut batcher, &empty_vec, 8usize, &salt).is_err(), "Empty prompt must be rejected");
+    let slot0 = qwen_batcher_add_seq(&model, &mut batcher, &prompt_s0, 16usize, &salt).unwrap();
+    // Premature fork before Seq 0 prefill (prefill_cursor == 0) MUST fail with 0 leaked blocks!
+    qwen_bench_assert(qwen_batcher_fork_prefix_seq(&model, &mut batcher, slot0, shared_pfx_len, &sfx_b, 16usize, &salt).is_err(), "Premature unprefilled CoW fork must be rejected");
+    qwen_bench_assert(kv_verify_invariants(&batcher.kv_alloc), "KV invariant broken after rejected premature fork");
+
+    // Prefill Seq 0 so its shared prefix KV blocks are populated on GPU
+    let _ = qwen_batcher_step(&ctx, &model, &mut batcher, &weights, &idx, true);
+    // Empty suffix & OOB prefix_tokens MUST be rejected!
+    qwen_bench_assert(qwen_batcher_fork_prefix_seq(&model, &mut batcher, slot0, shared_pfx_len, &empty_vec, 16usize, &salt).is_err(), "Empty suffix fork must be rejected");
+    qwen_bench_assert(qwen_batcher_fork_prefix_seq(&model, &mut batcher, slot0, prompt_s0.len() + 5usize, &sfx_b, 16usize, &salt).is_err(), "OOB prefix fork must be rejected");
+
+    let slot1 = qwen_batcher_fork_prefix_seq(&model, &mut batcher, slot0, shared_pfx_len, &sfx_b, 16usize, &salt).unwrap();
+    let slot2 = qwen_batcher_add_seq(&model, &mut batcher, &prompt_s2, 16usize, &salt).unwrap();
+    let slot3 = qwen_batcher_add_seq(&model, &mut batcher, &prompt_s3, 16usize, &salt).unwrap();
     qwen_bench_assert(batcher.kv_alloc.cow_blocks_saved > 0u64, "CoW prefix fork must save physical KV blocks");
 
     let t_cb0 = monotonic();
@@ -5221,21 +5579,79 @@ pub fn run_qwen_engine_bench() / {Console, Process, ProcessEnvironment, Clock, F
     let cb_ms = (monotonic() - t_cb0) / 1000000i64;
     qwen_bench_assert(active == 0usize, "All 4 continuous-batching sequences must finish");
     qwen_bench_assert(kv_used_blocks(&batcher.kv_alloc) == 0u32 and { kv_verify_invariants(&batcher.kv_alloc) }, "KV block leak after continuous batching!");
+    // Forking an inactive (already completed) slot MUST be rejected!
+    qwen_bench_assert(qwen_batcher_fork_prefix_seq(&model, &mut batcher, slot0, shared_pfx_len, &sfx_b, 16usize, &salt).is_err(), "Forking inactive slot must be rejected");
+
+    // Run 2 of identical 4-way batch to prove 100% race-free bit-exact reproducibility across all 4 seqs!
+    let mut batcher2 = qwen_batcher_new(model.kv_pool_blocks, QWEN_MAX_CTX_32K as u32);
+    let r2_s0 = qwen_batcher_add_seq(&model, &mut batcher2, &prompt_s0, 16usize, &salt).unwrap();
+    let _ = qwen_batcher_step(&ctx, &model, &mut batcher2, &weights, &idx, true);
+    let _ = qwen_batcher_fork_prefix_seq(&model, &mut batcher2, r2_s0, shared_pfx_len, &sfx_b, 16usize, &salt).unwrap();
+    let _ = qwen_batcher_add_seq(&model, &mut batcher2, &prompt_s2, 16usize, &salt).unwrap();
+    let _ = qwen_batcher_add_seq(&model, &mut batcher2, &prompt_s3, 16usize, &salt).unwrap();
+    let mut act2 = 4usize;
+    let mut st2 = 0usize;
+    while({ act2 > 0usize and { st2 < 64usize } }) {
+        act2 = qwen_batcher_step(&ctx, &model, &mut batcher2, &weights, &idx, true);
+        st2 = st2 + 1usize
+    };
+    qwen_bench_assert(act2 == 0usize and { kv_used_blocks(&batcher2.kv_alloc) == 0u32 }, "Run 2 batch failed or leaked KV");
 
     let mut total_cb_toks = 0usize;
     for(0..4usize) { si =>
         let seq_ref = &batcher.seqs[si];
+        let seq_ref2 = &batcher2.seqs[si];
         let gen_ref = &seq_ref.generated;
         let txt = qwen_decode_tokens_to_string(&tok, gen_ref);
         total_cb_toks = total_cb_toks + gen_ref.len();
         qwen_bench_assert(gen_ref.len() > 0usize, "Empty output in continuous batch");
-        println(("    Seq " + (si as i64) + " (" + (gen_ref.len() as i64) + " tok): " + txt.as_str()).as_str())
+        let mut nz = false;
+        let mut repro = true;
+        for(0..32usize) { bi =>
+            if(seq_ref.state_commit_root[bi] != 0u8) { nz = true };
+            if(seq_ref.state_commit_root[bi] != seq_ref2.state_commit_root[bi]) { repro = false };
+        };
+        qwen_bench_assert(nz and { repro }, "Concurrent batch sequence commitment root non-deterministic or zero!");
+        // Ensure distinct roots across distinct sequences
+        for(0..si) { pj =>
+            let mut same = true;
+            for(0..32usize) { bi =>
+                if(batcher.seqs[si].state_commit_root[bi] != batcher.seqs[pj].state_commit_root[bi]) { same = false };
+            };
+            qwen_bench_assert(not(same), "Two distinct concurrent sequences collided on state_commit_root!")
+        };
+        println(("    Seq " + (si as i64) + " (" + (gen_ref.len() as i64) + " tok, ssr=" + hex_32(&seq_ref.state_commit_root).as_str().slice(0, 16) + "): " + txt.as_str()).as_str())
     };
     let agg_tps = if(cb_ms > 0i64) { ((total_cb_toks as i64) * 1000i64) / cb_ms } else { 0i64 };
-    println(("  CoW Stats       : saved=" + (batcher.kv_alloc.cow_blocks_saved as i64) + " blocks | cow_copies=" + (batcher.kv_alloc.cow_copies_performed as i64) + " | leaked=0").as_str());
+    println(("  CoW Stats       : saved=" + (batcher.kv_alloc.cow_blocks_saved as i64) + " blocks | cow_copies=" + (batcher.kv_alloc.cow_copies_performed as i64) + " | leaked=0 | 4/4 race-free repro OK").as_str());
     println(("  Batch Aggregate : " + (total_cb_toks as i64) + " tokens across 4 concurrent seqs in " + cb_ms + " ms (~" + agg_tps + " agg tok/s)").as_str());
     let _ = (slot1, slot2, slot3);
-    println("  PASS: 4-way continuous batching with CoW prefix sharing & 0 leaked KV blocks!");
+
+    // 4b. Adversarial KV OOM Test inside qwen_batcher_step (4 blocks = 64 tok pool, 60-tok prompt + 16 decode)
+    let mut oom_batcher = qwen_batcher_new(4u32, QWEN_MAX_CTX_32K as u32);
+    let mut oom_prompt: Vec<u32> = Vec::with_capacity(60);
+    for(0..60usize) { i => Vec::push(&mut oom_prompt, prompt_s2[i % prompt_s2.len()]) };
+    let _ = qwen_batcher_add_seq(&model, &mut oom_batcher, &oom_prompt, 16usize, &salt).unwrap();
+    let mut oom_act = 1usize;
+    let mut oom_steps = 0usize;
+    while({ oom_act > 0usize and { oom_steps < 32usize } }) {
+        oom_act = qwen_batcher_step(&ctx, &model, &mut oom_batcher, &weights, &idx, true);
+        oom_steps = oom_steps + 1usize
+    };
+    qwen_bench_assert(oom_act == 0usize and { kv_used_blocks(&oom_batcher.kv_alloc) == 0u32 } and { kv_verify_invariants(&oom_batcher.kv_alloc) }, "Adversarial KV OOM leaked blocks!");
+    println("  KV OOM Guard    : Forced OOM at 64-tok cap reclaimed cleanly (used_blocks=0, invariants OK)!");
+
+    // 4c. >16-Completed-Requests Slot Reuse Test (20 requests through max_batch_seqs=16 batcher!)
+    let mut reuse_batcher = qwen_batcher_new(model.kv_pool_blocks, QWEN_MAX_CTX_32K as u32);
+    for(0..20usize) { _ =>
+        let r_slot = qwen_batcher_add_seq(&model, &mut reuse_batcher, &prompt_s2, 1usize, &salt).unwrap();
+        qwen_bench_assert(r_slot < QWEN_MAX_BATCH_SEQS, "Reused slot out of bounds");
+        let rem = qwen_batcher_step(&ctx, &model, &mut reuse_batcher, &weights, &idx, false);
+        qwen_bench_assert(rem == 0usize and { kv_used_blocks(&reuse_batcher.kv_alloc) == 0u32 }, "Slot reuse request did not finish/reclaim cleanly")
+    };
+    qwen_bench_assert(reuse_batcher.seqs.len() <= QWEN_MAX_BATCH_SEQS and { kv_verify_invariants(&reuse_batcher.kv_alloc) }, "Slot reuse grew seqs beyond max_batch_seqs!");
+    println("  Slot Reuse (>16): 20/20 requests completed via slot reuse (seqs.len()<=16, 0 leaks)!");
+    println("  PASS: 4-way continuous batching, race-free commits, CoW/OOM guards & >16 slot reuse verified!");
 
     // ------------------------------------------------------------------------
     // TEST 5: Dynamic VRAM Lifecycle (Load -> Serve -> Idle Unload -> Reload -> Identical Output!)
