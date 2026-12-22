@@ -38,11 +38,14 @@ extern "C" {
 extern "C" {
     fn sqrtf(x: f32) -> f32;
     fn expf(x: f32) -> f32;
+    fn log2f(x: f32) -> f32;
     fn cosf(x: f32) -> f32;
     fn sinf(x: f32) -> f32;
     fn powf(x: f32, y: f32) -> f32;
     fn ldexpf(x: f32, exp: i32) -> f32;
 }
+
+use crate::hash::{b3_hash};
 
 pub const QWEN_HIDDEN: usize      = 3584;
 pub const QWEN_INTER: usize       = 18944;
@@ -452,7 +455,7 @@ pub struct QwenSpotAuditTrace {
 }
 
 // Per-(layer, pos) compact trace cell for pre-beacon `(L x T)` SessionStateTree!
-// Stores packed u32 FP8 inputs (29.7 KB/cell) + fixed-point BabyBear `h_mid_q` (14 KB/cell).
+// Stores packed u32 FP8 inputs (29.7 KB/cell) + fixed-point BabyBear `h_mid_q`, `k_rope_q4`, `v_real_q6`.
 pub struct QwenLayerCellTrace {
     pub x_qkv_pk: Vec<u32>,   // [896] packed OCP E4M3
     pub x_o_pk: Vec<u32>,     // [896] packed OCP E4M3
@@ -462,21 +465,30 @@ pub struct QwenLayerCellTrace {
     pub x_o_scale: f32,
     pub x_mlp_scale: f32,
     pub x_down_scale: f32,
-    pub h_mid_bb: Vec<u32>,   // [3584] fixed-point BabyBear hidden state after Residual 1
+    pub h_mid_bb: Vec<u32>,   // [3584] fixed-point Q10 BabyBear hidden state after Residual 1
+    pub k_rope_bb: Vec<u32>,  // [512] fixed-point Q4 BabyBear post-RoPE K vector
+    pub v_real_bb: Vec<u32>,  // [512] fixed-point Q6 BabyBear V vector
 }
 
 // Complete pre-beacon `(L x T)` session trace captured across ALL 28 layers & ALL T positions!
-// `h_boundaries[l][t]` = fixed-point BabyBear hidden state entering layer `l` at pos `t` (`l in 0..=28`)
-// `cells[l][t]` = layer `l`, pos `t` projection inputs & `h_mid_bb` (`l in 0..28`)
+// `h_boundaries[l][t]` = fixed-point Q10 BabyBear hidden state entering layer `l` at pos `t` (`l in 0..=28`)
+// `cells[l][t]` = layer `l`, pos `t` projection inputs, `h_mid_bb`, `k_rope_bb`, `v_real_bb` (`l in 0..28`)
 pub struct QwenFullTrace {
     pub num_layers: usize,
     pub num_positions: usize,
+    pub prompt_len: usize,
+    pub all_tokens: Vec<u32>,             // `[T]` exact input token IDs fed into Layer 0 at every position `t`
+    pub output_positions: Vec<usize>,     // position `t_out` at which each generated token `k` was predicted
+    pub runner_up_tokens: Vec<u32>,       // `[num_gen]` runner-up token IDs from `lm_head` at each decode step
     pub h_boundaries: Vec<Vec<Vec<u32>>>, // [29][T][3584]
     pub cells: Vec<Vec<QwenLayerCellTrace>>, // [28][T]
+    pub rope_cos_full: Vec<f32>,          // [QWEN_MAX_SEQ * 64]
+    pub rope_sin_full: Vec<f32>,          // [QWEN_MAX_SEQ * 64]
 }
 
 pub struct QwenGenResult {
     pub generated_tokens: Vec<u32>,
+    pub surprisal_millibits: u64,
     pub prefill_ns: i64,
     pub decode_ns: i64,
     pub trace: QwenSpotAuditTrace,
@@ -486,9 +498,8 @@ pub struct QwenGenResult {
 
 const QWEN_BB_P: u32 = 2013265921u32;
 
-fn qwen_f32_to_bb_fixed(v: f32) -> u32 {
-    // Fixed-point Q10 (scale = 1024.0), clamped safely to [-500000000, +500000000] << BB_P/2
-    let sc = v * 1024.0f32;
+fn qwen_f32_to_bb_scaled(v: f32, scale: f32) -> u32 {
+    let sc = v * scale;
     let clamped = if(sc > 500000000.0f32) { 500000000.0f32 }
         else if(sc < -500000000.0f32) { -500000000.0f32 }
         else { sc };
@@ -499,6 +510,52 @@ fn qwen_f32_to_bb_fixed(v: f32) -> u32 {
         let rem = (((0i64 - iv) as u64) % (QWEN_BB_P as u64)) as u32;
         if(rem == 0u32) { 0u32 } else { QWEN_BB_P - rem }
     }
+}
+
+fn qwen_f32_to_bb_fixed(v: f32) -> u32 {
+    qwen_f32_to_bb_scaled(v, 1024.0f32)
+}
+
+fn qwen_quantize_row_bb_scaled(h: &Vec<f32>, row: usize, dim: usize, scale: f32) -> Vec<u32> {
+    let base = row * dim;
+    let mut out = Vec::with_capacity(dim);
+    for(0..dim) { j => Vec::push(&mut out, qwen_f32_to_bb_scaled(h[base + j], scale)) };
+    out
+}
+
+pub fn qwen_quantize_embed_row_bb(w: &QwenWeights, idx: &QwenModelIdx, tok_id: u32) -> Vec<u32> {
+    let emb_t = &w.tensors[idx.embed_w];
+    let row = safetensors_read_bf16_row_as_f32(emb_t, (tok_id as usize) % QWEN_VOCAB, QWEN_HIDDEN);
+    let mut out = Vec::filled(4096usize, 0u32);
+    for(0..QWEN_HIDDEN) { j => out[j] = qwen_f32_to_bb_fixed(row[j]) };
+    out
+}
+
+pub fn qwen_extract_rope_pos(full: &QwenFullTrace, pos: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut c64 = Vec::with_capacity(64);
+    let mut s64 = Vec::with_capacity(64);
+    let base = pos * 64usize;
+    for(0..64usize) { i =>
+        if(base + i < full.rope_cos_full.len()) {
+            Vec::push(&mut c64, full.rope_cos_full[base + i]);
+            Vec::push(&mut s64, full.rope_sin_full[base + i])
+        } else {
+            Vec::push(&mut c64, 1.0f32);
+            Vec::push(&mut s64, 0.0f32)
+        }
+    };
+    (c64, s64)
+}
+
+pub fn qwen_extract_causal_kv(full: &QwenFullTrace, layer: usize, pos: usize) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let n_ctx = pos + 1usize;
+    let mut ks: Vec<Vec<u32>> = Vec::with_capacity(n_ctx);
+    let mut vs: Vec<Vec<u32>> = Vec::with_capacity(n_ctx);
+    for(0..n_ctx) { s =>
+        Vec::push(&mut ks, full.cells[layer][s].k_rope_bb.clone());
+        Vec::push(&mut vs, full.cells[layer][s].v_real_bb.clone())
+    };
+    (ks, vs)
 }
 
 fn qwen_bb_sub(a: u32, b: u32) -> u32 {
@@ -589,8 +646,14 @@ fn empty_qwen_full_trace() -> QwenFullTrace {
     QwenFullTrace {
         num_layers: QWEN_LAYERS,
         num_positions: 0usize,
+        prompt_len: 0usize,
+        all_tokens: Vec::new(),
+        output_positions: Vec::new(),
+        runner_up_tokens: Vec::new(),
         h_boundaries: Vec::new(),
         cells: Vec::new(),
+        rope_cos_full: Vec::new(),
+        rope_sin_full: Vec::new(),
     }
 }
 
@@ -739,16 +802,39 @@ fn apply_rope_neox(
     }
 }
 
-fn gpu_lm_head_argmax(
+fn qwen_drbg_uniform_f32(beacon: &[u8; 32], session_id: &[u8; 32], step: usize) -> f32 {
+    let dom = "QUOD-QWEN-SAMPLE-V1".as_bytes();
+    let mut buf = Vec::with_capacity(dom.len() + 72);
+    for(0..dom.len()) { i => Vec::push(&mut buf, dom[i]) };
+    for(0..32usize) { i => Vec::push(&mut buf, beacon[i]) };
+    for(0..32usize) { i => Vec::push(&mut buf, session_id[i]) };
+    for(0u32..8u32) { i => Vec::push(&mut buf, int_and(int_shr(step as u64, (i * 8u32) as u64), 0xffu64) as u8) };
+    let h = b3_hash(Vec::as_slice(&buf));
+    let u32_val = int_or(
+        int_or(h[0] as u32, int_shl(h[1] as u32, 8u32)),
+        int_or(int_shl(h[2] as u32, 16u32), int_shl(h[3] as u32, 24u32)),
+    );
+    // Strict open interval `(0, 1)` so `u` never hits 0 or 1 boundary
+    ((u32_val as f32) + 0.5f32) / 4294967296.0f32
+}
+
+// Compute full BF16 LM-Head logits on RTX 3080, supporting BOTH greedy (`temperature <= 0.0`)
+// AND real BLAKE3-DRBG beacon-seeded multinomial sampling (`temperature > 0.0`) with exact
+// lower-bound Shannon surprisal in millibits, returning `(chosen_tok, runner_up_tok, surprisal_mb)`!
+fn gpu_lm_head_sample(
     ctx: &CudaCtx,
     eng: &QwenGpuEngine,
     w: &QwenWeights,
     lm_idx: usize,
     x_last: &Vec<f32>,
-) -> Option<u32> / {Console, Process} {
+    temperature: f32,
+    beacon: &[u8; 32],
+    session_id: &[u8; 32],
+    step: usize,
+) -> Option<(u32, u32, u64)> / {Console, Process} {
     for(0..x_last.len()) { i =>
         if(not(qwen_f32_is_finite(x_last[i]))) {
-            return(None, @gpu_lm_head_argmax)
+            return(None, @gpu_lm_head_sample)
         };
     };
     let lmt = &w.tensors[lm_idx];
@@ -758,8 +844,11 @@ fn gpu_lm_head_argmax(
     let row_bytes = QWEN_HIDDEN * 2;
     let in_u32 = (QWEN_HIDDEN / 2) as u32;
 
+    let mut all_logits: Vec<f32> = if(temperature > 0.0f32) { Vec::with_capacity(QWEN_VOCAB) } else { Vec::new() };
     let mut best_id = 0u32;
-    let mut best_val = 0.0f32;
+    let mut best_val = -1e30f32;
+    let mut second_id = 1u32;
+    let mut second_val = -1e30f32;
     let mut has_best = false;
     let mut row_off = 0usize;
 
@@ -784,17 +873,59 @@ fn gpu_lm_head_argmax(
         for(0..cur_rows) { i =>
             let v = logits[i];
             if(not(qwen_f32_is_finite(v))) {
-                return(None, @gpu_lm_head_argmax)
+                return(None, @gpu_lm_head_sample)
             };
+            let tid = (row_off + i) as u32;
             if(not(has_best) or { v > best_val }) {
+                if(has_best) { second_val = best_val; second_id = best_id };
                 best_val = v;
-                best_id = (row_off + i) as u32;
+                best_id = tid;
                 has_best = true
-            };
+            } else if(v > second_val) {
+                second_val = v;
+                second_id = tid
+            } else { () };
+            if(temperature > 0.0f32) { Vec::push(&mut all_logits, v) };
         };
         row_off = row_off + cur_rows
     };
-    if(has_best) { Some(best_id) } else { None }
+    if(not(has_best)) { return(None, @gpu_lm_head_sample) };
+    if(temperature <= 0.0f32) {
+        return(Some((best_id, second_id, 0u64)), @gpu_lm_head_sample)
+    };
+
+    // Real BLAKE3-DRBG beacon-seeded multinomial sampling (`T > 0`) + exact Shannon surprisal in millibits!
+    let inv_t = 1.0f32 / temperature;
+    let mut z = 0.0f32;
+    for(0..QWEN_VOCAB) { i =>
+        let diff = (all_logits[i] - best_val) * inv_t;
+        if(diff > -30.0f32) {
+            z = z + unsafe { expf(diff) }
+        };
+    };
+    if(z <= 0.0f32) { return(Some((best_id, second_id, 0u64)), @gpu_lm_head_sample) };
+    let u = qwen_drbg_uniform_f32(beacon, session_id, step) * z;
+    let mut cdf = 0.0f32;
+    let mut chosen = best_id;
+    let mut chosen_w = 1.0f32;
+    let mut picked = false;
+    for(0..QWEN_VOCAB) { i =>
+        if(not(picked)) {
+            let diff = (all_logits[i] - best_val) * inv_t;
+            let wv = if(diff > -30.0f32) { unsafe { expf(diff) } } else { 0.0f32 };
+            cdf = cdf + wv;
+            if(cdf >= u) {
+                chosen = i as u32;
+                chosen_w = wv;
+                picked = true
+            };
+        };
+    };
+    let prob = chosen_w / z;
+    let surp_bits = if(prob > 1e-9f32) { 0.0f32 - unsafe { log2f(prob) } } else { 30.0f32 };
+    let surp_mb = if(surp_bits > 0.0f32) { (surp_bits * 1000.0f32) as u64 } else { 0u64 };
+    let alt = if(chosen == best_id) { second_id } else { best_id };
+    Some((chosen, alt, surp_mb))
 }
 
 // Execute a full 28-layer Qwen2.5-7B-Instruct-FP8-dynamic forward pass + autoregressive greedy decode!
@@ -808,7 +939,8 @@ pub fn qwen_generate_greedy(
     audit_layer: usize,
     cheat_mode: u32,
 ) -> QwenGenResult / {Console, Process, Clock} {
-    qwen_generate_greedy_impl(ctx, eng, w, idx, prompt_tokens, max_new_tokens, audit_layer, cheat_mode, false)
+    let z32: [u8; 32] = [0u8; 32];
+    qwen_generate_impl(ctx, eng, w, idx, prompt_tokens, max_new_tokens, audit_layer, cheat_mode, false, 0.0f32, &z32, &z32)
 }
 
 // Execute a full 28-layer Qwen2.5-7B-Instruct-FP8-dynamic forward pass capturing ALL `(L x T)`
@@ -822,10 +954,27 @@ pub fn qwen_generate_greedy_full(
     max_new_tokens: usize,
     cheat_mode: u32,
 ) -> QwenGenResult / {Console, Process, Clock} {
-    qwen_generate_greedy_impl(ctx, eng, w, idx, prompt_tokens, max_new_tokens, 0usize, cheat_mode, true)
+    let z32: [u8; 32] = [0u8; 32];
+    qwen_generate_impl(ctx, eng, w, idx, prompt_tokens, max_new_tokens, 0usize, cheat_mode, true, 0.0f32, &z32, &z32)
 }
 
-fn qwen_generate_greedy_impl(
+// Real beacon-seeded `T > 0` multinomial sampling + full `(28 x T)` pre-beacon trace capture!
+pub fn qwen_generate_sampled_full(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    prompt_tokens: &Vec<u32>,
+    max_new_tokens: usize,
+    temperature: f32,
+    beacon: &[u8; 32],
+    session_id: &[u8; 32],
+    cheat_mode: u32,
+) -> QwenGenResult / {Console, Process, Clock} {
+    qwen_generate_impl(ctx, eng, w, idx, prompt_tokens, max_new_tokens, 0usize, cheat_mode, true, temperature, beacon, session_id)
+}
+
+fn qwen_generate_impl(
     ctx: &CudaCtx,
     eng: &QwenGpuEngine,
     w: &QwenWeights,
@@ -835,6 +984,9 @@ fn qwen_generate_greedy_impl(
     audit_layer: usize,
     cheat_mode: u32,
     capture_all: Bool,
+    temperature: f32,
+    beacon: &[u8; 32],
+    session_id: &[u8; 32],
 ) -> QwenGenResult / {Console, Process, Clock} {
     let prompt_len = prompt_tokens.len();
     let safe_audit_layer = audit_layer % QWEN_LAYERS;
@@ -842,6 +994,7 @@ fn qwen_generate_greedy_impl(
         eprintln(("[qwen_engine] Invalid prompt_len=" + (prompt_len as i64) + " (must be 1.." + (QWEN_MAX_SEQ as i64) + ")").as_str());
         return(QwenGenResult {
             generated_tokens: Vec::new(),
+            surprisal_millibits: 0u64,
             prefill_ns: 0i64,
             decode_ns: 0i64,
             trace: QwenSpotAuditTrace {
@@ -860,7 +1013,7 @@ fn qwen_generate_greedy_impl(
             },
             full_trace: empty_qwen_full_trace(),
             logit_error: false,
-        }, @qwen_generate_greedy_impl)
+        }, @qwen_generate_impl)
     };
     // Allocate KV-cache for all 28 layers: [28][QWEN_MAX_SEQ * 512]
     let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(QWEN_LAYERS);
@@ -872,6 +1025,9 @@ fn qwen_generate_greedy_impl(
 
     let mut full_h_bounds: Vec<Vec<Vec<u32>>> = Vec::new();
     let mut full_cells: Vec<Vec<QwenLayerCellTrace>> = Vec::new();
+    let mut all_toks_cap: Vec<u32> = Vec::new();
+    let mut out_pos_cap: Vec<usize> = Vec::new();
+    let mut runner_up_cap: Vec<u32> = Vec::new();
     if(capture_all) {
         for(0..(QWEN_LAYERS + 1usize)) { _ => Vec::push(&mut full_h_bounds, Vec::new()) };
         for(0..QWEN_LAYERS) { _ => Vec::push(&mut full_cells, Vec::new()) };
@@ -893,6 +1049,7 @@ fn qwen_generate_greedy_impl(
     };
 
     let mut generated: Vec<u32> = Vec::new();
+    let mut total_surp_mb = 0u64;
     let mut prefill_ns = 0i64;
     let mut decode_ns = 0i64;
     let inv_sqrt_hd = 1.0f32 / unsafe { sqrtf(QWEN_HEAD_DIM as f32) };
@@ -914,7 +1071,9 @@ fn qwen_generate_greedy_impl(
             let emb_t = &w.tensors[idx.embed_w];
             let mut h = Vec::with_capacity(seq_len * QWEN_HIDDEN);
             for(0..seq_len) { t =>
-                let row = safetensors_read_bf16_row_as_f32(emb_t, cur_tokens[t] as usize, QWEN_HIDDEN);
+                let tid = cur_tokens[t];
+                if(capture_all) { Vec::push(&mut all_toks_cap, tid) };
+                let row = safetensors_read_bf16_row_as_f32(emb_t, tid as usize, QWEN_HIDDEN);
                 for(0..QWEN_HIDDEN) { j => Vec::push(&mut h, row[j]) }
             };
             if(capture_all) {
@@ -947,6 +1106,15 @@ fn qwen_generate_greedy_impl(
 
             apply_rope_neox(&mut q, &eng.rope_cos, &eng.rope_sin, seq_len, cur_pos, QWEN_Q_HEADS);
             apply_rope_neox(&mut k, &eng.rope_cos, &eng.rope_sin, seq_len, cur_pos, QWEN_KV_HEADS);
+
+            let mut k_rope_step: Vec<Vec<u32>> = Vec::new();
+            let mut v_real_step: Vec<Vec<u32>> = Vec::new();
+            if(capture_all) {
+                for(0..seq_len) { t =>
+                    Vec::push(&mut k_rope_step, qwen_quantize_row_bb_scaled(&k, t, QWEN_KV_DIM, 16.0f32));
+                    Vec::push(&mut v_real_step, qwen_quantize_row_bb_scaled(&v, t, QWEN_KV_DIM, 64.0f32))
+                };
+            };
 
             // Store K, V into Layer l's KV cache
             for(0..seq_len) { t =>
@@ -1060,23 +1228,30 @@ fn qwen_generate_greedy_impl(
                         x_mlp_scale: x2_sc[t],
                         x_down_scale: xd_sc[t],
                         h_mid_bb: h_mid_step[t].clone(),
+                        k_rope_bb: k_rope_step[t].clone(),
+                        v_real_bb: v_real_step[t].clone(),
                     })
                 };
             };
         };
 
-        // 3. Final RMSNorm on last token + BF16 LM-Head argmax
+        // 3. Final RMSNorm on last token + BF16 LM-Head argmax OR beacon-seeded T > 0 sampling!
         let last_base = (seq_len - 1) * QWEN_HIDDEN;
         let mut h_last = Vec::with_capacity(QWEN_HIDDEN);
         for(0..QWEN_HIDDEN) { j => Vec::push(&mut h_last, h[last_base + j]) };
         let fn_w = safetensors_read_bf16_as_f32(&w.tensors[idx.final_norm_w]);
         let h_norm = rms_norm_rows(&h_last, &fn_w, 1, QWEN_HIDDEN);
-        match(gpu_lm_head_argmax(ctx, eng, w, idx.lm_head_w, &h_norm)) {
-            Some(next_tok) =>
+        match(gpu_lm_head_sample(ctx, eng, w, idx.lm_head_w, &h_norm, temperature, beacon, session_id, step)) {
+            Some((next_tok, runner_up_tok, step_surp_mb)) =>
                 let dt = monotonic() - t_step0;
                 if(step == 0) { prefill_ns = dt } else { decode_ns = decode_ns + dt };
 
+                if(capture_all) {
+                    Vec::push(&mut out_pos_cap, cur_pos + seq_len - 1usize);
+                    Vec::push(&mut runner_up_cap, runner_up_tok)
+                };
                 Vec::push(&mut generated, next_tok);
+                total_surp_mb = total_surp_mb + step_surp_mb;
                 cur_pos = cur_pos + seq_len;
 
                 // Stop early on <|im_end|> (151645) or <|endoftext|> (151643)
@@ -1098,8 +1273,14 @@ fn qwen_generate_greedy_impl(
         QwenFullTrace {
             num_layers: QWEN_LAYERS,
             num_positions: cur_pos,
+            prompt_len: prompt_len,
+            all_tokens: all_toks_cap,
+            output_positions: out_pos_cap,
+            runner_up_tokens: runner_up_cap,
             h_boundaries: full_h_bounds,
             cells: full_cells,
+            rope_cos_full: eng.rope_cos.clone(),
+            rope_sin_full: eng.rope_sin.clone(),
         }
     } else {
         empty_qwen_full_trace()
@@ -1107,6 +1288,7 @@ fn qwen_generate_greedy_impl(
 
     QwenGenResult {
         generated_tokens: generated,
+        surprisal_millibits: total_surp_mb,
         prefill_ns: prefill_ns,
         decode_ns: decode_ns,
         trace: trace,

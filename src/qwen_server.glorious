@@ -21,8 +21,12 @@ use safetensors::{safetensors_open_qwen25};
 use qwen_tok::{qwen_tokenizer_load, qwen_encode_chat_prompt, qwen_decode_tokens_to_string};
 use qwen_engine::{
     QWEN_HIDDEN, QWEN_INTER, QWEN_LAYERS, QWEN_MAX_SEQ,
-    build_qwen_model_idx, qwen_gpu_engine_new, qwen_generate_greedy,
+    build_qwen_model_idx, qwen_gpu_engine_new, qwen_generate_sampled_full,
 };
+use pcs::{load_pcs_gpu_funcs};
+use bb31::{os_csprng_seed256};
+use bb31_pcs::{load_bb4_pcs_gpu_funcs};
+use spot_audit::{build_qwen_session_state_tree};
 use sidecar::{json_escape_utf8};
 use genesis_config::{u64_to_decimal_string, parse_u64_strict};
 use stories_server::{
@@ -84,6 +88,8 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
     let model_idx = build_qwen_model_idx(&weights);
     let qwen_tok = qwen_tokenizer_load(model_dir.as_str());
     let qwen_eng = qwen_gpu_engine_new(&module);
+    let pcs_funcs = load_pcs_gpu_funcs(&module);
+    let bb4_pcs_funcs = load_bb4_pcs_gpu_funcs(&module, &pcs_funcs);
     let load_ms = (monotonic() - t0) / 1000000i64;
 
     let tcp = match(TcpListener::bind(listen_addr.as_str())) {
@@ -128,11 +134,14 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
                                             let sreq = ss_extract_sampling_req(&obj, prompt.as_str(), req_seq);
                                             req_seq = req_seq + 1u64;
                                             let target_layer = (sreq.beacon[0] as usize) % QWEN_LAYERS;
+                                            let eff_temp = if(sreq.temperature >= 0.01f32 and { sreq.temperature <= 2.0f32 }) {
+                                                sreq.temperature
+                                            } else if(sreq.beacon_provided) { 0.7f32 } else { 0.0f32 };
 
                                             let t_inf = monotonic();
-                                            let gen = qwen_generate_greedy(
+                                            let gen = qwen_generate_sampled_full(
                                                 &ctx, &qwen_eng, &weights, &model_idx,
-                                                &prompt_ids, max_toks, target_layer, 0u32
+                                                &prompt_ids, max_toks, eff_temp, &sreq.beacon, &sreq.session_id, 0u32
                                             );
                                             if(gen.logit_error) {
                                                 ss_send_json(&mut stream, 500u32, "{\"error\":\"Non-finite logit encountered during inference\"}")
@@ -147,47 +156,44 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
                                             };
                                             let tok_count = clean_ids.len();
 
-                                            // Commit real OCP FP8 Spot-ZK trace from `gen.trace` (credited-only 256-slot ring)
-                                            let h_in = ss_hash_u32_vec("QUOD-QWEN-XQKV-FP8-V1", &gen.trace.x_qkv_fp8);
-                                            let h_qkv = ss_hash_f32_vec("QUOD-QWEN-YQ-F32-V1", &gen.trace.y_q_f32);
-                                            let h_ffn = ss_hash_f32_vec("QUOD-QWEN-YGATE-F32-V1", &gen.trace.y_gate_f32);
-                                            let h_out = ss_hash_u32_vec("QUOD-QWEN-XDOWN-FP8-V1", &gen.trace.x_down_fp8);
-                                            let lc = ss_layer_commit(gen.trace.audit_layer, gen.trace.audit_pos, &h_in, &h_qkv, &h_ffn, &h_out);
-                                            let com_r_init = b3_hash("QUOD-RHEADS-INIT-V1-QWEN25-7B-FP8".as_bytes());
-                                            let com_kv_init = b3_hash("QUOD-KV-INIT-V1-QWEN25-7B-FP8".as_bytes());
-                                            let com_r_heads = ss_roll_commit("QUOD-RHEADS-STEP-V1", &com_r_init, gen.trace.audit_layer, gen.trace.audit_pos, &h_out);
-                                            let com_kv = ss_roll_commit("QUOD-KV-STEP-V1", &com_kv_init, gen.trace.audit_layer, gen.trace.audit_pos, &h_qkv);
-                                            let (l2_in, _mn_in, _mx_in, _mean_in) = ss_vec_stats(&gen.trace.y_q_f32);
-                                            let (l2_out, mn_out, mx_out, mean_out) = ss_vec_stats(&gen.trace.y_gate_f32);
+                                            // Commit REAL pre-beacon `(28 x T)` MASKED QwenSessionStateTree (boundaries + KV + embed_tokens + logit)!
+                                            // Private CSPRNG blinding salt (never derived from public `session_id`!).
+                                            let salt_srv = os_csprng_seed256().bytes;
+                                            let st_tree = build_qwen_session_state_tree(
+                                                &ctx, &bb4_pcs_funcs, &gen.full_trace, gen.full_trace.num_positions, &salt_srv
+                                            );
+                                            let com_r_heads = st_tree.root;
+                                            let com_kv = st_tree.root;
+                                            let audit_pos_srv = if(gen.full_trace.num_positions > 0usize) { gen.full_trace.num_positions - 1usize } else { 0usize };
+                                            let lc = st_tree.state_tree_root;
 
                                             let mut layer_traces: Vec<LayerActivationTrace> = Vec::with_capacity(1);
                                             Vec::push(&mut layer_traces, LayerActivationTrace {
-                                                layer: gen.trace.audit_layer,
-                                                token_pos: gen.trace.audit_pos,
+                                                layer: target_layer,
+                                                token_pos: audit_pos_srv,
                                                 hidden_dim: QWEN_HIDDEN,
                                                 inter_dim: QWEN_INTER,
-                                                hidden_in_hash: h_in,
-                                                qkv_hash: h_qkv,
-                                                ffn_hash: h_ffn,
-                                                hidden_out_hash: h_out,
+                                                hidden_in_hash: st_tree.embed_tree_root,
+                                                qkv_hash: st_tree.state_tree_root,
+                                                ffn_hash: st_tree.logit_tree_root,
+                                                hidden_out_hash: st_tree.root,
                                                 layer_commit: lc,
-                                                hidden_in_preview: ss_preview_f32(&gen.trace.y_q_f32, 8usize),
-                                                hidden_out_preview: ss_preview_f32(&gen.trace.y_gate_f32, 8usize),
-                                                l2_norm_in: l2_in,
-                                                l2_norm_out: l2_out,
-                                                min_out: mn_out,
-                                                max_out: mx_out,
-                                                mean_out: mean_out,
+                                                hidden_in_preview: Vec::new(),
+                                                hidden_out_preview: Vec::new(),
+                                                l2_norm_in: 0.0f32,
+                                                l2_norm_out: 0.0f32,
+                                                min_out: 0.0f32,
+                                                max_out: 0.0f32,
+                                                mean_out: 0.0f32,
                                             });
 
                                             let sid_hex = hex_32(&sreq.session_id);
                                             let beacon_hex = hex_32(&sreq.beacon);
                                             let req_id = String::from("chatcmpl-") + sid_hex.as_str().slice(0, 16);
+                                            let surp_mb = gen.surprisal_millibits;
                                             let audit_trace_id = ss_compute_audit_trace_id(
-                                                &sreq.session_id, &sreq.beacon, &com_r_heads, &com_kv, tok_count, 0u64
+                                                &sreq.session_id, &sreq.beacon, &com_r_heads, &com_kv, tok_count, surp_mb
                                             );
-                                            // Greedy T=0 inference is uncredited: never claim beacon_seeded=true or evict credited traces!
-                                            let eff_temp = 0.0f32;
                                             let beacon_seeded = sreq.beacon_provided and { eff_temp >= 0.01f32 } and { eff_temp <= 2.0f32 };
                                             if(beacon_seeded) {
                                                 audit_ring_push(&mut audit_ring, AuditTraceEntry {
@@ -200,9 +206,9 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
                                                     inter_dim: QWEN_INTER,
                                                     prompt_tokens: pn,
                                                     token_count: tok_count,
-                                                    surprisal_millibits: 0u64,
-                                                    target_layer: gen.trace.audit_layer,
-                                                    target_token_pos: gen.trace.audit_pos,
+                                                    surprisal_millibits: surp_mb,
+                                                    target_layer: target_layer,
+                                                    target_token_pos: audit_pos_srv,
                                                     com_r_heads: com_r_heads,
                                                     com_kv: com_kv,
                                                     layer_traces: layer_traces,
@@ -210,7 +216,7 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
                                             };
 
                                             let inf_ms = (monotonic() - t_inf) / 1000000i64;
-                                            println(("[serve-qwen] " + (tok_count as i64) + " tok in " + inf_ms + " ms | layer=" + (gen.trace.audit_layer as i64)).as_str());
+                                            println(("[serve-qwen] " + (tok_count as i64) + " tok in " + inf_ms + " ms | surp=" + (surp_mb as i64) + " mb | ssr=" + hex_32(&com_kv).as_str().slice(0, 16)).as_str());
 
                                             if(sreq.stream) {
                                                 ss_send_sse_headers(&mut stream);
@@ -227,16 +233,16 @@ pub fn cli_serve_qwen(argv: &Vec<String>) / {Console, Process, ProcessEnvironmen
                                                 );
                                                 ss_send_sse_final_chunk(
                                                     &mut stream, req_id.as_str(), "Qwen2.5-7B-Instruct-FP8-dynamic",
-                                                    pn, tok_count, 0u64, eff_temp, beacon_seeded,
+                                                    pn, tok_count, surp_mb, eff_temp, beacon_seeded,
                                                     sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv,
-                                                    gen.trace.audit_layer, gen.trace.audit_pos
+                                                    target_layer, audit_pos_srv
                                                 )
                                             } else {
                                                 let reply = ss_trim(qwen_decode_tokens_to_string(&qwen_tok, &clean_ids).as_str());
                                                 let qs = ss_format_quod_sampling_json_with_commits(
-                                                    0u64, tok_count, eff_temp, beacon_seeded,
+                                                    surp_mb, tok_count, eff_temp, beacon_seeded,
                                                     sid_hex.as_str(), audit_trace_id.as_str(), &com_r_heads, &com_kv,
-                                                    gen.trace.audit_layer, gen.trace.audit_pos
+                                                    target_layer, audit_pos_srv
                                                 );
                                                 let total_tokens = pn + tok_count;
                                                 let resp = String::from("{\"id\":\"") + req_id.as_str()
