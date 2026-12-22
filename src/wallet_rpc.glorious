@@ -56,7 +56,8 @@ use ledger::{
     GOV_OP_PROPOSE_WORKLOAD, GOV_OP_CHALLENGE_WORKLOAD, GOV_OP_RETIRE_WORKLOAD, GOV_OP_REGISTER_POR_REPLICA,
     GOV_OP_SUBMIT_INFERENCE_WORK, GOV_OP_FINALIZE_INFERENCE_WORK,
     GOV_OP_OPEN_AUDIT_CHALLENGE, GOV_OP_ANSWER_AUDIT_CHALLENGE, GOV_OP_TIMEOUT_AUDIT_CHALLENGE, GOV_OP_REGISTER_VRF_KEY,
-    AUDIT_STATUS_OPEN, AUDIT_STATUS_PASSED, AUDIT_STATUS_SLASHED_FRAUD_100, AUDIT_STATUS_SLASHED_TIMEOUT_75,
+    AUDIT_STATUS_OPEN, AUDIT_STATUS_PASSED, AUDIT_STATUS_SLASHED_FRAUD_100, AUDIT_STATUS_SLASHED_TIMEOUT_75, AUDIT_STATUS_SLASHED_TIMEOUT_100,
+    AUDIT_ANSWER_RESERVED_BYTES,
     FRAUD_HASH_MISMATCH, FRAUD_LOW_RANK, FRAUD_SPARSITY, SLASH_REASON_SPOTZK,
     GenesisConfig, Ledger, Block, Transaction, TxIn, TxOut, OutPoint, BalanceSummary, UtxoEntry,
     LedgerPorModel, LedgerPorReplica,
@@ -68,7 +69,8 @@ use ledger::{
     ledger_produce_block, ledger_produce_block_with_gov,
     ledger_register_por_model, ledger_register_por_replica, ledger_find_por_model, ledger_find_por_replica, ledger_copy_registries,
     ledger_find_vrf_key, ledger_provider_inference_weight, ledger_total_inference_weight,
-    ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy,
+    ledger_circulating_supply, ledger_emission_reserve, ledger_block_max_subsidy, ledger_effective_block_subsidy,
+    ledger_has_open_audit_challenges, ledger_min_bond_unbond_lock_blocks,
     ledger_utxos_for_owner, sign_transaction_all_inputs,
     sign_governance_op, verify_governance_op_sig, encode_governance_op,
     build_register_por_replica_gov_op, build_register_vrf_key_gov_op,
@@ -2408,8 +2410,11 @@ pub fn wallet_rpc_auto_provide_tick(st: &mut WalletRpcState, force_now: Bool) ->
     // Block-1 PoR coinbase into a tiny 0.01% active bond + 99.99% liquid reward (1-block maturity)!
     let mut sizing_reason = String::new();
     if(liquid == 0u128 and { bonded == 0u128 } and { init_locked_self_bond == 0u128 }) {
-        let sub = ledger_block_max_subsidy(&st.chain.active);
-        let lock_blks_cb = if(st.auto_provide_lock_blocks < MIN_BOND_UNBOND_LOCK_BLOCKS) { 64u64 } else { st.auto_provide_lock_blocks };
+        let sub = ledger_effective_block_subsidy(&st.chain.active, spend_h, CONSENSUS_KIND_POR);
+        let min_lock_net = ledger_min_bond_unbond_lock_blocks(st.chain.active.network_id);
+        let lock_blks_cb = if(st.auto_provide_lock_blocks < min_lock_net) {
+            if(min_lock_net > 64u64) { min_lock_net } else { 64u64 }
+        } else { st.auto_provide_lock_blocks };
         if(sub > 0u128) {
             // [R2 H11/H12] Propagate PoR persistence failure immediately — NEVER continue into PoR block production!
             if(not(ensure_user_por_replica(st, &pk32)) or { st.storage_failed }) {
@@ -3216,10 +3221,9 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
     wallet_rpc_process_prebeacon_sessions(st);
 
     let next_h = st.chain.active.height + 1u64;
-    let sub = ledger_block_max_subsidy(&st.chain.active);
 
     // Select consensus proof:
-    //   1. Prefer `CONSENSUS_KIND_INFERENCE_VRF` (4x consensus weight over PoR!) whenever this node has
+    //   1. Prefer `CONSENSUS_KIND_INFERENCE_VRF` (4x consensus weight over PoR once quorum met!) whenever this node has
     //      verified on-chain inference work weight (`W_inf > 0`), a pre-registered VRF key (`reg_height < next_h`),
     //      and wins the inference-weighted VRF slot draw for `next_h`!
     //   2. Fall back cleanly to `CONSENSUS_KIND_POR` (bootstrap / zero-capital on-ramp).
@@ -3268,13 +3272,15 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
             None => None
         };
     };
+    let sub = ledger_effective_block_subsidy(&st.chain.active, next_h, chosen_kind);
     let cp_len = match(&cp_opt) { Some(c) => Vec::len(c), None => 0usize };
     // Base block overhead: 229B fixed + SLH_SIG_BYTES (7856B) + consensus_proof + worst-case 2-output coinbase tx
     let max_cb_bytes = if(sub > 0u128) { 45usize + 2usize * TXOUT_SERIALIZED_BYTES } else { 0usize };
     let mut est_block_bytes = 229usize + SLH_SIG_BYTES + cp_len + max_cb_bytes;
 
     // Drain pending GovernanceOps up-front so paired `(curator_bond_tx, GOV_OP_PROPOSE_WORKLOAD)`
-    // entries are selected or deferred ATOMICALLY together ([Astra H6])!
+    // entries are selected or deferred ATOMICALLY together ([Astra H6]) AND pending
+    // `GOV_OP_ANSWER_AUDIT_CHALLENGE` ops receive reserved priority block space (Item 15, Attack D)!
     let mut drained_gov: Vec<GovernanceOp> = Vec::new();
     for(0..st.pending_gov_ops.len()) { i => Vec::push(&mut drained_gov, clone_gov_op(&st.pending_gov_ops[i])) };
     st.pending_gov_ops = Vec::new();
@@ -3282,6 +3288,31 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
     let mut gov_handled: Vec<Bool> = Vec::filled(n_dgov, false);
     let mut deferred_gov: Vec<GovernanceOp> = Vec::new();
     let max_gov_per_block = 16usize;
+
+    // Item 15 (Attack D): Reserve priority block-space quota for valid `GOV_OP_ANSWER_AUDIT_CHALLENGE`
+    // ops whenever `open_challenges > 0` so ordinary spend txs can NEVER crowd out audit responses!
+    let mut reserved_audit_ans_bytes = 0usize;
+    if(ledger_has_open_audit_challenges(&st.chain.active)) {
+        for(0..n_dgov) { gi =>
+            if(drained_gov[gi].op_kind == GOV_OP_ANSWER_AUDIT_CHALLENGE) {
+                let wlen = Vec::len(&encode_governance_op(&drained_gov[gi]));
+                if(wlen <= MAX_GOV_OP_BYTES) {
+                    let g_sz = 117usize + wlen;
+                    if(est_block_bytes + reserved_audit_ans_bytes + g_sz <= MAX_CONSENSUS_BLOCK_BYTES) {
+                        reserved_audit_ans_bytes = reserved_audit_ans_bytes + g_sz
+                    };
+                };
+            };
+        };
+        if(reserved_audit_ans_bytes == 0usize and { est_block_bytes + AUDIT_ANSWER_RESERVED_BYTES <= MAX_CONSENSUS_BLOCK_BYTES }) {
+            reserved_audit_ans_bytes = AUDIT_ANSWER_RESERVED_BYTES
+        };
+    };
+    let tx_budget_cap = if(MAX_CONSENSUS_BLOCK_BYTES > reserved_audit_ans_bytes) {
+        MAX_CONSENSUS_BLOCK_BYTES - reserved_audit_ans_bytes
+    } else {
+        0usize
+    };
 
     // Track paired gov indices reserved during tx selection (`paired_gov_idxs` & matching `valid_txs` index)
     let mut reserved_gov_idxs: Vec<usize> = Vec::new();
@@ -3315,7 +3346,7 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
                     gov_handled[gi] = true
                 } else if(Vec::len(&valid_txs) >= max_spend_txs
                     or { Vec::len(&reserved_gov_idxs) >= max_gov_per_block }
-                    or { est_block_bytes + tx_sz + g_sz > MAX_CONSENSUS_BLOCK_BYTES }) {
+                    or { est_block_bytes + tx_sz + g_sz > tx_budget_cap }) {
                     // [Astra H6] Combined pair does not fit in this block -> defer BOTH together!
                     Vec::push(&mut overflow_txs, clone_tx(tx));
                     if(Vec::len(&deferred_gov) < 64usize) {
@@ -3346,7 +3377,7 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
                 // matching `GOV_OP_PROPOSE_WORKLOAD` is ALSO included in the exact same block!
                 if(tx_has_unlisted_curator_bond(&g_scratch, tx)) {
                     Vec::push(&mut overflow_txs, clone_tx(tx))
-                } else if(Vec::len(&valid_txs) >= max_spend_txs or { est_block_bytes + tx_sz > MAX_CONSENSUS_BLOCK_BYTES }) {
+                } else if(Vec::len(&valid_txs) >= max_spend_txs or { est_block_bytes + tx_sz > tx_budget_cap }) {
                     Vec::push(&mut overflow_txs, clone_tx(tx))
                 } else if(validate_spend_tx(&g_scratch, tx, next_h)) {
                     let mut test_s = ledger_clone_state(&g_scratch);
@@ -3477,6 +3508,31 @@ pub fn wallet_rpc_proposer_tick(st: &mut WalletRpcState) -> Option<Block> / {Con
             };
         };
         valid_txs = kept_txs
+    };
+
+    // Item 15 (Attack D): Admit `GOV_OP_ANSWER_AUDIT_CHALLENGE` ops FIRST with reserved priority space,
+    // then admit remaining unpaired GovernanceOps!
+    for(0..n_dgov) { gi =>
+        if(not(gov_handled[gi]) and { drained_gov[gi].op_kind == GOV_OP_ANSWER_AUDIT_CHALLENGE }) {
+            let op = &drained_gov[gi];
+            let op_wire_len = Vec::len(&encode_governance_op(op));
+            gov_handled[gi] = true;
+            if(op_wire_len <= MAX_GOV_OP_BYTES) {
+                let g_sz = 117usize + op_wire_len;
+                if(Vec::len(&valid_gov) >= max_gov_per_block or { est_block_bytes + g_sz > MAX_CONSENSUS_BLOCK_BYTES }) {
+                    if(Vec::len(&deferred_gov) < 64usize) {
+                        Vec::push(&mut deferred_gov, clone_gov_op(op))
+                    };
+                } else {
+                    let mut test_s = ledger_clone_state(&g_scratch);
+                    if(ledger_apply_gov_op(&mut test_s, op, next_h)) {
+                        g_scratch = test_s;
+                        est_block_bytes = est_block_bytes + g_sz;
+                        Vec::push(&mut valid_gov, clone_gov_op(op))
+                    };
+                }
+            };
+        };
     };
 
     for(0..n_dgov) { gi =>
@@ -8772,6 +8828,7 @@ fn build_gov_audits_json(st: &WalletRpcState) -> String {
             else if(c.status == AUDIT_STATUS_PASSED) { "passed" }
             else if(c.status == AUDIT_STATUS_SLASHED_FRAUD_100) { "slashed_fraud_100" }
             else if(c.status == AUDIT_STATUS_SLASHED_TIMEOUT_75) { "slashed_timeout_75" }
+            else if(c.status == AUDIT_STATUS_SLASHED_TIMEOUT_100) { "slashed_timeout_100" }
             else { "unknown" };
         out.push_str("{\"challenge_id\":");
         out.push_str(jstr(hex_32(&c.challenge_id).as_str()).as_str());

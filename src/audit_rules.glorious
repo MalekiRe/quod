@@ -23,7 +23,7 @@ use std::vec::{Vec};
 use hash::{b3_hash, bytes32_zero, ct_eq_32};
 use slh_dsa::{SLH_SIG_BYTES, SlhKeypair, slh_sign, slh_verify};
 use ledger::{
-    MIN_INFERENCE_BOND,
+    ONE_QOD, MIN_INFERENCE_BOND,
     Ledger, SlashRecord, SLASH_REASON_SPOTZK,
     ledger_active_bond, ledger_total_slashable_bond, ledger_slash_bond, ledger_slash_bond_with_bounty,
     compute_spotzk_evidence_hash,
@@ -31,6 +31,7 @@ use ledger::{
     verify_spotzk_fraud_evidence_bytes,
     push_u32_le_buf, push_u64_le_buf, push_bytes32,
     read_u32_le_buf, read_bytes32_buf, clone_u8_vec, u128_to_f64,
+    checked_add_u128, checked_mul_u128, u128_max,
 };
 use vrf_xmss::{
     ProviderKeyRegistry, lookup_provider_key,
@@ -663,6 +664,199 @@ pub fn update_weighted_median_kappa(
             let k_max = baseline_kappa * 2.0;
             if(stepped < k_min) { k_min } else if(stepped > k_max) { k_max } else { stepped }
         }
+    }
+}
+
+// ---- Non-Circular Client-Settled-Fee Weighted-Median `kappa` Discovery (Item 13, Attack E) ----
+//   - Feeds EXOGENOUS client-signed settled `client_fee_paid / verified_flops` (NEVER Rule-1-clamped burn/W!)
+//   - Abstaining / zero-work stakeholders vote neutral `current_kappa / 1.5` (preserves abstain-safety & Core.lean Thm 8)
+//   - Per-epoch rate limit: `±5%` (`[0.95 * current_kappa, 1.05 * current_kappa]`)
+//   - Wide bounds `[1u128, ONE_QOD]` atto-QOD/GFLOP (`[1e-18, 1.0]` QOD/GFLOP) — tracks 6+ orders of magnitude
+//     of QOD/USD cleanly with ZERO external price oracle and ZERO circular ratchet!
+
+pub const KAPPA_ATTO_MIN: u128 = 1u128;
+pub const KAPPA_ATTO_MAX: u128 = ONE_QOD;
+pub const KAPPA_MIN_F64: f64   = 0.000000000000000001; // 1e-18 QOD/GFLOP = 1 atto-QOD/GFLOP
+pub const KAPPA_MAX_F64: f64   = 1.0;                  // 1.0 QOD/GFLOP = 10^18 atto-QOD/GFLOP
+
+pub struct ClientFeeKappaVote {
+    pub active_stake: f64,
+    pub client_fee_paid: f64,
+    pub verified_flops: f64,
+    pub has_settled_work: Bool,
+}
+
+pub fn update_client_fee_weighted_median_kappa(
+    current_kappa: f64,
+    votes: &Vec<ClientFeeKappaVote>,
+) -> f64 {
+    let cur = if(not(f64_is_finite(current_kappa)) or { current_kappa < KAPPA_MIN_F64 }) {
+        KAPPA_MIN_F64
+    } else if(current_kappa > KAPPA_MAX_F64) {
+        KAPPA_MAX_F64
+    } else {
+        current_kappa
+    };
+    let n = Vec::len(votes);
+    let mut k_vals: Vec<f64> = Vec::with_capacity(n);
+    let mut k_wts: Vec<f64> = Vec::with_capacity(n);
+    let mut any_active_vote = false;
+    for(0..n) { i =>
+        let v = &votes[i];
+        if(f64_is_finite(v.active_stake) and { v.active_stake > 0.0 }) {
+            let valid_active = v.has_settled_work
+                and { f64_is_finite(v.client_fee_paid) }
+                and { f64_is_finite(v.verified_flops) }
+                and { v.client_fee_paid > 0.0 }
+                and { v.verified_flops > 0.0 };
+            if(valid_active) {
+                let ratio = v.client_fee_paid / v.verified_flops;
+                if(f64_is_finite(ratio) and { ratio > 0.0 }) {
+                    let r_clamped = if(ratio < KAPPA_MIN_F64) { KAPPA_MIN_F64 } else if(ratio > KAPPA_MAX_F64) { KAPPA_MAX_F64 } else { ratio };
+                    Vec::push(&mut k_vals, r_clamped);
+                    Vec::push(&mut k_wts, v.active_stake);
+                    any_active_vote = true
+                } else {
+                    Vec::push(&mut k_vals, cur / 1.5);
+                    Vec::push(&mut k_wts, v.active_stake)
+                }
+            } else {
+                Vec::push(&mut k_vals, cur / 1.5);
+                Vec::push(&mut k_wts, v.active_stake)
+            };
+        };
+    };
+    if(not(any_active_vote) or { Vec::len(&k_vals) == 0usize }) {
+        cur
+    } else {
+        let tk = weighted_median_f64(&k_vals, &k_wts, cur / 1.5) * 1.5;
+        let lo = cur * 0.95;
+        let hi = cur * 1.05;
+        let stepped = if(tk < lo) { lo } else if(tk > hi) { hi } else { tk };
+        if(stepped < KAPPA_MIN_F64) { KAPPA_MIN_F64 } else if(stepped > KAPPA_MAX_F64) { KAPPA_MAX_F64 } else { stepped }
+    }
+}
+
+pub struct ClientFeeKappaVoteU128 {
+    pub active_stake: u128,
+    pub client_fee_paid_atto: u128,
+    pub verified_gflops: u64,
+    pub has_settled_work: Bool,
+}
+
+fn weighted_median_u128(vals: &Vec<u128>, wts: &Vec<u128>, fallback: u128) -> u128 {
+    let n = Vec::len(vals);
+    let mut tot_w = 0u128;
+    for(0..n) { i =>
+        if(i < Vec::len(wts) and { wts[i] > 0u128 }) {
+            tot_w = match(checked_add_u128(tot_w, wts[i])) {
+                Some(v) => v,
+                None => u128_max()
+            }
+        };
+    };
+    if(n == 0usize or { tot_w == 0u128 }) {
+        fallback
+    } else {
+        let mut sv: Vec<u128> = Vec::with_capacity(n);
+        let mut sw: Vec<u128> = Vec::with_capacity(n);
+        for(0..n) { i =>
+            Vec::push(&mut sv, vals[i]);
+            Vec::push(&mut sw, wts[i])
+        };
+        for(1..n) { i =>
+            let kv = sv[i];
+            let kw = sw[i];
+            let mut j = i;
+            while({ j > 0usize and { sv[j - 1usize] > kv } }) {
+                sv[j] = sv[j - 1usize];
+                sw[j] = sw[j - 1usize];
+                j = j - 1usize
+            };
+            sv[j] = kv;
+            sw[j] = kw
+        };
+        let half = (tot_w / 2u128) + (tot_w % 2u128);
+        let mut acc = 0u128;
+        let mut res = sv[n - 1usize];
+        let mut done = false;
+        for(0..n) { i =>
+            if(not(done)) {
+                acc = match(checked_add_u128(acc, sw[i])) { Some(v) => v, None => u128_max() };
+                if(acc >= half) {
+                    res = sv[i];
+                    done = true
+                };
+            };
+        };
+        res
+    }
+}
+
+// 100% deterministic integer `u128` consensus kappa update over client-signed settled fees!
+//   - Uses `fee_paid_atto / verified_gflops` (zero circular burn/W feedback!)
+//   - Clamped to ±5%/epoch within wide `[1u128, ONE_QOD]` atto-QOD/GFLOP bounds!
+pub fn update_client_fee_weighted_median_kappa_u128(
+    current_kappa_atto: u128,
+    votes: &Vec<ClientFeeKappaVoteU128>,
+) -> u128 {
+    let cur = if(current_kappa_atto < KAPPA_ATTO_MIN) {
+        KAPPA_ATTO_MIN
+    } else if(current_kappa_atto > KAPPA_ATTO_MAX) {
+        KAPPA_ATTO_MAX
+    } else {
+        current_kappa_atto
+    };
+    let n = Vec::len(votes);
+    let mut k_vals: Vec<u128> = Vec::with_capacity(n);
+    let mut k_wts: Vec<u128> = Vec::with_capacity(n);
+    let mut any_active_vote = false;
+    let neutral_raw = (cur / 3u128) * 2u128 + ((cur % 3u128) * 2u128) / 3u128;
+    let neutral = if(neutral_raw < KAPPA_ATTO_MIN) { KAPPA_ATTO_MIN } else { neutral_raw };
+    for(0..n) { i =>
+        let v = &votes[i];
+        if(v.active_stake > 0u128) {
+            if(v.has_settled_work and { v.client_fee_paid_atto > 0u128 } and { v.verified_gflops > 0u64 }) {
+                let ratio_raw = v.client_fee_paid_atto / (v.verified_gflops as u128);
+                let ratio = if(ratio_raw < KAPPA_ATTO_MIN) {
+                    KAPPA_ATTO_MIN
+                } else if(ratio_raw > KAPPA_ATTO_MAX) {
+                    KAPPA_ATTO_MAX
+                } else {
+                    ratio_raw
+                };
+                Vec::push(&mut k_vals, ratio);
+                Vec::push(&mut k_wts, v.active_stake);
+                any_active_vote = true
+            } else {
+                Vec::push(&mut k_vals, neutral);
+                Vec::push(&mut k_wts, v.active_stake)
+            };
+        };
+    };
+    if(not(any_active_vote) or { Vec::len(&k_vals) == 0usize }) {
+        cur
+    } else {
+        let med = weighted_median_u128(&k_vals, &k_wts, neutral);
+        // Target = 1.5 * med (preserving Core.lean Thm 8 `kappa = 1.5 * p_hon`!)
+        let tk_raw = match(checked_mul_u128(med, 3u128)) {
+            Some(v) => v / 2u128,
+            None => KAPPA_ATTO_MAX
+        };
+        let tk = if(tk_raw < KAPPA_ATTO_MIN) { KAPPA_ATTO_MIN } else if(tk_raw > KAPPA_ATTO_MAX) { KAPPA_ATTO_MAX } else { tk_raw };
+        let lo_raw = (cur / 100u128) * 95u128 + ((cur % 100u128) * 95u128) / 100u128;
+        let lo = if(lo_raw < KAPPA_ATTO_MIN) {
+            KAPPA_ATTO_MIN
+        } else if(lo_raw == cur and { cur > KAPPA_ATTO_MIN }) {
+            cur - 1u128
+        } else {
+            lo_raw
+        };
+        let hi_raw = (cur / 100u128) * 105u128 + ((cur % 100u128) * 105u128) / 100u128;
+        let hi_step = if(hi_raw == cur and { cur < KAPPA_ATTO_MAX }) { cur + 1u128 } else { hi_raw };
+        let hi = if(hi_step > KAPPA_ATTO_MAX) { KAPPA_ATTO_MAX } else { hi_step };
+        let stepped = if(tk < lo) { lo } else if(tk > hi) { hi } else { tk };
+        if(stepped < KAPPA_ATTO_MIN) { KAPPA_ATTO_MIN } else if(stepped > KAPPA_ATTO_MAX) { KAPPA_ATTO_MAX } else { stepped }
     }
 }
 
