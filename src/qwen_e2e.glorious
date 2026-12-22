@@ -47,7 +47,7 @@ use por_wire::{
 use ledger::{
     ONE_QOD, TX_VERSION, CONSENSUS_KIND_POR, CONSENSUS_KIND_BONDED_VRF,
     NETWORK_MAINNET_ID, MAINNET_AUDIT_CELLS_K, MAINNET_MIN_BOND_UNBOND_LOCK_BLOCKS,
-    MAX_GOV_OP_BYTES, AUDIT_STATUS_SLASHED_FRAUD_100,
+    MAX_GOV_OP_BYTES, AUDIT_STATUS_PASSED, AUDIT_STATUS_SLASHED_FRAUD_100,
     TxIn, TxOut, Transaction, SlashRecord, GovernanceOp, GenesisConfig, Ledger, Block, ChainManager,
     ledger_new_genesis, ledger_from_genesis, ledger_clone_state, ledger_state_root, ledger_balance,
     ledger_active_bond, ledger_total_slashable_bond, ledger_provider_inference_weight,
@@ -74,7 +74,10 @@ use por_consensus::{
     model_registry_new, registry_register_model, registry_register_replica,
     submit_por_proof_and_produce_block, arr_from_digest, digest_from_arr,
 };
-use storage::{storage_save_node, storage_load_node, save_chain_to_disk, load_chain_from_disk};
+use storage::{
+    storage_save_node, storage_load_node, save_chain_to_disk, load_chain_from_disk,
+    encode_block, decode_block,
+};
 use vrf_xmss::{
     provider_key_registry_new, sign_provider_key_pop, register_provider_key,
     vrf_keygen_at_slot, vrf_open_global_slot, xmss_keygen_at_epoch, create_provider_key_record,
@@ -93,6 +96,7 @@ use p2p::{
     p2p_table_new, p2p_admit_peer, p2p_subscribe_topic,
     p2p_topic_por, p2p_topic_infer, p2p_sync_blocks_framed,
     quod_alpn_gossip, vec_to_bytes32, make_node_ticket, iroh_live_udp_sync_chain,
+    encode_p2p_block, decode_p2p_block,
 };
 use wallet::{
     Wallet, wallet_generate, wallet_balance_summary,
@@ -1594,7 +1598,25 @@ fn mine_l1_e2e_block(
         Some(b) => b,
         None => eprintln(("[L1-QWEN-E2E FAIL] Produce block failed: " + label).as_str()); exit(1i32)
     };
-    check(ledger_apply_block(peer, &blk), (String::from("Peer CPU L1 replay verified block: ") + label).as_str());
+    let blk_h = block_header_hash(&blk.header);
+    // Round-trip EVERY real block (including ~795 KiB QCOMP1 mainnet blocks!) through storage::encode_block/decode_block
+    // AND p2p::encode_p2p_block/decode_p2p_block BEFORE replaying onto independent CPU peer!
+    let mut disk_wire: Vec<u8> = Vec::with_capacity(1024);
+    encode_block(&mut disk_wire, &blk);
+    let (disk_dec_blk, disk_end) = match(decode_block(&disk_wire, 0usize)) {
+        Some(pair) => pair,
+        None => eprintln(("[L1-QWEN-E2E FAIL] storage::decode_block failed (" + (Vec::len(&disk_wire) as i64) + " B): " + label).as_str()); exit(1i32)
+    };
+    check(disk_end == Vec::len(&disk_wire) and { ct_eq_32(&block_header_hash(&disk_dec_blk.header), &blk_h) },
+        (String::from("storage::encode_block/decode_block bit-exact round-trip: ") + label).as_str());
+    let p2p_frame = encode_p2p_block(&blk);
+    let p2p_dec_blk = match(decode_p2p_block(&p2p_frame)) {
+        Some(b) => b,
+        None => eprintln(("[L1-QWEN-E2E FAIL] p2p::decode_p2p_block failed (" + (Vec::len(&p2p_frame) as i64) + " B): " + label).as_str()); exit(1i32)
+    };
+    check(ct_eq_32(&block_header_hash(&p2p_dec_blk.header), &blk_h),
+        (String::from("p2p::encode_p2p_block/decode_p2p_block bit-exact round-trip: ") + label).as_str());
+    check(ledger_apply_block(peer, &p2p_dec_blk), (String::from("Peer CPU L1 replay verified P2P-decoded block: ") + label).as_str());
     check(ct_eq_32(&ledger_state_root(l), &ledger_state_root(peer)),
         (String::from("Producer == Peer SMT state_root bit-exact after: ") + label).as_str())
 }
@@ -1799,7 +1821,16 @@ pub fn run_l1_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, F
     let round3_bcn = seed_32("l1-qwen-r3-bcn", 1u64);
     let chunk_dig = seed_32("l1-qwen-chunk-dig", 1u64);
     let io_comm = seed_32("l1-qwen-io-comm", 1u64);
-    let mut cell0_qcomp1_bytes: Vec<u8> = Vec::new();
+    let client_d2 = slh_keygen(&seed_16("l1-qwen-client-d2", 1u64), &seed_16("l1-qwen-client-d2", 2u64), &seed_16("l1-qwen-client-d2", 3u64));
+    let client_req_sig_d2 = sign_inference_request_commit_v3(
+        &client_d2, NETWORK_MAINNET_ID, &prov_b.pk, &model_id, &req_beacon,
+        QWEN_LAYERS as u32, seq_len as u32, &st_emb_root, &seed_16("l1-qwen-clisig-d2", 1u64)
+    );
+    let sig_d2_ref = &client_req_sig_d2;
+    let mut l_prech = ledger_clone_state(&l);
+    let mut peer_prech = ledger_clone_state(&peer_l);
+    let mut l_replay_base = ledger_clone_state(&l);
+    let mut cell_qcomp1s: Vec<Vec<u8>> = Vec::with_capacity(4);
 
     for(0usize..4usize) { ci =>
         let (exp_l, exp_t) = spots[ci];
@@ -1853,10 +1884,44 @@ pub fn run_l1_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, F
         let qcomp1_bytes = encode_qcomp1_audit_envelope(&env);
         check(Vec::len(&qcomp1_bytes) <= MAX_GOV_OP_BYTES,
             ("QCOMP1 envelope fits cleanly <= MAX_GOV_OP_BYTES (851,968 B): got " + (Vec::len(&qcomp1_bytes) as i64) + " B").as_str());
-        if(ci == 0usize) { cell0_qcomp1_bytes = clone_u8_vec(&qcomp1_bytes) };
+        Vec::push(&mut cell_qcomp1s, clone_u8_vec(&qcomp1_bytes));
+
+        // Negative Test 3: Mixing a DIFFERENT `client_pk` on cell 1 after cell 0 bound `session_req_nullifier` MUST be REJECTED!
+        if(ci == 1usize) {
+            let env_mix = Qcomp1AuditEnvelope {
+                network_id: NETWORK_MAINNET_ID,
+                client_pk: client_d2.pk,
+                req_beacon: req_beacon,
+                num_layers: QWEN_LAYERS as u32,
+                seq_len: seq_len as u32,
+                cell_idx: 1u32,
+                out_pos: out_pos_0 as u32,
+                tok_out: tok_out_0,
+                client_salt: client_salt,
+                session_state_root: ssr,
+                embed_tree_root: st_emb_root,
+                kv_layer_tree_root: st_kv_root,
+                logit_tree_root: st_logit_root,
+                session_id: sess_id,
+                provider_pk: prov_b.pk,
+                audit_beacon: eta_commit,
+                round3_l1_beacon: round3_bcn,
+                chunk_commit_digest: chunk_dig,
+                io_commit: io_comm,
+                client_req_sig: clone_u8_vec(sig_d2_ref),
+                qcl6_bytes: clone_u8_vec(&qcl6_bytes),
+            };
+            let mix_op = build_finalize_inference_work_cell_gov_op(
+                &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, 1u32, encode_qcomp1_audit_envelope(&env_mix),
+                &seed_16("l1-qwen-mix", 1u64)
+            );
+            let mut l_mix = ledger_clone_state(&l);
+            check(not(ledger_apply_gov_op(&mut l_mix, &mix_op, l.height + 1u64)),
+                "Negative Test 3: Mixing two different client_pk across cells of same k=4 session REJECTED 100%!");
+        };
 
         let fin_op = build_finalize_inference_work_cell_gov_op(
-            &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, ci as u32, qcomp1_bytes,
+            &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, ci as u32, clone_u8_vec(&qcomp1_bytes),
             &seed_16("l1-qwen-fin", (ci + 1usize) as u64)
         );
         let tv0 = monotonic();
@@ -1866,6 +1931,16 @@ pub fn run_l1_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, F
             (String::from("Block H+") + ((ci + 1usize) as i64) + " QCOMP1 cell " + (ci as i64)).as_str()
         );
         let blk_ns = monotonic() - tv0;
+        // Negative Test 2: Re-proving cell 0 twice (`verified_cells_mask` bit already set) MUST be REJECTED!
+        if(ci == 0usize) {
+            let dup0_op = build_finalize_inference_work_cell_gov_op(
+                &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, 0u32, clone_u8_vec(&qcomp1_bytes),
+                &seed_16("l1-qwen-dup0", 1u64)
+            );
+            let mut l_dup0 = ledger_clone_state(&l);
+            check(not(ledger_apply_gov_op(&mut l_dup0, &dup0_op, l.height + 1u64)),
+                "Negative Test 2: Re-proving cell 0 twice (mask bit already set) REJECTED 100%!");
+        };
         let w_now = ledger_provider_inference_weight(&l, &prov_b.pk);
         let w_peer = ledger_provider_inference_weight(&peer_l, &prov_b.pk);
         let exp_mask = if(ci == 0usize) { 1u32 } else if(ci == 1usize) { 3u32 } else if(ci == 2usize) { 7u32 } else { 15u32 };
@@ -1882,10 +1957,107 @@ pub fn run_l1_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, F
         };
         println(("  [5/7] Cell " + (ci as i64) + "/4 (l*=" + (exp_l as i64) + ", t*=" + (exp_t as i64)
             + "): QCL6=" + (Vec::len(&qcl6_bytes) as i64) + " B | GPU prove=" + fmt_ms(prove_ns).as_str()
-            + " | L1 prod+peer CPU verify=" + fmt_ms(blk_ns).as_str()
+            + " | L1 prod+disk/P2P+peer CPU verify=" + fmt_ms(blk_ns).as_str()
             + " | mask=" + (exp_mask as i64) + " | audited=" + (if(l.work_sessions[0].audited) { "true" } else { "false" })
             + " | W_inf=" + format_qod_amount(w_now).as_str()).as_str())
     };
+    let cell0_qcomp1_bytes = clone_u8_vec(&cell_qcomp1s[0]);
+
+    // Negative Test 4: Cross-session replay of consumed QCOMP1 `session_req_nullifier` MUST be REJECTED!
+    let consumed_nul_s1 = l.work_sessions[0].session_req_nullifier;
+    check(not(ct_eq_32(&consumed_nul_s1, &z)), "Session 1 bound non-zero session_req_nullifier");
+    Vec::push(&mut l_replay_base.consumed_req_nullifiers, consumed_nul_s1);
+    let replay_op = build_finalize_inference_work_cell_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, 0u32, clone_u8_vec(&cell_qcomp1s[0]),
+        &seed_16("l1-qwen-rep", 1u64)
+    );
+    let h_rep_try = l_replay_base.height + 1u64;
+    check(not(ledger_apply_gov_op(&mut l_replay_base, &replay_op, h_rep_try)),
+        "Negative Test 4: Replaying consumed QCOMP1 session_req_nullifier across sessions REJECTED 100%!");
+
+    // Negative Test 5 (Finding 3 Regression): Pre-cell-0 GOV_OP_OPEN_AUDIT_CHALLENGE + valid GOV_OP_ANSWER_AUDIT_CHALLENGE
+    //   MUST bind `ws.session_req_nullifier` cleanly so ALL 4 cells `0..3` finalize & unlock W_inf (NO honest slash brick!)
+    let pre_ch_sig = sign_session_state_commit_v2(&prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, &seed_16("l1-qwen-pch", 1u64));
+    let pre_open_op = build_open_audit_challenge_gov_op(
+        &watcher_w, NETWORK_MAINNET_ID, &prov_b.pk, &model_id, &ssr, &pre_ch_sig, &seed_16("l1-qwen-pop", 1u64)
+    );
+    mine_l1_e2e_block(&mut l_prech, &mut peer_prech, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([pre_open_op]), "Pre-cell-0 challenge open on ssr");
+    let pre_cid = l_prech.audit_challenges[0].challenge_id;
+    let pre_bcn = l_prech.audit_challenges[0].audit_beacon;
+    let pre_spots = derive_k_audit_spots(&pre_bcn, &pre_cid, QWEN_LAYERS, seq_len, 1u32);
+    let (pre_l, pre_t) = pre_spots[0];
+    let pre_ctx = QwenAuditContext {
+        session_id: sess_id,
+        provider_pk: prov_b.pk,
+        model_id: model_id,
+        loaded_weights_digest: model_id,
+        audit_layer: pre_l,
+        audit_pos: pre_t,
+        com_kv: ssr,
+        audit_beacon: pre_bcn,
+        round3_l1_beacon: round3_bcn,
+        expected_r2_heads_root: ssr,
+        chunk_commit_digest: chunk_dig,
+        io_commit: io_comm,
+        claimed_surprisal_millibits: 0u64,
+        claimed_cone_start_t: 0usize,
+    };
+    let pre_cpf = prove_qwen_compact_layer_proof_gpu(
+        &ctx, &bb4_pcs_funcs, &fm_funcs, &md_funcs, &wpcs_funcs,
+        &weights, &model_idx, &weight_pcs_reg,
+        ft_ref, st_ref, &pre_ctx, 0usize, tok_out_0, 64
+    );
+    let pre_ry = pre_cpf.state_proof_cur.leaf.root_h_out.bytes;
+    let pre_qcl6 = encode_qwen_compact_layer_proof(&pre_cpf);
+    let pre_env = Qcomp1AuditEnvelope {
+        network_id: NETWORK_MAINNET_ID,
+        client_pk: client_d.pk,
+        req_beacon: req_beacon,
+        num_layers: QWEN_LAYERS as u32,
+        seq_len: seq_len as u32,
+        cell_idx: 0u32,
+        out_pos: out_pos_0 as u32,
+        tok_out: tok_out_0,
+        client_salt: client_salt,
+        session_state_root: ssr,
+        embed_tree_root: st_emb_root,
+        kv_layer_tree_root: st_kv_root,
+        logit_tree_root: st_logit_root,
+        session_id: sess_id,
+        provider_pk: prov_b.pk,
+        audit_beacon: pre_bcn,
+        round3_l1_beacon: round3_bcn,
+        chunk_commit_digest: chunk_dig,
+        io_commit: io_comm,
+        client_req_sig: clone_u8_vec(&client_req_sig),
+        qcl6_bytes: pre_qcl6,
+    };
+    let pre_ans_op = build_canonical_answer_audit_challenge_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &pre_cid, &pre_ry, encode_qcomp1_audit_envelope(&pre_env), &seed_16("l1-qwen-pans", 1u64)
+    );
+    mine_l1_e2e_block(&mut l_prech, &mut peer_prech, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([pre_ans_op]), "Pre-cell-0 valid QCOMP1 challenge answer");
+    check(l_prech.audit_challenges[0].status == AUDIT_STATUS_PASSED
+        and { peer_prech.audit_challenges[0].status == AUDIT_STATUS_PASSED }
+        and { ct_eq_32(&l_prech.work_sessions[0].session_req_nullifier, &consumed_nul_s1) }
+        and { not(l_prech.work_sessions[0].audited) },
+        "Negative Test 5: Pre-cell-0 challenge PASSED & bound ws.session_req_nullifier cleanly without bypassing k=4!");
+    let cq_ref = &cell_qcomp1s;
+    for(0usize..4usize) { ci =>
+        let fin_pre_op = build_finalize_inference_work_cell_gov_op(
+            &prov_b, NETWORK_MAINNET_ID, &model_id, &ssr, ci as u32, clone_u8_vec(&cq_ref[ci]),
+            &seed_16("l1-qwen-pfin", (ci + 1usize) as u64)
+        );
+        mine_l1_e2e_block(
+            &mut l_prech, &mut peer_prech, &por_miner, &por_mt, &por_sm, &empty_txs,
+            &Vec::from_array([fin_pre_op]),
+            (String::from("Post-challenge finalize cell ") + (ci as i64)).as_str()
+        );
+    };
+    check(l_prech.work_sessions[0].audited and { peer_prech.work_sessions[0].audited }
+        and { l_prech.work_sessions[0].verified_cells_mask == 15u32 }
+        and { ledger_provider_inference_weight(&l_prech, &prov_b.pk) > 0u128 },
+        "Negative Test 5: ALL 4 cells 0..3 finalized cleanly AFTER pre-cell-0 challenge answer (Finding 3 FIXED!)");
+    println("  [5b/7] Negative Tests 2-5 PASS (dup cell 0, mixed client_pk, cross-session nullifier replay REJECTED; pre-cell-0 challenge + k=4 finalize PASS!)");
 
     // 8. Standalone CPU-Only Subprocess Interop: `./target/bin/quod-cpu verify-qcomp <reg.bin> <proof.bin>`!
     let reg_file = "/tmp/quod_l1_qwen_e2e_reg.bin";
@@ -1955,7 +2127,43 @@ pub fn run_l1_qwen_e2e() / {Console, Process, FileRead, FileWrite, FileChange, F
         ft_ref, &state_tree2, &audit_ctx2, 0usize, tok_out_0, 64
     );
     let root_y2 = cpf2.state_proof_cur.leaf.root_h_out.bytes;
-    let mut qcl6_bad = encode_qwen_compact_layer_proof(&cpf2);
+    let qcl6_valid2 = encode_qwen_compact_layer_proof(&cpf2);
+    // Negative Test 6: Wrong `cell_idx` (1 != 0) on GOV_OP_ANSWER_AUDIT_CHALLENGE -> DETERMINISTIC 100% SLASH!
+    let env2_widx = Qcomp1AuditEnvelope {
+        network_id: NETWORK_MAINNET_ID,
+        client_pk: client_d.pk,
+        req_beacon: req_beacon2,
+        num_layers: QWEN_LAYERS as u32,
+        seq_len: seq_len as u32,
+        cell_idx: 1u32,
+        out_pos: out_pos_0 as u32,
+        tok_out: tok_out_0,
+        client_salt: client_salt2,
+        session_state_root: ssr2,
+        embed_tree_root: state_tree2.embed_tree_root,
+        kv_layer_tree_root: state_tree2.kv_layer_tree_root,
+        logit_tree_root: state_tree2.logit_tree_root,
+        session_id: sess_id2,
+        provider_pk: prov_b.pk,
+        audit_beacon: oa_bcn2,
+        round3_l1_beacon: round3_bcn,
+        chunk_commit_digest: chunk_dig,
+        io_commit: io_comm,
+        client_req_sig: clone_u8_vec(&client_req_sig2),
+        qcl6_bytes: clone_u8_vec(&qcl6_valid2),
+    };
+    let mut l_widx = ledger_clone_state(&l);
+    let mut peer_widx = ledger_clone_state(&peer_l);
+    let widx_ans_op = build_canonical_answer_audit_challenge_gov_op(
+        &prov_b, NETWORK_MAINNET_ID, &cid2, &root_y2, encode_qcomp1_audit_envelope(&env2_widx), &seed_16("l1-qwen-widx", 1u64)
+    );
+    mine_l1_e2e_block(&mut l_widx, &mut peer_widx, &por_miner, &por_mt, &por_sm, &empty_txs, &Vec::from_array([widx_ans_op]), "Wrong cell_idx QCOMP1 -> 100% SLASH");
+    check(l_widx.audit_challenges[0].status == AUDIT_STATUS_SLASHED_FRAUD_100
+        and { ledger_total_slashable_bond(&l_widx, &prov_b.pk) == 0u128 }
+        and { ledger_total_slashable_bond(&peer_widx, &prov_b.pk) == 0u128 },
+        "Negative Test 6: Wrong cell_idx on GOV_OP_ANSWER_AUDIT_CHALLENGE triggered deterministic 100% bond slash!");
+
+    let mut qcl6_bad = qcl6_valid2;
     // Flip 1 single bit inside the embedded QCL6 proof!
     let bad_bit_pos = Vec::len(&qcl6_bad) - 256usize;
     qcl6_bad[bad_bit_pos] = int_xor(qcl6_bad[bad_bit_pos] as u32, 0x01u32) as u8;
