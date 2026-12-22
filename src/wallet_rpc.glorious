@@ -35,7 +35,7 @@ use hash::{
 };
 use slh_dsa::{NETWORK_MAINNET, NETWORK_TESTNET, SLH_SIG_BYTES};
 use b3::{Digest};
-use merkle::{MerkleTree, compute_model_root};
+use merkle::{MerkleTree, compute_model_root, prove_chunk, extract_chunk};
 use seal::{SECTOR_BYTES, SEAL_LAYERS, SealedReplica, seal_sector, replica_key_roots};
 use challenge::{prove_por};
 use bech32m::{encode_quod_address, decode_quod_address};
@@ -71,7 +71,10 @@ use ledger::{
     ledger_utxos_for_owner, sign_transaction_all_inputs,
     sign_governance_op, verify_governance_op_sig, encode_governance_op,
     build_register_por_replica_gov_op, build_register_vrf_key_gov_op,
-    build_submit_inference_work_gov_op, build_open_audit_challenge_gov_op, build_timeout_audit_challenge_gov_op,
+    build_submit_inference_work_gov_op, build_submit_verified_inference_work_gov_op,
+    build_open_audit_challenge_gov_op, build_timeout_audit_challenge_gov_op,
+    derive_onchain_audit_targets, hash_onchain_ssr_leaf, build_onchain_ssr_merkle_root_and_path,
+    derive_canonical_fp8_weights_from_chunk, encode_canonical_onchain_audit_payload,
     sign_session_state_commit_v2, compute_audit_challenge_id_v2,
     sign_vrf_proposer_pop, encode_bonded_vrf_consensus_proof,
     ledger_curator_bond_for_workload,
@@ -98,9 +101,12 @@ use governance::{build_propose_workload_gov_op, build_retire_workload_gov_op};
 use audit_rules::{SPOTZK_MIN_SURPRISAL_MILLIBITS};
 use binius_cpu_verify::{
     CPU_MIN_FRI_QUERIES, CpuTranscript31,
+    cpu_bb_from_i32, cpu_e4m3_to_scaled_i32,
     cpu_build_e4m3_logup_table, cpu_build_e4m3_gpu_lut_u32,
     cpu_bb_is_canonical, cpu_decode_fp8_proof, cpu_fp8_matmul_v4_verify,
+    cpu_encode_fp8_zk_proof,
 };
+use layer_link_zk::{ZkPolyCommit, zk_root, zk_commit_bb_vec, zk_commit_bb_batch, zk_prove_fp8_matmul_cpu};
 use p2p::{
     P2P_REMOTE_INFER_CLIENT_TIMEOUT_MS, P2P_REMOTE_INFER_BACKEND_TIMEOUT_MS,
     chain_mempool_add_tx_bounded, P2pHelloMsg, encode_p2p_hello,
@@ -8319,6 +8325,106 @@ fn ensure_user_vrf_key(st: &mut WalletRpcState, pk32: &[u8; 32]) -> Bool {
     true
 }
 
+fn build_canonical_por_audit_payload_rpc(
+    por_tree: &MerkleTree,
+    por_model_data: &Vec<u8>,
+    provider_pk: &[u8; 32],
+    audit_beacon: &[u8; 32],
+    session_seed: &[u8; 32],
+) -> ([u8; 32], Vec<u8>) {
+    let num_layers = 2u32;
+    let seq_len = 2u32;
+    let m_act = 8usize;
+    let k_act = 8usize;
+    let lm = 3usize;
+    let lk = 3usize;
+    let total_cells = (num_layers as usize) * (seq_len as usize);
+    let tc = if(por_tree.total_chunks == 0usize) { 1usize } else { por_tree.total_chunks };
+
+    let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity(total_cells);
+    let mut cell_x_raws: Vec<Vec<u32>> = Vec::with_capacity(total_cells);
+    let mut cell_x_decs: Vec<Vec<u32>> = Vec::with_capacity(total_cells);
+    let mut cell_ys: Vec<Vec<u32>> = Vec::with_capacity(total_cells);
+    let mut cell_cr1s: Vec<ZkPolyCommit> = Vec::with_capacity(total_cells);
+    let mut cell_cys: Vec<ZkPolyCommit> = Vec::with_capacity(total_cells);
+    let mut cell_rys: Vec<[u8; 32]> = Vec::with_capacity(total_cells);
+
+    let fp8_in_tbl: [u32; 4] = [0x08u32, 0x10u32, 0x88u32, 0x18u32];
+    for(0..(num_layers as usize)) { ly =>
+        let chk_idx = ly % tc;
+        let chk_bytes = extract_chunk(por_model_data, chk_idx);
+        let (w_raw, _) = derive_canonical_fp8_weights_from_chunk(&chk_bytes, m_act, k_act);
+        for(0..(seq_len as usize)) { pos =>
+            let mut x_raw: Vec<u32> = Vec::with_capacity(k_act);
+            let mut x_dec: Vec<u32> = Vec::with_capacity(k_act);
+            for(0..k_act) { c =>
+                let b = fp8_in_tbl[((session_seed[(ly * 8usize + pos * 4usize + c) % 32usize] as usize) + c) % 4usize];
+                Vec::push(&mut x_raw, b);
+                Vec::push(&mut x_dec, cpu_bb_from_i32(cpu_e4m3_to_scaled_i32(b)))
+            };
+            let mut y_bb: Vec<u32> = Vec::with_capacity(m_act);
+            for(0..m_act) { r =>
+                let mut s = 0i32;
+                for(0..k_act) { c =>
+                    s = s + cpu_e4m3_to_scaled_i32(w_raw[r * k_act + c]) * cpu_e4m3_to_scaled_i32(x_raw[c])
+                };
+                Vec::push(&mut y_bb, cpu_bb_from_i32(s))
+            };
+            let mut pr: Vec<Vec<u32>> = Vec::with_capacity(2);
+            Vec::push(&mut pr, x_raw.clone());
+            Vec::push(&mut pr, x_dec.clone());
+            let cr1 = zk_commit_bb_batch(&pr, &Vec::from_array([lk, lk]), &os_csprng_32());
+            let cy = zk_commit_bb_vec(&y_bb, lm, &os_csprng_32());
+            let ry = zk_root(&cy);
+            Vec::push(&mut leaf_hashes, hash_onchain_ssr_leaf(ly as u32, pos as u32, &ry));
+            Vec::push(&mut cell_x_raws, x_raw);
+            Vec::push(&mut cell_x_decs, x_dec);
+            Vec::push(&mut cell_ys, y_bb);
+            Vec::push(&mut cell_cr1s, cr1);
+            Vec::push(&mut cell_cys, cy);
+            Vec::push(&mut cell_rys, ry)
+        };
+    };
+
+    let (ssr, _) = build_onchain_ssr_merkle_root_and_path(&leaf_hashes, 0usize);
+    let cid = compute_audit_challenge_id_v2(provider_pk, &ssr);
+    let (exp_chk, exp_ly, exp_pos) = derive_onchain_audit_targets(
+        audit_beacon, &cid, &ssr, por_tree.total_chunks as u64, num_layers, seq_len
+    );
+    let leaf_idx = (exp_ly as usize) * (seq_len as usize) + (exp_pos as usize);
+    let (_, state_sibs) = build_onchain_ssr_merkle_root_and_path(&leaf_hashes, leaf_idx);
+
+    let chk_bytes = extract_chunk(por_model_data, exp_chk);
+    let (_, w_pk) = derive_canonical_fp8_weights_from_chunk(&chk_bytes, m_act, k_act);
+    let cp = prove_chunk(por_tree, exp_chk);
+    let mut chunk_sibs: Vec<[u8; 32]> = Vec::with_capacity(Vec::len(&cp.siblings));
+    for(0..Vec::len(&cp.siblings)) { si => Vec::push(&mut chunk_sibs, cp.siblings[si].bytes) };
+
+    let glut = cpu_build_e4m3_gpu_lut_u32();
+    let plut = cpu_build_e4m3_logup_table();
+    let mut tr = CpuTranscript31::new("QUOD_ONCHAIN_AUDIT_V5");
+    tr.absorb_digest("oa_cid", &cid);
+    tr.absorb_digest("oa_bcn", audit_beacon);
+    tr.absorb_digest("oa_ssr", &ssr);
+    tr.absorb_digest("oa_mid", &por_tree.model_id.bytes);
+    tr.absorb_u64("oa_chk", exp_chk as u64);
+    tr.absorb_u64("oa_lyr", exp_ly as u64);
+    tr.absorb_u64("oa_pos", exp_pos as u64);
+    let zk_p = zk_prove_fp8_matmul_cpu(
+        &w_pk, &glut, &plut,
+        &cell_x_raws[leaf_idx], &cell_x_decs[leaf_idx], &cell_ys[leaf_idx],
+        &cell_cr1s[leaf_idx], &cell_cys[leaf_idx],
+        m_act, k_act, lm, lk, CPU_MIN_FRI_QUERIES,
+        &os_csprng_32(), &os_csprng_32(), &mut tr,
+    );
+    let zk_wire = cpu_encode_fp8_zk_proof(&zk_p);
+    let payload = encode_canonical_onchain_audit_payload(
+        num_layers, seq_len, m_act, k_act, lm, lk,
+        &chk_bytes, &chunk_sibs, &cell_rys[leaf_idx], &state_sibs, &zk_wire,
+    );
+    (ssr, payload)
+}
+
 fn try_queue_local_inference_work(
     st: &mut WalletRpcState,
     pk32: &[u8; 32],
@@ -8364,24 +8470,23 @@ fn try_queue_local_inference_work(
         return(false, @try_queue_local_inference_work)
     };
 
-    // Use a registered on-chain model_id (local PoR model_id, or first approved/active workload model_id)
-    let mut mid = st.por_tree.model_id.bytes;
+    // Must match our local registered PoR model so we can attach a real canonical `QAUD` v2 Spot-ZK proof!
+    let mid = st.por_tree.model_id.bytes;
     if(ledger_find_por_model(&st.chain.active, &mid).is_none()) {
-        if(Vec::len(&st.chain.active.registered_por_models) > 0usize) {
-            mid = st.chain.active.registered_por_models[0].model_id
-        } else if(Vec::len(&st.chain.active.approved_models) > 0usize) {
-            mid = st.chain.active.approved_models[0].model_id
-        } else {
-            return(false, @try_queue_local_inference_work)
-        }
+        return(false, @try_queue_local_inference_work)
     };
+    let bcn = st.chain.active.beacon_eta;
+    let (canon_ssr, qaud_payload) = build_canonical_por_audit_payload_rpc(
+        &st.por_tree, &st.por_model_data, pk32, &bcn, session_state_root
+    );
+    st.last_submitted_session_root = canon_ssr;
 
     let opt_r = os_csprng_16();
     let gop_opt = match(&st.unlocked_wallet) {
         Some(uw) =>
             if(ct_eq_32(&uw.slh.pk, pk32)) {
-                Some(build_submit_inference_work_gov_op(
-                    &uw.slh, st.chain.active.network_id, &mid, session_state_root, add_gf, req_burn, &opt_r
+                Some(build_submit_verified_inference_work_gov_op(
+                    &uw.slh, st.chain.active.network_id, &mid, &canon_ssr, add_gf, req_burn, qaud_payload, &opt_r
                 ))
             } else { None },
         None => None
