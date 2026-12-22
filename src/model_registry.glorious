@@ -1,0 +1,2663 @@
+// ============================================================================
+// Quod v1.0-dev: Multi-Model Registry, Pinned Tokenizer + Chat-Template
+//                Versioning, Multi-GPU Tensor-Parallelism Sharding Planner,
+//                Dynamic VRAM Load/Unload Lifecycle Manager, &
+//                4K-32K+ PagedAttention KV-Cache Block Allocator (CoW)
+// ============================================================================
+// Pure-Glorious CPU-only module (ZERO libcuda / ZERO GPU calls; links only libc/libm).
+//
+// Components:
+//   1. ModelArchSpec & Catalog + HuggingFace `config.json` Loader/Validator
+//      - Canonical specs: Qwen2.5-7B-Instruct-FP8-dynamic,
+//                         Qwen2.5-32B-Instruct-FP8 (64L, d=5120, ff=27648, 40Q/8KV, 32K),
+//                         Llama-3.3-70B-Instruct-FP8 (80L, d=8192, ff=28672, 64Q/8KV, 128K)
+//   2. Pinned Canonical Tokenizer & Chat-Template Versioning (`TokenizerPinRecord`)
+//      - Constant-memory 64 KiB streaming RFC-exact BLAKE3 over `tokenizer.json`
+//        and `tokenizer_config.json`, plus chat template & special-token pinning
+//   3. Multi-GPU Tensor-Parallelism Sharding Planner (`TpShardPlan`)
+//      - Megatron column-parallel (Q/K/V/Gate/Up) & row-parallel (O/Down) slice
+//        bounds, deterministic binary reduction tree (`allreduce_order`), exact
+//        FP8 weight + PagedAttention KV + BaseFold workspace VRAM accounting
+//   4. Dynamic VRAM Load/Unload Lifecycle Manager (`VramLifecycleManager`)
+//      - States: Unloaded, Loading, Resident, IdleEvictable
+//      - Active refcount pin protection, strict atomic LRU eviction, idle sweep,
+//        and invariant verification (`used_vram_mb <= budget_vram_mb` per GPU)
+//   5. Production 4K-32K+ PagedAttention KV-Cache Block Allocator (`PagedKvAllocator`)
+//      - Fixed 16-token physical blocks (up to 32,768+ tokens/seq = 2,048 blocks/seq)
+//      - Copy-on-Write shared system-prompt prefix (`kv_fork_prefix_cow`) with
+//        automatic CoW split on partial-block append & zero-leak refcounting
+//   6. Comprehensive Automated Test Suite (`run_model_registry_tests`)
+// ============================================================================
+
+use std::fs::{read};
+use std::host::{println, eprintln, Console, FileRead};
+use std::intrinsics::{
+    int_and, int_or, int_xor, int_shl, int_shr,
+    int_wrapping_add, int_wrapping_mul, ptr_address, ptr_const
+};
+use std::json::{Json};
+use std::vec::{Vec};
+
+use hash::{
+    b3_iv, b3_compress, first_8, bytes32_from_words8, b3_hash,
+    bytes32_zero, ct_eq_32, hex_32,
+    B3_CHUNK_START, B3_CHUNK_END, B3_PARENT, B3_ROOT
+};
+use genesis_config::{parse_u64_strict, u64_to_decimal_string};
+use ledger::{push_u32_le_buf, push_u64_le_buf, push_bytes32};
+
+extern "C" {
+    fn open(path: usize, flags: i32) -> i32;
+    fn pread(fd: i32, buf: usize, count: usize, offset: i64) -> i64;
+    fn close(fd: i32) -> i32;
+}
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const KV_BLOCK_TOKENS: u32 = 16u32;
+pub const KV_MAX_CTX_TOKENS_32K: u32 = 32768u32;
+pub const KV_MAX_BLOCKS_32K: u32 = 2048u32; // 32768 / 16
+pub const BASEFOLD_WORKSPACE_BYTES: u64 = 268435456u64; // 256 MiB BaseFold FRI/PCS workspace per GPU
+pub const BYTES_PER_MIB: u64 = 1048576u64;
+
+pub const QWEN25_7B_MODEL_ID: &str = "Qwen2.5-7B-Instruct-FP8-dynamic";
+pub const QWEN25_32B_MODEL_ID: &str = "Qwen2.5-32B-Instruct-FP8";
+pub const LLAMA33_70B_MODEL_ID: &str = "Llama-3.3-70B-Instruct-FP8";
+pub const QWEN25_7B_DEFAULT_DIR: &str = "/home/malek/Models/Qwen2.5-7B-Instruct-FP8-dynamic";
+
+pub const CANONICAL_QWEN25_TEMPLATE_VERSION: &str = "chatml-qwen2.5-v1";
+pub const CANONICAL_LLAMA33_TEMPLATE_VERSION: &str = "llama3.3-instruct-v1";
+
+pub const CANONICAL_QWEN25_CHAT_TEMPLATE: &str =
+    "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}";
+
+// ============================================================================
+// 0. Streaming RFC-Exact BLAKE3 File Hasher (Constant Memory, 64 KiB Chunks)
+// ============================================================================
+
+pub struct B3StreamHasher {
+    pub cv_stack: [[u32; 8]; 54],
+    pub cv_stack_len: usize,
+    pub chunk_cv: [u32; 8],
+    pub chunk_counter: u64,
+    pub chunk_buf: [u8; 64],
+    pub chunk_buf_len: usize,
+    pub blocks_compressed: u8,
+    pub total_bytes: u64,
+}
+
+pub fn b3_stream_new() -> B3StreamHasher {
+    B3StreamHasher {
+        cv_stack: [[0u32; 8]; 54],
+        cv_stack_len: 0usize,
+        chunk_cv: b3_iv(),
+        chunk_counter: 0u64,
+        chunk_buf: [0u8; 64],
+        chunk_buf_len: 0usize,
+        blocks_compressed: 0u8,
+        total_bytes: 0u64,
+    }
+}
+
+fn b3_words16_from_buf64(buf: &[u8; 64], len: usize) -> [u32; 16] {
+    let mut w: [u32; 16] = [0u32; 16];
+    for(0..16) { i =>
+        let at = i * 4usize;
+        let b0 = if(at < len) { buf[at] as u32 } else { 0u32 };
+        let b1 = if(at + 1usize < len) { buf[at + 1usize] as u32 } else { 0u32 };
+        let b2 = if(at + 2usize < len) { buf[at + 2usize] as u32 } else { 0u32 };
+        let b3 = if(at + 3usize < len) { buf[at + 3usize] as u32 } else { 0u32 };
+        w[i] = int_or(
+            int_or(b0, int_shl(b1, 8u32)),
+            int_or(int_shl(b2, 16u32), int_shl(b3, 24u32))
+        )
+    };
+    w
+}
+
+fn b3_parent_cv_merge(left: &[u32; 8], right: &[u32; 8], iv: &[u32; 8], extra_flags: u32) -> [u32; 8] {
+    let blk: [u32; 16] = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7]
+    ];
+    let res = b3_compress(iv, &blk, 0u64, 64u32, int_or(B3_PARENT, extra_flags));
+    first_8(&res)
+}
+
+fn b3_stream_push_completed_chunk(h: &mut B3StreamHasher) {
+    let blk = b3_words16_from_buf64(&h.chunk_buf, 64usize);
+    let start_flag = if(h.blocks_compressed == 0u8) { B3_CHUNK_START } else { 0u32 };
+    let res = b3_compress(&h.chunk_cv, &blk, h.chunk_counter, 64u32, int_or(start_flag, B3_CHUNK_END));
+    let mut new_cv = first_8(&res);
+    h.chunk_counter = h.chunk_counter + 1u64;
+    let iv = b3_iv();
+    let mut total = h.chunk_counter;
+    while({ int_and(total, 1u64) == 0u64 }) {
+        h.cv_stack_len = h.cv_stack_len - 1usize;
+        let left = h.cv_stack[h.cv_stack_len];
+        new_cv = b3_parent_cv_merge(&left, &new_cv, &iv, 0u32);
+        total = int_shr(total, 1u64)
+    };
+    h.cv_stack[h.cv_stack_len] = new_cv;
+    h.cv_stack_len = h.cv_stack_len + 1usize;
+    h.chunk_cv = iv;
+    h.blocks_compressed = 0u8;
+    h.chunk_buf_len = 0usize
+}
+
+pub fn b3_stream_update_vec(h: &mut B3StreamHasher, data: &Vec<u8>, data_len: usize) {
+    let mut pos = 0usize;
+    while({ pos < data_len }) {
+        if(h.chunk_buf_len == 64usize) {
+            if(h.blocks_compressed == 15u8) {
+                b3_stream_push_completed_chunk(h)
+            } else {
+                let blk = b3_words16_from_buf64(&h.chunk_buf, 64usize);
+                let flag = if(h.blocks_compressed == 0u8) { B3_CHUNK_START } else { 0u32 };
+                let res = b3_compress(&h.chunk_cv, &blk, h.chunk_counter, 64u32, flag);
+                h.chunk_cv = first_8(&res);
+                h.blocks_compressed = h.blocks_compressed + 1u8;
+                h.chunk_buf_len = 0usize
+            }
+        };
+        let space = 64usize - h.chunk_buf_len;
+        let rem = data_len - pos;
+        let take = if(rem < space) { rem } else { space };
+        for(0..take) { k =>
+            h.chunk_buf[h.chunk_buf_len + k] = data[pos + k]
+        };
+        h.chunk_buf_len = h.chunk_buf_len + take;
+        pos = pos + take;
+        h.total_bytes = h.total_bytes + (take as u64)
+    }
+}
+
+pub fn b3_stream_finalize(h: &B3StreamHasher) -> [u8; 32] {
+    let blk = b3_words16_from_buf64(&h.chunk_buf, h.chunk_buf_len);
+    let start_flag = if(h.blocks_compressed == 0u8) { B3_CHUNK_START } else { 0u32 };
+    let flags = int_or(start_flag, B3_CHUNK_END);
+
+    if(h.cv_stack_len == 0usize) {
+        let res = b3_compress(&h.chunk_cv, &blk, h.chunk_counter, h.chunk_buf_len as u32, int_or(flags, B3_ROOT));
+        let w8 = first_8(&res);
+        bytes32_from_words8(&w8)
+    } else {
+        let iv = b3_iv();
+        let res = b3_compress(&h.chunk_cv, &blk, h.chunk_counter, h.chunk_buf_len as u32, flags);
+        let mut cur = first_8(&res);
+        let mut sp = h.cv_stack_len;
+        while({ sp > 1usize }) {
+            sp = sp - 1usize;
+            cur = b3_parent_cv_merge(&h.cv_stack[sp], &cur, &iv, 0u32)
+        };
+        let root_w8 = b3_parent_cv_merge(&h.cv_stack[0], &cur, &iv, B3_ROOT);
+        bytes32_from_words8(&root_w8)
+    }
+}
+
+// Stream any file from disk in 64 KiB chunks into RFC-exact BLAKE3 without loading the whole file.
+pub fn b3_hash_file_streaming(path: &str) -> Result<([u8; 32], u64), String> / {FileRead} {
+    let pb = path.as_bytes();
+    if(pb.len() == 0usize) {
+        return(Err(String::from("empty file path")), @b3_hash_file_streaming)
+    };
+    let mut cpath: Vec<u8> = Vec::with_capacity(pb.len() + 1usize);
+    for(0..pb.len()) { i =>
+        if(pb[i] == 0u8) {
+            return(Err(String::from("NUL byte in file path")), @b3_hash_file_streaming)
+        };
+        Vec::push(&mut cpath, pb[i])
+    };
+    Vec::push(&mut cpath, 0u8);
+
+    // O_RDONLY | O_CLOEXEC = 524288
+    let fd = unsafe { open(ptr_address(ptr_const(Vec::as_mut_ptr(&cpath))), 524288i32) };
+    if(fd < 0i32) {
+        return(Err(String::from("failed to open file: ") + path), @b3_hash_file_streaming)
+    };
+
+    let chunk_cap = 65536usize;
+    let buf: Vec<u8> = Vec::filled(chunk_cap, 0u8);
+    let buf_addr = ptr_address(ptr_const(Vec::as_mut_ptr(&buf)));
+    let mut hasher = b3_stream_new();
+    let mut offset = 0i64;
+    let mut done = false;
+    let mut io_err = false;
+
+    while({ not(done) and { not(io_err) } }) {
+        let nr = unsafe { pread(fd, buf_addr, chunk_cap, offset) };
+        if(nr < 0i64) {
+            io_err = true
+        } else if(nr == 0i64) {
+            done = true
+        } else {
+            let n = nr as usize;
+            b3_stream_update_vec(&mut hasher, &buf, n);
+            offset = offset + nr
+        }
+    };
+    let _ = unsafe { close(fd) };
+
+    if(io_err) {
+        Err(String::from("I/O error streaming file: ") + path)
+    } else {
+        Ok((b3_stream_finalize(&hasher), hasher.total_bytes))
+    }
+}
+
+// ============================================================================
+// Helper: Exact Positive JSON Number Parser (Integer / Decimal / Scientific)
+// ============================================================================
+
+fn push_str_lp(buf: &mut Vec<u8>, s: &str) {
+    let bs = s.as_bytes();
+    push_u32_le_buf(buf, bs.len() as u32);
+    for(0..bs.len()) { i => Vec::push(buf, bs[i]) }
+}
+
+fn push_str_raw(buf: &mut Vec<u8>, s: &str) {
+    let bs = s.as_bytes();
+    for(0..bs.len()) { i => Vec::push(buf, bs[i]) }
+}
+
+// Parse a strictly positive finite JSON number string (e.g. "1000000.0", "1e-06", "500000")
+// into exact scaled integer `round(value * 10^target_exp10)` with ZERO float rounding drift.
+fn parse_pos_json_scaled(raw: &str, target_exp10: i32) -> Option<u64> {
+    let bs = raw.as_bytes();
+    let n = bs.len();
+    if(n == 0usize or { n > 48usize }) {
+        return(None, @parse_pos_json_scaled)
+    };
+    let mut p = 0usize;
+    if(bs[0] == 45u8) {
+        return(None, @parse_pos_json_scaled) // reject negative
+    } else if(bs[0] == 43u8) {
+        p = 1usize
+    } else { () };
+
+    let mut mantissa = 0u128;
+    let mut digits = 0usize;
+    let mut saw_dot = false;
+    let mut frac_digits = 0i32;
+
+    while({ p < n and { bs[p] != 101u8 } and { bs[p] != 69u8 } }) {
+        let c = bs[p];
+        if(c == 46u8) {
+            if(saw_dot) { return(None, @parse_pos_json_scaled) };
+            saw_dot = true
+        } else if(c >= 48u8 and { c <= 57u8 }) {
+            let d = (c - 48u8) as u128;
+            if(mantissa <= 34028236692093846346337460743176821145u128) {
+                mantissa = mantissa * 10u128 + d;
+                if(saw_dot) { frac_digits = frac_digits + 1i32 };
+            } else if(not(saw_dot)) {
+                return(None, @parse_pos_json_scaled)
+            } else { () };
+            digits = digits + 1usize
+        } else {
+            return(None, @parse_pos_json_scaled)
+        };
+        p = p + 1usize
+    };
+
+    if(digits == 0usize or { mantissa == 0u128 }) {
+        return(None, @parse_pos_json_scaled)
+    };
+
+    let mut exp10 = 0i32 - frac_digits;
+    if(p < n and { bs[p] == 101u8 or { bs[p] == 69u8 } }) {
+        p = p + 1usize;
+        if(p >= n) { return(None, @parse_pos_json_scaled) };
+        let mut neg_exp = false;
+        if(bs[p] == 45u8) {
+            neg_exp = true;
+            p = p + 1usize
+        } else if(bs[p] == 43u8) {
+            p = p + 1usize
+        } else { () };
+        if(p >= n) { return(None, @parse_pos_json_scaled) };
+        let mut ev = 0i32;
+        let mut edigits = 0usize;
+        while({ p < n }) {
+            let c = bs[p];
+            if(c < 48u8 or { c > 57u8 }) {
+                return(None, @parse_pos_json_scaled)
+            };
+            if(ev > 1000i32) { return(None, @parse_pos_json_scaled) };
+            ev = ev * 10i32 + ((c - 48u8) as i32);
+            edigits = edigits + 1usize;
+            p = p + 1usize
+        };
+        if(edigits == 0usize) { return(None, @parse_pos_json_scaled) };
+        if(neg_exp) { exp10 = exp10 - ev } else { exp10 = exp10 + ev }
+    };
+
+    let mut shift = exp10 + target_exp10;
+    while({ shift > 0i32 }) {
+        if(mantissa > 1844674407370955161u128) {
+            return(None, @parse_pos_json_scaled)
+        };
+        mantissa = mantissa * 10u128;
+        shift = shift - 1i32
+    };
+    while({ shift < 0i32 }) {
+        mantissa = mantissa / 10u128;
+        shift = shift + 1i32
+    };
+
+    if(mantissa == 0u128 or { mantissa > 18446744073709551615u128 }) {
+        None
+    } else {
+        Some(mantissa as u64)
+    }
+}
+
+fn json_req_u64(obj: &Json, key: &str) -> Result<u64, String> {
+    match(Json::get(obj, key)) {
+        Some(v) => match(v) {
+            Json::Number(s) => match(parse_u64_strict(s.as_str())) {
+                Some(u) => Ok(u),
+                None => Err(String::from("field `") + key + "` must be a non-negative integer")
+            },
+            _ => Err(String::from("field `") + key + "` must be a JSON number")
+        },
+        None => Err(String::from("missing required field `") + key + "`")
+    }
+}
+
+fn json_opt_u64(obj: &Json, key: &str) -> Result<Option<u64>, String> {
+    match(Json::get(obj, key)) {
+        None => Ok(None),
+        Some(v) => match(v) {
+            Json::Null => Ok(None),
+            Json::Number(s) => match(parse_u64_strict(s.as_str())) {
+                Some(u) => Ok(Some(u)),
+                None => Err(String::from("field `") + key + "` must be a non-negative integer")
+            },
+            _ => Err(String::from("field `") + key + "` must be a JSON number or null")
+        }
+    }
+}
+
+fn json_opt_tok_id(obj: &Json, key: &str, default_val: u32) -> Result<u32, String> {
+    match(Json::get(obj, key)) {
+        None => Ok(default_val),
+        Some(v) => match(v) {
+            Json::Null => Ok(default_val),
+            Json::Number(s) => match(parse_u64_strict(s.as_str())) {
+                Some(u) => if(u <= 4294967295u64) { Ok(u as u32) } else { Err(String::from("token id overflow: ") + key) },
+                None => Err(String::from("invalid token id: ") + key)
+            },
+            Json::Array(arr) =>
+                if(arr.len() == 0usize) { Ok(default_val) }
+                else {
+                    match(&arr[0]) {
+                        Json::Number(s) => match(parse_u64_strict(s.as_str())) {
+                            Some(u) => if(u <= 4294967295u64) { Ok(u as u32) } else { Err(String::from("token id overflow: ") + key) },
+                            None => Err(String::from("invalid token id array entry: ") + key)
+                        },
+                        _ => Err(String::from("token id array entry must be integer: ") + key)
+                    }
+                },
+            _ => Err(String::from("invalid token id type for ") + key)
+        }
+    }
+}
+
+// ============================================================================
+// 1. Multi-Model Architecture Catalog & HuggingFace `config.json` Loader
+// ============================================================================
+
+pub struct ModelArchSpec {
+    pub model_id: String,
+    pub architecture: String,
+    pub model_type: String,
+    pub dtype: String,
+    pub hidden_size: u64,
+    pub intermediate_size: u64,
+    pub num_hidden_layers: u64,
+    pub num_attention_heads: u64,
+    pub num_key_value_heads: u64,
+    pub head_dim: u64,
+    pub vocab_size: u64,
+    pub max_position_embeddings: u64,
+    pub rope_theta_milli: u64,        // exact rope_theta * 1000 (1000000.0 -> 1_000_000_000)
+    pub rms_norm_eps_e12: u64,        // exact rms_norm_eps * 10^12 (1e-6 -> 1_000_000)
+    pub tie_word_embeddings: Bool,
+    pub quant_bits: u32,              // 8 for FP8 E4M3, 16 for BF16/FP16
+    pub lm_head_fp8: Bool,            // false if lm_head is kept in BF16 (as in Qwen2.5-7B-FP8)
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+    pub im_start_token_id: u32,
+    pub im_end_token_id: u32,
+}
+
+pub fn catalog_qwen25_7b_fp8() -> ModelArchSpec {
+    ModelArchSpec {
+        model_id: String::from(QWEN25_7B_MODEL_ID),
+        architecture: String::from("Qwen2ForCausalLM"),
+        model_type: String::from("qwen2"),
+        dtype: String::from("fp8_e4m3"),
+        hidden_size: 3584u64,
+        intermediate_size: 18944u64,
+        num_hidden_layers: 28u64,
+        num_attention_heads: 28u64,
+        num_key_value_heads: 4u64,
+        head_dim: 128u64,
+        vocab_size: 152064u64,
+        max_position_embeddings: 32768u64,
+        rope_theta_milli: 1000000000u64, // 1,000,000.0
+        rms_norm_eps_e12: 1000000u64,    // 1e-6
+        tie_word_embeddings: false,
+        quant_bits: 8u32,
+        lm_head_fp8: false,
+        bos_token_id: 151643u32,
+        eos_token_id: 151645u32,
+        im_start_token_id: 151644u32,
+        im_end_token_id: 151645u32,
+    }
+}
+
+pub fn catalog_qwen25_32b_fp8() -> ModelArchSpec {
+    ModelArchSpec {
+        model_id: String::from(QWEN25_32B_MODEL_ID),
+        architecture: String::from("Qwen2ForCausalLM"),
+        model_type: String::from("qwen2"),
+        dtype: String::from("fp8_e4m3"),
+        hidden_size: 5120u64,
+        intermediate_size: 27648u64,
+        num_hidden_layers: 64u64,
+        num_attention_heads: 40u64,
+        num_key_value_heads: 8u64,
+        head_dim: 128u64,
+        vocab_size: 152064u64,
+        max_position_embeddings: 32768u64,
+        rope_theta_milli: 1000000000u64, // 1,000,000.0
+        rms_norm_eps_e12: 1000000u64,    // 1e-6
+        tie_word_embeddings: false,
+        quant_bits: 8u32,
+        lm_head_fp8: false,
+        bos_token_id: 151643u32,
+        eos_token_id: 151645u32,
+        im_start_token_id: 151644u32,
+        im_end_token_id: 151645u32,
+    }
+}
+
+pub fn catalog_llama33_70b_fp8() -> ModelArchSpec {
+    ModelArchSpec {
+        model_id: String::from(LLAMA33_70B_MODEL_ID),
+        architecture: String::from("LlamaForCausalLM"),
+        model_type: String::from("llama"),
+        dtype: String::from("fp8_e4m3"),
+        hidden_size: 8192u64,
+        intermediate_size: 28672u64,
+        num_hidden_layers: 80u64,
+        num_attention_heads: 64u64,
+        num_key_value_heads: 8u64,
+        head_dim: 128u64,
+        vocab_size: 128256u64,
+        max_position_embeddings: 131072u64, // 128K ctx (supports 32K-128K)
+        rope_theta_milli: 500000000u64,     // 500,000.0
+        rms_norm_eps_e12: 10000000u64,      // 1e-5
+        tie_word_embeddings: false,
+        quant_bits: 8u32,
+        lm_head_fp8: false,
+        bos_token_id: 128000u32,
+        eos_token_id: 128009u32,
+        im_start_token_id: 128006u32,       // <|start_header_id|>
+        im_end_token_id: 128009u32,         // <|eot_id|>
+    }
+}
+
+pub fn default_model_catalog() -> Vec<ModelArchSpec> {
+    let mut cat: Vec<ModelArchSpec> = Vec::with_capacity(3);
+    Vec::push(&mut cat, catalog_qwen25_7b_fp8());
+    Vec::push(&mut cat, catalog_qwen25_32b_fp8());
+    Vec::push(&mut cat, catalog_llama33_70b_fp8());
+    cat
+}
+
+pub fn validate_model_arch_spec(spec: &ModelArchSpec) -> Result<(), String> {
+    if(spec.model_id.len() == 0usize) {
+        return(Err(String::from("model_id must not be empty")), @validate_model_arch_spec)
+    };
+    if(spec.hidden_size == 0u64 or { (spec.hidden_size % 64u64) != 0u64 }) {
+        return(Err(String::from("hidden_size must be a positive multiple of 64")), @validate_model_arch_spec)
+    };
+    if(spec.intermediate_size == 0u64 or { (spec.intermediate_size % 64u64) != 0u64 }) {
+        return(Err(String::from("intermediate_size must be a positive multiple of 64")), @validate_model_arch_spec)
+    };
+    if(spec.num_hidden_layers == 0u64 or { spec.num_hidden_layers > 512u64 }) {
+        return(Err(String::from("num_hidden_layers must be in 1..=512")), @validate_model_arch_spec)
+    };
+    if(spec.num_attention_heads == 0u64 or { spec.num_attention_heads > 512u64 }) {
+        return(Err(String::from("num_attention_heads must be in 1..=512")), @validate_model_arch_spec)
+    };
+    if(spec.num_key_value_heads == 0u64 or { spec.num_key_value_heads > spec.num_attention_heads }) {
+        return(Err(String::from("num_key_value_heads must be in 1..=num_attention_heads")), @validate_model_arch_spec)
+    };
+    if((spec.num_attention_heads % spec.num_key_value_heads) != 0u64) {
+        return(Err(String::from("GQA ratio violation: num_attention_heads must be divisible by num_key_value_heads")), @validate_model_arch_spec)
+    };
+    if(spec.head_dim == 0u64 or { (spec.head_dim % 8u64) != 0u64 } or { spec.head_dim > 512u64 }) {
+        return(Err(String::from("head_dim must be a positive multiple of 8 and <= 512")), @validate_model_arch_spec)
+    };
+    if(spec.vocab_size == 0u64 or { spec.vocab_size > 1048576u64 }) {
+        return(Err(String::from("vocab_size must be in 1..=1048576")), @validate_model_arch_spec)
+    };
+    if(spec.max_position_embeddings < 512u64 or { spec.max_position_embeddings > 2097152u64 }) {
+        return(Err(String::from("max_position_embeddings must be in 512..=2097152")), @validate_model_arch_spec)
+    };
+    if(spec.rope_theta_milli == 0u64) {
+        return(Err(String::from("rope_theta must be strictly positive")), @validate_model_arch_spec)
+    };
+    if(spec.rms_norm_eps_e12 == 0u64 or { spec.rms_norm_eps_e12 >= 1000000000000u64 }) {
+        return(Err(String::from("rms_norm_eps must be in (0, 1)")), @validate_model_arch_spec)
+    };
+    if(spec.quant_bits != 8u32 and { spec.quant_bits != 16u32 }) {
+        return(Err(String::from("quant_bits must be 8 (FP8) or 16 (BF16/FP16)")), @validate_model_arch_spec)
+    };
+    Ok(())
+}
+
+pub fn serialize_arch_canonical_bytes(spec: &ModelArchSpec) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    push_str_raw(&mut buf, "QUOD-ARCH-V1:");
+    push_str_lp(&mut buf, spec.model_id.as_str());
+    push_str_lp(&mut buf, spec.architecture.as_str());
+    push_str_lp(&mut buf, spec.model_type.as_str());
+    push_str_lp(&mut buf, spec.dtype.as_str());
+    push_u64_le_buf(&mut buf, spec.hidden_size);
+    push_u64_le_buf(&mut buf, spec.intermediate_size);
+    push_u64_le_buf(&mut buf, spec.num_hidden_layers);
+    push_u64_le_buf(&mut buf, spec.num_attention_heads);
+    push_u64_le_buf(&mut buf, spec.num_key_value_heads);
+    push_u64_le_buf(&mut buf, spec.head_dim);
+    push_u64_le_buf(&mut buf, spec.vocab_size);
+    push_u64_le_buf(&mut buf, spec.max_position_embeddings);
+    push_u64_le_buf(&mut buf, spec.rope_theta_milli);
+    push_u64_le_buf(&mut buf, spec.rms_norm_eps_e12);
+    Vec::push(&mut buf, if(spec.tie_word_embeddings) { 1u8 } else { 0u8 });
+    push_u32_le_buf(&mut buf, spec.quant_bits);
+    Vec::push(&mut buf, if(spec.lm_head_fp8) { 1u8 } else { 0u8 });
+    push_u32_le_buf(&mut buf, spec.bos_token_id);
+    push_u32_le_buf(&mut buf, spec.eos_token_id);
+    push_u32_le_buf(&mut buf, spec.im_start_token_id);
+    push_u32_le_buf(&mut buf, spec.im_end_token_id);
+    buf
+}
+
+fn infer_model_id_from_path(path: &str) -> String {
+    // Extract parent directory name of `.../ModelName/config.json`
+    let bs = path.as_bytes();
+    let mut last_slash = 0usize;
+    let mut found_last = false;
+    for(0..bs.len()) { i =>
+        if(bs[i] == 47u8) {
+            last_slash = i;
+            found_last = true
+        };
+    };
+    if(not(found_last) or { last_slash == 0usize }) {
+        return(String::from("custom-model"), @infer_model_id_from_path)
+    };
+    let mut prev_slash = 0usize;
+    let mut found_prev = false;
+    for(0..last_slash) { i =>
+        if(bs[i] == 47u8) {
+            prev_slash = i;
+            found_prev = true
+        };
+    };
+    let start = if(found_prev) { prev_slash + 1usize } else { 0usize };
+    if(start >= last_slash) {
+        return(String::from("custom-model"), @infer_model_id_from_path)
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(last_slash - start);
+    for(start..last_slash) { i => Vec::push(&mut out, bs[i]) };
+    match(String::from_utf8(out)) {
+        Ok(s) => if(s.len() > 0usize) { s } else { String::from("custom-model") },
+        Err(_) => String::from("custom-model")
+    }
+}
+
+pub fn parse_model_arch_from_json_str(json_str: &str, model_id_override: &str) -> Result<ModelArchSpec, String> {
+    let root = match(Json::parse(json_str)) {
+        Ok(j) => j,
+        Err(_) => return(Err(String::from("invalid config.json syntax")), @parse_model_arch_from_json_str)
+    };
+    match(&root) {
+        Json::Object(_) => (),
+        _ => return(Err(String::from("config.json root must be a JSON object")), @parse_model_arch_from_json_str)
+    };
+
+    let hidden_size = match(json_req_u64(&root, "hidden_size")) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let intermediate_size = match(json_req_u64(&root, "intermediate_size")) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let num_hidden_layers = match(json_req_u64(&root, "num_hidden_layers")) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let num_attention_heads = match(json_req_u64(&root, "num_attention_heads")) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let num_key_value_heads = match(json_opt_u64(&root, "num_key_value_heads")) {
+        Ok(Some(v)) => v,
+        Ok(None) => num_attention_heads,
+        Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let vocab_size = match(json_req_u64(&root, "vocab_size")) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let max_position_embeddings = match(json_req_u64(&root, "max_position_embeddings")) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+
+    if(num_attention_heads == 0u64) {
+        return(Err(String::from("num_attention_heads must be > 0")), @parse_model_arch_from_json_str)
+    };
+    let head_dim = match(json_opt_u64(&root, "head_dim")) {
+        Ok(Some(hd)) => hd,
+        Ok(None) =>
+            if((hidden_size % num_attention_heads) != 0u64) {
+                return(Err(String::from("hidden_size must be divisible by num_attention_heads when head_dim is omitted")), @parse_model_arch_from_json_str)
+            } else {
+                hidden_size / num_attention_heads
+            },
+        Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+
+    let rope_theta_milli = match(Json::get(&root, "rope_theta")) {
+        Some(v) => match(v) {
+            Json::Number(s) => match(parse_pos_json_scaled(s.as_str(), 3i32)) {
+                Some(u) => u,
+                None => return(Err(String::from("invalid rope_theta number")), @parse_model_arch_from_json_str)
+            },
+            _ => return(Err(String::from("rope_theta must be a JSON number")), @parse_model_arch_from_json_str)
+        },
+        None => return(Err(String::from("missing required field `rope_theta`")), @parse_model_arch_from_json_str)
+    };
+
+    let rms_norm_eps_e12 = match(Json::get(&root, "rms_norm_eps")) {
+        Some(v) => match(v) {
+            Json::Number(s) => match(parse_pos_json_scaled(s.as_str(), 12i32)) {
+                Some(u) => u,
+                None => return(Err(String::from("invalid rms_norm_eps number")), @parse_model_arch_from_json_str)
+            },
+            _ => return(Err(String::from("rms_norm_eps must be a JSON number")), @parse_model_arch_from_json_str)
+        },
+        None => return(Err(String::from("missing required field `rms_norm_eps`")), @parse_model_arch_from_json_str)
+    };
+
+    let architecture = match(Json::get(&root, "architectures")) {
+        Some(av) => match(av) {
+            Json::Array(arr) =>
+                if(arr.len() > 0usize) {
+                    match(Json::as_str(&arr[0])) { Some(s) => String::from(s), None => String::from("UnknownForCausalLM") }
+                } else { String::from("UnknownForCausalLM") },
+            _ => String::from("UnknownForCausalLM")
+        },
+        None => String::from("UnknownForCausalLM")
+    };
+
+    let model_type = match(Json::get(&root, "model_type")) {
+        Some(mv) => match(Json::as_str(mv)) { Some(s) => String::from(s), None => String::from("unknown") },
+        None => String::from("unknown")
+    };
+
+    let tie_word_embeddings = match(Json::get(&root, "tie_word_embeddings")) {
+        Some(tv) => match(Json::as_bool(tv)) { Some(b) => b, None => false },
+        None => false
+    };
+
+    // Inspect quantization_config to detect FP8 vs BF16 and whether lm_head is ignored
+    let mut quant_bits = 16u32;
+    let mut dtype = String::from("bf16");
+    let mut lm_head_fp8 = false;
+    match(Json::get(&root, "quantization_config")) {
+        Some(qc) => match(qc) {
+            Json::Object(_) =>
+                let mut is_fp8 = false;
+                match(Json::get(qc, "format")) {
+                    Some(fv) => match(Json::as_str(fv)) {
+                        Some(fs) => if(fs == "float-quantized" or { fs == "fp8" }) { is_fp8 = true } else { () },
+                        None => ()
+                    },
+                    None => ()
+                };
+                match(Json::get(qc, "quant_method")) {
+                    Some(qv) => match(Json::as_str(qv)) {
+                        Some(qs) => if(qs == "fp8" or { qs == "compressed-tensors" }) { is_fp8 = true } else { () },
+                        None => ()
+                    },
+                    None => ()
+                };
+                if(is_fp8) {
+                    quant_bits = 8u32;
+                    dtype = String::from("fp8_e4m3");
+                    lm_head_fp8 = true;
+                    match(Json::get(qc, "ignore")) {
+                        Some(ig) => match(ig) {
+                            Json::Array(arr) =>
+                                for(0..arr.len()) { i =>
+                                    match(Json::as_str(&arr[i])) {
+                                        Some(s) => if(s == "lm_head") { lm_head_fp8 = false } else { () },
+                                        None => ()
+                                    }
+                                },
+                            _ => ()
+                        },
+                        None => ()
+                    }
+                };,
+            _ => ()
+        },
+        None => ()
+    };
+
+    let bos_token_id = match(json_opt_tok_id(&root, "bos_token_id", 151643u32)) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let eos_token_id = match(json_opt_tok_id(&root, "eos_token_id", 151645u32)) {
+        Ok(v) => v, Err(e) => return(Err(e), @parse_model_arch_from_json_str)
+    };
+    let im_start_token_id = if(model_type.as_str() == "qwen2") {
+        151644u32
+    } else if(model_type.as_str() == "llama") {
+        128006u32
+    } else {
+        bos_token_id
+    };
+    let im_end_token_id = eos_token_id;
+
+    let spec = ModelArchSpec {
+        model_id: String::from(model_id_override),
+        architecture: architecture,
+        model_type: model_type,
+        dtype: dtype,
+        hidden_size: hidden_size,
+        intermediate_size: intermediate_size,
+        num_hidden_layers: num_hidden_layers,
+        num_attention_heads: num_attention_heads,
+        num_key_value_heads: num_key_value_heads,
+        head_dim: head_dim,
+        vocab_size: vocab_size,
+        max_position_embeddings: max_position_embeddings,
+        rope_theta_milli: rope_theta_milli,
+        rms_norm_eps_e12: rms_norm_eps_e12,
+        tie_word_embeddings: tie_word_embeddings,
+        quant_bits: quant_bits,
+        lm_head_fp8: lm_head_fp8,
+        bos_token_id: bos_token_id,
+        eos_token_id: eos_token_id,
+        im_start_token_id: im_start_token_id,
+        im_end_token_id: im_end_token_id,
+    };
+
+    match(validate_model_arch_spec(&spec)) {
+        Ok(_) => Ok(spec),
+        Err(e) => Err(e)
+    }
+}
+
+pub fn load_model_arch_from_config_json(path: &str) -> Result<ModelArchSpec, String> / {FileRead} {
+    let raw = match(read(path)) {
+        Ok(b) => b,
+        Err(_) => return(Err(String::from("failed to read config.json: ") + path), @load_model_arch_from_config_json)
+    };
+    let txt = match(String::from_utf8(raw)) {
+        Ok(s) => s,
+        Err(_) => return(Err(String::from("config.json is not valid UTF-8")), @load_model_arch_from_config_json)
+    };
+    let mid = infer_model_id_from_path(path);
+    parse_model_arch_from_json_str(txt.as_str(), mid.as_str())
+}
+
+// ============================================================================
+// 2. Pinned Canonical Tokenizer & Chat-Template Versioning (`TokenizerPinRecord`)
+// ============================================================================
+
+pub struct TokenizerPinRecord {
+    pub model_id: String,
+    pub template_version: String,
+    pub tokenizer_digest: [u8; 32],
+    pub tokenizer_config_digest: [u8; 32],
+    pub has_tokenizer_config: Bool,
+    pub chat_template_digest: [u8; 32],
+    pub special_tokens_digest: [u8; 32],
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+    pub im_start_token_id: u32,
+    pub im_end_token_id: u32,
+    pub tokenizer_bytes_len: u64,
+    pub model_spec_commitment: [u8; 32],
+}
+
+pub fn compute_special_tokens_digest(
+    bos_id: u32,
+    eos_id: u32,
+    im_start_id: u32,
+    im_end_id: u32,
+    tok_cfg_digest: &[u8; 32],
+    has_tok_cfg: Bool
+) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::with_capacity(96);
+    push_str_raw(&mut buf, "QUOD-SPECIAL-TOKENS-V1:");
+    push_u32_le_buf(&mut buf, bos_id);
+    push_u32_le_buf(&mut buf, eos_id);
+    push_u32_le_buf(&mut buf, im_start_id);
+    push_u32_le_buf(&mut buf, im_end_id);
+    Vec::push(&mut buf, if(has_tok_cfg) { 1u8 } else { 0u8 });
+    push_bytes32(&mut buf, tok_cfg_digest);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+pub fn compute_model_spec_commitment(
+    model_id: &str,
+    arch_bytes: &Vec<u8>,
+    tokenizer_digest: &[u8; 32],
+    chat_template_digest: &[u8; 32],
+    special_tokens_digest: &[u8; 32],
+    template_version: &str
+) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::with_capacity(256 + Vec::len(arch_bytes));
+    push_str_raw(&mut buf, "QUOD-MODEL-SPEC-V1:");
+    push_str_lp(&mut buf, model_id);
+    push_u32_le_buf(&mut buf, Vec::len(arch_bytes) as u32);
+    for(0..Vec::len(arch_bytes)) { i => Vec::push(&mut buf, arch_bytes[i]) };
+    push_bytes32(&mut buf, tokenizer_digest);
+    push_bytes32(&mut buf, chat_template_digest);
+    push_bytes32(&mut buf, special_tokens_digest);
+    push_str_lp(&mut buf, template_version);
+    b3_hash(Vec::as_slice(&buf))
+}
+
+// Compute cryptographic tokenizer & chat-template pin by streaming `tokenizer.json`
+// (and `tokenizer_config.json` if present) directly via BLAKE3.
+pub fn compute_tokenizer_pin(
+    spec: &ModelArchSpec,
+    model_dir: &str,
+    template_version: &str,
+    chat_template_str: &str
+) -> Result<TokenizerPinRecord, String> / {FileRead} {
+    if(template_version.len() == 0usize) {
+        return(Err(String::from("template_version must not be empty")), @compute_tokenizer_pin)
+    };
+    if(chat_template_str.len() == 0usize) {
+        return(Err(String::from("chat_template_str must not be empty")), @compute_tokenizer_pin)
+    };
+
+    let tok_path = String::from(model_dir) + "/tokenizer.json";
+    let (tokenizer_digest, tok_bytes_len) = match(b3_hash_file_streaming(tok_path.as_str())) {
+        Ok(res) => res,
+        Err(e) => return(Err(e), @compute_tokenizer_pin)
+    };
+
+    let tok_cfg_path = String::from(model_dir) + "/tokenizer_config.json";
+    let (tokenizer_config_digest, has_tok_cfg) = match(b3_hash_file_streaming(tok_cfg_path.as_str())) {
+        Ok((d, _)) => (d, true),
+        Err(_) => (bytes32_zero(), false)
+    };
+
+    let chat_template_digest = b3_hash(chat_template_str.as_bytes());
+    let special_tokens_digest = compute_special_tokens_digest(
+        spec.bos_token_id,
+        spec.eos_token_id,
+        spec.im_start_token_id,
+        spec.im_end_token_id,
+        &tokenizer_config_digest,
+        has_tok_cfg
+    );
+
+    let arch_bytes = serialize_arch_canonical_bytes(spec);
+    let model_spec_commitment = compute_model_spec_commitment(
+        spec.model_id.as_str(),
+        &arch_bytes,
+        &tokenizer_digest,
+        &chat_template_digest,
+        &special_tokens_digest,
+        template_version
+    );
+
+    Ok(TokenizerPinRecord {
+        model_id: spec.model_id.clone(),
+        template_version: String::from(template_version),
+        tokenizer_digest: tokenizer_digest,
+        tokenizer_config_digest: tokenizer_config_digest,
+        has_tokenizer_config: has_tok_cfg,
+        chat_template_digest: chat_template_digest,
+        special_tokens_digest: special_tokens_digest,
+        bos_token_id: spec.bos_token_id,
+        eos_token_id: spec.eos_token_id,
+        im_start_token_id: spec.im_start_token_id,
+        im_end_token_id: spec.im_end_token_id,
+        tokenizer_bytes_len: tok_bytes_len,
+        model_spec_commitment: model_spec_commitment,
+    })
+}
+
+// Strictly verify live tokenizer pin against expected canonical pin.
+// Rejects ANY 1-byte drift in tokenizer.json, tokenizer_config.json, chat template,
+// template version, special token IDs, or model spec commitment.
+pub fn verify_tokenizer_pin(expected: &TokenizerPinRecord, live: &TokenizerPinRecord) -> Result<(), String> {
+    if(expected.model_id.as_str() != live.model_id.as_str()) {
+        return(Err(String::from("model_id mismatch")), @verify_tokenizer_pin)
+    };
+    if(expected.template_version.as_str() != live.template_version.as_str()) {
+        return(Err(String::from("chat template_version drift detected")), @verify_tokenizer_pin)
+    };
+    if(expected.tokenizer_bytes_len != live.tokenizer_bytes_len) {
+        return(Err(String::from("tokenizer.json byte length mismatch")), @verify_tokenizer_pin)
+    };
+    if(not(ct_eq_32(&expected.tokenizer_digest, &live.tokenizer_digest))) {
+        return(Err(String::from("tokenizer.json BLAKE3 digest drift detected")), @verify_tokenizer_pin)
+    };
+    if(expected.has_tokenizer_config != live.has_tokenizer_config) {
+        return(Err(String::from("tokenizer_config.json presence mismatch")), @verify_tokenizer_pin)
+    };
+    if(not(ct_eq_32(&expected.tokenizer_config_digest, &live.tokenizer_config_digest))) {
+        return(Err(String::from("tokenizer_config.json BLAKE3 digest drift detected")), @verify_tokenizer_pin)
+    };
+    if(not(ct_eq_32(&expected.chat_template_digest, &live.chat_template_digest))) {
+        return(Err(String::from("chat_template BLAKE3 digest drift detected")), @verify_tokenizer_pin)
+    };
+    if(expected.bos_token_id != live.bos_token_id) {
+        return(Err(String::from("bos_token_id drift detected")), @verify_tokenizer_pin)
+    };
+    if(expected.eos_token_id != live.eos_token_id) {
+        return(Err(String::from("eos_token_id drift detected")), @verify_tokenizer_pin)
+    };
+    if(expected.im_start_token_id != live.im_start_token_id) {
+        return(Err(String::from("im_start_token_id drift detected")), @verify_tokenizer_pin)
+    };
+    if(expected.im_end_token_id != live.im_end_token_id) {
+        return(Err(String::from("im_end_token_id drift detected")), @verify_tokenizer_pin)
+    };
+    if(not(ct_eq_32(&expected.special_tokens_digest, &live.special_tokens_digest))) {
+        return(Err(String::from("special_tokens_digest drift detected")), @verify_tokenizer_pin)
+    };
+    if(not(ct_eq_32(&expected.model_spec_commitment, &live.model_spec_commitment))) {
+        return(Err(String::from("model_spec_commitment mismatch")), @verify_tokenizer_pin)
+    };
+    Ok(())
+}
+
+// ============================================================================
+// 3. Multi-GPU Tensor-Parallelism Sharding Planner (`TpShardPlan`)
+// ============================================================================
+
+pub struct TpReduceStep {
+    pub level: u32,
+    pub left_rank: u32,
+    pub right_rank: u32,
+    pub dest_rank: u32,
+}
+
+pub struct TpRankShard {
+    pub rank: u32,
+    pub gpu_vram_mb: u64,
+    // Megatron column-parallel output row slices (Q, K, V, Gate, Up)
+    pub q_head_start: u64,
+    pub q_head_end: u64,
+    pub q_row_start: u64,
+    pub q_row_end: u64,
+    pub kv_head_start: u64,
+    pub kv_head_end: u64,
+    pub kv_row_start: u64,
+    pub kv_row_end: u64,
+    pub ffn_col_start: u64,
+    pub ffn_col_end: u64,
+    // Megatron row-parallel input column slices (O, Down)
+    pub o_col_start: u64,
+    pub o_col_end: u64,
+    pub down_col_start: u64,
+    pub down_col_end: u64,
+    // Vocab-parallel embedding & lm_head slices
+    pub vocab_start: u64,
+    pub vocab_end: u64,
+    // Exact VRAM breakdown on this GPU
+    pub weight_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub basefold_workspace_bytes: u64,
+    pub total_bytes: u64,
+    pub total_vram_mb: u64,
+    pub headroom_mb: u64,
+}
+
+pub struct TpShardPlan {
+    pub model_id: String,
+    pub tp_degree: u32,
+    pub max_ctx_len: u32,
+    pub max_batch_seqs: u32,
+    pub shards: Vec<TpRankShard>,
+    pub allreduce_order: Vec<TpReduceStep>,
+    pub allreduce_tree_digest: [u8; 32],
+    pub total_weight_bytes: u64,
+    pub total_kv_cache_bytes: u64,
+    pub max_gpu_vram_mb: u64,
+    pub min_headroom_mb: u64,
+    pub plan_commitment: [u8; 32],
+}
+
+pub fn build_deterministic_allreduce_tree(tp_degree: u32) -> Vec<TpReduceStep> {
+    let mut steps: Vec<TpReduceStep> = Vec::new();
+    let mut stride = 1u32;
+    let mut level = 0u32;
+    while({ stride < tp_degree }) {
+        let step_inc = stride * 2u32;
+        let mut r = 0u32;
+        while({ r < tp_degree }) {
+            Vec::push(&mut steps, TpReduceStep {
+                level: level,
+                left_rank: r,
+                right_rank: r + stride,
+                dest_rank: r,
+            });
+            r = r + step_inc
+        };
+        stride = step_inc;
+        level = level + 1u32
+    };
+    steps
+}
+
+// Apply deterministic fixed-order reduction tree over `tp_degree` partial sums
+// (guarantees identical evaluation order across every miner & auditor!).
+pub fn tp_apply_deterministic_reduce_i64(partials: &Vec<i64>, steps: &Vec<TpReduceStep>) -> Option<i64> {
+    let n = Vec::len(partials);
+    if(n == 0usize) {
+        return(None, @tp_apply_deterministic_reduce_i64)
+    };
+    let mut acc: Vec<i64> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut acc, partials[i]) };
+    for(0..Vec::len(steps)) { si =>
+        let st = &steps[si];
+        let l = st.left_rank as usize;
+        let r = st.right_rank as usize;
+        let d = st.dest_rank as usize;
+        if(l >= n or { r >= n } or { d >= n }) {
+            return(None, @tp_apply_deterministic_reduce_i64)
+        };
+        acc[d] = acc[l] + acc[r]
+    };
+    Some(acc[0])
+}
+
+pub fn kv_bytes_per_block(spec: &ModelArchSpec) -> u64 {
+    // 2 tensors (K + V) * 2 bytes/elem (BF16/FP16) * KV_BLOCK_TOKENS
+    spec.num_hidden_layers * 2u64 * spec.num_key_value_heads * spec.head_dim * 2u64 * (KV_BLOCK_TOKENS as u64)
+}
+
+pub fn kv_bytes_per_block_sharded(spec: &ModelArchSpec, tp_degree: u32) -> u64 {
+    let kv_per_rank = spec.num_key_value_heads / (tp_degree as u64);
+    spec.num_hidden_layers * 2u64 * kv_per_rank * spec.head_dim * 2u64 * (KV_BLOCK_TOKENS as u64)
+}
+
+pub fn plan_tensor_parallel_shards(
+    spec: &ModelArchSpec,
+    tp_degree: u32,
+    gpu_vram_mb_vec: &Vec<u64>,
+    max_ctx_len: u32,
+    max_batch_seqs: u32
+) -> Result<TpShardPlan, String> {
+    match(validate_model_arch_spec(spec)) {
+        Ok(_) => (),
+        Err(e) => return(Err(e), @plan_tensor_parallel_shards)
+    };
+    if(tp_degree != 1u32 and { tp_degree != 2u32 } and { tp_degree != 4u32 } and { tp_degree != 8u32 }) {
+        return(Err(String::from("tp_degree must be in {1, 2, 4, 8}")), @plan_tensor_parallel_shards)
+    };
+    if(Vec::len(gpu_vram_mb_vec) < (tp_degree as usize)) {
+        return(Err(String::from("insufficient GPUs supplied for requested tp_degree")), @plan_tensor_parallel_shards)
+    };
+    if(max_ctx_len == 0u32 or { (max_ctx_len as u64) > spec.max_position_embeddings }) {
+        return(Err(String::from("max_ctx_len out of model max_position_embeddings bounds")), @plan_tensor_parallel_shards)
+    };
+    if(max_batch_seqs == 0u32) {
+        return(Err(String::from("max_batch_seqs must be >= 1")), @plan_tensor_parallel_shards)
+    };
+
+    let tp = tp_degree as u64;
+    if((spec.num_attention_heads % tp) != 0u64) {
+        return(Err(String::from("num_attention_heads not divisible by tp_degree")), @plan_tensor_parallel_shards)
+    };
+    if((spec.num_key_value_heads % tp) != 0u64) {
+        return(Err(String::from("num_key_value_heads not divisible by tp_degree")), @plan_tensor_parallel_shards)
+    };
+    if((spec.intermediate_size % tp) != 0u64) {
+        return(Err(String::from("intermediate_size not divisible by tp_degree")), @plan_tensor_parallel_shards)
+    };
+
+    let q_per_rank = spec.num_attention_heads / tp;
+    let kv_per_rank = spec.num_key_value_heads / tp;
+    let ff_per_rank = spec.intermediate_size / tp;
+    let w_elem_bytes = if(spec.quant_bits == 8u32) { 1u64 } else { 2u64 };
+    let lm_head_elem_bytes = if(spec.quant_bits == 8u32 and { spec.lm_head_fp8 }) { 1u64 } else { 2u64 };
+
+    let blocks_per_seq = ((max_ctx_len + KV_BLOCK_TOKENS - 1u32) / KV_BLOCK_TOKENS) as u64;
+    let total_kv_blocks = blocks_per_seq * (max_batch_seqs as u64);
+    let kv_block_bytes_rank = kv_bytes_per_block_sharded(spec, tp_degree);
+    let kv_cache_bytes_rank = total_kv_blocks * kv_block_bytes_rank;
+
+    let mut shards: Vec<TpRankShard> = Vec::with_capacity(tp_degree as usize);
+    let mut total_weight_bytes = 0u64;
+    let mut total_kv_cache_bytes = 0u64;
+    let mut max_gpu_vram_mb = 0u64;
+    let mut min_headroom_mb = 18446744073709551615u64;
+
+    for(0..tp_degree as usize) { ri =>
+        let r = ri as u64;
+        let gpu_vram = gpu_vram_mb_vec[ri];
+        let q_h0 = r * q_per_rank;
+        let q_h1 = (r + 1u64) * q_per_rank;
+        let q_r0 = q_h0 * spec.head_dim;
+        let q_r1 = q_h1 * spec.head_dim;
+
+        let kv_h0 = r * kv_per_rank;
+        let kv_h1 = (r + 1u64) * kv_per_rank;
+        let kv_r0 = kv_h0 * spec.head_dim;
+        let kv_r1 = kv_h1 * spec.head_dim;
+
+        let ff0 = r * ff_per_rank;
+        let ff1 = (r + 1u64) * ff_per_rank;
+
+        // Vocab-parallel partitioning (handles both divisible & remainder cleanly)
+        let v0 = (r * spec.vocab_size) / tp;
+        let v1 = ((r + 1u64) * spec.vocab_size) / tp;
+        let v_r = v1 - v0;
+
+        let d = spec.hidden_size;
+        let q_rows_r = q_r1 - q_r0;
+        let kv_rows_r = kv_r1 - kv_r0;
+        let ff_r = ff1 - ff0;
+
+        // Per-layer weights on rank r:
+        // Column-parallel: Q [q_rows_r, d], K [kv_rows_r, d], V [kv_rows_r, d], Gate [ff_r, d], Up [ff_r, d]
+        // Row-parallel:    O [d, q_rows_r], Down [d, ff_r]
+        let per_layer_linear_elems =
+            (q_rows_r * d)
+            + (kv_rows_r * d)
+            + (kv_rows_r * d)
+            + (d * q_rows_r)
+            + (ff_r * d)
+            + (ff_r * d)
+            + (d * ff_r);
+        let per_layer_linear_bytes = per_layer_linear_elems * w_elem_bytes;
+        // FP8 per-channel scales (f32 = 4B per output row) + replicated RMSNorm weights (2 * d * 2B BF16)
+        let per_layer_scale_bytes = if(spec.quant_bits == 8u32) {
+            (q_rows_r + kv_rows_r + kv_rows_r + d + ff_r + ff_r + d) * 4u64
+        } else { 0u64 };
+        let per_layer_norm_bytes = 2u64 * d * 2u64;
+        let layers_bytes = spec.num_hidden_layers * (per_layer_linear_bytes + per_layer_scale_bytes + per_layer_norm_bytes);
+
+        let final_norm_bytes = d * 2u64;
+        let embed_bytes = v_r * d * 2u64; // BF16 embeddings
+        let lm_head_bytes = if(spec.tie_word_embeddings) { 0u64 } else { v_r * d * lm_head_elem_bytes };
+        let weight_bytes = layers_bytes + final_norm_bytes + embed_bytes + lm_head_bytes;
+
+        // BaseFold prover workspace + activation scratch
+        let act_scratch_bytes = (max_batch_seqs as u64) * (d * 16u64 + ff_r * 4u64);
+        let workspace_bytes = BASEFOLD_WORKSPACE_BYTES + act_scratch_bytes;
+
+        let total_bytes = weight_bytes + kv_cache_bytes_rank + workspace_bytes;
+        let total_vram_mb = (total_bytes + BYTES_PER_MIB - 1u64) / BYTES_PER_MIB;
+
+        if(total_vram_mb > gpu_vram) {
+            return(Err(
+                String::from("OOM on rank ") + u64_to_decimal_string(r).as_str()
+                + ": required " + u64_to_decimal_string(total_vram_mb).as_str()
+                + " MiB > available " + u64_to_decimal_string(gpu_vram).as_str() + " MiB"
+            ), @plan_tensor_parallel_shards)
+        };
+        let headroom = gpu_vram - total_vram_mb;
+
+        total_weight_bytes = total_weight_bytes + weight_bytes;
+        total_kv_cache_bytes = total_kv_cache_bytes + kv_cache_bytes_rank;
+        if(total_vram_mb > max_gpu_vram_mb) { max_gpu_vram_mb = total_vram_mb };
+        if(headroom < min_headroom_mb) { min_headroom_mb = headroom };
+
+        Vec::push(&mut shards, TpRankShard {
+            rank: ri as u32,
+            gpu_vram_mb: gpu_vram,
+            q_head_start: q_h0,
+            q_head_end: q_h1,
+            q_row_start: q_r0,
+            q_row_end: q_r1,
+            kv_head_start: kv_h0,
+            kv_head_end: kv_h1,
+            kv_row_start: kv_r0,
+            kv_row_end: kv_r1,
+            ffn_col_start: ff0,
+            ffn_col_end: ff1,
+            o_col_start: q_r0,
+            o_col_end: q_r1,
+            down_col_start: ff0,
+            down_col_end: ff1,
+            vocab_start: v0,
+            vocab_end: v1,
+            weight_bytes: weight_bytes,
+            kv_cache_bytes: kv_cache_bytes_rank,
+            basefold_workspace_bytes: workspace_bytes,
+            total_bytes: total_bytes,
+            total_vram_mb: total_vram_mb,
+            headroom_mb: headroom,
+        })
+    };
+
+    let allreduce_order = build_deterministic_allreduce_tree(tp_degree);
+    let mut ar_buf: Vec<u8> = Vec::with_capacity(64 + Vec::len(&allreduce_order) * 16);
+    push_str_raw(&mut ar_buf, "QUOD-TP-ALLREDUCE-V1:");
+    push_u32_le_buf(&mut ar_buf, tp_degree);
+    push_u32_le_buf(&mut ar_buf, Vec::len(&allreduce_order) as u32);
+    for(0..Vec::len(&allreduce_order)) { si =>
+        let st = &allreduce_order[si];
+        push_u32_le_buf(&mut ar_buf, st.level);
+        push_u32_le_buf(&mut ar_buf, st.left_rank);
+        push_u32_le_buf(&mut ar_buf, st.right_rank);
+        push_u32_le_buf(&mut ar_buf, st.dest_rank)
+    };
+    let allreduce_tree_digest = b3_hash(Vec::as_slice(&ar_buf));
+
+    let arch_bytes = serialize_arch_canonical_bytes(spec);
+    let mut p_buf: Vec<u8> = Vec::with_capacity(256 + Vec::len(&arch_bytes));
+    push_str_raw(&mut p_buf, "QUOD-TP-SHARD-PLAN-V1:");
+    push_u32_le_buf(&mut p_buf, Vec::len(&arch_bytes) as u32);
+    for(0..Vec::len(&arch_bytes)) { i => Vec::push(&mut p_buf, arch_bytes[i]) };
+    push_u32_le_buf(&mut p_buf, tp_degree);
+    push_u32_le_buf(&mut p_buf, max_ctx_len);
+    push_u32_le_buf(&mut p_buf, max_batch_seqs);
+    push_bytes32(&mut p_buf, &allreduce_tree_digest);
+    for(0..Vec::len(&shards)) { si =>
+        let sh = &shards[si];
+        push_u32_le_buf(&mut p_buf, sh.rank);
+        push_u64_le_buf(&mut p_buf, sh.q_row_start);
+        push_u64_le_buf(&mut p_buf, sh.q_row_end);
+        push_u64_le_buf(&mut p_buf, sh.kv_row_start);
+        push_u64_le_buf(&mut p_buf, sh.kv_row_end);
+        push_u64_le_buf(&mut p_buf, sh.ffn_col_start);
+        push_u64_le_buf(&mut p_buf, sh.ffn_col_end);
+        push_u64_le_buf(&mut p_buf, sh.vocab_start);
+        push_u64_le_buf(&mut p_buf, sh.vocab_end);
+        push_u64_le_buf(&mut p_buf, sh.total_bytes)
+    };
+    let plan_commitment = b3_hash(Vec::as_slice(&p_buf));
+
+    Ok(TpShardPlan {
+        model_id: spec.model_id.clone(),
+        tp_degree: tp_degree,
+        max_ctx_len: max_ctx_len,
+        max_batch_seqs: max_batch_seqs,
+        shards: shards,
+        allreduce_order: allreduce_order,
+        allreduce_tree_digest: allreduce_tree_digest,
+        total_weight_bytes: total_weight_bytes,
+        total_kv_cache_bytes: total_kv_cache_bytes,
+        max_gpu_vram_mb: max_gpu_vram_mb,
+        min_headroom_mb: min_headroom_mb,
+        plan_commitment: plan_commitment,
+    })
+}
+
+// ============================================================================
+// 4. Dynamic VRAM Load/Unload Lifecycle Manager (`VramLifecycleManager`)
+// ============================================================================
+
+pub enum ModelResidencyState {
+    Unloaded,
+    Loading,
+    Resident,
+    IdleEvictable
+}
+
+pub fn state_code(s: &ModelResidencyState) -> u8 {
+    match(s) {
+        ModelResidencyState::Unloaded => 0u8,
+        ModelResidencyState::Loading => 1u8,
+        ModelResidencyState::Resident => 2u8,
+        ModelResidencyState::IdleEvictable => 3u8,
+    }
+}
+
+pub struct ManagedModelSlot {
+    pub model_id: String,
+    pub vram_per_gpu_mb: u64,
+    pub tp_degree: u32,
+    pub assigned_gpus: Vec<u32>,
+    pub state: ModelResidencyState,
+    pub active_refcount: u64,
+    pub last_used_ms: u64,
+    pub loaded_at_ms: u64,
+    pub load_count: u64,
+    pub evict_count: u64,
+    pub spec_commitment: [u8; 32],
+}
+
+pub struct VramAcquireResult {
+    pub model_idx: usize,
+    pub cache_hit: Bool,
+    pub evicted_models: Vec<String>,
+    pub assigned_gpus: Vec<u32>,
+    pub active_refcount: u64,
+}
+
+pub struct VramLifecycleManager {
+    pub num_gpus: usize,
+    pub gpu_budget_mb: Vec<u64>,
+    pub gpu_used_mb: Vec<u64>,
+    pub idle_timeout_ms: u64,
+    pub models: Vec<ManagedModelSlot>,
+    pub total_loads: u64,
+    pub total_evictions: u64,
+    pub total_idle_sweeps: u64,
+}
+
+pub fn vram_manager_new(gpu_budgets_mb: &Vec<u64>, idle_timeout_ms: u64) -> VramLifecycleManager {
+    let n = Vec::len(gpu_budgets_mb);
+    let mut budgets: Vec<u64> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut budgets, gpu_budgets_mb[i]) };
+    VramLifecycleManager {
+        num_gpus: n,
+        gpu_budget_mb: budgets,
+        gpu_used_mb: Vec::filled(n, 0u64),
+        idle_timeout_ms: idle_timeout_ms,
+        models: Vec::new(),
+        total_loads: 0u64,
+        total_evictions: 0u64,
+        total_idle_sweeps: 0u64,
+    }
+}
+
+pub fn vram_find_model(mgr: &VramLifecycleManager, model_id: &str) -> Option<usize> {
+    for(0..Vec::len(&mgr.models)) { i =>
+        if(mgr.models[i].model_id.as_str() == model_id) {
+            return(Some(i), @vram_find_model)
+        };
+    };
+    None
+}
+
+pub fn vram_register_model(
+    mgr: &mut VramLifecycleManager,
+    model_id: &str,
+    vram_per_gpu_mb: u64,
+    tp_degree: u32,
+    spec_commitment: &[u8; 32]
+) -> Result<usize, String> {
+    if(model_id.len() == 0usize) {
+        return(Err(String::from("model_id must not be empty")), @vram_register_model)
+    };
+    if(vram_find_model(mgr, model_id).is_some()) {
+        return(Err(String::from("model already registered: ") + model_id), @vram_register_model)
+    };
+    if(tp_degree == 0u32 or { (tp_degree as usize) > mgr.num_gpus }) {
+        return(Err(String::from("invalid tp_degree for cluster GPU count")), @vram_register_model)
+    };
+    if(vram_per_gpu_mb == 0u64) {
+        return(Err(String::from("vram_per_gpu_mb must be > 0")), @vram_register_model)
+    };
+    // Verify at least `tp_degree` GPUs have budget >= vram_per_gpu_mb
+    let mut eligible = 0usize;
+    for(0..mgr.num_gpus) { g =>
+        if(mgr.gpu_budget_mb[g] >= vram_per_gpu_mb) {
+            eligible = eligible + 1usize
+        };
+    };
+    if(eligible < (tp_degree as usize)) {
+        return(Err(String::from("model VRAM footprint exceeds cluster per-GPU budget")), @vram_register_model)
+    };
+
+    let idx = Vec::len(&mgr.models);
+    Vec::push(&mut mgr.models, ManagedModelSlot {
+        model_id: String::from(model_id),
+        vram_per_gpu_mb: vram_per_gpu_mb,
+        tp_degree: tp_degree,
+        assigned_gpus: Vec::new(),
+        state: ModelResidencyState::Unloaded,
+        active_refcount: 0u64,
+        last_used_ms: 0u64,
+        loaded_at_ms: 0u64,
+        load_count: 0u64,
+        evict_count: 0u64,
+        spec_commitment: *spec_commitment,
+    });
+    Ok(idx)
+}
+
+pub fn vram_total_used_mb(mgr: &VramLifecycleManager) -> u64 {
+    let mut tot = 0u64;
+    for(0..mgr.num_gpus) { g => tot = tot + mgr.gpu_used_mb[g] };
+    tot
+}
+
+pub fn vram_total_budget_mb(mgr: &VramLifecycleManager) -> u64 {
+    let mut tot = 0u64;
+    for(0..mgr.num_gpus) { g => tot = tot + mgr.gpu_budget_mb[g] };
+    tot
+}
+
+// Strict invariant checker:
+//   1. Recomputed per-GPU used VRAM equals `gpu_used_mb[g]` and `<= gpu_budget_mb[g]`
+//   2. Every model with `active_refcount > 0` is `Resident`
+//   3. Every `Unloaded` model has `active_refcount == 0` and 0 assigned GPUs
+//   4. Every loaded model has exactly `tp_degree` distinct valid GPUs
+pub fn vram_check_invariants(mgr: &VramLifecycleManager) -> Bool {
+    let mut recomputed = Vec::filled(mgr.num_gpus, 0u64);
+    for(0..Vec::len(&mgr.models)) { mi =>
+        let m = &mgr.models[mi];
+        let sc = state_code(&m.state);
+        if(sc == 0u8) {
+            if(m.active_refcount != 0u64 or { Vec::len(&m.assigned_gpus) != 0usize }) {
+                return(false, @vram_check_invariants)
+            };
+        } else {
+            if(m.active_refcount > 0u64 and { sc != 2u8 }) {
+                return(false, @vram_check_invariants)
+            };
+            if(Vec::len(&m.assigned_gpus) != (m.tp_degree as usize)) {
+                return(false, @vram_check_invariants)
+            };
+            let mut seen = Vec::filled(mgr.num_gpus, false);
+            for(0..Vec::len(&m.assigned_gpus)) { k =>
+                let g = m.assigned_gpus[k] as usize;
+                if(g >= mgr.num_gpus or { seen[g] }) {
+                    return(false, @vram_check_invariants)
+                };
+                seen[g] = true;
+                recomputed[g] = recomputed[g] + m.vram_per_gpu_mb
+            }
+        }
+    };
+    for(0..mgr.num_gpus) { g =>
+        if(recomputed[g] != mgr.gpu_used_mb[g] or { mgr.gpu_used_mb[g] > mgr.gpu_budget_mb[g] }) {
+            return(false, @vram_check_invariants)
+        };
+    };
+    true
+}
+
+// Pick `tp` distinct GPUs with `budget[g] - sim_used[g] >= need_mb`, preferring largest headroom.
+fn select_gpus_for_placement(
+    budgets: &Vec<u64>,
+    sim_used: &Vec<u64>,
+    tp: usize,
+    need_mb: u64
+) -> Option<Vec<u32>> {
+    let n = Vec::len(budgets);
+    let mut chosen: Vec<u32> = Vec::with_capacity(tp);
+    let mut picked = Vec::filled(n, false);
+    for(0..tp) { _step =>
+        let mut best_g = n;
+        let mut best_free = 0u64;
+        for(0..n) { g =>
+            if(not(picked[g]) and { budgets[g] >= sim_used[g] }) {
+                let free = budgets[g] - sim_used[g];
+                if(free >= need_mb and { best_g == n or { free > best_free } }) {
+                    best_g = g;
+                    best_free = free
+                };
+            };
+        };
+        if(best_g == n) {
+            return(None, @select_gpus_for_placement)
+        };
+        picked[best_g] = true;
+        Vec::push(&mut chosen, best_g as u32)
+    };
+    Some(chosen)
+}
+
+// Request (pin) a registered model for serving.
+// - Cache hit (`Resident` / `IdleEvictable`): increments active_refcount, zero reload!
+// - Cache miss (`Unloaded`): atomically checks whether evicting LRU idle models
+//   (`active_refcount == 0`) frees sufficient VRAM on `tp_degree` GPUs; NEVER evicts
+//   an actively pinned model (`active_refcount > 0`); transitions Unloaded -> Loading -> Resident.
+pub fn vram_request_model(
+    mgr: &mut VramLifecycleManager,
+    model_id: &str,
+    now_ms: u64
+) -> Result<VramAcquireResult, String> {
+    let idx = match(vram_find_model(mgr, model_id)) {
+        Some(i) => i,
+        None => return(Err(String::from("model not registered: ") + model_id), @vram_request_model)
+    };
+
+    let sc = state_code(&mgr.models[idx].state);
+    if(sc == 2u8 or { sc == 3u8 }) {
+        mgr.models[idx].state = ModelResidencyState::Resident;
+        mgr.models[idx].active_refcount = mgr.models[idx].active_refcount + 1u64;
+        mgr.models[idx].last_used_ms = now_ms;
+        let mut gpus_copy: Vec<u32> = Vec::with_capacity(Vec::len(&mgr.models[idx].assigned_gpus));
+        for(0..Vec::len(&mgr.models[idx].assigned_gpus)) { k =>
+            Vec::push(&mut gpus_copy, mgr.models[idx].assigned_gpus[k])
+        };
+        return(Ok(VramAcquireResult {
+            model_idx: idx,
+            cache_hit: true,
+            evicted_models: Vec::new(),
+            assigned_gpus: gpus_copy,
+            active_refcount: mgr.models[idx].active_refcount,
+        }), @vram_request_model)
+    } else if(sc == 1u8) {
+        return(Err(String::from("model currently in Loading transition")), @vram_request_model)
+    } else { () };
+
+    // Unloaded: simulate minimal LRU eviction of idle (`active_refcount == 0`) models first (ATOMIC!)
+    let need_mb = mgr.models[idx].vram_per_gpu_mb;
+    let tp = mgr.models[idx].tp_degree as usize;
+
+    let mut sim_used: Vec<u64> = Vec::with_capacity(mgr.num_gpus);
+    for(0..mgr.num_gpus) { g => Vec::push(&mut sim_used, mgr.gpu_used_mb[g]) };
+
+    let mut to_evict: Vec<usize> = Vec::new();
+    let mut marked = Vec::filled(Vec::len(&mgr.models), false);
+    let mut placement = select_gpus_for_placement(&mgr.gpu_budget_mb, &sim_used, tp, need_mb);
+
+    while({ placement.is_none() }) {
+        // Find LRU idle candidate (`active_refcount == 0` and loaded)
+        let mut best_ci = Vec::len(&mgr.models);
+        let mut best_ts = 18446744073709551615u64;
+        for(0..Vec::len(&mgr.models)) { ci =>
+            if(ci != idx and { not(marked[ci]) }) {
+                let c = &mgr.models[ci];
+                let csc = state_code(&c.state);
+                if((csc == 2u8 or { csc == 3u8 }) and { c.active_refcount == 0u64 }) {
+                    if(best_ci == Vec::len(&mgr.models) or { c.last_used_ms < best_ts }) {
+                        best_ci = ci;
+                        best_ts = c.last_used_ms
+                    };
+                };
+            };
+        };
+        if(best_ci == Vec::len(&mgr.models)) {
+            // No more evictable idle models; pinned active models occupy too much VRAM.
+            // Atomic failure: ZERO models were evicted!
+            return(Err(String::from("insufficient free/evictable VRAM (active pinned models cannot be evicted)")), @vram_request_model)
+        };
+        marked[best_ci] = true;
+        Vec::push(&mut to_evict, best_ci);
+        let ev_mb = mgr.models[best_ci].vram_per_gpu_mb;
+        for(0..Vec::len(&mgr.models[best_ci].assigned_gpus)) { k =>
+            let g = mgr.models[best_ci].assigned_gpus[k] as usize;
+            sim_used[g] = sim_used[g] - ev_mb
+        };
+        placement = select_gpus_for_placement(&mgr.gpu_budget_mb, &sim_used, tp, need_mb)
+    };
+
+    let chosen_gpus = match(placement) {
+        Some(g) => g,
+        None => return(Err(String::from("internal placement error")), @vram_request_model)
+    };
+
+    // Commit evictions
+    let mut evicted_names: Vec<String> = Vec::with_capacity(Vec::len(&to_evict));
+    for(0..Vec::len(&to_evict)) { ei =>
+        let ci = to_evict[ei];
+        let ev_mb = mgr.models[ci].vram_per_gpu_mb;
+        for(0..Vec::len(&mgr.models[ci].assigned_gpus)) { k =>
+            let g = mgr.models[ci].assigned_gpus[k] as usize;
+            mgr.gpu_used_mb[g] = mgr.gpu_used_mb[g] - ev_mb
+        };
+        mgr.models[ci].assigned_gpus = Vec::new();
+        mgr.models[ci].state = ModelResidencyState::Unloaded;
+        mgr.models[ci].evict_count = mgr.models[ci].evict_count + 1u64;
+        mgr.total_evictions = mgr.total_evictions + 1u64;
+        Vec::push(&mut evicted_names, mgr.models[ci].model_id.clone())
+    };
+
+    // Transition Unloaded -> Loading (reserve VRAM) -> Resident
+    mgr.models[idx].state = ModelResidencyState::Loading;
+    let mut gpus_out: Vec<u32> = Vec::with_capacity(Vec::len(&chosen_gpus));
+    for(0..Vec::len(&chosen_gpus)) { k =>
+        let g = chosen_gpus[k];
+        mgr.gpu_used_mb[g as usize] = mgr.gpu_used_mb[g as usize] + need_mb;
+        Vec::push(&mut gpus_out, g)
+    };
+    mgr.models[idx].assigned_gpus = chosen_gpus;
+    mgr.models[idx].state = ModelResidencyState::Resident;
+    mgr.models[idx].active_refcount = 1u64;
+    mgr.models[idx].loaded_at_ms = now_ms;
+    mgr.models[idx].last_used_ms = now_ms;
+    mgr.models[idx].load_count = mgr.models[idx].load_count + 1u64;
+    mgr.total_loads = mgr.total_loads + 1u64;
+
+    Ok(VramAcquireResult {
+        model_idx: idx,
+        cache_hit: false,
+        evicted_models: evicted_names,
+        assigned_gpus: gpus_out,
+        active_refcount: 1u64,
+    })
+}
+
+pub fn vram_release_model(
+    mgr: &mut VramLifecycleManager,
+    model_id: &str,
+    now_ms: u64
+) -> Result<u64, String> {
+    let idx = match(vram_find_model(mgr, model_id)) {
+        Some(i) => i,
+        None => return(Err(String::from("model not registered: ") + model_id), @vram_release_model)
+    };
+    if(mgr.models[idx].active_refcount == 0u64) {
+        return(Err(String::from("refcount underflow on release: ") + model_id), @vram_release_model)
+    };
+    mgr.models[idx].active_refcount = mgr.models[idx].active_refcount - 1u64;
+    mgr.models[idx].last_used_ms = now_ms;
+    if(mgr.models[idx].active_refcount == 0u64) {
+        mgr.models[idx].state = ModelResidencyState::IdleEvictable
+    };
+    Ok(mgr.models[idx].active_refcount)
+}
+
+// Unload all `IdleEvictable` models whose idle time >= `idle_timeout_ms`.
+// Never touches models with `active_refcount > 0`!
+pub fn vram_sweep_idle_models(mgr: &mut VramLifecycleManager, now_ms: u64) -> Vec<String> {
+    let mut swept: Vec<String> = Vec::new();
+    for(0..Vec::len(&mgr.models)) { i =>
+        let sc = state_code(&mgr.models[i].state);
+        if(sc == 3u8 and { mgr.models[i].active_refcount == 0u64 }) {
+            let elapsed = if(now_ms >= mgr.models[i].last_used_ms) {
+                now_ms - mgr.models[i].last_used_ms
+            } else { 0u64 };
+            if(elapsed >= mgr.idle_timeout_ms) {
+                let ev_mb = mgr.models[i].vram_per_gpu_mb;
+                for(0..Vec::len(&mgr.models[i].assigned_gpus)) { k =>
+                    let g = mgr.models[i].assigned_gpus[k] as usize;
+                    mgr.gpu_used_mb[g] = mgr.gpu_used_mb[g] - ev_mb
+                };
+                mgr.models[i].assigned_gpus = Vec::new();
+                mgr.models[i].state = ModelResidencyState::Unloaded;
+                mgr.models[i].evict_count = mgr.models[i].evict_count + 1u64;
+                mgr.total_evictions = mgr.total_evictions + 1u64;
+                mgr.total_idle_sweeps = mgr.total_idle_sweeps + 1u64;
+                Vec::push(&mut swept, mgr.models[i].model_id.clone())
+            };
+        };
+    };
+    swept
+}
+
+// ============================================================================
+// 5. Production 4K-32K+ PagedAttention KV-Cache Block Allocator (with CoW)
+// ============================================================================
+
+pub struct KvSequenceTable {
+    pub seq_id: u64,
+    pub active: Bool,
+    pub num_tokens: u32,
+    pub block_table: Vec<u32>,
+}
+
+pub struct PagedKvAllocator {
+    pub total_blocks: u32,
+    pub bytes_per_block: u64,
+    pub max_seqs: u32,
+    pub max_seq_tokens: u32,
+    pub free_list: Vec<u32>,
+    pub block_refcounts: Vec<u32>,
+    pub block_tokens_filled: Vec<u32>,
+    pub sequences: Vec<KvSequenceTable>,
+    pub next_seq_id: u64,
+    pub active_seqs: u32,
+    pub cow_copies_performed: u64,
+    pub cow_blocks_saved: u64,
+}
+
+fn blocks_for_tokens(tokens: u32) -> u32 {
+    if(tokens == 0u32) { 0u32 } else { (tokens + KV_BLOCK_TOKENS - 1u32) / KV_BLOCK_TOKENS }
+}
+
+pub fn kv_allocator_new(
+    spec: &ModelArchSpec,
+    tp_degree: u32,
+    total_blocks: u32,
+    max_seqs: u32,
+    max_seq_tokens: u32
+) -> Result<PagedKvAllocator, String> {
+    match(validate_model_arch_spec(spec)) {
+        Ok(_) => (),
+        Err(e) => return(Err(e), @kv_allocator_new)
+    };
+    if(tp_degree == 0u32 or { (spec.num_key_value_heads % (tp_degree as u64)) != 0u64 }) {
+        return(Err(String::from("invalid tp_degree for KV cache sharding")), @kv_allocator_new)
+    };
+    if(total_blocks == 0u32 or { max_seqs == 0u32 } or { max_seq_tokens == 0u32 }) {
+        return(Err(String::from("total_blocks, max_seqs, and max_seq_tokens must be > 0")), @kv_allocator_new)
+    };
+    if((max_seq_tokens as u64) > spec.max_position_embeddings) {
+        return(Err(String::from("max_seq_tokens exceeds model max_position_embeddings")), @kv_allocator_new)
+    };
+
+    let bpb = kv_bytes_per_block_sharded(spec, tp_degree);
+    let mut free_list: Vec<u32> = Vec::with_capacity(total_blocks as usize);
+    // Push in reverse so pop yields 0, 1, 2, ... deterministically
+    for(0..total_blocks as usize) { i =>
+        Vec::push(&mut free_list, total_blocks - 1u32 - (i as u32))
+    };
+
+    Ok(PagedKvAllocator {
+        total_blocks: total_blocks,
+        bytes_per_block: bpb,
+        max_seqs: max_seqs,
+        max_seq_tokens: max_seq_tokens,
+        free_list: free_list,
+        block_refcounts: Vec::filled(total_blocks as usize, 0u32),
+        block_tokens_filled: Vec::filled(total_blocks as usize, 0u32),
+        sequences: Vec::new(),
+        next_seq_id: 1u64,
+        active_seqs: 0u32,
+        cow_copies_performed: 0u64,
+        cow_blocks_saved: 0u64,
+    })
+}
+
+fn kv_find_seq_slot(alloc: &PagedKvAllocator, seq_id: u64) -> Option<usize> {
+    for(0..Vec::len(&alloc.sequences)) { i =>
+        if(alloc.sequences[i].active and { alloc.sequences[i].seq_id == seq_id }) {
+            return(Some(i), @kv_find_seq_slot)
+        };
+    };
+    None
+}
+
+fn kv_store_seq(alloc: &mut PagedKvAllocator, entry: KvSequenceTable) {
+    // Reuse first inactive slot if present to keep `sequences` bounded by `max_seqs`!
+    let mut reuse_idx: Option<usize> = None;
+    let n = Vec::len(&alloc.sequences);
+    let mut i = 0usize;
+    while({ i < n and { reuse_idx.is_none() } }) {
+        if(not(alloc.sequences[i].active)) {
+            reuse_idx = Some(i)
+        };
+        i = i + 1usize
+    };
+    match(reuse_idx) {
+        Some(idx) => alloc.sequences[idx] = entry,
+        None => Vec::push(&mut alloc.sequences, entry)
+    }
+}
+
+pub fn kv_alloc_seq(alloc: &mut PagedKvAllocator, initial_tokens: u32) -> Result<u64, String> {
+    if(alloc.active_seqs >= alloc.max_seqs) {
+        return(Err(String::from("max concurrent sequences reached")), @kv_alloc_seq)
+    };
+    if(initial_tokens > alloc.max_seq_tokens) {
+        return(Err(String::from("initial_tokens exceeds max_seq_tokens")), @kv_alloc_seq)
+    };
+    let need_blocks = blocks_for_tokens(initial_tokens);
+    if(Vec::len(&alloc.free_list) < (need_blocks as usize)) {
+        return(Err(String::from("KV cache OOM: insufficient free physical blocks")), @kv_alloc_seq)
+    };
+
+    let mut btable: Vec<u32> = Vec::with_capacity(need_blocks as usize);
+    let mut rem_toks = initial_tokens;
+    for(0..need_blocks as usize) { _bi =>
+        let p = match(Vec::pop(&mut alloc.free_list)) {
+            Some(b) => b,
+            None => return(Err(String::from("internal free_list underflow")), @kv_alloc_seq)
+        };
+        let fill = if(rem_toks >= KV_BLOCK_TOKENS) { KV_BLOCK_TOKENS } else { rem_toks };
+        rem_toks = rem_toks - fill;
+        alloc.block_refcounts[p as usize] = 1u32;
+        alloc.block_tokens_filled[p as usize] = fill;
+        Vec::push(&mut btable, p)
+    };
+
+    let sid = alloc.next_seq_id;
+    alloc.next_seq_id = alloc.next_seq_id + 1u64;
+    alloc.active_seqs = alloc.active_seqs + 1u32;
+    kv_store_seq(alloc, KvSequenceTable {
+        seq_id: sid,
+        active: true,
+        num_tokens: initial_tokens,
+        block_table: btable,
+    });
+    Ok(sid)
+}
+
+// Append `delta_tokens` to an active sequence, allocating new physical blocks on demand
+// and automatically performing Copy-on-Write if appending into a shared partial tail block!
+pub fn kv_append_tokens(
+    alloc: &mut PagedKvAllocator,
+    seq_id: u64,
+    delta_tokens: u32
+) -> Result<u32, String> {
+    let slot = match(kv_find_seq_slot(alloc, seq_id)) {
+        Some(i) => i,
+        None => return(Err(String::from("unknown or inactive seq_id")), @kv_append_tokens)
+    };
+    if(delta_tokens == 0u32) {
+        return(Ok(alloc.sequences[slot].num_tokens), @kv_append_tokens)
+    };
+    let old_tokens = alloc.sequences[slot].num_tokens;
+    if((old_tokens as u64) + (delta_tokens as u64) > (alloc.max_seq_tokens as u64)) {
+        return(Err(String::from("sequence exceeds max_seq_tokens")), @kv_append_tokens)
+    };
+    let new_tokens = old_tokens + delta_tokens;
+    let old_blocks = blocks_for_tokens(old_tokens);
+    let new_blocks = blocks_for_tokens(new_tokens);
+    let tail_partial = (old_tokens % KV_BLOCK_TOKENS) != 0u32;
+
+    let mut needs_cow_tail = false;
+    let mut old_tail_phys = 0u32;
+    if(tail_partial and { old_blocks > 0u32 }) {
+        old_tail_phys = alloc.sequences[slot].block_table[(old_blocks - 1u32) as usize];
+        if(alloc.block_refcounts[old_tail_phys as usize] > 1u32) {
+            needs_cow_tail = true
+        };
+    };
+
+    let extra_blocks = (new_blocks - old_blocks) + (if(needs_cow_tail) { 1u32 } else { 0u32 });
+    if(Vec::len(&alloc.free_list) < (extra_blocks as usize)) {
+        // Atomic OOM: ZERO blocks popped, ZERO refcounts mutated!
+        return(Err(String::from("KV cache OOM on append")), @kv_append_tokens)
+    };
+
+    // Perform CoW split on shared partial tail block if required
+    if(needs_cow_tail) {
+        let cow_p = match(Vec::pop(&mut alloc.free_list)) {
+            Some(b) => b,
+            None => return(Err(String::from("internal free_list underflow")), @kv_append_tokens)
+        };
+        let last_idx = (old_blocks - 1u32) as usize;
+        alloc.block_refcounts[old_tail_phys as usize] = alloc.block_refcounts[old_tail_phys as usize] - 1u32;
+        alloc.block_refcounts[cow_p as usize] = 1u32;
+        let seq_cow = &mut alloc.sequences[slot];
+        seq_cow.block_table[last_idx] = cow_p;
+        alloc.cow_copies_performed = alloc.cow_copies_performed + 1u64
+    };
+
+    // Update fill count on existing tail block (now exclusively owned)
+    if(tail_partial and { old_blocks > 0u32 }) {
+        let tail_p = alloc.sequences[slot].block_table[(old_blocks - 1u32) as usize];
+        let new_tail_fill = if(new_blocks > old_blocks) {
+            KV_BLOCK_TOKENS
+        } else {
+            let r = new_tokens % KV_BLOCK_TOKENS;
+            if(r == 0u32) { KV_BLOCK_TOKENS } else { r }
+        };
+        alloc.block_tokens_filled[tail_p as usize] = new_tail_fill
+    };
+
+    // Allocate all newly required physical blocks
+    let add_blocks = new_blocks - old_blocks;
+    for(0..add_blocks as usize) { bi =>
+        let p = match(Vec::pop(&mut alloc.free_list)) {
+            Some(b) => b,
+            None => return(Err(String::from("internal free_list underflow")), @kv_append_tokens)
+        };
+        let is_last = (bi + 1usize) == (add_blocks as usize);
+        let fill = if(is_last) {
+            let r = new_tokens % KV_BLOCK_TOKENS;
+            if(r == 0u32) { KV_BLOCK_TOKENS } else { r }
+        } else {
+            KV_BLOCK_TOKENS
+        };
+        alloc.block_refcounts[p as usize] = 1u32;
+        alloc.block_tokens_filled[p as usize] = fill;
+        Vec::push(&mut alloc.sequences[slot].block_table, p)
+    };
+
+    alloc.sequences[slot].num_tokens = new_tokens;
+    Ok(new_tokens)
+}
+
+// Copy-on-Write prefix fork: creates a new sequence sharing the first `prefix_tokens`
+// physical KV blocks of `src_seq_id` with ZERO duplicate KV VRAM consumed!
+pub fn kv_fork_prefix_cow(
+    alloc: &mut PagedKvAllocator,
+    src_seq_id: u64,
+    prefix_tokens: u32
+) -> Result<u64, String> {
+    if(alloc.active_seqs >= alloc.max_seqs) {
+        return(Err(String::from("max concurrent sequences reached")), @kv_fork_prefix_cow)
+    };
+    let src_slot = match(kv_find_seq_slot(alloc, src_seq_id)) {
+        Some(i) => i,
+        None => return(Err(String::from("unknown or inactive src_seq_id")), @kv_fork_prefix_cow)
+    };
+    if(prefix_tokens == 0u32 or { prefix_tokens > alloc.sequences[src_slot].num_tokens }) {
+        return(Err(String::from("prefix_tokens out of source sequence bounds")), @kv_fork_prefix_cow)
+    };
+
+    let shared_blocks = blocks_for_tokens(prefix_tokens);
+    let mut child_table: Vec<u32> = Vec::with_capacity(shared_blocks as usize);
+    for(0..shared_blocks as usize) { bi =>
+        let p = alloc.sequences[src_slot].block_table[bi];
+        alloc.block_refcounts[p as usize] = alloc.block_refcounts[p as usize] + 1u32;
+        Vec::push(&mut child_table, p)
+    };
+    alloc.cow_blocks_saved = alloc.cow_blocks_saved + (shared_blocks as u64);
+
+    let child_id = alloc.next_seq_id;
+    alloc.next_seq_id = alloc.next_seq_id + 1u64;
+    alloc.active_seqs = alloc.active_seqs + 1u32;
+    kv_store_seq(alloc, KvSequenceTable {
+        seq_id: child_id,
+        active: true,
+        num_tokens: prefix_tokens,
+        block_table: child_table,
+    });
+    Ok(child_id)
+}
+
+// Free sequence: decrements refcounts on all referenced physical blocks and returns
+// every block whose refcount hits 0 to `free_list` (exact zero-leak reclamation).
+pub fn kv_free_seq(alloc: &mut PagedKvAllocator, seq_id: u64) -> Result<u32, String> {
+    let slot = match(kv_find_seq_slot(alloc, seq_id)) {
+        Some(i) => i,
+        None => return(Err(String::from("unknown or already-freed seq_id")), @kv_free_seq)
+    };
+    let mut reclaimed = 0u32;
+    let nb = Vec::len(&alloc.sequences[slot].block_table);
+    for(0..nb) { bi =>
+        let p = alloc.sequences[slot].block_table[bi] as usize;
+        alloc.block_refcounts[p] = alloc.block_refcounts[p] - 1u32;
+        if(alloc.block_refcounts[p] == 0u32) {
+            alloc.block_tokens_filled[p] = 0u32;
+            Vec::push(&mut alloc.free_list, p as u32);
+            reclaimed = reclaimed + 1u32
+        };
+    };
+    alloc.sequences[slot].block_table = Vec::new();
+    alloc.sequences[slot].num_tokens = 0u32;
+    alloc.sequences[slot].active = false;
+    alloc.active_seqs = alloc.active_seqs - 1u32;
+    Ok(reclaimed)
+}
+
+pub fn kv_free_blocks(alloc: &PagedKvAllocator) -> u32 {
+    Vec::len(&alloc.free_list) as u32
+}
+
+pub fn kv_used_blocks(alloc: &PagedKvAllocator) -> u32 {
+    alloc.total_blocks - (Vec::len(&alloc.free_list) as u32)
+}
+
+pub fn kv_used_bytes(alloc: &PagedKvAllocator) -> u64 {
+    (kv_used_blocks(alloc) as u64) * alloc.bytes_per_block
+}
+
+pub fn kv_total_budget_bytes(alloc: &PagedKvAllocator) -> u64 {
+    (alloc.total_blocks as u64) * alloc.bytes_per_block
+}
+
+// Exhaustive refcount & zero-leak invariant verifier.
+pub fn kv_verify_invariants(alloc: &PagedKvAllocator) -> Bool {
+    let tb = alloc.total_blocks as usize;
+    let mut expected_rc = Vec::filled(tb, 0u32);
+    let mut active_cnt = 0u32;
+
+    for(0..Vec::len(&alloc.sequences)) { si =>
+        let sq = &alloc.sequences[si];
+        if(sq.active) {
+            active_cnt = active_cnt + 1u32;
+            let want_blocks = blocks_for_tokens(sq.num_tokens) as usize;
+            if(Vec::len(&sq.block_table) != want_blocks) {
+                return(false, @kv_verify_invariants)
+            };
+            for(0..want_blocks) { bi =>
+                let p = sq.block_table[bi] as usize;
+                if(p >= tb) { return(false, @kv_verify_invariants) };
+                expected_rc[p] = expected_rc[p] + 1u32
+            }
+        } else {
+            if(Vec::len(&sq.block_table) != 0usize) {
+                return(false, @kv_verify_invariants)
+            };
+        }
+    };
+
+    if(active_cnt != alloc.active_seqs) {
+        return(false, @kv_verify_invariants)
+    };
+
+    let mut used_cnt = 0usize;
+    for(0..tb) { p =>
+        if(alloc.block_refcounts[p] != expected_rc[p]) {
+            return(false, @kv_verify_invariants)
+        };
+        if(expected_rc[p] > 0u32) {
+            used_cnt = used_cnt + 1usize
+        };
+    };
+
+    let fl = Vec::len(&alloc.free_list);
+    if(used_cnt + fl != tb) {
+        return(false, @kv_verify_invariants)
+    };
+
+    // Ensure every free_list entry has refcount == 0 and appears exactly once (no double-free!)
+    let mut seen_free = Vec::filled(tb, false);
+    for(0..fl) { i =>
+        let p = alloc.free_list[i] as usize;
+        if(p >= tb or { seen_free[p] } or { alloc.block_refcounts[p] != 0u32 }) {
+            return(false, @kv_verify_invariants)
+        };
+        seen_free[p] = true
+    };
+    true
+}
+
+// ============================================================================
+// 6. Comprehensive Automated Test Suite (`quod-cpu model-reg-test`)
+// ============================================================================
+
+fn xorshift64(state: &mut u64) -> u64 {
+    // SplitMix64 (pure right-shifts + wrapping ops: zero left-shift overflow!)
+    let s = int_wrapping_add(*state, 0x9E3779B97F4A7C15u64);
+    *state = s;
+    let mut z = s;
+    z = int_wrapping_mul(int_xor(z, int_shr(z, 30u64)), 0xBF58476D1CE4E5B9u64);
+    z = int_wrapping_mul(int_xor(z, int_shr(z, 27u64)), 0x94D049BB133111EBu64);
+    int_xor(z, int_shr(z, 31u64))
+}
+
+fn check_slices_cover(plan: &TpShardPlan, spec: &ModelArchSpec) -> Bool {
+    let tp = Vec::len(&plan.shards);
+    if(tp != (plan.tp_degree as usize) or { tp == 0usize }) {
+        return(false, @check_slices_cover)
+    };
+    let mut exp_q = 0u64;
+    let mut exp_kv = 0u64;
+    let mut exp_ff = 0u64;
+    let mut exp_v = 0u64;
+    for(0..tp) { i =>
+        let s = &plan.shards[i];
+        if(s.rank != (i as u32)) { return(false, @check_slices_cover) };
+        if(s.q_row_start != exp_q or { s.o_col_start != exp_q } or { s.o_col_end != s.q_row_end }) {
+            return(false, @check_slices_cover)
+        };
+        if(s.kv_row_start != exp_kv) { return(false, @check_slices_cover) };
+        if(s.ffn_col_start != exp_ff or { s.down_col_start != exp_ff } or { s.down_col_end != s.ffn_col_end }) {
+            return(false, @check_slices_cover)
+        };
+        if(s.vocab_start != exp_v) { return(false, @check_slices_cover) };
+        exp_q = s.q_row_end;
+        exp_kv = s.kv_row_end;
+        exp_ff = s.ffn_col_end;
+        exp_v = s.vocab_end
+    };
+    exp_q == spec.num_attention_heads * spec.head_dim
+        and { exp_kv == spec.num_key_value_heads * spec.head_dim }
+        and { exp_ff == spec.intermediate_size }
+        and { exp_v == spec.vocab_size }
+}
+
+pub fn run_model_registry_tests() -> Bool / {Console, FileRead} {
+    println("========================================================================");
+    println("  QUOD MULTI-MODEL REGISTRY, TP SHARDING, VRAM & PAGED KV TEST SUITE");
+    println("========================================================================");
+
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+
+    // ------------------------------------------------------------------------
+    // TEST 1: Catalog & Live HuggingFace config.json Loader + Validation
+    // ------------------------------------------------------------------------
+    let cat = default_model_catalog();
+    let mut t1_ok = Vec::len(&cat) == 3usize;
+    for(0..Vec::len(&cat)) { i =>
+        if(validate_model_arch_spec(&cat[i]).is_err()) { t1_ok = false };
+    };
+
+    let q7_cfg_path = String::from(QWEN25_7B_DEFAULT_DIR) + "/config.json";
+    let q7_live_res = load_model_arch_from_config_json(q7_cfg_path.as_str());
+    let q7_spec = match(q7_live_res) {
+        Ok(s) =>
+            let canon = catalog_qwen25_7b_fp8();
+            if(s.hidden_size != 3584u64
+                or { s.intermediate_size != 18944u64 }
+                or { s.num_hidden_layers != 28u64 }
+                or { s.num_attention_heads != 28u64 }
+                or { s.num_key_value_heads != 4u64 }
+                or { s.head_dim != 128u64 }
+                or { s.vocab_size != 152064u64 }
+                or { s.max_position_embeddings != 32768u64 }
+                or { s.rope_theta_milli != 1000000000u64 }
+                or { s.rms_norm_eps_e12 != 1000000u64 }
+                or { s.quant_bits != 8u32 }
+                or { s.lm_head_fp8 }
+                or { s.bos_token_id != 151643u32 }
+                or { s.eos_token_id != 151645u32 }
+                or { s.model_id.as_str() != canon.model_id.as_str() }) {
+                t1_ok = false
+            };
+            // Verify canonical arch bytes match built-in 7B spec bit-for-bit!
+            let b_live = serialize_arch_canonical_bytes(&s);
+            let b_canon = serialize_arch_canonical_bytes(&canon);
+            let h_live = b3_hash(Vec::as_slice(&b_live));
+            let h_canon = b3_hash(Vec::as_slice(&b_canon));
+            if(not(ct_eq_32(&h_live, &h_canon))) { t1_ok = false };
+            s,
+        Err(e) =>
+            eprintln((String::from("  [FAIL] live config.json load error: ") + e.as_str()).as_str());
+            t1_ok = false;
+            catalog_qwen25_7b_fp8()
+    };
+
+    // Negative config validation tests: GQA indivisibility, bad eps, malformed JSON
+    let bad_gqa_json = "{\"hidden_size\":3584,\"intermediate_size\":18944,\"num_hidden_layers\":28,\"num_attention_heads\":28,\"num_key_value_heads\":5,\"vocab_size\":152064,\"max_position_embeddings\":32768,\"rope_theta\":1000000.0,\"rms_norm_eps\":1e-06}";
+    let bad_eps_json = "{\"hidden_size\":3584,\"intermediate_size\":18944,\"num_hidden_layers\":28,\"num_attention_heads\":28,\"num_key_value_heads\":4,\"vocab_size\":152064,\"max_position_embeddings\":32768,\"rope_theta\":1000000.0,\"rms_norm_eps\":0}";
+    if(parse_model_arch_from_json_str(bad_gqa_json, "bad-gqa").is_ok()) { t1_ok = false };
+    if(parse_model_arch_from_json_str(bad_eps_json, "bad-eps").is_ok()) { t1_ok = false };
+    if(parse_model_arch_from_json_str("{not valid json", "bad").is_ok()) { t1_ok = false };
+
+    if(t1_ok) {
+        println("  [PASS] Test 1: Multi-model catalog (7B/32B/70B) & live Qwen2.5-7B config.json loader + GQA validation");
+        passed = passed + 1u32
+    } else {
+        eprintln("  [FAIL] Test 1: Multi-model catalog / live config.json loader");
+        failed = failed + 1u32
+    };
+
+    // ------------------------------------------------------------------------
+    // TEST 2: Pinned Canonical Tokenizer & Chat-Template Versioning + Drift Rejection
+    // ------------------------------------------------------------------------
+    let mut t2_ok = true;
+    let pin_res = compute_tokenizer_pin(
+        &q7_spec,
+        QWEN25_7B_DEFAULT_DIR,
+        CANONICAL_QWEN25_TEMPLATE_VERSION,
+        CANONICAL_QWEN25_CHAT_TEMPLATE
+    );
+    match(pin_res) {
+        Ok(expected_pin) =>
+            // Cross-verify streaming BLAKE3 digest against full-buffer hash::b3_hash on 7MB tokenizer.json!
+            let tok_path = String::from(QWEN25_7B_DEFAULT_DIR) + "/tokenizer.json";
+            match(read(tok_path.as_str())) {
+                Ok(raw_tok) =>
+                    let ref_digest = b3_hash(Vec::as_slice(&raw_tok));
+                    if(not(ct_eq_32(&ref_digest, &expected_pin.tokenizer_digest))) {
+                        eprintln("  [FAIL] Streaming BLAKE3 mismatch vs full-buffer BLAKE3!");
+                        t2_ok = false
+                    };
+                    if(expected_pin.tokenizer_bytes_len != (Vec::len(&raw_tok) as u64)) {
+                        t2_ok = false
+                    };,
+                Err(_) => t2_ok = false
+            };
+
+            if(not(expected_pin.has_tokenizer_config)) { t2_ok = false };
+
+            // Exact match MUST pass
+            let live_same = compute_tokenizer_pin(
+                &q7_spec,
+                QWEN25_7B_DEFAULT_DIR,
+                CANONICAL_QWEN25_TEMPLATE_VERSION,
+                CANONICAL_QWEN25_CHAT_TEMPLATE
+            );
+            match(live_same) {
+                Ok(lp) => if(verify_tokenizer_pin(&expected_pin, &lp).is_err()) { t2_ok = false };,
+                Err(_) => t2_ok = false
+            };
+
+            // 1-byte drift in chat_template MUST be rejected!
+            let drifted_tpl = String::from(CANONICAL_QWEN25_CHAT_TEMPLATE) + " ";
+            match(compute_tokenizer_pin(&q7_spec, QWEN25_7B_DEFAULT_DIR, CANONICAL_QWEN25_TEMPLATE_VERSION, drifted_tpl.as_str())) {
+                Ok(lp_tpl) => if(verify_tokenizer_pin(&expected_pin, &lp_tpl).is_ok()) { t2_ok = false };,
+                Err(_) => t2_ok = false
+            };
+
+            // Version bump drift MUST be rejected!
+            match(compute_tokenizer_pin(&q7_spec, QWEN25_7B_DEFAULT_DIR, "chatml-qwen2.5-v2", CANONICAL_QWEN25_CHAT_TEMPLATE)) {
+                Ok(lp_ver) => if(verify_tokenizer_pin(&expected_pin, &lp_ver).is_ok()) { t2_ok = false };,
+                Err(_) => t2_ok = false
+            };
+
+            // 1-byte drift in tokenizer.json digest MUST be rejected!
+            let mut bad_tok_pin = compute_tokenizer_pin(&q7_spec, QWEN25_7B_DEFAULT_DIR, CANONICAL_QWEN25_TEMPLATE_VERSION, CANONICAL_QWEN25_CHAT_TEMPLATE).unwrap();
+            bad_tok_pin.tokenizer_digest[0] = int_xor(bad_tok_pin.tokenizer_digest[0], 1u8);
+            if(verify_tokenizer_pin(&expected_pin, &bad_tok_pin).is_ok()) { t2_ok = false };
+
+            // Special token ID drift (`im_start` / `eos` / `bos`) MUST be rejected!
+            let mut bad_spec = catalog_qwen25_7b_fp8();
+            bad_spec.im_start_token_id = bad_spec.im_start_token_id + 1u32;
+            match(compute_tokenizer_pin(&bad_spec, QWEN25_7B_DEFAULT_DIR, CANONICAL_QWEN25_TEMPLATE_VERSION, CANONICAL_QWEN25_CHAT_TEMPLATE)) {
+                Ok(lp_sp) => if(verify_tokenizer_pin(&expected_pin, &lp_sp).is_ok()) { t2_ok = false };,
+                Err(_) => t2_ok = false
+            };
+
+            println((String::from("  [INFO] Qwen2.5-7B tokenizer.json (")
+                + u64_to_decimal_string(expected_pin.tokenizer_bytes_len).as_str()
+                + " B) BLAKE3=" + hex_32(&expected_pin.tokenizer_digest).as_str()).as_str());
+            println((String::from("  [INFO] Qwen2.5-7B model_spec_commitment=")
+                + hex_32(&expected_pin.model_spec_commitment).as_str()).as_str()),
+        Err(e) =>
+            eprintln((String::from("  [FAIL] compute_tokenizer_pin error: ") + e.as_str()).as_str());
+            t2_ok = false
+    };
+
+    if(t2_ok) {
+        println("  [PASS] Test 2: Streaming BLAKE3 tokenizer pin & 1-byte template/tokenizer/special-token drift rejection");
+        passed = passed + 1u32
+    } else {
+        eprintln("  [FAIL] Test 2: Tokenizer & chat-template pinning");
+        failed = failed + 1u32
+    };
+
+    // ------------------------------------------------------------------------
+    // TEST 3: Multi-GPU Tensor-Parallelism Sharding Planner (7B / 32B / 70B)
+    // ------------------------------------------------------------------------
+    let mut t3_ok = true;
+    let s7 = catalog_qwen25_7b_fp8();
+    let s32 = catalog_qwen25_32b_fp8();
+    let s70 = catalog_llama33_70b_fp8();
+
+    let g1x10 = Vec::filled(1, 10240u64);
+    let g2x10 = Vec::filled(2, 10240u64);
+    let g4x10 = Vec::filled(4, 10240u64);
+    let g8x10 = Vec::filled(8, 10240u64);
+    let g2x24 = Vec::filled(2, 24576u64);
+    let g4x24 = Vec::filled(4, 24576u64);
+    let g8x24 = Vec::filled(8, 24576u64);
+    let g2x80 = Vec::filled(2, 81920u64);
+
+    // 7B on 1x 10 GB RTX 3080 (4K ctx, 2 seqs) -> ACCEPTED with positive headroom!
+    match(plan_tensor_parallel_shards(&s7, 1u32, &g1x10, 4096u32, 2u32)) {
+        Ok(p) =>
+            if(not(check_slices_cover(&p, &s7)) or { p.min_headroom_mb == 0u64 } or { Vec::len(&p.allreduce_order) != 0usize }) {
+                t3_ok = false
+            };
+            println((String::from("  [INFO] 7B TP=1 on 1x10GB: used=")
+                + u64_to_decimal_string(p.max_gpu_vram_mb).as_str()
+                + " MiB, headroom=" + u64_to_decimal_string(p.min_headroom_mb).as_str() + " MiB").as_str()),
+        Err(e) =>
+            eprintln((String::from("  [FAIL] 7B 1x10GB unexpectedly rejected: ") + e.as_str()).as_str());
+            t3_ok = false
+    };
+
+    // 7B on TP=2 (2x10GB) & TP=4 (4x10GB) -> ACCEPTED; TP=8 (8x10GB) -> REJECTED (28%8!=0, 4%8!=0)
+    match(plan_tensor_parallel_shards(&s7, 2u32, &g2x10, 8192u32, 2u32)) {
+        Ok(p) => if(not(check_slices_cover(&p, &s7)) or { Vec::len(&p.allreduce_order) != 1usize }) { t3_ok = false };,
+        Err(_) => t3_ok = false
+    };
+    match(plan_tensor_parallel_shards(&s7, 4u32, &g4x10, 32768u32, 2u32)) {
+        Ok(p) => if(not(check_slices_cover(&p, &s7)) or { Vec::len(&p.allreduce_order) != 3usize }) { t3_ok = false };,
+        Err(_) => t3_ok = false
+    };
+    if(plan_tensor_parallel_shards(&s7, 8u32, &g8x10, 4096u32, 1u32).is_ok()) { t3_ok = false };
+
+    // 32B on 1x10GB -> OOM REJECTED; 4x10GB (4K ctx, 1 seq) -> ACCEPTED; 2x24GB (32K ctx, 1 seq) -> ACCEPTED
+    if(plan_tensor_parallel_shards(&s32, 1u32, &g1x10, 4096u32, 1u32).is_ok()) { t3_ok = false };
+    match(plan_tensor_parallel_shards(&s32, 4u32, &g4x10, 4096u32, 1u32)) {
+        Ok(p) =>
+            if(not(check_slices_cover(&p, &s32))) { t3_ok = false };
+            println((String::from("  [INFO] 32B TP=4 on 4x10GB: per-GPU=")
+                + u64_to_decimal_string(p.max_gpu_vram_mb).as_str()
+                + " MiB, headroom=" + u64_to_decimal_string(p.min_headroom_mb).as_str() + " MiB").as_str()),
+        Err(e) =>
+            eprintln((String::from("  [FAIL] 32B 4x10GB unexpectedly rejected: ") + e.as_str()).as_str());
+            t3_ok = false
+    };
+    match(plan_tensor_parallel_shards(&s32, 2u32, &g2x24, 32768u32, 1u32)) {
+        Ok(p) =>
+            if(not(check_slices_cover(&p, &s32))) { t3_ok = false };
+            println((String::from("  [INFO] 32B TP=2 on 2x24GB (32K): per-GPU=")
+                + u64_to_decimal_string(p.max_gpu_vram_mb).as_str()
+                + " MiB, headroom=" + u64_to_decimal_string(p.min_headroom_mb).as_str() + " MiB").as_str()),
+        Err(e) =>
+            eprintln((String::from("  [FAIL] 32B 2x24GB unexpectedly rejected: ") + e.as_str()).as_str());
+            t3_ok = false
+    };
+
+    // 70B on 1x10GB -> OOM REJECTED; 4x24GB (32K ctx, 1 seq) -> ACCEPTED; 2x80GB (32K ctx, 4 seqs) -> ACCEPTED; 8x24GB (128K ctx, 2 seqs) -> ACCEPTED
+    if(plan_tensor_parallel_shards(&s70, 1u32, &g1x10, 4096u32, 1u32).is_ok()) { t3_ok = false };
+    match(plan_tensor_parallel_shards(&s70, 4u32, &g4x24, 32768u32, 1u32)) {
+        Ok(p) =>
+            if(not(check_slices_cover(&p, &s70))) { t3_ok = false };
+            println((String::from("  [INFO] 70B TP=4 on 4x24GB (32K): per-GPU=")
+                + u64_to_decimal_string(p.max_gpu_vram_mb).as_str()
+                + " MiB, headroom=" + u64_to_decimal_string(p.min_headroom_mb).as_str() + " MiB").as_str()),
+        Err(e) =>
+            eprintln((String::from("  [FAIL] 70B 4x24GB unexpectedly rejected: ") + e.as_str()).as_str());
+            t3_ok = false
+    };
+    match(plan_tensor_parallel_shards(&s70, 2u32, &g2x80, 32768u32, 4u32)) {
+        Ok(p) =>
+            if(not(check_slices_cover(&p, &s70))) { t3_ok = false };
+            println((String::from("  [INFO] 70B TP=2 on 2x80GB (32Kx4): per-GPU=")
+                + u64_to_decimal_string(p.max_gpu_vram_mb).as_str()
+                + " MiB, headroom=" + u64_to_decimal_string(p.min_headroom_mb).as_str() + " MiB").as_str()),
+        Err(e) =>
+            eprintln((String::from("  [FAIL] 70B 2x80GB unexpectedly rejected: ") + e.as_str()).as_str());
+            t3_ok = false
+    };
+    match(plan_tensor_parallel_shards(&s70, 8u32, &g8x24, 131072u32, 2u32)) {
+        Ok(p) =>
+            if(not(check_slices_cover(&p, &s70)) or { Vec::len(&p.allreduce_order) != 7usize }) { t3_ok = false };
+            // Verify deterministic fixed-order reduction tree for TP=8!
+            let mut partials: Vec<i64> = Vec::with_capacity(8);
+            Vec::push(&mut partials, 10i64);
+            Vec::push(&mut partials, -3i64);
+            Vec::push(&mut partials, 25i64);
+            Vec::push(&mut partials, 7i64);
+            Vec::push(&mut partials, -11i64);
+            Vec::push(&mut partials, 42i64);
+            Vec::push(&mut partials, 100i64);
+            Vec::push(&mut partials, -70i64);
+            match(tp_apply_deterministic_reduce_i64(&partials, &p.allreduce_order)) {
+                Some(sum) => if(sum != 100i64) { t3_ok = false };,
+                None => t3_ok = false
+            },
+        Err(e) =>
+            eprintln((String::from("  [FAIL] 70B TP=8 8x24GB unexpectedly rejected: ") + e.as_str()).as_str());
+            t3_ok = false
+    };
+
+    // Invalid TP degrees (0, 3, 6) & context > max_position_embeddings MUST be rejected!
+    if(plan_tensor_parallel_shards(&s70, 0u32, &g4x24, 4096u32, 1u32).is_ok()) { t3_ok = false };
+    if(plan_tensor_parallel_shards(&s70, 3u32, &g4x24, 4096u32, 1u32).is_ok()) { t3_ok = false };
+    if(plan_tensor_parallel_shards(&s7, 1u32, &g1x10, 65536u32, 1u32).is_ok()) { t3_ok = false };
+
+    if(t3_ok) {
+        println("  [PASS] Test 3: Multi-GPU TP sharding planner (7B/32B/70B, TP=1/2/4/8, OOM & divisibility rejections)");
+        passed = passed + 1u32
+    } else {
+        eprintln("  [FAIL] Test 3: Multi-GPU TP sharding planner");
+        failed = failed + 1u32
+    };
+
+    // ------------------------------------------------------------------------
+    // TEST 4: Dynamic VRAM Load/Unload Lifecycle Manager (3 Models on 10 GB)
+    // ------------------------------------------------------------------------
+    let mut t4_ok = true;
+    let budgets_10g = Vec::filled(1, 10240u64);
+    let mut mgr = vram_manager_new(&budgets_10g, 5000u64);
+    let c_a = b3_hash("model-a".as_bytes());
+    let c_b = b3_hash("model-b".as_bytes());
+    let c_c = b3_hash("model-c".as_bytes());
+
+    if(vram_register_model(&mut mgr, "model-a", 4000u64, 1u32, &c_a).is_err()) { t4_ok = false };
+    if(vram_register_model(&mut mgr, "model-b", 4000u64, 1u32, &c_b).is_err()) { t4_ok = false };
+    if(vram_register_model(&mut mgr, "model-c", 5000u64, 1u32, &c_c).is_err()) { t4_ok = false };
+    // Reject registering impossible 12 GB model on 10 GB GPU
+    if(vram_register_model(&mut mgr, "model-too-big", 12288u64, 1u32, &c_c).is_ok()) { t4_ok = false };
+
+    // Load A (t=1000) and B (t=2000) -> used = 8000 <= 10240
+    if(vram_request_model(&mut mgr, "model-a", 1000u64).is_err()) { t4_ok = false };
+    if(vram_request_model(&mut mgr, "model-b", 2000u64).is_err()) { t4_ok = false };
+    if(vram_total_used_mb(&mgr) != 8000u64 or { not(vram_check_invariants(&mgr)) }) { t4_ok = false };
+
+    // Request C (5000 MiB) while BOTH A and B are actively pinned -> MUST REJECT & keep A, B untouched!
+    if(vram_request_model(&mut mgr, "model-c", 2500u64).is_ok()) { t4_ok = false };
+    if(vram_total_used_mb(&mgr) != 8000u64 or { not(vram_check_invariants(&mgr)) }) { t4_ok = false };
+
+    // Release A at t=3000 (older LRU) and B at t=3500 (newer LRU)
+    if(vram_release_model(&mut mgr, "model-a", 3000u64).is_err()) { t4_ok = false };
+    if(vram_release_model(&mut mgr, "model-b", 3500u64).is_err()) { t4_ok = false };
+    if(vram_total_used_mb(&mgr) != 8000u64 or { not(vram_check_invariants(&mgr)) }) { t4_ok = false };
+
+    // Request C (5000 MiB) at t=4000 -> MUST evict LRU idle model-a ONLY, keep model-b resident!
+    match(vram_request_model(&mut mgr, "model-c", 4000u64)) {
+        Ok(res) =>
+            if(res.cache_hit
+                or { Vec::len(&res.evicted_models) != 1usize }
+                or { res.evicted_models[0].as_str() != "model-a" }
+                or { vram_total_used_mb(&mgr) != 9000u64 }) {
+                t4_ok = false
+            };,
+        Err(_) => t4_ok = false
+    };
+    if(not(vram_check_invariants(&mgr))) { t4_ok = false };
+
+    // Pin model-b at t=4100 -> MUST be a warm cache hit!
+    match(vram_request_model(&mut mgr, "model-b", 4100u64)) {
+        Ok(res) => if(not(res.cache_hit) or { res.active_refcount != 1u64 }) { t4_ok = false };,
+        Err(_) => t4_ok = false
+    };
+    // Release model-c at t=4200
+    if(vram_release_model(&mut mgr, "model-c", 4200u64).is_err()) { t4_ok = false };
+
+    // Sweep at t=8000 (3800ms < 5000ms idle timeout) -> NOTHING swept
+    let sw1 = vram_sweep_idle_models(&mut mgr, 8000u64);
+    if(Vec::len(&sw1) != 0usize or { vram_total_used_mb(&mgr) != 9000u64 }) { t4_ok = false };
+
+    // Sweep at t=9500 (5300ms >= 5000ms idle timeout) -> model-c unloaded, pinned model-b stays!
+    let sw2 = vram_sweep_idle_models(&mut mgr, 9500u64);
+    if(Vec::len(&sw2) != 1usize
+        or { sw2[0].as_str() != "model-c" }
+        or { vram_total_used_mb(&mgr) != 4000u64 }
+        or { not(vram_check_invariants(&mgr)) }) {
+        t4_ok = false
+    };
+
+    // Multi-GPU TP=2 test on 2x10GB
+    let budgets_2x10 = Vec::filled(2, 10240u64);
+    let mut mgr2 = vram_manager_new(&budgets_2x10, 3000u64);
+    if(vram_register_model(&mut mgr2, "tp2-big", 8000u64, 2u32, &c_a).is_err()) { t4_ok = false };
+    if(vram_register_model(&mut mgr2, "tp1-small", 4000u64, 1u32, &c_b).is_err()) { t4_ok = false };
+    if(vram_request_model(&mut mgr2, "tp1-small", 100u64).is_err()) { t4_ok = false };
+    if(vram_release_model(&mut mgr2, "tp1-small", 200u64).is_err()) { t4_ok = false };
+    match(vram_request_model(&mut mgr2, "tp2-big", 300u64)) {
+        Ok(r) =>
+            if(Vec::len(&r.assigned_gpus) != 2usize
+                or { Vec::len(&r.evicted_models) != 1usize }
+                or { vram_total_used_mb(&mgr2) != 16000u64 }
+                or { not(vram_check_invariants(&mgr2)) }) {
+                t4_ok = false
+            };,
+        Err(_) => t4_ok = false
+    };
+
+    if(t4_ok) {
+        println("  [PASS] Test 4: Dynamic VRAM lifecycle manager (LRU eviction, refcount pin protection, idle sweep, strict invariants)");
+        passed = passed + 1u32
+    } else {
+        eprintln("  [FAIL] Test 4: Dynamic VRAM lifecycle manager");
+        failed = failed + 1u32
+    };
+
+    // ------------------------------------------------------------------------
+    // TEST 5: 32,768-Token PagedAttention KV Allocator + CoW Prefix + 1,000-Seq Stress
+    // ------------------------------------------------------------------------
+    let mut t5_ok = true;
+
+    // 5a. Exact bytes-per-block accounting check for 7B / 32B / 70B
+    let bpb7 = kv_bytes_per_block(&s7);
+    let bpb32 = kv_bytes_per_block(&s32);
+    let bpb70 = kv_bytes_per_block(&s70);
+    if(bpb7 != 917504u64 or { bpb32 != 4194304u64 } or { bpb70 != 5242880u64 }) {
+        t5_ok = false
+    };
+
+    // 5b. Full 32,768-token sequence lifecycle (2,048 blocks)
+    match(kv_allocator_new(&s7, 1u32, 2200u32, 32u32, KV_MAX_CTX_TOKENS_32K)) {
+        Ok(mut alloc32k) =>
+            match(kv_alloc_seq(&mut alloc32k, 128u32)) {
+                Ok(sid) =>
+                    // Append in 512-token chunks up to exact 32,768 tokens
+                    let mut cur = 128u32;
+                    while({ cur < 32768u32 }) {
+                        let step = if(32768u32 - cur >= 512u32) { 512u32 } else { 32768u32 - cur };
+                        match(kv_append_tokens(&mut alloc32k, sid, step)) {
+                            Ok(nt) => cur = nt,
+                            Err(_) => t5_ok = false; cur = 32768u32
+                        }
+                    };
+                    if(kv_used_blocks(&alloc32k) != KV_MAX_BLOCKS_32K
+                        or { kv_used_bytes(&alloc32k) != (KV_MAX_BLOCKS_32K as u64) * bpb7 }
+                        or { not(kv_verify_invariants(&alloc32k)) }) {
+                        t5_ok = false
+                    };
+                    // Appending 1 token past 32,768 MUST fail cleanly!
+                    if(kv_append_tokens(&mut alloc32k, sid, 1u32).is_ok()) { t5_ok = false };
+                    // Free and verify 0 leaks!
+                    match(kv_free_seq(&mut alloc32k, sid)) {
+                        Ok(rec) => if(rec != KV_MAX_BLOCKS_32K) { t5_ok = false };,
+                        Err(_) => t5_ok = false
+                    };
+                    if(kv_used_blocks(&alloc32k) != 0u32
+                        or { kv_free_blocks(&alloc32k) != 2200u32 }
+                        or { not(kv_verify_invariants(&alloc32k)) }) {
+                        t5_ok = false
+                    };,
+                Err(_) => t5_ok = false
+            },
+        Err(_) => t5_ok = false
+    };
+
+    // 5c. Copy-on-Write shared system-prompt prefix (aligned + unaligned partial-block CoW split!)
+    match(kv_allocator_new(&s7, 1u32, 256u32, 32u32, KV_MAX_CTX_TOKENS_32K)) {
+        Ok(mut cow) =>
+            let parent = kv_alloc_seq(&mut cow, 512u32).unwrap(); // 32 physical blocks
+            if(kv_used_blocks(&cow) != 32u32) { t5_ok = false };
+
+            // Fork 8 children sharing the 512-token system prompt -> ZERO extra physical blocks!
+            let mut kids: Vec<u64> = Vec::with_capacity(8);
+            for(0..8) { _k =>
+                let cid = kv_fork_prefix_cow(&mut cow, parent, 512u32).unwrap();
+                Vec::push(&mut kids, cid)
+            };
+            if(kv_used_blocks(&cow) != 32u32 or { cow.cow_blocks_saved != 256u64 } or { not(kv_verify_invariants(&cow)) }) {
+                t5_ok = false
+            };
+
+            // Decode 32 new tokens on each child (2 new blocks each, 0 CoW copies because 512%16 == 0)
+            for(0..8) { k =>
+                if(kv_append_tokens(&mut cow, kids[k], 32u32).is_err()) { t5_ok = false };
+            };
+            if(kv_used_blocks(&cow) != 32u32 + 16u32 or { cow.cow_copies_performed != 0u64 }) {
+                t5_ok = false
+            };
+
+            // Free parent BEFORE children -> 0 shared blocks reclaimed yet (still refcount == 8)!
+            match(kv_free_seq(&mut cow, parent)) {
+                Ok(rec) => if(rec != 0u32) { t5_ok = false };,
+                Err(_) => t5_ok = false
+            };
+            if(kv_used_blocks(&cow) != 48u32 or { not(kv_verify_invariants(&cow)) }) { t5_ok = false };
+
+            // Free all 8 children -> all 48 blocks reclaimed!
+            for(0..8) { k =>
+                if(kv_free_seq(&mut cow, kids[k]).is_err()) { t5_ok = false };
+            };
+            if(kv_used_blocks(&cow) != 0u32 or { not(kv_verify_invariants(&cow)) }) { t5_ok = false };
+
+            // Unaligned prefix CoW test (520 tokens = 32 full blocks + 1 partial block of 8 tokens)
+            let p2 = kv_alloc_seq(&mut cow, 520u32).unwrap(); // 33 blocks
+            let c2 = kv_fork_prefix_cow(&mut cow, p2, 520u32).unwrap(); // still 33 blocks!
+            if(kv_used_blocks(&cow) != 33u32) { t5_ok = false };
+            // Appending 4 tokens to child c2 MUST CoW-split the shared partial block (+1 block)!
+            if(kv_append_tokens(&mut cow, c2, 4u32).is_err()) { t5_ok = false };
+            if(kv_used_blocks(&cow) != 34u32 or { cow.cow_copies_performed != 1u64 } or { not(kv_verify_invariants(&cow)) }) {
+                t5_ok = false
+            };
+            if(kv_free_seq(&mut cow, p2).is_err()) { t5_ok = false };
+            if(kv_free_seq(&mut cow, c2).is_err()) { t5_ok = false };
+            if(kv_used_blocks(&cow) != 0u32 or { not(kv_verify_invariants(&cow)) }) { t5_ok = false };,
+        Err(_) => t5_ok = false
+    };
+
+    // 5d. 1,000-sequence randomized continuous-batching stress test (alloc/fork/append/cancel/free)
+    match(kv_allocator_new(&s7, 1u32, 512u32, 64u32, KV_MAX_CTX_TOKENS_32K)) {
+        Ok(mut stress) =>
+            let mut rng = 0x9E3779B97F4A7C15u64;
+            let mut live_ids: Vec<u64> = Vec::new();
+            let mut total_spawned = 0u32;
+            let mut total_oom_handled = 0u32;
+            let mut step = 0u32;
+
+            // Spawn >= 1,000 sequences with interleaved forks, appends, cancellations & completions
+            while({ total_spawned < 1000u32 }) {
+                step = step + 1u32;
+                let r = xorshift64(&mut rng);
+                let action = r % 10u64;
+
+                if(Vec::len(&live_ids) == 0usize or { action < 4u64 and { Vec::len(&live_ids) < 48usize } }) {
+                    // Allocate new sequence OR CoW-fork an existing active sequence
+                    let do_fork = (Vec::len(&live_ids) > 0usize) and { (xorshift64(&mut rng) % 3u64) == 0u64 };
+                    if(do_fork) {
+                        let pick = (xorshift64(&mut rng) as usize) % Vec::len(&live_ids);
+                        let src_id = live_ids[pick];
+                        let src_slot = kv_find_seq_slot(&stress, src_id).unwrap();
+                        let src_toks = stress.sequences[src_slot].num_tokens;
+                        let pfx = if(src_toks > 16u32) {
+                            16u32 + ((xorshift64(&mut rng) % ((src_toks - 15u32) as u64)) as u32)
+                        } else { src_toks };
+                        match(kv_fork_prefix_cow(&mut stress, src_id, pfx)) {
+                            Ok(cid) =>
+                                Vec::push(&mut live_ids, cid);
+                                total_spawned = total_spawned + 1u32,
+                            Err(_) => total_oom_handled = total_oom_handled + 1u32
+                        }
+                    } else {
+                        let init_toks = 16u32 + ((xorshift64(&mut rng) % 240u64) as u32);
+                        match(kv_alloc_seq(&mut stress, init_toks)) {
+                            Ok(sid) =>
+                                Vec::push(&mut live_ids, sid);
+                                total_spawned = total_spawned + 1u32,
+                            Err(_) => total_oom_handled = total_oom_handled + 1u32
+                        }
+                    }
+                } else if(action < 7u64) {
+                    // Append decode tokens to a random active sequence
+                    let pick = (xorshift64(&mut rng) as usize) % Vec::len(&live_ids);
+                    let sid = live_ids[pick];
+                    let delta = 1u32 + ((xorshift64(&mut rng) % 64u64) as u32);
+                    match(kv_append_tokens(&mut stress, sid, delta)) {
+                        Ok(_) => (),
+                        Err(_) => total_oom_handled = total_oom_handled + 1u32
+                    }
+                } else {
+                    // Cancel or complete a random active sequence
+                    let pick = (xorshift64(&mut rng) as usize) % Vec::len(&live_ids);
+                    let sid = live_ids[pick];
+                    if(kv_free_seq(&mut stress, sid).is_err()) { t5_ok = false };
+                    let last = Vec::pop(&mut live_ids).unwrap();
+                    if(pick < Vec::len(&live_ids)) { live_ids[pick] = last };
+                };
+
+                if((step % 250u32) == 0u32) {
+                    if(not(kv_verify_invariants(&stress))) { t5_ok = false };
+                };
+            };
+
+            // Drain all remaining active sequences
+            while({ Vec::len(&live_ids) > 0usize }) {
+                let sid = Vec::pop(&mut live_ids).unwrap();
+                if(kv_free_seq(&mut stress, sid).is_err()) { t5_ok = false };
+            };
+
+            // Assert EXACT 0 leaked blocks!
+            if(kv_used_blocks(&stress) != 0u32
+                or { kv_free_blocks(&stress) != 512u32 }
+                or { stress.active_seqs != 0u32 }
+                or { not(kv_verify_invariants(&stress)) }) {
+                t5_ok = false
+            };
+            println((String::from("  [INFO] 1,000-seq stress: spawned=")
+                + u64_to_decimal_string(total_spawned as u64).as_str()
+                + ", cow_saved=" + u64_to_decimal_string(stress.cow_blocks_saved).as_str()
+                + ", cow_splits=" + u64_to_decimal_string(stress.cow_copies_performed).as_str()
+                + ", oom_guarded=" + u64_to_decimal_string(total_oom_handled as u64).as_str()
+                + ", leaked_blocks=" + u64_to_decimal_string(kv_used_blocks(&stress) as u64).as_str()).as_str()),
+        Err(_) => t5_ok = false
+    };
+
+    if(t5_ok) {
+        println("  [PASS] Test 5: 32,768-token PagedAttention KV allocator + CoW prefix + 1,000-seq stress (0 leaked blocks)");
+        passed = passed + 1u32
+    } else {
+        eprintln("  [FAIL] Test 5: PagedAttention KV allocator / CoW / stress test");
+        failed = failed + 1u32
+    };
+
+    println("========================================================================");
+    if(failed == 0u32) {
+        println((String::from("  [PASS] ALL ") + u64_to_decimal_string(passed as u64).as_str()
+            + " MULTI-MODEL REGISTRY & VRAM/KV SUITES PASSED 100%!").as_str());
+        println("========================================================================");
+        true
+    } else {
+        eprintln((String::from("  [FAIL] ") + u64_to_decimal_string(failed as u64).as_str()
+            + " suite(s) failed (" + u64_to_decimal_string(passed as u64).as_str() + " passed)").as_str());
+        println("========================================================================");
+        false
+    }
+}
