@@ -241,14 +241,8 @@ class TestConstantTimeAnalyzer(unittest.TestCase):
     def test_live_quod_src_scan_runs_cleanly(self) -> None:
         src_dir = AUDIT_DIR.parents[1] / "src"
         findings = act.analyze_directory(src_dir)
-        self.assertGreater(len(findings), 0)
-        # Confirm key real hazards are caught
-        keys = {(f.file, f.function, f.rule_id) for f in findings}
-        self.assertIn(("iroh_crypto.glorious", "x25519", "CT-SECRET-BRANCH"), keys)
-        self.assertIn(("iroh_crypto.glorious", "ed_scalar_mul", "CT-SECRET-BRANCH"), keys)
-        self.assertIn(("iroh_crypto.glorious", "ed25519_verify", "CRYPTO-EDGE-CHECK"), keys)
-        self.assertIn(("ml_kem.glorious", "ml_kem_decaps_internal", "CT-ZEROIZE-ELIDABLE"), keys)
-        self.assertIn(("wallet.glorious", "wallet_zeroize", "CT-ZEROIZE-ELIDABLE"), keys)
+        # All 49 constant-time / zeroization / Ed25519 small-order hazards are remediated -> regression gate = 0!
+        self.assertEqual(len(findings), 0, f"Unexpected constant-time regressions: {findings}")
 
 
 class TestFuzzCorpus(unittest.TestCase):

@@ -126,7 +126,7 @@ def _seeds_quic_frame() -> List[Tuple[str, bytes]]:
 def _seeds_tls13_record() -> List[Tuple[str, bytes]]:
     # Minimal ClientHello skeleton
     ks_ext = _tls_ext(0x0033, struct.pack(">HHH", 36, 0x001D, 32) + b"\x00" * 32)  # low-order all-zero X25519!
-    alpn_ext = _tls_ext(0x0010, struct.pack(">H", 14) + bytes([13]) + b"/quod/gossip/1")
+    alpn_ext = _tls_ext(0x0010, struct.pack(">H", 15) + bytes([14]) + b"/quod/gossip/1")
     tp_ext = _tls_ext(0x0039, _quic_varint(0x01) + _quic_varint(2) + _quic_varint(30000))
     exts = ks_ext + alpn_ext + tp_ext
     ch_body = (

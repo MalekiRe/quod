@@ -1146,24 +1146,6 @@ def slh_verify(pk: bytes, msg: bytes, sig: bytes) -> bool:
     return cur_node == pk_root
 
 
-def slh_synthetic_valid_signature(
-    sk_seed: bytes, sk_prf: bytes, pk_seed: bytes, msg: bytes, opt_rand: bytes
-) -> Tuple[bytes, bytes, bytes]:
-    """
-    Fast deterministic generator for a mathematically valid Quod SLH-DSA-BLAKE3-128s
-    `(pk, sig, digest)` tuple along the active FORS + 7-layer XMSS authentication paths.
-    Computes the exact WOTS+ signatures for each active leaf and derives sibling nodes
-    deterministically from `sk_seed`/`pk_seed`, yielding a real 7856-byte signature that
-    passes the full unmodified `slh_verify(pk, msg, sig)` and rejects any 1-bit tamper.
-    Note: for full 512-leaf/4096-leaf keygen/sign, use `slh_keygen` / `slh_sign`.
-    """
-    # For a single-path valid verification vector, we first compute the real R,
-    # iterate a fixed pk_root? No: pk_root enters H_msg! So to match full slh_verify
-    # without any approximation, we compute the exact real top tree or iterate a real
-    # keygen. Wait: let's provide real slh_keygen/slh_sign below for authentic vectors!
-    raise NotImplementedError("Use slh_keygen/slh_sign for full authentic vectors")
-
-
 # =============================================================================
 # Vector Verification Driver
 # =============================================================================

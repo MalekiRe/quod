@@ -10,14 +10,17 @@
 use std::fs::{read};
 use std::host::{FileRead, FileWrite};
 use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use std::ptr::{ptr_mut, addr_mut};
 use std::vec::{Vec};
 use hash::{
     B3_CHUNK_START, B3_CHUNK_END, B3_ROOT, B3_KEYED_HASH,
     b3_compress, first_8, words8_from_bytes32, bytes32_from_words8,
     b3_hash, b3_keyed, b3_derive_key, bytes32_zero, ct_eq_32, ct_eq_slice,
     os_csprng_16, os_csprng_24, write_file_atomic_0600,
-    zeroize_16, zeroize_32, zeroize_64, zeroize_vec, zeroize_u32_vec
+    zeroize_16, zeroize_32, zeroize_64, zeroize_vec, zeroize_u32_vec,
+    mlock_raw, munlock_raw, mlock_vec, munlock_vec
 };
+use argon2::{argon2id_derive_32};
 use bech32m::{encode_quod_address};
 use mnemonic::{derive_pq_seeds_from_mnemonic};
 use aead::{xchacha20_poly1305_seal, xchacha20_poly1305_open};
@@ -41,10 +44,21 @@ use ledger::{
 
 pub type OutPoint = ledger::OutPoint;
 
-pub const WALLET_FILE_VERSION: u8 = 3u8;
+pub const WALLET_FILE_VERSION: u8 = 4u8;
+pub const WALLET_FILE_VERSION_V3: u8 = 3u8;
 const WALLET_FILE_VERSION_V2: u8 = 2u8;
 pub const WALLET_MAX_LABEL_BYTES: usize = 256usize;
-// v3 memory-hard Balloon-BLAKE3 KDF parameters (262,144 x 32B = 8 MiB sequential + data-dependent mixing)
+// v4 RFC 9106 Argon2id production KDF defaults (64 MiB, t=3, p=1)
+pub const WALLET_KDF_V4_DEFAULT_M_KIB: u32 = 65536u32;
+pub const WALLET_KDF_V4_DEFAULT_T_COST: u32 = 3u32;
+pub const WALLET_KDF_V4_DEFAULT_P_LANES: u32 = 1u32;
+const WALLET_KDF_V4_MIN_M_KIB: u32 = 65536u32;
+const WALLET_KDF_V4_MAX_M_KIB: u32 = 262144u32;
+const WALLET_KDF_V4_MIN_T_COST: u32 = 3u32;
+const WALLET_KDF_V4_MAX_T_COST: u32 = 32u32;
+const WALLET_KDF_V4_MIN_P_LANES: u32 = 1u32;
+const WALLET_KDF_V4_MAX_P_LANES: u32 = 16u32;
+// Legacy v3 memory-hard Balloon-BLAKE3 KDF parameters (read-only compatibility + auto-upgrade on re-save)
 const WALLET_KDF_V3_DEFAULT_BLOCKS: u32 = 262144u32;
 const WALLET_KDF_V3_MIN_BLOCKS: u32     = 65536u32;
 const WALLET_KDF_V3_MAX_BLOCKS: u32     = 1048576u32;
@@ -101,6 +115,7 @@ pub fn wallet_generate(label: &str, network_id: u64, master_seed: &[u8; 32]) -> 
     let mut kem_d = derive_32("glorious-wallet-v1-mlkem768-d", master_seed);
     let mut kem_z = derive_32("glorious-wallet-v1-mlkem768-z", master_seed);
     let kem = ml_kem_keygen_internal(&kem_d, &kem_z);
+    let _ = mlock_vec(&kem.dk);
 
     let ed_seed = derive_32("glorious-wallet-v2-ed25519-seed", master_seed);
     let mut ed_vec = Vec::with_capacity(32);
@@ -149,6 +164,7 @@ pub fn wallet_generate_from_mnemonic(
     let mut kem_d = derive_32("glorious-wallet-v1-mlkem768-d", &seeds.kem_seed);
     let mut kem_z = derive_32("glorious-wallet-v1-mlkem768-z", &seeds.kem_seed);
     let kem = ml_kem_keygen_internal(&kem_d, &kem_z);
+    let _ = mlock_vec(&kem.dk);
 
     let ed_seed = seeds.ed_seed;
     let mut ed_vec = Vec::with_capacity(32);
@@ -188,11 +204,23 @@ pub fn wallet_mlkem_fingerprint(w: &Wallet) -> [u8; 32] {
     b3_hash(Vec::as_slice(&w.kem.ek))
 }
 
-// Explicitly zeroize all secret key material held in memory (`slh.sk`, `ed_seed`, `kem.dk`).
+// Pin all secret key material (`slh.sk`, `ed_seed`, `kem.dk`) in RAM via libc `mlock`.
+// Gracefully tolerates OS RLIMIT_MEMLOCK / EPERM without failing wallet operations.
+pub fn wallet_mlock_secrets(w: &mut Wallet) -> Bool {
+    let ok1 = mlock_raw(addr_mut(ptr_mut(&mut w.slh.sk)), SLH_SK_BYTES);
+    let ok2 = mlock_raw(addr_mut(ptr_mut(&mut w.ed_seed)), 32usize);
+    let ok3 = mlock_vec(&w.kem.dk);
+    ok1 and { ok2 } and { ok3 }
+}
+
+// Explicitly zeroize (via non-elidable `explicit_bzero`) and `munlock` all secret key material in RAM.
 pub fn wallet_zeroize(w: &mut Wallet) {
-    for(0..SLH_SK_BYTES) { i => w.slh.sk[i] = 0u8 };
+    zeroize_64(&mut w.slh.sk);
     zeroize_32(&mut w.ed_seed);
-    zeroize_vec(&mut w.kem.dk)
+    zeroize_vec(&mut w.kem.dk);
+    let _ = munlock_raw(addr_mut(ptr_mut(&mut w.slh.sk)), SLH_SK_BYTES);
+    let _ = munlock_raw(addr_mut(ptr_mut(&mut w.ed_seed)), 32usize);
+    let _ = munlock_vec(&w.kem.dk);
 }
 
 fn wallet_next_opt_rand(w: &mut Wallet, purpose: &str) -> [u8; 16] {
@@ -305,8 +333,9 @@ fn wallet_kdf_derive_v3_balloon(passphrase: &str, salt16: &[u8; 16], n_blocks_u3
             let step1 = first_8(&b3_compress(&p_cv, &m_blk, ctr, 64u32, flags));
             ctr = ctr + 1u64;
 
-            let idx1 = (step1[0] as usize) % n_blocks;
-            let idx2 = (step1[1] as usize) % n_blocks;
+            let mask = n_blocks - 1usize;
+            let idx1 = int_and(step1[0] as usize, mask);
+            let idx2 = int_and(step1[1] as usize, mask);
             let o1 = idx1 * 8usize;
             let o2 = idx2 * 8usize;
             let d_blk: [u32; 16] = [
@@ -338,10 +367,95 @@ fn wallet_kdf_derive_v3_balloon(passphrase: &str, salt16: &[u8; 16], n_blocks_u3
     key
 }
 
+// v4 RFC 9106 Argon2id KDF wrapper (zeroizes salt copy and returns 32-byte AEAD key)
+fn wallet_kdf_derive_v4_argon2id(
+    passphrase: &str,
+    salt16: &[u8; 16],
+    m_kib: u32,
+    t_cost: u32,
+    p_lanes: u32
+) -> Option<[u8; 32]> {
+    let salt_v = Vec::from_array(*salt16);
+    argon2id_derive_32(passphrase.as_bytes(), Vec::as_slice(&salt_v), t_cost, m_kib, p_lanes)
+}
+
+// Serialize encrypted v4 keystore with explicit RFC 9106 Argon2id parameters (for unit tests or custom tuning).
+pub fn wallet_serialize_v4_custom(
+    w: &Wallet,
+    passphrase: &str,
+    m_kib: u32,
+    t_cost: u32,
+    p_lanes: u32
+) -> Vec<u8> {
+    let lb = w.label.as_bytes();
+    if(lb.len() > WALLET_MAX_LABEL_BYTES
+        or { t_cost == 0u32 } or { t_cost > WALLET_KDF_V4_MAX_T_COST }
+        or { p_lanes < WALLET_KDF_V4_MIN_P_LANES } or { p_lanes > WALLET_KDF_V4_MAX_P_LANES }
+        or { m_kib < 8u32 * p_lanes } or { m_kib > WALLET_KDF_V4_MAX_M_KIB }) {
+        return(Vec::new(), @wallet_serialize_v4_custom)
+    };
+    let salt = os_csprng_16();
+    let nonce = os_csprng_24();
+
+    let mut header = Vec::with_capacity(25 + lb.len() + SLH_PK_BYTES + 32 + MLKEM_EK_BYTES + 16 + 12 + 24);
+    // Magic "GWLT"
+    Vec::push(&mut header, 71u8);
+    Vec::push(&mut header, 87u8);
+    Vec::push(&mut header, 76u8);
+    Vec::push(&mut header, 84u8);
+    Vec::push(&mut header, WALLET_FILE_VERSION);
+    push_u64_le_buf(&mut header, w.network_id);
+    push_u64_le_buf(&mut header, w.nonce_counter);
+    push_u32_le_buf(&mut header, lb.len() as u32);
+    for(0..lb.len()) { i => Vec::push(&mut header, lb[i]) };
+    for(0..SLH_PK_BYTES) { i => Vec::push(&mut header, w.slh.pk[i]) };
+    push_bytes32(&mut header, &w.iroh_node_id);
+    for(0..MLKEM_EK_BYTES) { i => Vec::push(&mut header, w.kem.ek[i]) };
+    for(0..16) { i => Vec::push(&mut header, salt[i]) };
+    push_u32_le_buf(&mut header, m_kib);
+    push_u32_le_buf(&mut header, t_cost);
+    push_u32_le_buf(&mut header, p_lanes);
+    for(0..24) { i => Vec::push(&mut header, nonce[i]) };
+
+    let mut plain = Vec::with_capacity(WALLET_SECRET_BYTES);
+    for(0..SLH_SK_BYTES) { i => Vec::push(&mut plain, w.slh.sk[i]) };
+    push_bytes32(&mut plain, &w.ed_seed);
+    for(0..MLKEM_DK_BYTES) { i => Vec::push(&mut plain, w.kem.dk[i]) };
+
+    let mut key = match(wallet_kdf_derive_v4_argon2id(passphrase, &salt, m_kib, t_cost, p_lanes)) {
+        Some(k) => k,
+        None => {
+            zeroize_vec(&mut plain);
+            return(Vec::new(), @wallet_serialize_v4_custom)
+        }
+    };
+    let boxed = xchacha20_poly1305_seal(&key, &nonce, Vec::as_slice(&header), Vec::as_slice(&plain));
+    zeroize_32(&mut key);
+    zeroize_vec(&mut plain);
+
+    let mut out = Vec::with_capacity(Vec::len(&header) + Vec::len(&boxed.ciphertext) + 16);
+    for(0..Vec::len(&header)) { i => Vec::push(&mut out, header[i]) };
+    for(0..Vec::len(&boxed.ciphertext)) { i => Vec::push(&mut out, boxed.ciphertext[i]) };
+    for(0..16) { i => Vec::push(&mut out, boxed.tag[i]) };
+    out
+}
+
+// Production v4 keystore serializer (RFC 9106 Argon2id: 64 MiB, t=3, p=1 + XChaCha20-Poly1305)
 pub fn wallet_serialize(w: &Wallet, passphrase: &str) -> Vec<u8> {
+    wallet_serialize_v4_custom(
+        w,
+        passphrase,
+        WALLET_KDF_V4_DEFAULT_M_KIB,
+        WALLET_KDF_V4_DEFAULT_T_COST,
+        WALLET_KDF_V4_DEFAULT_P_LANES
+    )
+}
+
+// Legacy v3 Balloon-BLAKE3 serializer (retained strictly for backward-compat / migration tests)
+pub fn wallet_serialize_v3_legacy(w: &Wallet, passphrase: &str) -> Vec<u8> {
     let lb = w.label.as_bytes();
     if(lb.len() > WALLET_MAX_LABEL_BYTES) {
-        return(Vec::new(), @wallet_serialize)
+        return(Vec::new(), @wallet_serialize_v3_legacy)
     };
     let salt = os_csprng_16();
     let nonce = os_csprng_24();
@@ -349,12 +463,11 @@ pub fn wallet_serialize(w: &Wallet, passphrase: &str) -> Vec<u8> {
     let rounds = WALLET_KDF_V3_DEFAULT_ROUNDS;
 
     let mut header = Vec::with_capacity(25 + lb.len() + SLH_PK_BYTES + 32 + MLKEM_EK_BYTES + 16 + 8 + 24);
-    // Magic "GWLT"
     Vec::push(&mut header, 71u8);
     Vec::push(&mut header, 87u8);
     Vec::push(&mut header, 76u8);
     Vec::push(&mut header, 84u8);
-    Vec::push(&mut header, WALLET_FILE_VERSION);
+    Vec::push(&mut header, WALLET_FILE_VERSION_V3);
     push_u64_le_buf(&mut header, w.network_id);
     push_u64_le_buf(&mut header, w.nonce_counter);
     push_u32_le_buf(&mut header, lb.len() as u32);
@@ -384,24 +497,35 @@ pub fn wallet_serialize(w: &Wallet, passphrase: &str) -> Vec<u8> {
     out
 }
 
-pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
+pub fn wallet_deserialize_with_min_kdf(
+    blob: &Vec<u8>,
+    passphrase: &str,
+    min_v4_m_kib: u32,
+    min_v4_t_cost: u32
+) -> Option<Wallet> {
     let total = Vec::len(blob);
     if(total < 32usize) {
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
     if(blob[0] != 71u8 or { blob[1] != 87u8 } or { blob[2] != 76u8 } or { blob[3] != 84u8 }) {
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
     let ver = blob[4];
-    if(ver != WALLET_FILE_VERSION and { ver != WALLET_FILE_VERSION_V2 }) {
-        return(None, @wallet_deserialize)
+    if(ver != WALLET_FILE_VERSION and { ver != WALLET_FILE_VERSION_V3 } and { ver != WALLET_FILE_VERSION_V2 }) {
+        return(None, @wallet_deserialize_with_min_kdf)
     };
 
-    let kdf_meta_len = if(ver == WALLET_FILE_VERSION) { 8usize } else { 4usize };
+    let kdf_meta_len = if(ver == WALLET_FILE_VERSION) {
+        12usize
+    } else if(ver == WALLET_FILE_VERSION_V3) {
+        8usize
+    } else {
+        4usize
+    };
     let fixed_hdr = 25 + SLH_PK_BYTES + 32 + MLKEM_EK_BYTES + 16 + kdf_meta_len + 24;
     let min_len = fixed_hdr + WALLET_SECRET_BYTES + 16;
     if(total < min_len) {
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
 
     let network_id = read_u64_le_buf(blob, 5);
@@ -409,7 +533,7 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
     let llen = read_u32_le_buf(blob, 21) as usize;
     let hdr_len = fixed_hdr + llen;
     if(llen > WALLET_MAX_LABEL_BYTES or { hdr_len + WALLET_SECRET_BYTES + 16 != total }) {
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
 
     let mut cur = 25usize;
@@ -417,7 +541,7 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
     for(0..llen) { i => Vec::push(&mut lbytes, blob[cur + i]) };
     let label = match(String::from_utf8(lbytes)) {
         Ok(s) => s,
-        Err(_) => return(None, @wallet_deserialize)
+        Err(_) => return(None, @wallet_deserialize_with_min_kdf)
     };
     cur = cur + llen;
 
@@ -434,23 +558,40 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
     for(0..16) { i => salt[i] = blob[cur + i] };
     cur = cur + 16;
 
+    let mut v4_m_kib = 0u32;
+    let mut v4_t_cost = 0u32;
+    let mut v4_p_lanes = 0u32;
     let mut kdf_blocks = 0u32;
     let mut kdf_rounds = 0u32;
     let mut kdf_iters = 0u32;
     if(ver == WALLET_FILE_VERSION) {
+        v4_m_kib = read_u32_le_buf(blob, cur);
+        cur = cur + 4;
+        v4_t_cost = read_u32_le_buf(blob, cur);
+        cur = cur + 4;
+        v4_p_lanes = read_u32_le_buf(blob, cur);
+        cur = cur + 4;
+        if(v4_m_kib < min_v4_m_kib or { v4_m_kib > WALLET_KDF_V4_MAX_M_KIB }
+            or { v4_t_cost < min_v4_t_cost } or { v4_t_cost > WALLET_KDF_V4_MAX_T_COST }
+            or { v4_p_lanes < WALLET_KDF_V4_MIN_P_LANES } or { v4_p_lanes > WALLET_KDF_V4_MAX_P_LANES }
+            or { v4_m_kib < 8u32 * v4_p_lanes }) {
+            return(None, @wallet_deserialize_with_min_kdf)
+        };
+    } else if(ver == WALLET_FILE_VERSION_V3) {
         kdf_blocks = read_u32_le_buf(blob, cur);
         cur = cur + 4;
         kdf_rounds = read_u32_le_buf(blob, cur);
         cur = cur + 4;
         if(kdf_blocks < WALLET_KDF_V3_MIN_BLOCKS or { kdf_blocks > WALLET_KDF_V3_MAX_BLOCKS }
+            or { int_and(kdf_blocks, kdf_blocks - 1u32) != 0u32 }
             or { kdf_rounds < WALLET_KDF_V3_MIN_ROUNDS } or { kdf_rounds > WALLET_KDF_V3_MAX_ROUNDS }) {
-            return(None, @wallet_deserialize)
+            return(None, @wallet_deserialize_with_min_kdf)
         };
     } else {
         kdf_iters = read_u32_le_buf(blob, cur);
         cur = cur + 4;
         if(kdf_iters < WALLET_KDF_MIN_ITERS or { kdf_iters > WALLET_KDF_MAX_ITERS }) {
-            return(None, @wallet_deserialize)
+            return(None, @wallet_deserialize_with_min_kdf)
         };
     };
 
@@ -467,6 +608,11 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
     for(0..16) { i => tag[i] = blob[cur + i] };
 
     let mut key = if(ver == WALLET_FILE_VERSION) {
+        match(wallet_kdf_derive_v4_argon2id(passphrase, &salt, v4_m_kib, v4_t_cost, v4_p_lanes)) {
+            Some(k) => k,
+            None => return(None, @wallet_deserialize_with_min_kdf)
+        }
+    } else if(ver == WALLET_FILE_VERSION_V3) {
         wallet_kdf_derive_v3_balloon(passphrase, &salt, kdf_blocks, kdf_rounds)
     } else {
         wallet_kdf_derive_v2(passphrase, &salt, kdf_iters)
@@ -475,11 +621,11 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
     zeroize_32(&mut key);
     let mut plain = match(plain_opt) {
         Some(p) => p,
-        None => return(None, @wallet_deserialize)
+        None => return(None, @wallet_deserialize_with_min_kdf)
     };
     if(Vec::len(&plain) != WALLET_SECRET_BYTES) {
         zeroize_vec(&mut plain);
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
 
     let mut slh_sk: [u8; 64] = [0u8; 64];
@@ -495,7 +641,7 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
         zeroize_64(&mut slh_sk);
         zeroize_32(&mut ed_seed);
         zeroize_vec(&mut kem_dk);
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
     // Verify kem_ek == kem_dk[1152..2336] in constant time
     let mut dk_emb_ek = Vec::with_capacity(MLKEM_EK_BYTES);
@@ -504,7 +650,7 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
         zeroize_64(&mut slh_sk);
         zeroize_32(&mut ed_seed);
         zeroize_vec(&mut kem_dk);
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
     // Verify slh_pk == slh_sk[32..64] in constant time
     let mut slh_pk_v = Vec::with_capacity(32);
@@ -517,7 +663,7 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
         zeroize_64(&mut slh_sk);
         zeroize_32(&mut ed_seed);
         zeroize_vec(&mut kem_dk);
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
     // Verify ed25519_public(ed_seed) == iroh_node_id in constant time
     let mut ed_vec = Vec::with_capacity(32);
@@ -530,8 +676,10 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
         zeroize_64(&mut slh_sk);
         zeroize_32(&mut ed_seed);
         zeroize_vec(&mut kem_dk);
-        return(None, @wallet_deserialize)
+        return(None, @wallet_deserialize_with_min_kdf)
     };
+
+    let _ = mlock_vec(&kem_dk);
 
     Some(Wallet {
         label: label,
@@ -542,6 +690,31 @@ pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
         iroh_node_id: iroh_node_id,
         nonce_counter: nonce_counter,
     })
+}
+
+pub fn wallet_deserialize(blob: &Vec<u8>, passphrase: &str) -> Option<Wallet> {
+    wallet_deserialize_with_min_kdf(blob, passphrase, WALLET_KDF_V4_MIN_M_KIB, WALLET_KDF_V4_MIN_T_COST)
+}
+
+pub fn wallet_load_and_upgrade(path: &str, passphrase: &str) -> Option<Wallet> / {FileRead, FileWrite} {
+    if(passphrase.len() == 0usize) {
+        return(None, @wallet_load_and_upgrade)
+    };
+    match(read(path)) {
+        Err(_) => None,
+        Ok(bytes) => {
+            let ver = if(Vec::len(&bytes) >= 5usize) { bytes[4] } else { 0u8 };
+            match(wallet_deserialize(&bytes, passphrase)) {
+                None => None,
+                Some(w) => {
+                    if(ver < WALLET_FILE_VERSION) {
+                        let _ = wallet_save(path, &w, passphrase);
+                    } else { () };
+                    Some(w)
+                }
+            }
+        }
+    }
 }
 
 pub fn wallet_save(path: &str, w: &Wallet, passphrase: &str) -> Bool / {FileWrite} {
