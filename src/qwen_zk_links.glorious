@@ -76,6 +76,10 @@ use crate::weight_pcs::{
     gpu_lmhead_q10_matvec_all, gpu_lmhead_q10_fold_rows,
     eval_public_lm_head_mle_cpu, verify_qwen_lmhead_weight_pcs_cpu,
 };
+use crate::qwen_engine::{
+    build_ocp_e4m3_f32_lut, qwen_det_build_fp8_quant_luts,
+    qwen_det_round_div_i64, qwen_det_floor_div_i64,
+};
 
 #[link(name = "m")]
 extern "C" {
@@ -158,9 +162,15 @@ pub fn qzk_derive_fp8_mask_pair(
     e4m3_lut_packed: &Vec<u32>,
 ) -> (Vec<u32>, Vec<u32>, Vec<i32>) {
     let (_, t_raw, t_dec) = unpack_e4m3_lut_pairs(e4m3_lut_packed);
-    let mut valid_idx: Vec<usize> = Vec::with_capacity(256);
+    // Restrict mask codes to valid non-NaN E4M3FN bytes with `|d| >= 32` so EVERY coordinate
+    // has FP8-quantization preimage width >= 4 (up to 160), giving >= 2 bits/coord of independent
+    // entropy for `rho_z - rho_out` (zero mask cancellation in 2D FP8 quantization LogUps!).
+    let mut valid_idx: Vec<usize> = Vec::with_capacity(96);
     for(0..256) { b =>
-        if(b != 0x7Fusize and { b != 0xFFusize }) { Vec::push(&mut valid_idx, b) };
+        if(b != 0x7Fusize and { b != 0xFFusize }) {
+            let d_s = bb_to_i64_signed(t_dec[b]);
+            if(d_s >= 32i64 or { d_s <= -32i64 }) { Vec::push(&mut valid_idx, b) };
+        };
     };
     let nv = valid_idx.len();
     let rnd = qzk_derive_mask_bb(x_seed256, "QZK-FP8-RHO-V6:", k_pad);
@@ -176,6 +186,45 @@ pub fn qzk_derive_fp8_mask_pair(
         Vec::push(&mut rho_xd_i32, bb_to_i64_signed(xd) as i32)
     };
     (rho_xr, rho_xd, rho_xd_i32)
+}
+
+// Independently sample `rho_z[i]` uniformly from `{z in [-1024..1023] : FP8_QUANT_LUT(z) == rho_out_bb[i]}`!
+// Eliminates exact `rho_z == rho_out` mask cancellation in `ev_a_z - ev_b_z` across all 2D FP8 quant LogUps!
+pub fn qzk_derive_fp8_preimage_mask(
+    seed256: &Digest256,
+    tag: &str,
+    rho_out_bb: &Vec<u32>,
+) -> Vec<u32> {
+    let (ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
+    // Map shifted `d + 1024 in [0..2048)` -> `(start_idx, count)` in monotone `tb_fp8`!
+    let mut pre_start = Vec::filled(2048usize, 0usize);
+    let mut pre_count = Vec::filled(2048usize, 0usize);
+    for(0..2048usize) { idx =>
+        let ds = (bb_to_i64_signed(tb_fp8[idx]) + 1024i64) as usize;
+        if(ds < 2048usize) {
+            if(pre_count[ds] == 0usize) { pre_start[ds] = idx };
+            pre_count[ds] = pre_count[ds] + 1usize
+        };
+    };
+    let n = rho_out_bb.len();
+    let rnd = qzk_derive_mask_bb(seed256, tag, n);
+    let mut rho_z = Vec::with_capacity(n);
+    for(0..n) { i =>
+        let ds_i = bb_to_i64_signed(rho_out_bb[i]) + 1024i64;
+        if(ds_i >= 0i64 and { ds_i < 2048i64 }) {
+            let ds = ds_i as usize;
+            let cnt = pre_count[ds];
+            if(cnt > 0usize) {
+                let off = (rnd[i] as usize) % cnt;
+                Vec::push(&mut rho_z, ta_fp8[pre_start[ds] + off])
+            } else {
+                Vec::push(&mut rho_z, rho_out_bb[i])
+            }
+        } else {
+            Vec::push(&mut rho_z, rho_out_bb[i])
+        }
+    };
+    rho_z
 }
 
 pub fn qzk_concat_masked_bb(v: &Vec<u32>, rho: &Vec<u32>) -> Vec<u32> {
@@ -1308,6 +1357,155 @@ pub fn qzk_build_exp_q4_table() -> (Vec<u32>, Vec<u32>) {
 //    100% MASKED: ALL secret openings occur strictly at `lam != 0`!
 // ============================================================================
 
+// Exact 2048-entry deterministic nearest-FP8 quantization LUT (`z in [-1024..+1023] -> nearest_e4m3_dec(z)`)
+pub fn qzk_build_fp8_quant_table() -> (Vec<u32>, Vec<u32>) {
+    let full_lut = build_ocp_e4m3_f32_lut();
+    let mut pos_lut = Vec::with_capacity(127);
+    for(0usize..127usize) { i => Vec::push(&mut pos_lut, full_lut[i]) };
+    let (_, decs) = qwen_det_build_fp8_quant_luts(&pos_lut);
+    let mut ta = Vec::with_capacity(2048);
+    let mut tb = Vec::with_capacity(2048);
+    for(0..2048usize) { idx =>
+        let z = (idx as i32) - 1024i32;
+        Vec::push(&mut ta, bb_from_i32(z));
+        Vec::push(&mut tb, bb_from_i32(decs[idx]))
+    };
+    (ta, tb)
+}
+
+// Tight zero-slack 2-limb error range tables for `err in [-eb_i, +eb_i]` (`e_shift = err + eb_i = 1024*e_hi + e_lo`)!
+//   When `2*eb_i < 1024`, `e_hi_max == 0` and `e_lo_max == 2*eb_i` (EXACT ±eb_i with ZERO limb slack!).
+pub fn qzk_tight_err_tables(eb_i: i64) -> (Vec<u32>, Vec<u32>) {
+    let two_eb = if(eb_i > 0i64) { 2i64 * eb_i } else { 0i64 };
+    let e_hi_max_raw = (two_eb / 1024i64) as usize;
+    let e_hi_max = if(e_hi_max_raw > 2047usize) { 2047usize } else { e_hi_max_raw };
+    let e_lo_max = if(e_hi_max == 0usize) {
+        if(two_eb > 1023i64) { 1023usize } else { two_eb as usize }
+    } else { 1023usize };
+    let tbl_elo = qzk_build_u_range_tbl(10usize, e_lo_max);
+    let tbl_ehi = qzk_build_u_range_tbl(11usize, e_hi_max);
+    (tbl_elo, tbl_ehi)
+}
+
+// Fast Montgomery batch-inversion CPU helper for 2D MaskedLogUp2 (zero extra GPU kernel / md_funcs dependency!)
+fn compute_pair_hw_dw_cpu(a_m: &Vec<u32>, b_m: &Vec<u32>, beta: BB4, gamma: BB4) -> (Vec<BB4>, Vec<BB4>) {
+    let n = a_m.len();
+    let mut dw = Vec::with_capacity(n);
+    let mut pref = Vec::with_capacity(n);
+    let mut acc = bb4_one();
+    for(0..n) { i =>
+        let comb = bb4_add(bb4_from_bb(a_m[i]), bb4_scale(beta, b_m[i]));
+        let d = bb4_sub(gamma, comb);
+        Vec::push(&mut dw, d);
+        Vec::push(&mut pref, acc);
+        acc = bb4_mul(acc, d)
+    };
+    let mut inv_acc = bb4_inv(acc);
+    let mut hw = Vec::filled(n, bb4_zero());
+    for(0..n) { rev =>
+        let i = n - 1usize - rev;
+        hw[i] = bb4_mul(inv_acc, pref[i]);
+        inv_acc = bb4_mul(inv_acc, dw[i])
+    };
+    (hw, dw)
+}
+
+pub fn prove_masked_logup2_cpu_hw_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    a_m: &Vec<u32>,
+    a_seed: &Digest256,
+    b_m: &Vec<u32>,
+    b_seed: &Digest256,
+    t_a: &Vec<u32>,
+    t_b: &Vec<u32>,
+    log_n: usize,
+    log_t: usize,
+    q_queries: usize,
+    tr: &mut Transcript31,
+) -> MaskedLogUp2Proof / {Console, Process} {
+    let log_n_zk = log_n + 1usize;
+    let m_bb = count_fp8_pair_multiplicities(a_m, b_m, t_a, t_b);
+
+    let mut ap: Vec<Vec<u32>> = Vec::with_capacity(1); Vec::push(&mut ap, a_m.clone());
+    let (cm_a, _) = bb31_pcs_batch_commit_bb_with_seed(ctx, pcs_funcs, &ap, &Vec::from_array([log_n_zk]), a_seed, 0u64);
+    let root_a = cm_a.root;
+
+    let mut bp: Vec<Vec<u32>> = Vec::with_capacity(1); Vec::push(&mut bp, b_m.clone());
+    let (cm_b, _) = bb31_pcs_batch_commit_bb_with_seed(ctx, pcs_funcs, &bp, &Vec::from_array([log_n_zk]), b_seed, 0u64);
+    let root_b = cm_b.root;
+
+    let mut mp: Vec<Vec<u32>> = Vec::with_capacity(1); Vec::push(&mut mp, m_bb.clone());
+    let (cm_m, _) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, &mp, &Vec::from_array([log_t]), os_csprng_u64());
+    let root_m = cm_m.root;
+
+    let ta_d = blake3_u32_vec("MLU2_TA", t_a);
+    let tb_d = blake3_u32_vec("MLU2_TB", t_b);
+    tr.absorb_u64("mlu2_ln", log_n as u64);
+    tr.absorb_u64("mlu2_lt", log_t as u64);
+    tr.absorb_digest("mlu2_ta", &ta_d);
+    tr.absorb_digest("mlu2_tb", &tb_d);
+    tr.absorb_digest("mlu2_ra", &root_a);
+    tr.absorb_digest("mlu2_rb", &root_b);
+    tr.absorb_digest("mlu2_rm", &root_m);
+
+    let beta = tr.squeeze_bb4("mlu2_b");
+    let gamma = tr.squeeze_bb4("mlu2_g");
+    let (hw_vec, dw_vec) = compute_pair_hw_dw_cpu(a_m, b_m, beta, gamma);
+    let (ht_vec, dt_vec, mt_vec) = compute_fp8_logup_table_beta_vecs(t_a, t_b, &m_bb, beta, gamma);
+
+    let mut r2p: Vec<Vec<BB4>> = Vec::with_capacity(2);
+    Vec::push(&mut r2p, hw_vec.clone()); Vec::push(&mut r2p, ht_vec.clone());
+    let (cm_r2, lay_r2) = bb31_pcs_batch_commit_bb4(ctx, pcs_funcs, &r2p, &Vec::from_array([log_n_zk, log_t]), os_csprng_u64());
+    let root_r2 = cm_r2.root;
+    tr.absorb_digest("mlu2_r2", &root_r2);
+
+    let aw = tr.squeeze_bb4_vec("mlu2_aw", log_n_zk);
+    let at = tr.squeeze_bb4_vec("mlu2_at", log_t);
+    let empty_m: Vec<BB4> = Vec::new();
+    let (zc_w, r_w) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &aw, &hw_vec, &dw_vec, &empty_m, true, log_n_zk, tr);
+    let (zc_t, r_t) = bb4_sc3_zcheck_prove_fast(ctx, pcs_funcs, fm_funcs, &at, &ht_vec, &dt_vec, &mt_vec, false, log_t, tr);
+    let hw_half = eval_half_sum_pub(&hw_vec, log_n_zk);
+    let ht_half = eval_half_sum_pub(&ht_vec, log_t);
+    let a_eval = bb4_mle_eval_bb(a_m, &r_w);
+    let b_eval = bb4_mle_eval_bb(b_m, &r_w);
+    tr.absorb_bb4("mlu2_hwh", hw_half); tr.absorb_bb4("mlu2_hth", ht_half);
+    tr.absorb_bb4("mlu2_ae", a_eval); tr.absorb_bb4("mlu2_be", b_eval);
+
+    let mut pts_a: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pts_a, r_w.clone());
+    let mut pts_b: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pts_b, r_w.clone());
+    let mut pts_m: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pts_m, r_t.clone());
+    let half_w = Vec::filled(log_n_zk, bb4_from_bb(BB_INV2));
+    let half_t = Vec::filled(log_t, bb4_from_bb(BB_INV2));
+    let mut pts_r2: Vec<Vec<BB4>> = Vec::with_capacity(4);
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &r_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 0, &half_w));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &r_t));
+    Vec::push(&mut pts_r2, bb4_map_batch_slot_point(&lay_r2, 1, &half_t));
+
+    let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(4);
+    Vec::push(&mut comms, cm_a); Vec::push(&mut comms, cm_b); Vec::push(&mut comms, cm_m); Vec::push(&mut comms, cm_r2);
+    let mut all_pts: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(4);
+    Vec::push(&mut all_pts, pts_a); Vec::push(&mut all_pts, pts_b); Vec::push(&mut all_pts, pts_m); Vec::push(&mut all_pts, pts_r2);
+    let mut all_evs: Vec<Vec<BB4>> = Vec::with_capacity(4);
+    Vec::push(&mut all_evs, Vec::from_array([a_eval]));
+    Vec::push(&mut all_evs, Vec::from_array([b_eval]));
+    Vec::push(&mut all_evs, Vec::from_array([zc_t.final_m]));
+    Vec::push(&mut all_evs, Vec::from_array([zc_w.final_h, hw_half, zc_t.final_h, ht_half]));
+
+    let batch_open = bb31_pcs_batch_open(ctx, pcs_funcs, &comms, &all_pts, &all_evs, q_queries, tr);
+    while({ comms.len() > 0 }) { let c = Vec::pop(&mut comms); match(c) { Some(cm) => bb4_basefold_free(cm), None => () } };
+
+    MaskedLogUp2Proof {
+        log_n: log_n, log_t: log_t,
+        root_a: root_a, root_b: root_b, root_m: root_m, root_r2: root_r2,
+        zc_w: zc_w, zc_t: zc_t,
+        hw_half: hw_half, ht_half: ht_half, a_eval: a_eval, b_eval: b_eval,
+        batch_open: batch_open,
+    }
+}
+
 pub fn qzk_compute_affine_params(
     w_scale_f32: &Vec<f32>,
     bias_f32_opt: Option<&Vec<f32>>,
@@ -1339,11 +1537,10 @@ pub fn qzk_compute_affine_params(
     let q_div_f = if(s_ref > 1e-12f32) { 448.0f32 / s_ref } else { q_div_max as f32 };
     let q_div_i = qzk_clamp_i64(qzk_round_f32_i64(q_div_f), 1i64, q_div_max);
     let q_div = q_div_i as u32;
-    // Physical float tolerance (~±0.5 f32 across Q4, Q6, Q10) + tight `y_lo`/`mult_q` rounding pad.
-    let tol_lsbs = qzk_clamp_i64(qzk_round_f32_i64(0.5f32 * out_q_scale), 6i64, 512i64);
-    let extra_pad = qzk_clamp_i64(q_div_i * 16i64 + 1024i64, 1024i64, 4096i64);
-    let raw_eb = (q_div_i * tol_lsbs) + extra_pad;
-    let err_bound = qzk_clamp_i64(raw_eb, 1024i64, 1047552i64) as u32;
+    // Tight deterministic integer tolerance: STRICT <= 2 LSBs (`|err| <= 2 * q_div`, ZERO loose ±512 / +4096 slack!)
+    // Exact deterministic engine achieves |err| <= q_div / 2 <= 0.5 LSB on every layer!
+    let raw_eb = if(2i64 * q_div_i > 2i64) { 2i64 * q_div_i - 1i64 } else { 2i64 };
+    let err_bound = qzk_clamp_i64(raw_eb, 2i64, 6143i64) as u32;
 
     let mut mult_q = Vec::filled(m_pad, 0u32);
     let mut bias_q = Vec::filled(m_pad, 0u32);
@@ -1418,7 +1615,7 @@ pub fn masked_affine_scale_proof_bytes(p: &MaskedAffineScaleLinkProof) -> usize 
         + bb4_batch_proof_bytes(&p.batch_open)
 }
 
-fn qzk_affine_delta_spec(out_q_scale: f32, q_div: u32) -> (u32, usize, usize, i64) {
+pub fn qzk_affine_delta_spec(out_q_scale: f32, q_div: u32) -> (u32, usize, usize, i64) {
     if(out_q_scale >= 512.0f32) {
         if(q_div <= 28u32) { (4096u32, 12usize, 13usize, 16777216i64) }
         else if(q_div <= 112u32) { (4096u32, 12usize, 11usize, 4194304i64) }
@@ -1463,9 +1660,7 @@ pub fn prove_masked_affine_scale_gpu(
     let d_base_i = d_base as i64;
     let tbl_dlo  = qzk_build_u_range_tbl(log_dlo, (d_base as usize) - 1usize);
     let tbl_dhi  = qzk_build_signed_range_tbl(log_dhi);
-    let e_hi_max = (((2i64 * eb_i) / 1024i64) + 1i64) as usize;
-    let e_hi_max_c = if(e_hi_max > 2047usize) { 2047usize } else { e_hi_max };
-    let tbl_ehi  = qzk_build_u_range_tbl(11usize, e_hi_max_c);
+    let (tbl_elo, tbl_ehi) = qzk_tight_err_tables(eb_i);
 
     let mut y_hi = Vec::filled(m_pad, 0u32);
     let mut y_lo = Vec::filled(m_pad, 0u32);
@@ -1527,7 +1722,7 @@ pub fn prove_masked_affine_scale_gpu(
     let rho_dhi = qzk_derive_mask_from_table(&s_dhi, "QZK-AFF-DHI:", m_pad, &tbl_dhi);
     let rho_dlo = qzk_derive_mask_from_table(&s_dlo, "QZK-AFF-DLO:", m_pad, &tbl_dlo);
     let rho_ehi = qzk_derive_mask_from_table(&s_ehi, "QZK-AFF-EHI:", m_pad, &tbl_ehi);
-    let rho_elo = qzk_derive_mask_from_table(&s_elo, "QZK-AFF-ELO:", m_pad, &tbl_1024);
+    let rho_elo = qzk_derive_mask_from_table(&s_elo, "QZK-AFF-ELO:", m_pad, &tbl_elo);
 
     // Mask correction polynomials (depend ONLY on random masks `rho_*`, ZERO secret leakage!)
     let c983040 = 983040u32;
@@ -1611,7 +1806,7 @@ pub fn prove_masked_affine_scale_gpu(
     let lu_u_hi = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &uhi_m, &s_uhi, &tbl_uhi,  log_m, 11usize, q_queries, tr);
     let lu_d_lo = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &dlo_m, &s_dlo, &tbl_dlo,  log_m, log_dlo, q_queries, tr);
     let lu_d_hi = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &dhi_m, &s_dhi, &tbl_dhi,  log_m, log_dhi, q_queries, tr);
-    let lu_e_lo = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &elo_m, &s_elo, &tbl_1024, log_m, 10usize, q_queries, tr);
+    let lu_e_lo = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &elo_m, &s_elo, &tbl_elo,  log_m, 10usize, q_queries, tr);
     let lu_e_hi = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &ehi_m, &s_ehi, &tbl_ehi,  log_m, 11usize, q_queries, tr);
 
     // Squeeze fresh nonzero `lam` + linear decomposition point `r_dec`
@@ -1778,9 +1973,7 @@ pub fn verify_masked_affine_scale_cpu(
     let tbl_uhi  = qzk_build_u_range_tbl(11usize, 1919usize);
     let tbl_dlo  = qzk_build_u_range_tbl(log_dlo, (d_base as usize) - 1usize);
     let tbl_dhi  = qzk_build_signed_range_tbl(log_dhi);
-    let e_hi_max = (((2i64 * eb_i) / 1024i64) + 1i64) as usize;
-    let e_hi_max_c = if(e_hi_max > 2047usize) { 2047usize } else { e_hi_max };
-    let tbl_ehi  = qzk_build_u_range_tbl(11usize, e_hi_max_c);
+    let (tbl_elo, tbl_ehi) = qzk_tight_err_tables(eb_i);
     let lay_mdec = bb4_compute_batch_layout(&Vec::from_array([log_m, log_m, log_m]));
 
     let mq_dig = blake3_u32_vec("AFF_MQ", &mult_q);
@@ -1811,7 +2004,7 @@ pub fn verify_masked_affine_scale_cpu(
     if(not(verify_masked_logup1_cpu(&proof.root_u_hi, &tbl_uhi,  log_m, 11usize, q_queries, &proof.lu_u_hi, tr))) { return(false, @verify_masked_affine_scale_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_d_lo, &tbl_dlo,  log_m, log_dlo, q_queries, &proof.lu_d_lo, tr))) { return(false, @verify_masked_affine_scale_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_d_hi, &tbl_dhi,  log_m, log_dhi, q_queries, &proof.lu_d_hi, tr))) { return(false, @verify_masked_affine_scale_cpu) };
-    if(not(verify_masked_logup1_cpu(&proof.root_e_lo, &tbl_1024, log_m, 10usize, q_queries, &proof.lu_e_lo, tr))) { return(false, @verify_masked_affine_scale_cpu) };
+    if(not(verify_masked_logup1_cpu(&proof.root_e_lo, &tbl_elo,  log_m, 10usize, q_queries, &proof.lu_e_lo, tr))) { return(false, @verify_masked_affine_scale_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_e_hi, &tbl_ehi,  log_m, 11usize, q_queries, &proof.lu_e_hi, tr))) { return(false, @verify_masked_affine_scale_cpu) };
 
     let lam = qzk_squeeze_nonzero_lam(tr, "aff_lam");
@@ -1990,11 +2183,11 @@ pub fn qzk_rmsnorm_coeff_params(
         c_hi[i] = bb_from_i32(vhi as i32);
         c_lo[i] = bb_from_i32(vlo as i32)
     };
-    // Tight physical tolerance: FP8 max half-ULP=32 (+inv_rms slack -> ±64 in `x_dec`, `64*16000 + 4096 = 1,028,096 <= eb_max`);
-    // Final-Norm Q10: ±48 LSBs (`±0.047` f32) + 4096 coeff rounding pad (`0.5*(|h_hi|+|h_lo|) <= 4096`)
-    // + `c_lo_abs_max` (exact ±1 Q10 input LSB propagation on Layer-0 tiny token embeddings; <= 33 on Layers 1..27!).
-    let tol_out = if(is_fp8_target) { 64i64 } else { 48i64 };
-    let eb_i = qzk_clamp_i64(tol_out * q_rn_i + 4096i64 + c_lo_abs_max, 4096i64, 1047552i64);
+    // Tight deterministic integer tolerance: STRICT <= 2 LSBs (`|err| <= 2 * q_rn`, ZERO ±64/±48/+4096/+c_lo slack!)
+    // For `is_fp8_target == true`, exact nearest-FP8 quantization `(z_pre -> out_bb)` is proved via 2048-entry LogUp2!
+    let _unused_clo = c_lo_abs_max;
+    let raw_eb = if(2i64 * q_rn_i > 2i64) { 2i64 * q_rn_i - 1i64 } else { 2i64 };
+    let eb_i = qzk_clamp_i64(raw_eb, 2i64, 31999i64);
     let err_bound = eb_i as u32;
     (c_hi, c_lo, q_rn, err_bound)
 }
@@ -2005,9 +2198,10 @@ pub struct MaskedRmsNormQuantV6Proof {
     pub inv_rms_q: u32,
     pub root_h: Digest256,
     pub root_out: Digest256,
+    pub root_z_pre_opt: Option<Digest256>, // Some(root_z_pre) when `is_fp8_target == true` (exact pre-FP8 integer!)
     pub root_h_hi: Digest256,
     pub root_h_lo: Digest256,
-    pub root_o_hi: Digest256, // 2-limb range proof on `out` (blocks BabyBear wraparound on `h_norm` & FP8!)
+    pub root_o_hi: Digest256, // 2-limb range proof on `z_pre` / `out` (blocks BabyBear wraparound!)
     pub root_o_lo: Digest256,
     pub root_e_hi: Digest256,
     pub root_e_lo: Digest256,
@@ -2020,6 +2214,7 @@ pub struct MaskedRmsNormQuantV6Proof {
     pub lu_e_lo: MaskedLogUp1Proof,
     pub lu_e_hi: MaskedLogUp1Proof,
     pub lu_bytes: MaskedLogUp1Proof,
+    pub lu_fp8_opt: Option<MaskedLogUp2Proof>, // Some(lu_fp8) when `is_fp8_target == true` (exact 2048-entry nearest-FP8 LUT!)
     // Linear decomposition checks at `(r_dec, lam)`
     pub ev_h_dec: BB4,
     pub ev_hhi_dec: BB4,
@@ -2052,7 +2247,11 @@ pub struct MaskedRmsNormQuantV6Proof {
 }
 
 pub fn masked_rmsnorm_v6_proof_bytes(p: &MaskedRmsNormQuantV6Proof) -> usize {
-    10 * 32 + 25 * 16
+    let fp8_b = match(&p.lu_fp8_opt) {
+        Some(lu) => 32usize + masked_logup2_proof_bytes(lu),
+        None => 0usize,
+    };
+    10 * 32 + 25 * 16 + fp8_b
         + (p.sc_slo.rounds.len() + p.sc_smid.rounds.len() + p.sc_shi.rounds.len() + p.sc_norm_hi.rounds.len() + p.sc_norm_lo.rounds.len()) * 16 + 160
         + (p.ev_b_lin_checks.len() + p.ev_mb_checks.len()) * 16
         + masked_logup1_proof_bytes(&p.lu_h_lo)
@@ -2069,7 +2268,7 @@ pub fn masked_rmsnorm_v6_proof_bytes(p: &MaskedRmsNormQuantV6Proof) -> usize {
 // 384 upper-byte slacks + 8-byte `s_plus = s_sq + 2^49` + 7x2-byte carries + exact 8-byte
 // non-negative differences `d_lo = s_plus - (s_lo + 2^49)` and `d_hi = (s_hi + 2^49) - s_plus`
 // into 2048 bytes (`log_b = 11`, max column sum < 1.1M << BB_P, covers `|h_f32| <= 16,384.0`!)
-fn build_rmsnorm_bvec_2048(
+pub fn build_rmsnorm_bvec_2048(
     s_lo_blk: &Vec<u64>,
     s_mid_u_blk: &Vec<u64>,
     s_hi_blk: &Vec<u64>,
@@ -2157,7 +2356,7 @@ fn build_rmsnorm_bvec_2048(
 
 // Build a single random-linear-combination check vector `w_b[0..2048]` + public target `rhs_b`
 // over ALL 422 integer linear constraints on `b_vec[0..2048]` using verifier challenge `zeta`!
-fn build_rmsnorm_bvec_rlc_2048(
+pub fn build_rmsnorm_bvec_rlc_2048(
     r_blk: &Vec<BB4>,
     zeta: BB4,
     s_lo_bound: u128,
@@ -2273,16 +2472,59 @@ fn build_rmsnorm_bvec_rlc_2048(
     (w_chk, rhs, w_slo, w_smid, w_shi)
 }
 
-fn qzk_inner_prod_bb4_bb(w: &Vec<BB4>, v: &Vec<u32>) -> BB4 {
+pub fn qzk_inner_prod_bb4_bb(w: &Vec<BB4>, v: &Vec<u32>) -> BB4 {
     let mut acc = bb4_zero();
     for(0..w.len()) { i => acc = bb4_add(acc, bb4_scale(w[i], v[i])) };
     acc
 }
 
-fn qzk_inner_prod_bb4_bb4(w: &Vec<BB4>, v: &Vec<BB4>) -> BB4 {
+pub fn qzk_inner_prod_bb4_bb4(w: &Vec<BB4>, v: &Vec<BB4>) -> BB4 {
     let mut acc = bb4_zero();
     for(0..w.len()) { i => acc = bb4_add(acc, bb4_mul(w[i], v[i])) };
     acc
+}
+
+fn qzk_commit_push_masked_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    comms: &mut Vec<BB4BaseFoldCommit>,
+    v: &Vec<u32>,
+    rho: &Vec<u32>,
+    seed: &Digest256,
+    log_n: usize,
+) -> (Digest256, Vec<u32>) / {Console, Process} {
+    let (cm, m) = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, v, rho, seed, log_n);
+    let r = cm.root;
+    Vec::push(comms, cm);
+    (r, m)
+}
+
+fn qzk_commit_root_only_masked_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    v: &Vec<u32>,
+    rho: &Vec<u32>,
+    seed: &Digest256,
+    log_n: usize,
+) -> (Digest256, Vec<u32>) / {Console, Process} {
+    let (cm, m) = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, v, rho, seed, log_n);
+    let r = cm.root;
+    bb4_basefold_free(cm);
+    (r, m)
+}
+
+fn qzk_batch_commit_push_bb_gpu(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    comms: &mut Vec<BB4BaseFoldCommit>,
+    polys: &Vec<Vec<u32>>,
+    vars: &Vec<usize>,
+    nonce: u64,
+) -> (Digest256, BB4BatchLayout) / {Console, Process} {
+    let (cm, lay) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, polys, vars, nonce);
+    let r = cm.root;
+    Vec::push(comms, cm);
+    (r, lay)
 }
 
 pub fn prove_masked_rmsnorm_v6_gpu(
@@ -2342,30 +2584,40 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     let (c_hi, c_lo, q_rn, err_bound) = qzk_rmsnorm_coeff_params(ln_w_f32, inv_rms_f32, s_hi_b, out_scale_factor, is_fp8_target, d_active, log_d);
     let q_rn_i = q_rn as i64;
     let eb_i = err_bound as i64;
-    let e_hi_max = (((2i64 * eb_i) / 1024i64) + 1i64) as usize;
-    let tbl_ehi = qzk_build_u_range_tbl(11usize, if(e_hi_max > 2047usize) { 2047usize } else { e_hi_max });
-    // Range-check `out` (`[-2048..+2047]` for FP8 `x_dec`, `[-524288..+524287]` for Q10 `h_norm`) -> ZERO BabyBear wraparound!
+    let (tbl_elo, tbl_ehi) = qzk_tight_err_tables(eb_i);
+    // Range-check `z_pre` / `out` (`[-2048..+2047]` for FP8 target, `[-524288..+524287]` for Q10 `h_norm`) -> ZERO wraparound!
     let log_ohi = if(is_fp8_target) { 2usize } else { 10usize };
     let o_lim_i = if(is_fp8_target) { 2048i64 } else { 524288i64 };
     let tbl_ohi = qzk_build_signed_range_tbl(log_ohi);
 
+    let mut z_vec = Vec::filled(d_pad, 0u32);
     let mut o_hi = Vec::filled(d_pad, 0u32);
     let mut o_lo = Vec::filled(d_pad, 0u32);
     let mut e_hi = Vec::filled(d_pad, 0u32);
     let mut e_lo = Vec::filled(d_pad, 0u32);
     for(0..d_pad) { i =>
-        let os_raw = bb_to_i64_signed(out_bb[i]);
-        let os_c = qzk_clamp_i64(os_raw, 0i64 - o_lim_i, o_lim_i - 1i64);
+        let hhis = bb_to_i64_signed(h_hi[i]);
+        let hlos = bb_to_i64_signed(h_lo[i]);
+        let chis = bb_to_i64_signed(c_hi[i]);
+        let clos = bb_to_i64_signed(c_lo[i]);
+        let num_i = hhis * chis + hlos * clos;
+        let target_raw = if(is_fp8_target) {
+            let zi = if(i < d_active) {
+                qzk_clamp_i64(qwen_det_round_div_i64(num_i, q_rn_i), -1024i64, 1023i64)
+            } else { 0i64 };
+            z_vec[i] = qzk_bb_from_i64(zi);
+            zi
+        } else {
+            z_vec[i] = out_bb[i];
+            bb_to_i64_signed(out_bb[i])
+        };
+        let os_c = qzk_clamp_i64(target_raw, 0i64 - o_lim_i, o_lim_i - 1i64);
         let oqh = if(os_c >= 0i64) { os_c / 1024i64 } else { 0i64 - ((1023i64 - os_c) / 1024i64) };
         let oql = os_c - oqh * 1024i64;
         o_hi[i] = qzk_bb_from_i64(oqh);
         o_lo[i] = oql as u32;
 
-        let hhis = bb_to_i64_signed(h_hi[i]);
-        let hlos = bb_to_i64_signed(h_lo[i]);
-        let chis = bb_to_i64_signed(c_hi[i]);
-        let clos = bb_to_i64_signed(c_lo[i]);
-        let err_s = hhis * chis + hlos * clos - os_raw * q_rn_i;
+        let err_s = num_i - target_raw * q_rn_i;
         let esh = qzk_clamp_i64(err_s + eb_i, 0i64, 2i64 * eb_i);
         e_hi[i] = (esh / 1024i64) as u32;
         e_lo[i] = (esh % 1024i64) as u32
@@ -2374,23 +2626,29 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     let b_vec = build_rmsnorm_bvec_2048(&s_lo_blk, &s_mid_u_blk, &s_hi_blk, s_lo_b, s_hi_b);
 
     // Sample table-safe masks!
+    let s_z   = if(is_fp8_target) { os_csprng_seed256() } else { *out_seed };
     let s_hhi = os_csprng_seed256(); let s_hlo = os_csprng_seed256();
     let s_ohi = os_csprng_seed256(); let s_olo = os_csprng_seed256();
     let s_ehi = os_csprng_seed256(); let s_elo = os_csprng_seed256();
     let s_b   = os_csprng_seed256();
 
+    let rho_z   = if(is_fp8_target) {
+        qzk_derive_fp8_preimage_mask(&s_z, "QZK-RN-Z:", rho_out_bb)
+    } else {
+        rho_out_bb.clone()
+    };
     let rho_hhi = qzk_derive_mask_from_table(&s_hhi, "QZK-RN-HHI:", d_pad, &tbl_hhi);
     let rho_hlo = qzk_derive_mask_from_table(&s_hlo, "QZK-RN-HLO:", d_pad, &tbl_4096);
     let rho_ohi = qzk_derive_mask_from_table(&s_ohi, "QZK-RN-OHI:", d_pad, &tbl_ohi);
     let rho_olo = qzk_derive_mask_from_table(&s_olo, "QZK-RN-OLO:", d_pad, &tbl_1024);
     let rho_ehi = qzk_derive_mask_from_table(&s_ehi, "QZK-RN-EHI:", d_pad, &tbl_ehi);
-    let rho_elo = qzk_derive_mask_from_table(&s_elo, "QZK-RN-ELO:", d_pad, &tbl_1024);
+    let rho_elo = qzk_derive_mask_from_table(&s_elo, "QZK-RN-ELO:", d_pad, &tbl_elo);
     let rho_b   = qzk_derive_mask_from_table(&s_b,   "QZK-RN-B:",   2048usize, &tbl_256);
 
     // Mask correction polynomials (packed into 9-slot `cm_maux`!):
     //   slot 0 (log_d): `m_hdec = rho_h - 4096*rho_hhi - rho_hlo`
-    //   slot 1 (log_d): `m_norm = (rho_hhi*c_hi + rho_hlo*c_lo) - rho_out*q_rn - (1024*rho_ehi + rho_elo)`
-    //   slot 2 (log_d): `m_odec = rho_out - 1024*rho_ohi - rho_olo`
+    //   slot 1 (log_d): `m_norm = (rho_hhi*c_hi + rho_hlo*c_lo) - rho_z*q_rn - (1024*rho_ehi + rho_elo)`
+    //   slot 2 (log_d): `m_odec = rho_z - 1024*rho_ohi - rho_olo`
     //   slot 3..8 (7 vars, len 128): `t1_lo, t2_lo, t1_mid, t2_mid, t1_hi, t2_hi`
     //     where `t1_*` absorbs `-M_*[blk]` from `rho_b` so `S_lo/S_mid/S_hi` are 100% ZERO-LEAKAGE!
     let mut m_hdec = Vec::with_capacity(d_pad);
@@ -2399,9 +2657,9 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     for(0..d_pad) { i =>
         Vec::push(&mut m_hdec, bb_sub(rho_h_bb[i], bb_add(bb_mul(4096u32, rho_hhi[i]), rho_hlo[i])));
         let lhs_r = bb_add(bb_mul(rho_hhi[i], c_hi[i]), bb_mul(rho_hlo[i], c_lo[i]));
-        let rhs_r = bb_add(bb_mul(rho_out_bb[i], q_rn), bb_add(bb_mul(1024u32, rho_ehi[i]), rho_elo[i]));
+        let rhs_r = bb_add(bb_mul(rho_z[i], q_rn), bb_add(bb_mul(1024u32, rho_ehi[i]), rho_elo[i]));
         Vec::push(&mut m_norm, bb_sub(lhs_r, rhs_r));
-        Vec::push(&mut m_odec, bb_sub(rho_out_bb[i], bb_add(bb_mul(1024u32, rho_ohi[i]), rho_olo[i])))
+        Vec::push(&mut m_odec, bb_sub(rho_z[i], bb_add(bb_mul(1024u32, rho_ohi[i]), rho_olo[i])))
     };
 
     let mut t1_lo = Vec::filled(128usize, 0u32);  let mut t2_lo = Vec::filled(128usize, 0u32);
@@ -2441,15 +2699,23 @@ pub fn prove_masked_rmsnorm_v6_gpu(
         t1_hi[blk]  = bb_sub(c1, m_hi_blk);  t2_hi[blk]  = c2
     };
 
-    let (cm_h, h_m)       = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, h_bb, rho_h_bb, h_seed, log_d);
-    let (cm_out, out_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, out_bb, rho_out_bb, out_seed, log_d);
-    let (cm_hhi, hhi_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &h_hi, &rho_hhi, &s_hhi, log_d);
-    let (cm_hlo, hlo_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &h_lo, &rho_hlo, &s_hlo, log_d);
-    let (cm_ohi, ohi_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &o_hi, &rho_ohi, &s_ohi, log_d);
-    let (cm_olo, olo_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &o_lo, &rho_olo, &s_olo, log_d);
-    let (cm_ehi, ehi_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &e_hi, &rho_ehi, &s_ehi, log_d);
-    let (cm_elo, elo_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &e_lo, &rho_elo, &s_elo, log_d);
-    let (cm_b, b_m)       = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &b_vec, &rho_b, &s_b, 11usize);
+    let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(10);
+    let (root_h, h_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, h_bb, rho_h_bb, h_seed, log_d);
+    let (root_out, out_orig_m, out_m, root_z_pre_opt) = if(is_fp8_target) {
+        let (ro, om) = qzk_commit_root_only_masked_gpu(ctx, pcs_funcs, out_bb, rho_out_bb, out_seed, log_d);
+        let (rz, zm) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &z_vec, &rho_z, &s_z, log_d);
+        (ro, om, zm, Some(rz))
+    } else {
+        let (ro, om) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, out_bb, rho_out_bb, out_seed, log_d);
+        (ro, om.clone(), om, None)
+    };
+    let (root_h_hi, hhi_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &h_hi, &rho_hhi, &s_hhi, log_d);
+    let (root_h_lo, hlo_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &h_lo, &rho_hlo, &s_hlo, log_d);
+    let (root_o_hi, ohi_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &o_hi, &rho_ohi, &s_ohi, log_d);
+    let (root_o_lo, olo_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &o_lo, &rho_olo, &s_olo, log_d);
+    let (root_e_hi, ehi_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &e_hi, &rho_ehi, &s_ehi, log_d);
+    let (root_e_lo, elo_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &e_lo, &rho_elo, &s_elo, log_d);
+    let (root_b_bytes, b_m) = qzk_commit_push_masked_gpu(ctx, pcs_funcs, &mut comms, &b_vec, &rho_b, &s_b, 11usize);
 
     let mut maux_polys: Vec<Vec<u32>> = Vec::with_capacity(9);
     Vec::push(&mut maux_polys, m_hdec.clone()); Vec::push(&mut maux_polys, m_norm.clone());
@@ -2458,13 +2724,7 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     Vec::push(&mut maux_polys, t1_mid.clone()); Vec::push(&mut maux_polys, t2_mid.clone());
     Vec::push(&mut maux_polys, t1_hi.clone());  Vec::push(&mut maux_polys, t2_hi.clone());
     let maux_vars = Vec::from_array([log_d, log_d, log_d, 7usize, 7usize, 7usize, 7usize, 7usize, 7usize]);
-    let (cm_maux, lay_maux) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, &maux_polys, &maux_vars, os_csprng_u64());
-
-    let root_h = cm_h.root; let root_out = cm_out.root;
-    let root_h_hi = cm_hhi.root; let root_h_lo = cm_hlo.root;
-    let root_o_hi = cm_ohi.root; let root_o_lo = cm_olo.root;
-    let root_e_hi = cm_ehi.root; let root_e_lo = cm_elo.root;
-    let root_b_bytes = cm_b.root; let root_m_aux = cm_maux.root;
+    let (root_m_aux, lay_maux) = qzk_batch_commit_push_bb_gpu(ctx, pcs_funcs, &mut comms, &maux_polys, &maux_vars, os_csprng_u64());
 
     let chi_dig = blake3_u32_vec("RN_CHI", &c_hi);
     let clo_dig = blake3_u32_vec("RN_CLO", &c_lo);
@@ -2478,6 +2738,7 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     tr.absorb_digest("rn6_clo", &clo_dig);
     tr.absorb_digest("rn6_rh", &root_h);
     tr.absorb_digest("rn6_ro", &root_out);
+    match(&root_z_pre_opt) { Some(rz) => tr.absorb_digest("rn6_rz", rz), None => () };
     tr.absorb_digest("rn6_hhi", &root_h_hi);
     tr.absorb_digest("rn6_hlo", &root_h_lo);
     tr.absorb_digest("rn6_ohi", &root_o_hi);
@@ -2487,14 +2748,20 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     tr.absorb_digest("rn6_rb", &root_b_bytes);
     tr.absorb_digest("rn6_rm", &root_m_aux);
 
-    // 7 masked range LogUps!
+    // 7 masked range LogUps (+ exact 2048-entry nearest-FP8 LogUp2 when `is_fp8_target == true`!)
     let lu_h_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &hlo_m, &s_hlo, &tbl_4096, log_d, 12usize, q_queries, tr);
     let lu_h_hi  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &hhi_m, &s_hhi, &tbl_hhi,  log_d, 13usize, q_queries, tr);
     let lu_o_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &olo_m, &s_olo, &tbl_1024, log_d, 10usize, q_queries, tr);
     let lu_o_hi  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &ohi_m, &s_ohi, &tbl_ohi,  log_d, log_ohi, q_queries, tr);
-    let lu_e_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &elo_m, &s_elo, &tbl_1024, log_d, 10usize, q_queries, tr);
+    let lu_e_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &elo_m, &s_elo, &tbl_elo,  log_d, 10usize, q_queries, tr);
     let lu_e_hi  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &ehi_m, &s_ehi, &tbl_ehi,  log_d, 11usize, q_queries, tr);
     let lu_bytes = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &b_m,   &s_b,   &tbl_256,  11usize, 8usize, q_queries, tr);
+    let lu_fp8_opt = if(is_fp8_target) {
+        let (ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
+        Some(prove_masked_logup2_cpu_hw_gpu(ctx, pcs_funcs, fm_funcs, &out_m, &s_z, &out_orig_m, out_seed, &ta_fp8, &tb_fp8, log_d, 11usize, q_queries, tr))
+    } else {
+        None
+    };
 
     // Linear decomposition checks `h == 4096*h_hi + h_lo` AND `out == 1024*o_hi + o_lo` at `(r_dec, lam)`
     let lam = qzk_squeeze_nonzero_lam(tr, "rn6_lam");
@@ -2625,43 +2892,42 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     let (sc_norm_lo, r_nlo) = bb4_sc3_prod_prove_cpu(&eq_an, &hlo_lin, &clo_ext, log_d, cl_nlo, tr);
 
     // Single batched BaseFold opening for ALL 10 commitments!
-    let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(10);
     let mut all_pts: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(10);
     let mut all_evs: Vec<Vec<BB4>> = Vec::with_capacity(10);
 
     let mut ph: Vec<Vec<BB4>> = Vec::with_capacity(1);
     Vec::push(&mut ph, r_dec_m.clone());
-    Vec::push(&mut comms, cm_h); Vec::push(&mut all_pts, ph); Vec::push(&mut all_evs, Vec::from_array([ev_h_dec]));
+    Vec::push(&mut all_pts, ph); Vec::push(&mut all_evs, Vec::from_array([ev_h_dec]));
 
     let mut po: Vec<Vec<BB4>> = Vec::with_capacity(2); Vec::push(&mut po, alpha_nm.clone()); Vec::push(&mut po, r_dec_m.clone());
-    Vec::push(&mut comms, cm_out); Vec::push(&mut all_pts, po); Vec::push(&mut all_evs, Vec::from_array([ev_out_n, ev_o_dec]));
+    Vec::push(&mut all_pts, po); Vec::push(&mut all_evs, Vec::from_array([ev_out_n, ev_o_dec]));
 
     let mut phhi: Vec<Vec<BB4>> = Vec::with_capacity(4);
     Vec::push(&mut phhi, r_dec_m.clone()); Vec::push(&mut phhi, qzk_pt_with_lam(&r_smid, lam));
     Vec::push(&mut phhi, qzk_pt_with_lam(&r_shi, lam)); Vec::push(&mut phhi, qzk_pt_with_lam(&r_nhi, lam));
-    Vec::push(&mut comms, cm_hhi); Vec::push(&mut all_pts, phhi); Vec::push(&mut all_evs, Vec::from_array([ev_hhi_dec, sc_smid.final_f, sc_shi.final_f, sc_norm_hi.final_f]));
+    Vec::push(&mut all_pts, phhi); Vec::push(&mut all_evs, Vec::from_array([ev_hhi_dec, sc_smid.final_f, sc_shi.final_f, sc_norm_hi.final_f]));
 
     let mut phlo: Vec<Vec<BB4>> = Vec::with_capacity(4);
     Vec::push(&mut phlo, r_dec_m.clone()); Vec::push(&mut phlo, qzk_pt_with_lam(&r_slo, lam));
     Vec::push(&mut phlo, qzk_pt_with_lam(&r_smid, lam)); Vec::push(&mut phlo, qzk_pt_with_lam(&r_nlo, lam));
-    Vec::push(&mut comms, cm_hlo); Vec::push(&mut all_pts, phlo); Vec::push(&mut all_evs, Vec::from_array([ev_hlo_dec, sc_slo.final_f, sc_smid.final_g, sc_norm_lo.final_f]));
+    Vec::push(&mut all_pts, phlo); Vec::push(&mut all_evs, Vec::from_array([ev_hlo_dec, sc_slo.final_f, sc_smid.final_g, sc_norm_lo.final_f]));
 
     let mut pohi: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pohi, r_dec_m.clone());
-    Vec::push(&mut comms, cm_ohi); Vec::push(&mut all_pts, pohi); Vec::push(&mut all_evs, Vec::from_array([ev_ohi_dec]));
+    Vec::push(&mut all_pts, pohi); Vec::push(&mut all_evs, Vec::from_array([ev_ohi_dec]));
 
     let mut polo: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut polo, r_dec_m);
-    Vec::push(&mut comms, cm_olo); Vec::push(&mut all_pts, polo); Vec::push(&mut all_evs, Vec::from_array([ev_olo_dec]));
+    Vec::push(&mut all_pts, polo); Vec::push(&mut all_evs, Vec::from_array([ev_olo_dec]));
 
     let mut pehi: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pehi, alpha_nm.clone());
-    Vec::push(&mut comms, cm_ehi); Vec::push(&mut all_pts, pehi); Vec::push(&mut all_evs, Vec::from_array([ev_ehi_n]));
+    Vec::push(&mut all_pts, pehi); Vec::push(&mut all_evs, Vec::from_array([ev_ehi_n]));
 
     let mut pelo: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pelo, alpha_nm);
-    Vec::push(&mut comms, cm_elo); Vec::push(&mut all_pts, pelo); Vec::push(&mut all_evs, Vec::from_array([ev_elo_n]));
+    Vec::push(&mut all_pts, pelo); Vec::push(&mut all_evs, Vec::from_array([ev_elo_n]));
 
     let mut pb: Vec<Vec<BB4>> = Vec::with_capacity(2);
     Vec::push(&mut pb, qzk_pt_with_lam(&r_bl, lam));
     Vec::push(&mut pb, qzk_pt_with_lam(&r_br, bb4_one())); // top=1 opens PURE uniform random `rho_b` ONLY for `w_chk`!
-    Vec::push(&mut comms, cm_b); Vec::push(&mut all_pts, pb); Vec::push(&mut all_evs, Vec::from_array([sc_bl.final_b, sc_br.final_b]));
+    Vec::push(&mut all_pts, pb); Vec::push(&mut all_evs, Vec::from_array([sc_bl.final_b, sc_br.final_b]));
 
     let mut pma: Vec<Vec<BB4>> = Vec::with_capacity(9);
     Vec::push(&mut pma, bb4_map_batch_slot_point(&lay_maux, 0, &r_dec));
@@ -2673,7 +2939,7 @@ pub fn prove_masked_rmsnorm_v6_gpu(
     Vec::push(&mut pma, bb4_map_batch_slot_point(&lay_maux, 6, &r_blk));
     Vec::push(&mut pma, bb4_map_batch_slot_point(&lay_maux, 7, &r_blk));
     Vec::push(&mut pma, bb4_map_batch_slot_point(&lay_maux, 8, &r_blk));
-    Vec::push(&mut comms, cm_maux); Vec::push(&mut all_pts, pma);
+    Vec::push(&mut all_pts, pma);
     Vec::push(&mut all_evs, Vec::from_array([ev_m_hdec, ev_m_norm, ev_m_odec, ev_t1_lo, ev_t2_lo, ev_t1_mid, ev_t2_mid, ev_t1_hi, ev_t2_hi]));
 
     let batch_open = bb31_pcs_batch_open(ctx, pcs_funcs, &comms, &all_pts, &all_evs, q_queries, tr);
@@ -2681,14 +2947,14 @@ pub fn prove_masked_rmsnorm_v6_gpu(
 
     MaskedRmsNormQuantV6Proof {
         log_d: log_d, d_active: d_active, inv_rms_q: inv_rms_q,
-        root_h: root_h, root_out: root_out,
+        root_h: root_h, root_out: root_out, root_z_pre_opt: root_z_pre_opt,
         root_h_hi: root_h_hi, root_h_lo: root_h_lo,
         root_o_hi: root_o_hi, root_o_lo: root_o_lo,
         root_e_hi: root_e_hi, root_e_lo: root_e_lo,
         root_b_bytes: root_b_bytes, root_m_aux: root_m_aux,
         lu_h_lo: lu_h_lo, lu_h_hi: lu_h_hi,
         lu_o_lo: lu_o_lo, lu_o_hi: lu_o_hi,
-        lu_e_lo: lu_e_lo, lu_e_hi: lu_e_hi, lu_bytes: lu_bytes,
+        lu_e_lo: lu_e_lo, lu_e_hi: lu_e_hi, lu_bytes: lu_bytes, lu_fp8_opt: lu_fp8_opt,
         ev_h_dec: ev_h_dec, ev_hhi_dec: ev_hhi_dec, ev_hlo_dec: ev_hlo_dec, ev_m_hdec: ev_m_hdec,
         ev_o_dec: ev_o_dec, ev_ohi_dec: ev_ohi_dec, ev_olo_dec: ev_olo_dec, ev_m_odec: ev_m_odec,
         sc_slo: sc_slo, sc_smid: sc_smid, sc_shi: sc_shi,
@@ -2729,7 +2995,6 @@ pub fn verify_masked_rmsnorm_v6_cpu(
     let (s_lo_b, s_hi_b) = qzk_rmsnorm_s_bounds_from_inv_q(proof.inv_rms_q, d_active);
     let (c_hi, c_lo, q_rn, err_bound) = qzk_rmsnorm_coeff_params(ln_w_f32, inv_rms_f32, s_hi_b, out_scale_factor, is_fp8_target, d_active, log_d);
     let eb_i = err_bound as i64;
-    let e_hi_max = (((2i64 * eb_i) / 1024i64) + 1i64) as usize;
     let log_ohi = if(is_fp8_target) { 2usize } else { 10usize };
 
     let tbl_1024 = qzk_build_u_range_tbl(10usize, 1023usize);
@@ -2737,8 +3002,15 @@ pub fn verify_masked_rmsnorm_v6_cpu(
     let tbl_hhi  = qzk_build_signed_range_tbl(13usize);
     let tbl_ohi  = qzk_build_signed_range_tbl(log_ohi);
     let tbl_256  = qzk_build_u_range_tbl(8usize, 255usize);
-    let tbl_ehi  = qzk_build_u_range_tbl(11usize, if(e_hi_max > 2047usize) { 2047usize } else { e_hi_max });
+    let (tbl_elo, tbl_ehi) = qzk_tight_err_tables(eb_i);
     let lay_maux = bb4_compute_batch_layout(&Vec::from_array([log_d, log_d, log_d, 7usize, 7usize, 7usize, 7usize, 7usize, 7usize]));
+
+    let root_z_target = if(is_fp8_target) {
+        match(&proof.root_z_pre_opt) { Some(rz) => *rz, None => return(false, @verify_masked_rmsnorm_v6_cpu) }
+    } else {
+        if(proof.root_z_pre_opt.is_some() or { proof.lu_fp8_opt.is_some() }) { return(false, @verify_masked_rmsnorm_v6_cpu) };
+        proof.root_out
+    };
 
     let chi_dig = blake3_u32_vec("RN_CHI", &c_hi);
     let clo_dig = blake3_u32_vec("RN_CLO", &c_lo);
@@ -2752,6 +3024,7 @@ pub fn verify_masked_rmsnorm_v6_cpu(
     tr.absorb_digest("rn6_clo", &clo_dig);
     tr.absorb_digest("rn6_rh", &proof.root_h);
     tr.absorb_digest("rn6_ro", &proof.root_out);
+    match(&proof.root_z_pre_opt) { Some(rz) => tr.absorb_digest("rn6_rz", rz), None => () };
     tr.absorb_digest("rn6_hhi", &proof.root_h_hi);
     tr.absorb_digest("rn6_hlo", &proof.root_h_lo);
     tr.absorb_digest("rn6_ohi", &proof.root_o_hi);
@@ -2765,9 +3038,16 @@ pub fn verify_masked_rmsnorm_v6_cpu(
     if(not(verify_masked_logup1_cpu(&proof.root_h_hi,    &tbl_hhi,  log_d,   13usize, q_queries, &proof.lu_h_hi,  tr))) { return(false, @verify_masked_rmsnorm_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_o_lo,    &tbl_1024, log_d,   10usize, q_queries, &proof.lu_o_lo,  tr))) { return(false, @verify_masked_rmsnorm_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_o_hi,    &tbl_ohi,  log_d,   log_ohi, q_queries, &proof.lu_o_hi,  tr))) { return(false, @verify_masked_rmsnorm_v6_cpu) };
-    if(not(verify_masked_logup1_cpu(&proof.root_e_lo,    &tbl_1024, log_d,   10usize, q_queries, &proof.lu_e_lo,  tr))) { return(false, @verify_masked_rmsnorm_v6_cpu) };
+    if(not(verify_masked_logup1_cpu(&proof.root_e_lo,    &tbl_elo,  log_d,   10usize, q_queries, &proof.lu_e_lo,  tr))) { return(false, @verify_masked_rmsnorm_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_e_hi,    &tbl_ehi,  log_d,   11usize, q_queries, &proof.lu_e_hi,  tr))) { return(false, @verify_masked_rmsnorm_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_b_bytes, &tbl_256,  11usize, 8usize,  q_queries, &proof.lu_bytes, tr))) { return(false, @verify_masked_rmsnorm_v6_cpu) };
+    if(is_fp8_target) {
+        let lu_fp8 = match(&proof.lu_fp8_opt) { Some(lp) => lp, None => return(false, @verify_masked_rmsnorm_v6_cpu) };
+        let (ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
+        if(not(verify_masked_logup2_cpu(&root_z_target, &proof.root_out, &ta_fp8, &tb_fp8, log_d, 11usize, q_queries, lu_fp8, tr))) {
+            return(false, @verify_masked_rmsnorm_v6_cpu)
+        };
+    };
 
     let lam = qzk_squeeze_nonzero_lam(tr, "rn6_lam");
     let one_m = bb4_sub(bb4_one(), lam);
@@ -2882,7 +3162,7 @@ pub fn verify_masked_rmsnorm_v6_cpu(
     Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: log_d_zk, root: proof.root_h, pts: ph, evals: Vec::from_array([proof.ev_h_dec]) });
 
     let mut po: Vec<Vec<BB4>> = Vec::with_capacity(2); Vec::push(&mut po, alpha_nm.clone()); Vec::push(&mut po, r_dec_m.clone());
-    Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: log_d_zk, root: proof.root_out, pts: po, evals: Vec::from_array([proof.ev_out_n, proof.ev_o_dec]) });
+    Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: log_d_zk, root: root_z_target, pts: po, evals: Vec::from_array([proof.ev_out_n, proof.ev_o_dec]) });
 
     let mut phhi: Vec<Vec<BB4>> = Vec::with_capacity(4);
     Vec::push(&mut phhi, r_dec_m.clone()); Vec::push(&mut phhi, qzk_pt_with_lam(&r_smid, lam));
@@ -2943,15 +3223,14 @@ pub fn verify_masked_rmsnorm_v6_cpu(
 //   Step 2: `p_hi * c_hi + p_lo * c_lo == x_down_dec * q_den + err`
 //   Worst-case sum: `16384*32768 (536.87M) + 1023*32 (0.03M) + 2048*8000 (16.38M) + 1.05M = 554.33M << P/2`!
 pub fn qzk_swiglu_scale_params(x_down_scale: f32) -> (u32, u32, u32, u32) {
-    // `silu_q * u_q = 256 * swiglu = 1024*p_hi + p_lo`, `x_down_dec = 2 * swiglu / x_down_scale`
-    // -> `x_down_dec = p_hi * (8.0 / x_down_scale) + p_lo * (1.0 / (128.0 * x_down_scale))`!
+    // `silu_q * u_q = 256 * swiglu = 1024*p_hi + p_lo`, `z_down = round((p_hi*c_hi + p_lo*c_lo) / q_den)`
+    // Tight deterministic tolerance: `<= 2` LSBs on `z_down` (honest rounding `<= 0.5` LSB) + exact 2048-entry FP8 LUT!
     let s_hi = 8.0f32 / x_down_scale;
     let q_den_f = if(s_hi > 1e-6f32) { 16384.0f32 / s_hi } else { 8000.0f32 };
     let q_den_i = qzk_clamp_i64(qzk_round_f32_i64(q_den_f), 1i64, 8000i64);
     let c_hi_i  = qzk_clamp_i64(qzk_round_f32_i64(s_hi * (q_den_i as f32)), 0i64, 32768i64);
     let c_lo_i  = qzk_clamp_i64(qzk_round_f32_i64((s_hi / 1024.0f32) * (q_den_i as f32)), 0i64, 32i64);
-    // Allow ±128 in `x_down_dec` (covers FP8 half-ULP <= 32 + Q4 gate/up product rounding; `128*8000+2048 = 1.026M <= 1.047M`)
-    let eb_i = qzk_clamp_i64(128i64 * q_den_i + 2048i64, 2048i64, 1047552i64);
+    let eb_i    = qzk_clamp_i64(2i64 * q_den_i - 1i64, 2i64, 1047552i64);
     (c_hi_i as u32, c_lo_i as u32, q_den_i as u32, eb_i as u32)
 }
 
@@ -2960,11 +3239,12 @@ pub struct MaskedSwiGluQuantV6Proof {
     pub root_y_gate: Digest256,
     pub root_y_up: Digest256,
     pub root_x_down: Digest256,
+    pub root_z_down: Digest256, // exact pre-FP8 integer (`|err| <= 2*q_den`), linked to `root_x_down` via 2048-entry `lu_fp8`!
     pub root_g_q: Digest256,
     pub root_u_q: Digest256,
     pub root_u_hi: Digest256,   // 2-limb range proof on `u_q in [-8192..+8191]` (ZERO wraparound!)
     pub root_u_lo: Digest256,
-    pub root_xd_hi: Digest256,  // 2-limb range proof on `x_down_dec in [-2048..+2047]` (self-contained!)
+    pub root_xd_hi: Digest256,  // 2-limb range proof on `z_down in [-2048..+2047]` (self-contained!)
     pub root_xd_lo: Digest256,
     pub root_silu_q: Digest256,
     pub root_p_hi: Digest256,   // `silu_q * u_q = 1024 * p_hi + p_lo`, `p_hi in [-16384..+16383]`
@@ -2977,6 +3257,7 @@ pub struct MaskedSwiGluQuantV6Proof {
     pub aff_gate: MaskedAffineScaleLinkProof,
     pub aff_up: MaskedAffineScaleLinkProof,
     pub lu_silu: MaskedLogUp2Proof,
+    pub lu_fp8: MaskedLogUp2Proof,
     pub lu_u_lo: MaskedLogUp1Proof,
     pub lu_u_hi: MaskedLogUp1Proof,
     pub lu_xd_lo: MaskedLogUp1Proof,
@@ -2997,10 +3278,11 @@ pub struct MaskedSwiGluQuantV6Proof {
 }
 
 pub fn masked_swiglu_v6_proof_bytes(p: &MaskedSwiGluQuantV6Proof) -> usize {
-    17 * 32 + 18 * 16 + p.sc_prod.rounds.len() * 16 + 32
+    18 * 32 + 18 * 16 + p.sc_prod.rounds.len() * 16 + 32
         + masked_affine_scale_proof_bytes(&p.aff_gate)
         + masked_affine_scale_proof_bytes(&p.aff_up)
         + masked_logup2_proof_bytes(&p.lu_silu)
+        + masked_logup2_proof_bytes(&p.lu_fp8)
         + masked_logup1_proof_bytes(&p.lu_u_lo)
         + masked_logup1_proof_bytes(&p.lu_u_hi)
         + masked_logup1_proof_bytes(&p.lu_xd_lo)
@@ -3029,20 +3311,26 @@ pub fn prove_masked_swiglu_v6_gpu(
 ) -> MaskedSwiGluQuantV6Proof / {Console, Process} {
     let ff_pad = int_shl(1u64, log_ff as u64) as usize;
     let (ta_silu, tb_silu) = qzk_build_silu_q4_table();
+    let (ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
     let (c_hi, c_lo, q_den, err_bound) = qzk_swiglu_scale_params(x_down_scale);
     let c_hi_i = c_hi as i64; let c_lo_i = c_lo as i64; let q_den_i = q_den as i64; let eb_i = err_bound as i64;
 
+    let (mult_g, _bg, q_div_g, _ebg) = qzk_compute_affine_params(w_gate_scale, None, x_mlp_scale, 16.0f32, ff_active, log_ff);
+    let (mult_u, _bu, q_div_u, _ebu) = qzk_compute_affine_params(w_up_scale,   None, x_mlp_scale, 16.0f32, ff_active, log_ff);
+    let q_div_gi = q_div_g as i64; let q_div_ui = q_div_u as i64;
+
     let tbl_1024 = qzk_build_u_range_tbl(10usize, 1023usize);
     let tbl_uhi  = qzk_build_signed_range_tbl(4usize);  // [-8..+7] -> u_q in [-8192..+8191]
-    let tbl_xdhi = qzk_build_signed_range_tbl(2usize);  // [-2..+1] -> x_down_dec in [-2048..+2047]
+    let tbl_xdhi = qzk_build_signed_range_tbl(2usize);  // [-2..+1] -> z_down in [-2048..+2047]
     let tbl_ph1  = qzk_build_u_range_tbl(5usize, 31usize); // [0..31] -> p_hi + 16384 in [0..32767]
-    let e_hi_max = (((2i64 * eb_i) / 1024i64) + 1i64) as usize;
-    let tbl_ehi  = qzk_build_u_range_tbl(11usize, if(e_hi_max > 2047usize) { 2047usize } else { e_hi_max });
+    let (tbl_elo, tbl_ehi) = qzk_tight_err_tables(eb_i);
 
-    // Compute exact Q4 `g_q`, `u_q`, `silu_q`, 2-step `prod = 1024*p_hi + p_lo`, and scaling residual `e_hi, e_lo`
+    // Compute exact deterministic Q4 `g_q`, `u_q`, `silu_q`, 2-step `prod = 1024*p_hi + p_lo`,
+    // exact pre-FP8 integer `z_down`, and tight scaling residual `e_hi, e_lo` (`<= 2` LSBs)!
     let mut g_q = Vec::filled(ff_pad, 0u32);
     let mut u_q = Vec::filled(ff_pad, 0u32);
     let mut u_hi = Vec::filled(ff_pad, 0u32); let mut u_lo = Vec::filled(ff_pad, 0u32);
+    let mut z_down = Vec::filled(ff_pad, 0u32);
     let mut xd_hi = Vec::filled(ff_pad, 0u32); let mut xd_lo = Vec::filled(ff_pad, 0u32);
     let mut silu_q = Vec::filled(ff_pad, 0u32);
     let mut p_hi = Vec::filled(ff_pad, 0u32); let mut p_lo = Vec::filled(ff_pad, 0u32);
@@ -3051,10 +3339,18 @@ pub fn prove_masked_swiglu_v6_gpu(
 
     for(0..ff_pad) { i =>
         let (gi, ui) = if(i < ff_active) {
-            let gf = (bb_to_i64_signed(y_gate_bb[i]) as f32) * 0.25f32 * w_gate_scale[i] * x_mlp_scale;
-            let uf = (bb_to_i64_signed(y_up_bb[i]) as f32) * 0.25f32 * w_up_scale[i] * x_mlp_scale;
-            (qzk_clamp_i64(qzk_round_f32_i64(gf * 16.0f32), -2048i64, 2047i64),
-             qzk_clamp_i64(qzk_round_f32_i64(uf * 16.0f32), -8192i64, 8191i64))
+            let yg_s = bb_to_i64_signed(y_gate_bb[i]);
+            let yg_hi = if(yg_s >= 0i64) { yg_s / 1024i64 } else { 0i64 - ((1023i64 - yg_s) / 1024i64) };
+            let g_num = yg_hi * bb_to_i64_signed(mult_g[i]);
+            let g_raw = qwen_det_round_div_i64(g_num, q_div_gi);
+
+            let yu_s = bb_to_i64_signed(y_up_bb[i]);
+            let yu_hi = if(yu_s >= 0i64) { yu_s / 1024i64 } else { 0i64 - ((1023i64 - yu_s) / 1024i64) };
+            let u_num = yu_hi * bb_to_i64_signed(mult_u[i]);
+            let u_raw = qwen_det_round_div_i64(u_num, q_div_ui);
+
+            (qzk_clamp_i64(g_raw, -2048i64, 2047i64),
+             qzk_clamp_i64(u_raw, -8192i64, 8191i64))
         } else { (0i64, 0i64) };
         let tidx = (gi + 2048i64) as usize;
         let si_bb = tb_silu[tidx];
@@ -3067,12 +3363,6 @@ pub fn prove_masked_swiglu_v6_gpu(
         u_hi[i] = qzk_bb_from_i64(uqh);
         u_lo[i] = (ui - uqh * 1024i64) as u32;
 
-        let xd_raw = bb_to_i64_signed(x_down_dec_bb[i]);
-        let xd_c = qzk_clamp_i64(xd_raw, -2048i64, 2047i64);
-        let xdqh = if(xd_c >= 0i64) { xd_c / 1024i64 } else { 0i64 - ((1023i64 - xd_c) / 1024i64) };
-        xd_hi[i] = qzk_bb_from_i64(xdqh);
-        xd_lo[i] = (xd_c - xdqh * 1024i64) as u32;
-
         let prod = si * ui; // in [-16,769,024 .. +16,769,024]
         let pqh = if(prod >= 0i64) { prod / 1024i64 } else { 0i64 - ((1023i64 - prod) / 1024i64) };
         let pql = prod - pqh * 1024i64;
@@ -3082,7 +3372,15 @@ pub fn prove_masked_swiglu_v6_gpu(
         ph1[i] = (ph_sh / 1024i64) as u32;
         ph0[i] = (ph_sh % 1024i64) as u32;
 
-        let err_s = pqh * c_hi_i + pql * c_lo_i - xd_raw * q_den_i;
+        let z_raw = if(i < ff_active) {
+            qzk_clamp_i64(qwen_det_round_div_i64(pqh * c_hi_i + pql * c_lo_i, q_den_i), -1024i64, 1023i64)
+        } else { 0i64 };
+        z_down[i] = qzk_bb_from_i64(z_raw);
+        let xdqh = if(z_raw >= 0i64) { z_raw / 1024i64 } else { 0i64 - ((1023i64 - z_raw) / 1024i64) };
+        xd_hi[i] = qzk_bb_from_i64(xdqh);
+        xd_lo[i] = (z_raw - xdqh * 1024i64) as u32;
+
+        let err_s = pqh * c_hi_i + pql * c_lo_i - z_raw * q_den_i;
         let esh = qzk_clamp_i64(err_s + eb_i, 0i64, 2i64 * eb_i);
         e_hi[i] = (esh / 1024i64) as u32;
         e_lo[i] = (esh % 1024i64) as u32
@@ -3090,6 +3388,7 @@ pub fn prove_masked_swiglu_v6_gpu(
 
     // Sample paired SiLU masks & table-safe range masks!
     let s_g = os_csprng_seed256(); let s_u = os_csprng_seed256(); let s_si = os_csprng_seed256();
+    let s_zd = os_csprng_seed256();
     let s_uhi = os_csprng_seed256(); let s_ulo = os_csprng_seed256();
     let s_xdhi = os_csprng_seed256(); let s_xdlo = os_csprng_seed256();
     let s_phi = os_csprng_seed256(); let s_plo = os_csprng_seed256();
@@ -3112,8 +3411,9 @@ pub fn prove_masked_swiglu_v6_gpu(
     let rho_plo  = qzk_derive_mask_from_table(&s_plo,  "QZK-SW-PLO:",  ff_pad, &tbl_1024);
     let rho_ph1  = qzk_derive_mask_from_table(&s_ph1,  "QZK-SW-PH1:",  ff_pad, &tbl_ph1);
     let rho_ph0  = qzk_derive_mask_from_table(&s_ph0,  "QZK-SW-PH0:",  ff_pad, &tbl_1024);
+    let rho_zd   = qzk_derive_fp8_preimage_mask(&s_zd, "QZK-SW-ZD:", rho_xd);
     let rho_eh   = qzk_derive_mask_from_table(&s_eh,   "QZK-SW-EH:",   ff_pad, &tbl_ehi);
-    let rho_el   = qzk_derive_mask_from_table(&s_el,   "QZK-SW-EL:",   ff_pad, &tbl_1024);
+    let rho_el   = qzk_derive_mask_from_table(&s_el,   "QZK-SW-EL:",   ff_pad, &tbl_elo);
 
     // 6 mask correction polynomials (`t1, t2, m_udec, m_xddec, m_phdec, m_scale`)!
     let mut t1 = Vec::with_capacity(ff_pad); let mut t2 = Vec::with_capacity(ff_pad);
@@ -3125,10 +3425,10 @@ pub fn prove_masked_swiglu_v6_gpu(
         Vec::push(&mut t1, bb_sub(cross, r_p));
         Vec::push(&mut t2, bb_mul(rho_si[i], rho_u[i]));
         Vec::push(&mut m_udec, bb_sub(rho_u[i], bb_add(bb_mul(1024u32, rho_uhi[i]), rho_ulo[i])));
-        Vec::push(&mut m_xddec, bb_sub(rho_xd[i], bb_add(bb_mul(1024u32, rho_xdhi[i]), rho_xdlo[i])));
+        Vec::push(&mut m_xddec, bb_sub(rho_zd[i], bb_add(bb_mul(1024u32, rho_xdhi[i]), rho_xdlo[i])));
         Vec::push(&mut m_phdec, bb_sub(rho_phi[i], bb_add(bb_mul(1024u32, rho_ph1[i]), rho_ph0[i])));
         let lhs_sc = bb_add(bb_mul(rho_phi[i], c_hi), bb_mul(rho_plo[i], c_lo));
-        let rhs_sc = bb_add(bb_mul(rho_xd[i], q_den), bb_add(bb_mul(1024u32, rho_eh[i]), rho_el[i]));
+        let rhs_sc = bb_add(bb_mul(rho_zd[i], q_den), bb_add(bb_mul(1024u32, rho_eh[i]), rho_el[i]));
         Vec::push(&mut m_scale, bb_sub(lhs_sc, rhs_sc))
     };
 
@@ -3144,7 +3444,11 @@ pub fn prove_masked_swiglu_v6_gpu(
         w_up_scale, None, x_mlp_scale, 16.0f32, ff_active, log_ff, q_queries, tr
     );
 
-    let (cm_xd, xd_m)     = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, x_down_dec_bb, rho_xd, xd_seed, log_ff);
+    let (cm_xd_orig, xd_orig_m) = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, x_down_dec_bb, rho_xd, xd_seed, log_ff);
+    let root_x_down = cm_xd_orig.root;
+    bb4_basefold_free(cm_xd_orig);
+    let (cm_xd, xd_m)     = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &z_down, &rho_zd, &s_zd, log_ff);
+    let root_z_down = cm_xd.root;
     let (cm_u, u_m)       = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &u_q, &rho_u, &s_u, log_ff);
     let (cm_uhi, uhi_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &u_hi, &rho_uhi, &s_uhi, log_ff);
     let (cm_ulo, ulo_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &u_lo, &rho_ulo, &s_ulo, log_ff);
@@ -3167,7 +3471,7 @@ pub fn prove_masked_swiglu_v6_gpu(
     let (cm_aux, lay_aux) = bb31_pcs_batch_commit_bb(ctx, pcs_funcs, &aux_p, &aux_vars, os_csprng_u64());
 
     let root_y_gate = aff_gate.root_y; let root_y_up = aff_up.root_y;
-    let root_x_down = cm_xd.root; let root_g_q = aff_gate.root_out; let root_u_q = cm_u.root;
+    let root_g_q = aff_gate.root_out; let root_u_q = cm_u.root;
     let root_u_hi = cm_uhi.root; let root_u_lo = cm_ulo.root;
     let root_xd_hi = cm_xdhi.root; let root_xd_lo = cm_xdlo.root;
     let root_silu_q = cm_si.root;
@@ -3180,6 +3484,7 @@ pub fn prove_masked_swiglu_v6_gpu(
     tr.absorb_u64("sw6_ch", c_hi as u64); tr.absorb_u64("sw6_cl", c_lo as u64);
     tr.absorb_u64("sw6_qd", q_den as u64); tr.absorb_u64("sw6_eb", err_bound as u64);
     tr.absorb_digest("sw6_rxd", &root_x_down);
+    tr.absorb_digest("sw6_rzd", &root_z_down);
     tr.absorb_digest("sw6_rg", &root_g_q); tr.absorb_digest("sw6_ru", &root_u_q);
     tr.absorb_digest("sw6_ruh", &root_u_hi); tr.absorb_digest("sw6_rul", &root_u_lo);
     tr.absorb_digest("sw6_rxh", &root_xd_hi); tr.absorb_digest("sw6_rxl", &root_xd_lo);
@@ -3189,8 +3494,9 @@ pub fn prove_masked_swiglu_v6_gpu(
     tr.absorb_digest("sw6_reh", &root_e_hi); tr.absorb_digest("sw6_rel", &root_e_lo);
     tr.absorb_digest("sw6_rax", &root_aux);
 
-    // 2. Exact 4096-entry SiLU Pair LogUp + Range LogUps on `u_q`, `x_down_dec`, `p_lo`, `p_hi`, `err`!
+    // 2. Exact 4096-entry SiLU Pair LogUp + 2048-entry Nearest-FP8 LogUp + Tight Range LogUps!
     let lu_silu  = prove_masked_logup2_gpu(ctx, pcs_funcs, fm_funcs, md_funcs, &g_m, &s_g, &si_m, &s_si, &ta_silu, &tb_silu, log_ff, 12usize, q_queries, tr);
+    let lu_fp8   = prove_masked_logup2_gpu(ctx, pcs_funcs, fm_funcs, md_funcs, &xd_m, &s_zd, &xd_orig_m, xd_seed, &ta_fp8, &tb_fp8, log_ff, 11usize, q_queries, tr);
     let lu_u_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &ulo_m,  &s_ulo,  &tbl_1024, log_ff, 10usize, q_queries, tr);
     let lu_u_hi  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &uhi_m,  &s_uhi,  &tbl_uhi,  log_ff, 4usize,  q_queries, tr);
     let lu_xd_lo = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &xdlo_m, &s_xdlo, &tbl_1024, log_ff, 10usize, q_queries, tr);
@@ -3198,7 +3504,7 @@ pub fn prove_masked_swiglu_v6_gpu(
     let lu_p_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &plo_m,  &s_plo,  &tbl_1024, log_ff, 10usize, q_queries, tr);
     let lu_ph0   = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &ph0_m,  &s_ph0,  &tbl_1024, log_ff, 10usize, q_queries, tr);
     let lu_ph1   = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &ph1_m,  &s_ph1,  &tbl_ph1,  log_ff, 5usize,  q_queries, tr);
-    let lu_e_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &el_m,   &s_el,   &tbl_1024, log_ff, 10usize, q_queries, tr);
+    let lu_e_lo  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &el_m,   &s_el,   &tbl_elo,  log_ff, 10usize, q_queries, tr);
     let lu_e_hi  = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &eh_m,   &s_eh,   &tbl_ehi,  log_ff, 11usize, q_queries, tr);
 
     // 3. Universal Masked Product Sumcheck + Linear Range/Scale Checks at `(alpha, lam)`!
@@ -3287,7 +3593,7 @@ pub fn prove_masked_swiglu_v6_gpu(
 
     MaskedSwiGluQuantV6Proof {
         log_ff: log_ff,
-        root_y_gate: root_y_gate, root_y_up: root_y_up, root_x_down: root_x_down,
+        root_y_gate: root_y_gate, root_y_up: root_y_up, root_x_down: root_x_down, root_z_down: root_z_down,
         root_g_q: root_g_q, root_u_q: root_u_q,
         root_u_hi: root_u_hi, root_u_lo: root_u_lo,
         root_xd_hi: root_xd_hi, root_xd_lo: root_xd_lo,
@@ -3295,7 +3601,7 @@ pub fn prove_masked_swiglu_v6_gpu(
         root_p_hi: root_p_hi, root_p_lo: root_p_lo, root_ph1: root_ph1, root_ph0: root_ph0,
         root_e_hi: root_e_hi, root_e_lo: root_e_lo, root_aux: root_aux,
         aff_gate: aff_gate, aff_up: aff_up,
-        lu_silu: lu_silu, lu_u_lo: lu_u_lo, lu_u_hi: lu_u_hi,
+        lu_silu: lu_silu, lu_fp8: lu_fp8, lu_u_lo: lu_u_lo, lu_u_hi: lu_u_hi,
         lu_xd_lo: lu_xd_lo, lu_xd_hi: lu_xd_hi,
         lu_p_lo: lu_p_lo, lu_ph0: lu_ph0, lu_ph1: lu_ph1,
         lu_e_lo: lu_e_lo, lu_e_hi: lu_e_hi,
@@ -3341,20 +3647,21 @@ pub fn verify_masked_swiglu_v6_cpu(
     };
 
     let (ta_silu, tb_silu) = qzk_build_silu_q4_table();
+    let (ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
     let (c_hi, c_lo, q_den, err_bound) = qzk_swiglu_scale_params(x_down_scale);
     let eb_i = err_bound as i64;
     let tbl_1024 = qzk_build_u_range_tbl(10usize, 1023usize);
     let tbl_uhi  = qzk_build_signed_range_tbl(4usize);
     let tbl_xdhi = qzk_build_signed_range_tbl(2usize);
     let tbl_ph1  = qzk_build_u_range_tbl(5usize, 31usize);
-    let e_hi_max = (((2i64 * eb_i) / 1024i64) + 1i64) as usize;
-    let tbl_ehi  = qzk_build_u_range_tbl(11usize, if(e_hi_max > 2047usize) { 2047usize } else { e_hi_max });
+    let (tbl_elo, tbl_ehi) = qzk_tight_err_tables(eb_i);
     let lay_aux  = bb4_compute_batch_layout(&Vec::from_array([log_ff, log_ff, log_ff, log_ff, log_ff, log_ff]));
 
     tr.absorb_u64("sw6_lff", log_ff as u64);
     tr.absorb_u64("sw6_ch", c_hi as u64); tr.absorb_u64("sw6_cl", c_lo as u64);
     tr.absorb_u64("sw6_qd", q_den as u64); tr.absorb_u64("sw6_eb", err_bound as u64);
     tr.absorb_digest("sw6_rxd", &proof.root_x_down);
+    tr.absorb_digest("sw6_rzd", &proof.root_z_down);
     tr.absorb_digest("sw6_rg", &proof.root_g_q); tr.absorb_digest("sw6_ru", &proof.root_u_q);
     tr.absorb_digest("sw6_ruh", &proof.root_u_hi); tr.absorb_digest("sw6_rul", &proof.root_u_lo);
     tr.absorb_digest("sw6_rxh", &proof.root_xd_hi); tr.absorb_digest("sw6_rxl", &proof.root_xd_lo);
@@ -3365,6 +3672,7 @@ pub fn verify_masked_swiglu_v6_cpu(
     tr.absorb_digest("sw6_rax", &proof.root_aux);
 
     if(not(verify_masked_logup2_cpu(&proof.root_g_q, &proof.root_silu_q, &ta_silu, &tb_silu, log_ff, 12usize, q_queries, &proof.lu_silu, tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
+    if(not(verify_masked_logup2_cpu(&proof.root_z_down, &proof.root_x_down, &ta_fp8, &tb_fp8, log_ff, 11usize, q_queries, &proof.lu_fp8, tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_u_lo,  &tbl_1024, log_ff, 10usize, q_queries, &proof.lu_u_lo,  tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_u_hi,  &tbl_uhi,  log_ff, 4usize,  q_queries, &proof.lu_u_hi,  tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_xd_lo, &tbl_1024, log_ff, 10usize, q_queries, &proof.lu_xd_lo, tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
@@ -3372,7 +3680,7 @@ pub fn verify_masked_swiglu_v6_cpu(
     if(not(verify_masked_logup1_cpu(&proof.root_p_lo,  &tbl_1024, log_ff, 10usize, q_queries, &proof.lu_p_lo,  tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_ph0,   &tbl_1024, log_ff, 10usize, q_queries, &proof.lu_ph0,   tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_ph1,   &tbl_ph1,  log_ff, 5usize,  q_queries, &proof.lu_ph1,   tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
-    if(not(verify_masked_logup1_cpu(&proof.root_e_lo,  &tbl_1024, log_ff, 10usize, q_queries, &proof.lu_e_lo,  tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
+    if(not(verify_masked_logup1_cpu(&proof.root_e_lo,  &tbl_elo,  log_ff, 10usize, q_queries, &proof.lu_e_lo,  tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_e_hi,  &tbl_ehi,  log_ff, 11usize, q_queries, &proof.lu_e_hi,  tr))) { return(false, @verify_masked_swiglu_v6_cpu) };
 
     let lam = qzk_squeeze_nonzero_lam(tr, "sw6_lam");
@@ -3420,7 +3728,7 @@ pub fn verify_masked_swiglu_v6_cpu(
 
     let mut claims: Vec<BB4BatchPolyClaim> = Vec::with_capacity(14);
     let mut pxd: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pxd, alpha_m.clone());
-    Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: log_ff_zk, root: proof.root_x_down, pts: pxd, evals: Vec::from_array([proof.ev_xdown]) });
+    Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: log_ff_zk, root: proof.root_z_down, pts: pxd, evals: Vec::from_array([proof.ev_xdown]) });
     let mut pu: Vec<Vec<BB4>> = Vec::with_capacity(2); Vec::push(&mut pu, r_sc_m.clone()); Vec::push(&mut pu, alpha_m.clone());
     Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: log_ff_zk, root: proof.root_u_q, pts: pu, evals: Vec::from_array([proof.sc_prod.final_g, proof.ev_u]) });
     let mut puhi: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut puhi, alpha_m.clone());
@@ -3469,7 +3777,7 @@ pub fn verify_masked_swiglu_v6_cpu(
 //           - Batched masked V-context + FP8 requant against pre-beacon `root_v_real[0..=t*]` -> `root_x_o_dec`!
 // ============================================================================
 
-fn qzk_rope_trig_vecs(cos64: &Vec<f32>, sin64: &Vec<f32>, n_heads: usize, log_dim: usize) -> (Vec<u32>, Vec<u32>) {
+pub fn qzk_rope_trig_vecs(cos64: &Vec<f32>, sin64: &Vec<f32>, n_heads: usize, log_dim: usize) -> (Vec<u32>, Vec<u32>) {
     let n_pad = int_shl(1u64, log_dim as u64) as usize;
     let mut c_full = Vec::filled(n_pad, 0u32);
     let mut s_full = Vec::filled(n_pad, 0u32);
@@ -3490,7 +3798,7 @@ fn qzk_rope_trig_vecs(cos64: &Vec<f32>, sin64: &Vec<f32>, n_heads: usize, log_di
 }
 
 // Half-swap partner evaluation: flipping bit 6 (`i <-> i XOR 64`) of any `r` evaluates `x_partner(r)`!
-fn qzk_flip_bit6_pt(r: &Vec<BB4>) -> Vec<BB4> {
+pub fn qzk_flip_bit6_pt(r: &Vec<BB4>) -> Vec<BB4> {
     let mut out = r.clone();
     out[6] = bb4_sub(bb4_one(), out[6]);
     out
@@ -3551,12 +3859,12 @@ pub fn prove_masked_rope_gpu(
     let n_pad = int_shl(1u64, log_dim as u64) as usize;
     let (c_full, s_full) = qzk_rope_trig_vecs(cos64, sin64, n_heads, log_dim);
     // `log_qhi = 2` -> `[-2048..+2047]` (Q, ±128 f32); `log_qhi = 5` -> `[-16384..+16383]` (K, ±1024 f32)!
-    // `err in [-8192..+8191]` (`log_t = 14`, covers `0.5*(|p0|+|p1|)+512` up to real Qwen Layer-1 `|k|=6680`!).
-    // Worst-case sum: `3*16384*1024 + 8192 = 50.34M << BB_P/2` -> ZERO wraparound!
+    // Tight deterministic RoPE tolerance: `err in [-1024..+1023]` (`log_t = 11`, <= 1 LSB, down from ±8 LSBs)!
+    // Worst-case sum: `3*16384*1024 + 1024 = 50.33M << BB_P/2` -> ZERO wraparound!
     let q_lim_i = (int_shl(1u64, (log_qhi + 9usize) as u64)) as i64;
     let tbl_1024 = qzk_build_u_range_tbl(10usize, 1023usize);
     let tbl_qhi  = qzk_build_signed_range_tbl(log_qhi);
-    let tbl_err  = qzk_build_signed_range_tbl(14usize); // [-8192..+8191]
+    let tbl_err  = qzk_build_signed_range_tbl(11usize); // [-1024..+1023] (<= 1 LSB!)
 
     let mut pre_swap = Vec::filled(n_pad, 0u32);
     let mut rho_swap = Vec::filled(n_pad, 0u32);
@@ -3583,7 +3891,7 @@ pub fn prove_masked_rope_gpu(
         rot_hi[i] = qzk_bb_from_i64(rqh);
         rot_lo[i] = (rv_c - rqh * 1024i64) as u32;
 
-        let e = qzk_clamp_i64(p0 * cv + p1 * sv - rv * 1024i64, -8192i64, 8191i64);
+        let e = qzk_clamp_i64(p0 * cv + p1 * sv - rv * 1024i64, -1024i64, 1023i64);
         err_bb[i] = bb_from_i32(e as i32)
     };
 
@@ -3634,7 +3942,7 @@ pub fn prove_masked_rope_gpu(
     let lu_pre_hi = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &phi_m, &s_phi, &tbl_qhi,  log_dim, log_qhi, q_queries, tr);
     let lu_rot_lo = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &rlo_m, &s_rlo, &tbl_1024, log_dim, 10usize, q_queries, tr);
     let lu_rot_hi = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &rhi_m, &s_rhi, &tbl_qhi,  log_dim, log_qhi, q_queries, tr);
-    let lu_err    = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &err_m, &s_err, &tbl_err,  log_dim, 14usize, q_queries, tr);
+    let lu_err    = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &err_m, &s_err, &tbl_err,  log_dim, 11usize, q_queries, tr);
 
     let lam = qzk_squeeze_nonzero_lam(tr, "rp6_lam");
     let alpha = tr.squeeze_bb4_vec("rp6_a", log_dim);
@@ -3736,7 +4044,7 @@ pub fn verify_masked_rope_cpu(
     let (c_full, s_full) = qzk_rope_trig_vecs(cos64, sin64, n_heads, log_dim);
     let tbl_1024 = qzk_build_u_range_tbl(10usize, 1023usize);
     let tbl_qhi  = qzk_build_signed_range_tbl(log_qhi);
-    let tbl_err  = qzk_build_signed_range_tbl(14usize);
+    let tbl_err  = qzk_build_signed_range_tbl(11usize);
     let lay_m    = bb4_compute_batch_layout(&Vec::from_array([log_dim, log_dim, log_dim]));
 
     let cd = blake3_u32_vec("ROPE_C", &c_full); let sd = blake3_u32_vec("ROPE_S", &s_full);
@@ -3751,7 +4059,7 @@ pub fn verify_masked_rope_cpu(
     if(not(verify_masked_logup1_cpu(&proof.root_pre_hi, &tbl_qhi,  log_dim, log_qhi, q_queries, &proof.lu_pre_hi, tr))) { return(false, @verify_masked_rope_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_rot_lo, &tbl_1024, log_dim, 10usize, q_queries, &proof.lu_rot_lo, tr))) { return(false, @verify_masked_rope_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_rot_hi, &tbl_qhi,  log_dim, log_qhi, q_queries, &proof.lu_rot_hi, tr))) { return(false, @verify_masked_rope_cpu) };
-    if(not(verify_masked_logup1_cpu(&proof.root_err,    &tbl_err,  log_dim, 14usize, q_queries, &proof.lu_err, tr))) { return(false, @verify_masked_rope_cpu) };
+    if(not(verify_masked_logup1_cpu(&proof.root_err,    &tbl_err,  log_dim, 11usize, q_queries, &proof.lu_err, tr))) { return(false, @verify_masked_rope_cpu) };
 
     let lam = qzk_squeeze_nonzero_lam(tr, "rp6_lam");
     let alpha = tr.squeeze_bb4_vec("rp6_a", log_dim);
@@ -3821,6 +4129,7 @@ pub struct MaskedRopeGqaAttnV6Proof {
     pub root_k_rope_t: Digest256,
     pub root_v_real_t: Digest256,
     pub root_x_o: Digest256,
+    pub root_z_o: Digest256, // exact pre-FP8 integer (`|err_o| <= 2*q_o_den`), linked to `root_x_o` via 2048-entry `lu_fp8_o`!
     pub aff_q: MaskedAffineScaleLinkProof,
     pub aff_k: MaskedAffineScaleLinkProof,
     pub aff_v: MaskedAffineScaleLinkProof,
@@ -3868,6 +4177,7 @@ pub struct MaskedRopeGqaAttnV6Proof {
     pub lu_ctx_lo: MaskedLogUp1Proof, pub lu_ch0: MaskedLogUp1Proof, pub lu_ch1: MaskedLogUp1Proof,
     pub lu_xo_lo: MaskedLogUp1Proof,  pub lu_xo_hi: MaskedLogUp1Proof,
     pub lu_e_o_lo: MaskedLogUp1Proof, pub lu_e_o_hi: MaskedLogUp1Proof,
+    pub lu_fp8_o: MaskedLogUp2Proof,
     // Causal KV binding evaluations at `(r_kv_bind, r_s_bind, lam)`
     pub ev_ks_bind: Vec<BB4>, pub ev_khi_bind: BB4, pub ev_klo_bind: BB4, pub ev_m_kdec: BB4,
     pub ev_vs_bind: Vec<BB4>, pub ev_vhi_bind: BB4, pub ev_vlo_bind: BB4, pub ev_m_vdec: BB4,
@@ -3909,7 +4219,7 @@ pub struct MaskedRopeGqaAttnV6Proof {
 }
 
 pub fn masked_gqa_attn_v6_proof_bytes(p: &MaskedRopeGqaAttnV6Proof) -> usize {
-    46 * 32 + 74 * 16
+    47 * 32 + 74 * 16
         + (p.ev_ks_bind.len() + p.ev_vs_bind.len()) * 16
         + (p.sc_qk.rounds.len() + p.sc_qk_kv.rounds.len() + p.sc_pv.rounds.len() + p.sc_pv_kv.rounds.len()) * 48
         + (p.sc_df.rounds.len() + p.sc_uf.rounds.len() + p.sc_im.rounds.len() + p.sc_sm.rounds.len()) * 16 + 256
@@ -3933,33 +4243,31 @@ pub fn masked_gqa_attn_v6_proof_bytes(p: &MaskedRopeGqaAttnV6Proof) -> usize {
         + masked_logup1_proof_bytes(&p.lu_ctx_lo) + masked_logup1_proof_bytes(&p.lu_ch0) + masked_logup1_proof_bytes(&p.lu_ch1)
         + masked_logup1_proof_bytes(&p.lu_xo_lo) + masked_logup1_proof_bytes(&p.lu_xo_hi)
         + masked_logup1_proof_bytes(&p.lu_e_o_lo) + masked_logup1_proof_bytes(&p.lu_e_o_hi)
+        + masked_logup2_proof_bytes(&p.lu_fp8_o)
         + bb4_batch_proof_bytes(&p.batch_open)
 }
 
 // Exact 2-step BabyBear wraparound-free PV context scaling `(c_o_hi, c_o_lo, q_o_den, o_eb)`:
 //   `ctx_raw = sum_s prob[s]*v[s] = 1024*ctx_hi + ctx_lo` (`|ctx_raw| <= 536.87M << P/2`, `|ctx_hi| <= 16,384`)
-//   `ctx_hi * c_o_hi + ctx_lo * c_o_lo == x_o_dec * q_o_den + err_o`
-//   Worst-case sum: `16384*32768 (536.87M) + 1023*32 (0.03M) + 2048*8000 (16.38M) + 1.05M = 554.33M << P/2`!
+//   `ctx_hi * c_o_hi + ctx_lo * c_o_lo == z_o * q_o_den + err_o` (tight `<= 2` LSBs on `z_o` + exact 2048-entry FP8 LUT!)
 pub fn qzk_attn_o_scale_params(x_o_scale: f32) -> (u32, u32, u32, u32) {
-    // `ctx_raw = 65536 * attn_out_f32 = 1024*ctx_hi + ctx_lo`, `x_o_dec = 2 * attn_out_f32 / x_o_scale`
-    // -> `x_o_dec = ctx_hi * (1.0 / (32.0 * x_o_scale)) + ctx_lo * (1.0 / (32768.0 * x_o_scale))`!
     let s_hi = 1.0f32 / (32.0f32 * x_o_scale);
     let q_den_f = if(s_hi > 1e-6f32) { 16384.0f32 / s_hi } else { 8000.0f32 };
     let q_den_i = qzk_clamp_i64(qzk_round_f32_i64(q_den_f), 1i64, 8000i64);
     let c_hi_i  = qzk_clamp_i64(qzk_round_f32_i64(s_hi * (q_den_i as f32)), 0i64, 32768i64);
     let c_lo_i  = qzk_clamp_i64(qzk_round_f32_i64((s_hi / 1024.0f32) * (q_den_i as f32)), 0i64, 32i64);
-    let eb_i    = qzk_clamp_i64(128i64 * q_den_i + 2048i64, 2048i64, 1047552i64);
+    let eb_i    = qzk_clamp_i64(2i64 * q_den_i - 1i64, 2i64, 1047552i64);
     (c_hi_i as u32, c_lo_i as u32, q_den_i as u32, eb_i as u32)
 }
 
-fn qzk_attn_ind_head_eval(r_qh: &Vec<BB4>) -> BB4 {
+pub fn qzk_attn_ind_head_eval(r_qh: &Vec<BB4>) -> BB4 {
     let eq_qh = bb4_eq_table(r_qh);
     let mut acc = bb4_zero();
     for(0..28usize) { qh => acc = bb4_add(acc, eq_qh[qh]) };
     acc
 }
 
-fn qzk_attn_kv_weights_256(r_qh_a: &Vec<BB4>, r_qh_b: &Vec<BB4>, r_s: &Vec<BB4>, n_ctx: usize) -> Vec<BB4> {
+pub fn qzk_attn_kv_weights_256(r_qh_a: &Vec<BB4>, r_qh_b: &Vec<BB4>, r_s: &Vec<BB4>, n_ctx: usize) -> Vec<BB4> {
     let eq_a = bb4_eq_table(r_qh_a);
     let eq_b = bb4_eq_table(r_qh_b);
     let eq_s = bb4_eq_table(r_s);
@@ -3976,7 +4284,7 @@ fn qzk_attn_kv_weights_256(r_qh_a: &Vec<BB4>, r_qh_b: &Vec<BB4>, r_s: &Vec<BB4>,
     w256
 }
 
-fn qzk_fold_kv_mat_at_rd(mat_lin: &Vec<BB4>, r_d: &Vec<BB4>) -> Vec<BB4> {
+pub fn qzk_fold_kv_mat_at_rd(mat_lin: &Vec<BB4>, r_d: &Vec<BB4>) -> Vec<BB4> {
     let eq_d = bb4_eq_table(r_d);
     let mut out = Vec::filled(256usize, bb4_zero());
     for(0..64usize) { s =>
@@ -4003,6 +4311,7 @@ struct QzkAttnWitness {
     exp_bb: Vec<u32>, z_sum_bb: Vec<u32>, prob_bb: Vec<u32>,
     up_lo_bb: Vec<u32>, up_hi_bb: Vec<u32>, um_lo_bb: Vec<u32>, um_hi_bb: Vec<u32>,
     ctx_hi_bb: Vec<u32>, ctx_lo_bb: Vec<u32>, ch1_bb: Vec<u32>, ch0_bb: Vec<u32>,
+    z_o_bb: Vec<u32>, s_zo: Digest256, rho_zo: Vec<u32>,
     xo_hi_bb: Vec<u32>, xo_lo_bb: Vec<u32>, eo_hi_bb: Vec<u32>, eo_lo_bb: Vec<u32>,
     s_khi: Digest256, s_klo: Digest256, s_vhi: Digest256, s_vlo: Digest256,
     s_dhi: Digest256, s_dlo: Digest256, s_dhhi: Digest256, s_dhlo: Digest256,
@@ -4059,18 +4368,25 @@ fn qzk_attn_build_witness(
     let tbl_xohi  = qzk_build_signed_range_tbl(2usize);
     let (c_o_hi, c_o_lo, q_o_den, o_eb) = qzk_attn_o_scale_params(x_o_scale);
     let c_o_hi_i = c_o_hi as i64; let c_o_lo_i = c_o_lo as i64; let q_o_den_i = q_o_den as i64; let o_eb_i = o_eb as i64;
-    let eo_hi_max = (((2i64 * o_eb_i) / 1024i64) + 1i64) as usize;
-    let tbl_eo_hi = qzk_build_u_range_tbl(11usize, if(eo_hi_max > 2047usize) { 2047usize } else { eo_hi_max });
+    let (tbl_eo_lo, tbl_eo_hi) = qzk_tight_err_tables(o_eb_i);
+
+    let (mult_q, bias_q, q_div_q, _ebq) = qzk_compute_affine_params(w_q_scale, Some(q_bias), x_qkv_scale, 16.0f32, 3584usize, 12usize);
+    let (mult_k, bias_k, q_div_k, _ebk) = qzk_compute_affine_params(w_k_scale, Some(k_bias), x_qkv_scale, 16.0f32, 512usize, 9usize);
+    let q_div_qi = q_div_q as i64; let q_div_ki = q_div_k as i64;
 
     let mut q_pre = Vec::filled(4096usize, 0u32);
     for(0..3584usize) { i =>
-        let qf = (bb_to_i64_signed(y_q_bb[i]) as f32) * 0.25f32 * w_q_scale[i] * x_qkv_scale + q_bias[i];
-        q_pre[i] = bb_from_i32(qzk_clamp_i64(qzk_round_f32_i64(qf * 16.0f32), -2048i64, 2047i64) as i32)
+        let ys = bb_to_i64_signed(y_q_bb[i]);
+        let y_hi = if(ys >= 0i64) { ys / 1024i64 } else { 0i64 - ((1023i64 - ys) / 1024i64) };
+        let qv = qwen_det_round_div_i64(y_hi * bb_to_i64_signed(mult_q[i]), q_div_qi) + bb_to_i64_signed(bias_q[i]);
+        q_pre[i] = bb_from_i32(qzk_clamp_i64(qv, -2048i64, 2047i64) as i32)
     };
     let mut k_pre = Vec::filled(512usize, 0u32);
     for(0..512usize) { i =>
-        let kf = (bb_to_i64_signed(y_k_bb[i]) as f32) * 0.25f32 * w_k_scale[i] * x_qkv_scale + k_bias[i];
-        k_pre[i] = bb_from_i32(qzk_clamp_i64(qzk_round_f32_i64(kf * 16.0f32), -16384i64, 16383i64) as i32)
+        let ys = bb_to_i64_signed(y_k_bb[i]);
+        let y_hi = if(ys >= 0i64) { ys / 1024i64 } else { 0i64 - ((1023i64 - ys) / 1024i64) };
+        let kv = qwen_det_round_div_i64(y_hi * bb_to_i64_signed(mult_k[i]), q_div_ki) + bb_to_i64_signed(bias_k[i]);
+        k_pre[i] = bb_from_i32(qzk_clamp_i64(kv, -16384i64, 16383i64) as i32)
     };
     let (cq_full, sq_full) = qzk_rope_trig_vecs(cos64, sin64, 28usize, 12usize);
     let mut q_rope = Vec::filled(4096usize, 0u32);
@@ -4207,6 +4523,7 @@ fn qzk_attn_build_witness(
 
     let mut ctx_hi_bb = Vec::filled(4096usize, 0u32); let mut ctx_lo_bb = Vec::filled(4096usize, 0u32);
     let mut ch1_bb    = Vec::filled(4096usize, 0u32); let mut ch0_bb    = Vec::filled(4096usize, 0u32);
+    let mut z_o_bb    = Vec::filled(4096usize, 0u32);
     let mut xo_hi_bb  = Vec::filled(4096usize, 0u32); let mut xo_lo_bb  = Vec::filled(4096usize, 0u32);
     let mut eo_hi_bb  = Vec::filled(4096usize, 0u32); let mut eo_lo_bb  = Vec::filled(4096usize, 0u32);
     for(0..4096usize) { idx =>
@@ -4228,17 +4545,20 @@ fn qzk_attn_build_witness(
         ch1_bb[idx] = (ch_sh / 1024i64) as u32;
         ch0_bb[idx] = (ch_sh % 1024i64) as u32;
 
-        let xo_raw = bb_to_i64_signed(x_o_dec_bb[idx]);
-        let xo_c = qzk_clamp_i64(xo_raw, -2048i64, 2047i64);
-        let xoqh = if(xo_c >= 0i64) { xo_c / 1024i64 } else { 0i64 - ((1023i64 - xo_c) / 1024i64) };
+        let zo_raw = if(idx < 3584usize) {
+            qzk_clamp_i64(qwen_det_round_div_i64(cqh * c_o_hi_i + cql * c_o_lo_i, q_o_den_i), -1024i64, 1023i64)
+        } else { 0i64 };
+        z_o_bb[idx] = qzk_bb_from_i64(zo_raw);
+        let xoqh = if(zo_raw >= 0i64) { zo_raw / 1024i64 } else { 0i64 - ((1023i64 - zo_raw) / 1024i64) };
         xo_hi_bb[idx] = qzk_bb_from_i64(xoqh);
-        xo_lo_bb[idx] = (xo_c - xoqh * 1024i64) as u32;
+        xo_lo_bb[idx] = (zo_raw - xoqh * 1024i64) as u32;
 
-        let err_o = cqh * c_o_hi_i + cql * c_o_lo_i - xo_raw * q_o_den_i;
+        let err_o = cqh * c_o_hi_i + cql * c_o_lo_i - zo_raw * q_o_den_i;
         let esh = qzk_clamp_i64(err_o + o_eb_i, 0i64, 2i64 * o_eb_i);
         eo_hi_bb[idx] = (esh / 1024i64) as u32;
         eo_lo_bb[idx] = (esh % 1024i64) as u32
     };
+    let s_zo = os_csprng_seed256();
 
     let s_khi = os_csprng_seed256(); let s_klo = os_csprng_seed256();
     let s_vhi = os_csprng_seed256(); let s_vlo = os_csprng_seed256();
@@ -4294,7 +4614,7 @@ fn qzk_attn_build_witness(
     let rho_xohi = qzk_derive_mask_from_table(&s_xohi, "QZK-AT-XOHI:", 4096usize, &tbl_xohi);
     let rho_xolo = qzk_derive_mask_from_table(&s_xolo, "QZK-AT-XOLO:", 4096usize, &tbl_1024);
     let rho_eoh  = qzk_derive_mask_from_table(&s_eoh,  "QZK-AT-EOH:",  4096usize, &tbl_eo_hi);
-    let rho_eol  = qzk_derive_mask_from_table(&s_eol,  "QZK-AT-EOL:",  4096usize, &tbl_1024);
+    let rho_eol  = qzk_derive_mask_from_table(&s_eol,  "QZK-AT-EOL:",  4096usize, &tbl_eo_lo);
 
     let mut causal_rho_k: Vec<Vec<u32>> = Vec::with_capacity(n_ctx);
     let mut causal_rho_v: Vec<Vec<u32>> = Vec::with_capacity(n_ctx);
@@ -4385,16 +4705,17 @@ fn qzk_attn_build_witness(
             t1_qkl[idx] = bb_sub(cl, rho_dlo[idx]); t2_qkl[idx] = rl
         }
     };
+    let rho_zo   = qzk_derive_fp8_preimage_mask(&s_zo, "QZK-AT-ZO:", rho_xo);
     let mut t1_pv   = Vec::filled(4096usize, 0u32); let mut t2_pv   = Vec::filled(4096usize, 0u32);
     let mut m_pvsc  = Vec::filled(4096usize, 0u32); let mut m_chdec = Vec::filled(4096usize, 0u32); let mut m_xodec = Vec::filled(4096usize, 0u32);
     for(0..4096usize) { idx =>
         let r_ctx = bb_add(bb_mul(1024u32, rho_chi[idx]), rho_clo[idx]);
         t1_pv[idx]   = bb_sub(0u32, r_ctx);
         let lhs_sc   = bb_add(bb_mul(rho_chi[idx], c_o_hi), bb_mul(rho_clo[idx], c_o_lo));
-        let rhs_sc   = bb_add(bb_mul(rho_xo[idx], q_o_den), bb_add(bb_mul(1024u32, rho_eoh[idx]), rho_eol[idx]));
+        let rhs_sc   = bb_add(bb_mul(rho_zo[idx], q_o_den), bb_add(bb_mul(1024u32, rho_eoh[idx]), rho_eol[idx]));
         m_pvsc[idx]  = bb_sub(lhs_sc, rhs_sc);
         m_chdec[idx] = bb_sub(rho_chi[idx], bb_add(bb_mul(1024u32, rho_ch1[idx]), rho_ch0[idx]));
-        m_xodec[idx] = bb_sub(rho_xo[idx],  bb_add(bb_mul(1024u32, rho_xohi[idx]), rho_xolo[idx]))
+        m_xodec[idx] = bb_sub(rho_zo[idx],  bb_add(bb_mul(1024u32, rho_xohi[idx]), rho_xolo[idx]))
     };
     for(0..28usize) { qh =>
         let kvh = qh / 7usize;
@@ -4428,6 +4749,7 @@ fn qzk_attn_build_witness(
         exp_bb: exp_bb, z_sum_bb: z_sum_bb, prob_bb: prob_bb,
         up_lo_bb: up_lo_bb, up_hi_bb: up_hi_bb, um_lo_bb: um_lo_bb, um_hi_bb: um_hi_bb,
         ctx_hi_bb: ctx_hi_bb, ctx_lo_bb: ctx_lo_bb, ch1_bb: ch1_bb, ch0_bb: ch0_bb,
+        z_o_bb: z_o_bb, s_zo: s_zo, rho_zo: rho_zo,
         xo_hi_bb: xo_hi_bb, xo_lo_bb: xo_lo_bb, eo_hi_bb: eo_hi_bb, eo_lo_bb: eo_lo_bb,
         s_khi: s_khi, s_klo: s_klo, s_vhi: s_vhi, s_vlo: s_vlo,
         s_dhi: s_dhi, s_dlo: s_dlo, s_dhhi: s_dhhi, s_dhlo: s_dhlo,
@@ -4951,6 +5273,7 @@ fn qzk_attn_prove_from_witness_gpu(
 ) -> MaskedRopeGqaAttnV6Proof / {Console, Process} {
     let n_ctx = audit_pos + 1usize;
     let (ta_exp, tb_exp) = qzk_build_exp_q4_table();
+    let (ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
     let tbl_1024  = qzk_build_u_range_tbl(10usize, 1023usize);
     let tbl_bit   = qzk_build_u_range_tbl(1usize, 1usize);
     let tbl_khi   = qzk_build_signed_range_tbl(5usize);
@@ -4962,8 +5285,7 @@ fn qzk_attn_prove_from_witness_gpu(
     let tbl_ch1   = qzk_build_u_range_tbl(5usize, 31usize);
     let tbl_xohi  = qzk_build_signed_range_tbl(2usize);
     let (c_o_hi, c_o_lo, q_o_den, o_eb) = qzk_attn_o_scale_params(x_o_scale);
-    let eo_hi_max = (((2i64 * (o_eb as i64)) / 1024i64) + 1i64) as usize;
-    let tbl_eo_hi = qzk_build_u_range_tbl(11usize, if(eo_hi_max > 2047usize) { 2047usize } else { eo_hi_max });
+    let (tbl_eo_lo, tbl_eo_hi) = qzk_tight_err_tables(o_eb as i64);
 
     let k_rope_t = &causal_k_ropes[audit_pos];
     let k_seed_t = &causal_k_seeds[audit_pos];
@@ -4977,7 +5299,10 @@ fn qzk_attn_prove_from_witness_gpu(
 
     let mut comms: Vec<BB4BaseFoldCommit> = Vec::with_capacity(39 + 2 * n_ctx);
     let (cm_qr, _)        = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &wit.q_rope, &wit.rho_qr, &wit.s_qr, 12usize); Vec::push(&mut comms, cm_qr);
-    let (cm_xo, xo_m)     = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, x_o_dec_bb, rho_xo, xo_seed, 12usize); let root_x_o = cm_xo.root; Vec::push(&mut comms, cm_xo);
+    let (cm_xo_orig, xo_orig_m) = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, x_o_dec_bb, rho_xo, xo_seed, 12usize);
+    let root_x_o = cm_xo_orig.root;
+    bb4_basefold_free(cm_xo_orig);
+    let (cm_zo, xo_m)     = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &wit.z_o_bb, &wit.rho_zo, &wit.s_zo, 12usize); let root_z_o = cm_zo.root; Vec::push(&mut comms, cm_zo);
     let (cm_khi, khi_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &wit.k_hi_mat, &wit.rho_khi, &wit.s_khi, 15usize); let root_k_hi = cm_khi.root; Vec::push(&mut comms, cm_khi);
     let (cm_klo, klo_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &wit.k_lo_mat, &wit.rho_klo, &wit.s_klo, 15usize); let root_k_lo = cm_klo.root; Vec::push(&mut comms, cm_klo);
     let (cm_vhi, vhi_m)   = qzk_commit_masked_vec_with_rho_gpu(ctx, pcs_funcs, &wit.v_hi_mat, &wit.rho_vhi, &wit.s_vhi, 15usize); let root_v_hi = cm_vhi.root; Vec::push(&mut comms, cm_vhi);
@@ -5059,6 +5384,7 @@ fn qzk_attn_prove_from_witness_gpu(
     tr.absorb_digest("gqa6_ch", &root_ctx_hi); tr.absorb_digest("gqa6_cl", &root_ctx_lo);
     tr.absorb_digest("gqa6_ch1", &root_ch1); tr.absorb_digest("gqa6_ch0", &root_ch0);
     tr.absorb_digest("gqa6_xoh", &root_xo_hi); tr.absorb_digest("gqa6_xol", &root_xo_lo);
+    tr.absorb_digest("gqa6_zo", &root_z_o);
     tr.absorb_digest("gqa6_eoh", &root_e_o_hi); tr.absorb_digest("gqa6_eol", &root_e_o_lo);
     tr.absorb_digest("gqa6_a11", &root_aux11); tr.absorb_digest("gqa6_a11b", &root_aux11b);
     tr.absorb_digest("gqa6_a12", &root_aux12); tr.absorb_digest("gqa6_a15", &root_aux15);
@@ -5087,8 +5413,9 @@ fn qzk_attn_prove_from_witness_gpu(
     let lu_ch1      = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &ch1_m,  &wit.s_ch1,  &tbl_ch1,    12usize, 5usize,  q_queries, tr);
     let lu_xo_lo    = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &xolo_m, &wit.s_xolo, &tbl_1024,   12usize, 10usize, q_queries, tr);
     let lu_xo_hi    = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &xohi_m, &wit.s_xohi, &tbl_xohi,   12usize, 2usize,  q_queries, tr);
-    let lu_e_o_lo   = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &eol_m,  &wit.s_eol,  &tbl_1024,   12usize, 10usize, q_queries, tr);
+    let lu_e_o_lo   = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &eol_m,  &wit.s_eol,  &tbl_eo_lo,  12usize, 10usize, q_queries, tr);
     let lu_e_o_hi   = prove_masked_logup1_gpu(ctx, pcs_funcs, fm_funcs, &eoh_m,  &wit.s_eoh,  &tbl_eo_hi,  12usize, 11usize, q_queries, tr);
+    let lu_fp8_o    = prove_masked_logup2_gpu(ctx, pcs_funcs, fm_funcs, md_funcs, &xo_m, &wit.s_zo, &xo_orig_m, xo_seed, &ta_fp8, &tb_fp8, 12usize, 11usize, q_queries, tr);
 
     let mv = QzkAttnMVecs {
         xo_m: xo_m, khi_m: khi_m, klo_m: klo_m, vhi_m: vhi_m, vlo_m: vlo_m,
@@ -5139,7 +5466,7 @@ fn qzk_attn_prove_from_witness_gpu(
         root_y_q: aff_q.root_y, root_y_k: aff_k.root_y, root_y_v: aff_v.root_y,
         root_q_pre: aff_q.root_out, root_k_pre: aff_k.root_out,
         root_q_rope: rope_q.root_rot, root_k_rope_t: rope_k.root_rot, root_v_real_t: aff_v.root_out,
-        root_x_o: root_x_o,
+        root_x_o: root_x_o, root_z_o: root_z_o,
         aff_q: aff_q, aff_k: aff_k, aff_v: aff_v, rope_q: rope_q, rope_k: rope_k,
         root_k_hi: root_k_hi, root_k_lo: root_k_lo, root_v_hi: root_v_hi, root_v_lo: root_v_lo,
         root_dot_hi: root_dot_hi, root_dot_lo: root_dot_lo, root_dh_hi: root_dh_hi, root_dh_lo: root_dh_lo,
@@ -5160,6 +5487,7 @@ fn qzk_attn_prove_from_witness_gpu(
         lu_underflow: lu_underflow,
         lu_ctx_lo: lu_ctx_lo, lu_ch0: lu_ch0, lu_ch1: lu_ch1,
         lu_xo_lo: lu_xo_lo, lu_xo_hi: lu_xo_hi, lu_e_o_lo: lu_e_o_lo, lu_e_o_hi: lu_e_o_hi,
+        lu_fp8_o: lu_fp8_o,
         ev_ks_bind: ev_ks_bind, ev_khi_bind: sc.ev_khi_bind, ev_klo_bind: sc.ev_klo_bind, ev_m_kdec: sc.ev_m_kdec,
         ev_vs_bind: ev_vs_bind, ev_vhi_bind: sc.ev_vhi_bind, ev_vlo_bind: sc.ev_vlo_bind, ev_m_vdec: sc.ev_m_vdec,
         sc_df: sc.sc_df, ev_sc_df: sc.ev_sc_df, ev_mx_df: sc.ev_mx_df, ev_df_df: sc.ev_df_df, ev_uf_df: sc.ev_uf_df, ev_m_df: sc.ev_m_df,
@@ -5259,6 +5587,7 @@ pub fn verify_masked_rope_gqa_attn_v6_cpu(
     if(not(verify_masked_rope_cpu(&proof.root_k_pre, &proof.root_k_rope_t, cos64, sin64, 4usize, 9usize, 5usize, q_queries, &proof.rope_k, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
 
     let (ta_exp, tb_exp) = qzk_build_exp_q4_table();
+    let (ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
     let tbl_1024  = qzk_build_u_range_tbl(10usize, 1023usize);
     let tbl_bit   = qzk_build_u_range_tbl(1usize, 1usize);
     let tbl_khi   = qzk_build_signed_range_tbl(5usize);
@@ -5270,9 +5599,7 @@ pub fn verify_masked_rope_gqa_attn_v6_cpu(
     let tbl_ch1   = qzk_build_u_range_tbl(5usize, 31usize);
     let tbl_xohi  = qzk_build_signed_range_tbl(2usize);
     let (c_o_hi, c_o_lo, q_o_den, o_eb) = qzk_attn_o_scale_params(x_o_scale);
-    let o_eb_i = o_eb as i64;
-    let eo_hi_max = (((2i64 * o_eb_i) / 1024i64) + 1i64) as usize;
-    let tbl_eo_hi = qzk_build_u_range_tbl(11usize, if(eo_hi_max > 2047usize) { 2047usize } else { eo_hi_max });
+    let (tbl_eo_lo, tbl_eo_hi) = qzk_tight_err_tables(o_eb as i64);
     let lay_aux11  = bb4_compute_batch_layout(&Vec::filled(16usize, 11usize));
     let lay_aux11b = bb4_compute_batch_layout(&Vec::filled(5usize, 11usize));
     let lay_aux12  = bb4_compute_batch_layout(&Vec::filled(5usize, 12usize));
@@ -5298,6 +5625,7 @@ pub fn verify_masked_rope_gqa_attn_v6_cpu(
     tr.absorb_digest("gqa6_ch", &proof.root_ctx_hi); tr.absorb_digest("gqa6_cl", &proof.root_ctx_lo);
     tr.absorb_digest("gqa6_ch1", &proof.root_ch1); tr.absorb_digest("gqa6_ch0", &proof.root_ch0);
     tr.absorb_digest("gqa6_xoh", &proof.root_xo_hi); tr.absorb_digest("gqa6_xol", &proof.root_xo_lo);
+    tr.absorb_digest("gqa6_zo", &proof.root_z_o);
     tr.absorb_digest("gqa6_eoh", &proof.root_e_o_hi); tr.absorb_digest("gqa6_eol", &proof.root_e_o_lo);
     tr.absorb_digest("gqa6_a11", &proof.root_aux11); tr.absorb_digest("gqa6_a11b", &proof.root_aux11b);
     tr.absorb_digest("gqa6_a12", &proof.root_aux12); tr.absorb_digest("gqa6_a15", &proof.root_aux15);
@@ -5326,8 +5654,9 @@ pub fn verify_masked_rope_gqa_attn_v6_cpu(
     if(not(verify_masked_logup1_cpu(&proof.root_ch1,       &tbl_ch1,    12usize, 5usize,  q_queries, &proof.lu_ch1, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_xo_lo,     &tbl_1024,   12usize, 10usize, q_queries, &proof.lu_xo_lo, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_xo_hi,     &tbl_xohi,   12usize, 2usize,  q_queries, &proof.lu_xo_hi, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
-    if(not(verify_masked_logup1_cpu(&proof.root_e_o_lo,    &tbl_1024,   12usize, 10usize, q_queries, &proof.lu_e_o_lo, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
+    if(not(verify_masked_logup1_cpu(&proof.root_e_o_lo,    &tbl_eo_lo,  12usize, 10usize, q_queries, &proof.lu_e_o_lo, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
     if(not(verify_masked_logup1_cpu(&proof.root_e_o_hi,    &tbl_eo_hi,  12usize, 11usize, q_queries, &proof.lu_e_o_hi, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
+    if(not(verify_masked_logup2_cpu(&proof.root_z_o, &proof.root_x_o, &ta_fp8, &tb_fp8, 12usize, 11usize, q_queries, &proof.lu_fp8_o, tr))) { return(false, @verify_masked_rope_gqa_attn_v6_cpu) };
 
     let lam = qzk_squeeze_nonzero_lam(tr, "gqa6_lam");
     let one_m = bb4_sub(bb4_one(), lam);
@@ -5531,7 +5860,7 @@ pub fn verify_masked_rope_gqa_attn_v6_cpu(
     let mut pqr: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pqr, qzk_pt_with_lam(&r_qk, lam));
     Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: 13usize, root: proof.root_q_rope, pts: pqr, evals: Vec::from_array([proof.sc_qk.final_a]) });
     let mut pxo: Vec<Vec<BB4>> = Vec::with_capacity(1); Vec::push(&mut pxo, alpha_pv_m.clone());
-    Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: 13usize, root: proof.root_x_o, pts: pxo, evals: Vec::from_array([proof.ev_xo_at_b]) });
+    Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: 13usize, root: proof.root_z_o, pts: pxo, evals: Vec::from_array([proof.ev_xo_at_b]) });
 
     let mut pkhi: Vec<Vec<BB4>> = Vec::with_capacity(2); Vec::push(&mut pkhi, r_mat_bind_m.clone()); Vec::push(&mut pkhi, r_qk_mat_m.clone());
     Vec::push(&mut claims, BB4BatchPolyClaim { n_vars: 16usize, root: proof.root_k_hi, pts: pkhi, evals: Vec::from_array([proof.ev_khi_bind, proof.ev_khi_qk]) });
@@ -5821,7 +6150,7 @@ pub fn qzk_prefix_eq_eval(r: &Vec<BB4>, n_active: usize) -> BB4 {
     ans
 }
 
-fn qzk_bits_pt_with_lam(idx: usize, n_bits: usize, lam: BB4) -> Vec<BB4> {
+pub fn qzk_bits_pt_with_lam(idx: usize, n_bits: usize, lam: BB4) -> Vec<BB4> {
     let mut pt = Vec::with_capacity(n_bits + 1usize);
     for(0..n_bits) { b =>
         let bit = int_and(int_shr(idx as u64, b as u64), 1u64);
@@ -5883,6 +6212,29 @@ pub fn qwen_output_token_proof_bytes(p: &QwenOutputTokenProof) -> usize {
         + bb4_batch_proof_bytes(&p.batch_open)
 }
 
+pub fn qzk_det_final_rmsnorm_bb(h_final_bb: &Vec<u32>, final_norm_w_f32: &Vec<f32>) -> Vec<u32> {
+    let mut s_sq_exact = 0u128;
+    let mut h_hi = Vec::filled(3584usize, 0i64);
+    let mut h_lo = Vec::filled(3584usize, 0i64);
+    for(0..3584usize) { i =>
+        let hs = qzk_clamp_i64(bb_to_i64_signed(h_final_bb[i]), -16777216i64, 16777215i64);
+        let qh = if(hs >= 0i64) { hs / 4096i64 } else { 0i64 - ((4095i64 - hs) / 4096i64) };
+        h_hi[i] = qh;
+        h_lo[i] = hs - qh * 4096i64;
+        s_sq_exact = s_sq_exact + ((hs * hs) as u128)
+    };
+    let (_, inv_rms_f32, _, s_hi_b) = qzk_rmsnorm_inv_rms_and_bounds(s_sq_exact, 3584usize);
+    let (c_hi, c_lo, q_rn, _) = qzk_rmsnorm_coeff_params(final_norm_w_f32, inv_rms_f32, s_hi_b, 1024.0f32, false, 3584usize, 12usize);
+    let q_rn_i = q_rn as i64;
+    let mut h_norm_bb = Vec::filled(4096usize, 0u32);
+    for(0..3584usize) { i =>
+        let num = h_hi[i] * bb_to_i64_signed(c_hi[i]) + h_lo[i] * bb_to_i64_signed(c_lo[i]);
+        let oi = qzk_clamp_i64(qwen_det_round_div_i64(num, q_rn_i), -524288i64, 524287i64);
+        h_norm_bb[i] = qzk_bb_from_i64(oi)
+    };
+    h_norm_bb
+}
+
 // Prove ALL 152,064 vocabulary logits simultaneously on RTX 3080!
 // Returns `(proof, r_row[18], r_col[12])` so caller can immediately open `W_lm(r_row, r_col)` via Weight PCS!
 pub fn prove_qwen_output_token_v6_gpu(
@@ -5901,19 +6253,8 @@ pub fn prove_qwen_output_token_v6_gpu(
     q_queries: usize,
     tr: &mut Transcript31,
 ) -> (QwenOutputTokenProof, Vec<BB4>, Vec<BB4>) / {Console, Process} {
-    // 1. Compute exact Final-RMSNorm `h_norm_bb` (Q10) matching `qwen_engine`!
-    let mut s_sq_f = 0.0f32;
-    for(0..3584usize) { i =>
-        let hf = (bb_to_i64_signed(h_final_bb[i]) as f32) / 1024.0f32;
-        s_sq_f = s_sq_f + hf * hf
-    };
-    let inv_rms = 1.0f32 / unsafe { sqrtf(s_sq_f / 3584.0f32 + 0.000001f32) };
-    let mut h_norm_bb = Vec::filled(4096usize, 0u32);
-    for(0..3584usize) { i =>
-        let hf = (bb_to_i64_signed(h_final_bb[i]) as f32) / 1024.0f32;
-        let nf = hf * inv_rms * final_norm_w_f32[i];
-        h_norm_bb[i] = qzk_bb_from_i64(qzk_clamp_i64(qzk_round_f32_i64(nf * 1024.0f32), -500000i64, 500000i64))
-    };
+    // 1. Compute exact deterministic 2-limb integer Final-RMSNorm `h_norm_bb` (Q10) matching `qwen_engine` bit-for-bit!
+    let h_norm_bb = qzk_det_final_rmsnorm_bb(h_final_bb, final_norm_w_f32);
     let s_hn = os_csprng_seed256();
     let rho_hn = qzk_derive_mask_bb(&s_hn, "QZK-OUT-HN:", 4096usize);
 
@@ -6344,18 +6685,7 @@ pub fn run_qwen_full_vocab_adversarial_a7(
     q_queries: usize,
 ) -> Bool / {Console, Process} {
     // Compute exact ground-truth Q20 logits for all 152,064 rows to find exact rank #1, #2, #50, and a low-logit garbage token!
-    let mut s_sq_f = 0.0f32;
-    for(0..3584usize) { i =>
-        let hf = (bb_to_i64_signed(h_final_bb[i]) as f32) / 1024.0f32;
-        s_sq_f = s_sq_f + hf * hf
-    };
-    let inv_rms = 1.0f32 / unsafe { sqrtf(s_sq_f / 3584.0f32 + 0.000001f32) };
-    let mut h_norm_bb = Vec::filled(4096usize, 0u32);
-    for(0..3584usize) { i =>
-        let hf = (bb_to_i64_signed(h_final_bb[i]) as f32) / 1024.0f32;
-        let nf = hf * inv_rms * final_norm_w_f32[i];
-        h_norm_bb[i] = qzk_bb_from_i64(qzk_clamp_i64(qzk_round_f32_i64(nf * 1024.0f32), -500000i64, 500000i64))
-    };
+    let h_norm_bb = qzk_det_final_rmsnorm_bb(h_final_bb, final_norm_w_f32);
     let zero_rho = Vec::filled(4096usize, 0u32);
     let (l_i64, _, _) = gpu_lmhead_q10_matvec_all(ctx, wpcs_funcs, lm_t, &h_norm_bb, &zero_rho);
 
@@ -6570,12 +6900,14 @@ pub fn run_qwen_zk_links_adversarial_tests(
         s_sq_a = s_sq_a + ((hi * hi) as u128)
     };
     let (_inv_q_a, inv_f_a, _, s_hi_a) = qzk_rmsnorm_inv_rms_and_bounds(s_sq_a, d_act);
-    let (_chi_a, _clo_a, q_rn_a, _) = qzk_rmsnorm_coeff_params(&ln_w_a, inv_f_a, s_hi_a, 1024.0f32, false, d_act, 12usize);
+    let (chi_a, clo_a, q_rn_a, _) = qzk_rmsnorm_coeff_params(&ln_w_a, inv_f_a, s_hi_a, 1024.0f32, false, d_act, 12usize);
     let mut hn_a = Vec::filled(d_pad, 0u32);
     for(0..d_act) { i =>
-        let hf = (bb_to_i64_signed(h_a[i]) as f32) / 1024.0f32;
-        let out_f = hf * inv_f_a * ln_w_a[i];
-        hn_a[i] = qzk_bb_from_i64(qzk_round_f32_i64(out_f * 1024.0f32))
+        let hs = bb_to_i64_signed(h_a[i]);
+        let h_hi = if(hs >= 0i64) { hs / 4096i64 } else { 0i64 - ((4095i64 - hs) / 4096i64) };
+        let h_lo = hs - h_hi * 4096i64;
+        let num = h_hi * bb_to_i64_signed(chi_a[i]) + h_lo * bb_to_i64_signed(clo_a[i]);
+        hn_a[i] = qzk_bb_from_i64(qwen_det_round_div_i64(num, q_rn_a as i64))
     };
     let s_ha = os_csprng_seed256(); let rho_ha = qzk_derive_mask_bb(&s_ha, "ADV_RH", d_pad);
     let s_hna = os_csprng_seed256(); let rho_hna = qzk_derive_mask_bb(&s_hna, "ADV_RHN", d_pad);
@@ -6655,8 +6987,10 @@ pub fn run_qwen_zk_links_adversarial_tests(
             let p1 = (((i1 as i64) * 23i64) % 1000i64) - 500i64;
             pre_r[i0] = qzk_bb_from_i64(p0);
             pre_r[i1] = qzk_bb_from_i64(p1);
-            let r0 = qzk_round_f32_i64((p0 as f32) * cos64_r[i] - (p1 as f32) * sin64_r[i]);
-            let r1 = qzk_round_f32_i64((p1 as f32) * cos64_r[i] + (p0 as f32) * sin64_r[i]);
+            let cq = qzk_round_f32_i64(cos64_r[i] * 1024.0f32);
+            let sq = qzk_round_f32_i64(sin64_r[i] * 1024.0f32);
+            let r0 = qwen_det_round_div_i64(p0 * cq - p1 * sq, 1024i64);
+            let r1 = qwen_det_round_div_i64(p1 * cq + p0 * sq, 1024i64);
             rot_r[i0] = qzk_bb_from_i64(r0);
             rot_r[i1] = qzk_bb_from_i64(r1)
         };
@@ -6709,7 +7043,10 @@ pub fn run_qwen_zk_links_adversarial_tests(
     let wg_a = Vec::filled(ff_a, 0.002f32);
     let wu_a = Vec::filled(ff_a, 0.002f32);
     let (ta_si_a, tb_si_a) = qzk_build_silu_q4_table();
-    let (_c_hi_s, _c_lo_s, q_den_s, _eb_s) = qzk_swiglu_scale_params(x_down_sc);
+    let (_ta_fp8_a, tb_fp8_a) = qzk_build_fp8_quant_table();
+    let (c_hi_s, c_lo_s, q_den_s, _eb_s) = qzk_swiglu_scale_params(x_down_sc);
+    let (mg_a, _, qdg_a, _) = qzk_compute_affine_params(&wg_a, None, x_mlp_sc, 16.0f32, ff_a, log_ff_a);
+    let (mu_a, _, qdu_a, _) = qzk_compute_affine_params(&wu_a, None, x_mlp_sc, 16.0f32, ff_a, log_ff_a);
     let mut yg_a = Vec::filled(ff_a, 0u32);
     let mut yu_a = Vec::filled(ff_a, 0u32);
     let mut xd_a = Vec::filled(ff_a, 0u32);
@@ -6718,18 +7055,20 @@ pub fn run_qwen_zk_links_adversarial_tests(
         let yui = (((i as i64) * 37i64) % 40000i64) - 20000i64;
         yg_a[i] = qzk_bb_from_i64(ygi);
         yu_a[i] = qzk_bb_from_i64(yui);
-        let gf = (ygi as f32) * 0.25f32 * wg_a[i] * x_mlp_sc;
-        let uf = (yui as f32) * 0.25f32 * wu_a[i] * x_mlp_sc;
-        let gi = qzk_clamp_i64(qzk_round_f32_i64(gf * 16.0f32), -2048i64, 2047i64);
-        let ui = qzk_clamp_i64(qzk_round_f32_i64(uf * 16.0f32), -8192i64, 8191i64);
+        let yg_hi = if(ygi >= 0i64) { ygi / 1024i64 } else { 0i64 - ((1023i64 - ygi) / 1024i64) };
+        let yu_hi = if(yui >= 0i64) { yui / 1024i64 } else { 0i64 - ((1023i64 - yui) / 1024i64) };
+        let gi = qzk_clamp_i64(qwen_det_round_div_i64(yg_hi * bb_to_i64_signed(mg_a[i]), qdg_a as i64), -2048i64, 2047i64);
+        let ui = qzk_clamp_i64(qwen_det_round_div_i64(yu_hi * bb_to_i64_signed(mu_a[i]), qdu_a as i64), -8192i64, 8191i64);
         let si = bb_to_i64_signed(tb_si_a[(gi + 2048i64) as usize]);
-        let sw_f = ((si as f32) / 16.0f32) * ((ui as f32) / 16.0f32);
-        let xdi = qzk_clamp_i64(qzk_round_f32_i64((sw_f / x_down_sc) * 2.0f32), -896i64, 896i64);
-        xd_a[i] = qzk_bb_from_i64(xdi)
+        let prod = si * ui;
+        let pqh = if(prod >= 0i64) { prod / 1024i64 } else { 0i64 - ((1023i64 - prod) / 1024i64) };
+        let pql = prod - pqh * 1024i64;
+        let zd = qzk_clamp_i64(qwen_det_round_div_i64(pqh * (c_hi_s as i64) + pql * (c_lo_s as i64), q_den_s as i64), -1024i64, 1023i64);
+        xd_a[i] = tb_fp8_a[(zd + 1024i64) as usize]
     };
     let s_yg = os_csprng_seed256(); let rho_yg = qzk_derive_mask_bb(&s_yg, "ADV_SW_YG", ff_a);
     let s_yu = os_csprng_seed256(); let rho_yu = qzk_derive_mask_bb(&s_yu, "ADV_SW_YU", ff_a);
-    let s_xd = os_csprng_seed256(); let rho_xd = qzk_derive_mask_bb(&s_xd, "ADV_SW_XD", ff_a);
+    let s_xd = os_csprng_seed256(); let rho_xd = qzk_derive_mask_from_table(&s_xd, "ADV_SW_XD", ff_a, &tb_fp8_a);
     let mut tr_sw_hp = Transcript31::new("ADV_SW_HON");
     let pf_sw_hon = prove_masked_swiglu_v6_gpu(
         ctx, pcs_funcs, fm_funcs, md_funcs,
@@ -6778,6 +7117,9 @@ pub fn run_qwen_zk_links_adversarial_tests(
     let wq_a = Vec::filled(3584usize, 0.002f32); let qb_a = Vec::filled(3584usize, 0.0f32);
     let wk_a = Vec::filled(512usize, 0.002f32);  let kb_a = Vec::filled(512usize, 0.0f32);
     let wv_a = Vec::filled(512usize, 0.002f32);  let vb_a = Vec::filled(512usize, 0.0f32);
+    let (mq_a, bq_a_bb, qdq_a, _) = qzk_compute_affine_params(&wq_a, Some(&qb_a), x_qkv_sc, 16.0f32, 3584usize, 12usize);
+    let (mk_a, bk_a_bb, qdk_a, _) = qzk_compute_affine_params(&wk_a, Some(&kb_a), x_qkv_sc, 16.0f32, 512usize, 9usize);
+    let (mv_a, bv_a_bb, qdv_a, _) = qzk_compute_affine_params(&wv_a, Some(&vb_a), x_qkv_sc, 64.0f32, 512usize, 9usize);
     let mut yq_a = Vec::filled(4096usize, 0u32);
     let mut yk_a = Vec::filled(512usize, 0u32);
     let mut yv_a = Vec::filled(512usize, 0u32);
@@ -6785,7 +7127,8 @@ pub fn run_qwen_zk_links_adversarial_tests(
     for(0..3584usize) { i =>
         let v = (((i as i64) * 31i64) % 20000i64) - 10000i64;
         yq_a[i] = qzk_bb_from_i64(v);
-        q_pre_a[i] = qzk_clamp_i64(qzk_round_f32_i64((v as f32) * 0.25f32 * wq_a[i] * x_qkv_sc * 16.0f32), -2048i64, 2047i64)
+        let y_hi = if(v >= 0i64) { v / 1024i64 } else { 0i64 - ((1023i64 - v) / 1024i64) };
+        q_pre_a[i] = qzk_clamp_i64(qwen_det_round_div_i64(y_hi * bb_to_i64_signed(mq_a[i]), qdq_a as i64) + bb_to_i64_signed(bq_a_bb[i]), -2048i64, 2047i64)
     };
     let mut k_pre_a = Vec::filled(512usize, 0i64);
     let mut v_cur_a = Vec::filled(512usize, 0u32);
@@ -6794,23 +7137,29 @@ pub fn run_qwen_zk_links_adversarial_tests(
         let vv = (((i as i64) * 47i64) % 20000i64) - 10000i64;
         yk_a[i] = qzk_bb_from_i64(vk);
         yv_a[i] = qzk_bb_from_i64(vv);
-        k_pre_a[i] = qzk_clamp_i64(qzk_round_f32_i64((vk as f32) * 0.25f32 * wk_a[i] * x_qkv_sc * 16.0f32), -16384i64, 16383i64);
-        v_cur_a[i] = qzk_bb_from_i64(qzk_clamp_i64(qzk_round_f32_i64((vv as f32) * 0.25f32 * wv_a[i] * x_qkv_sc * 64.0f32), -8192i64, 8191i64))
+        let yk_hi = if(vk >= 0i64) { vk / 1024i64 } else { 0i64 - ((1023i64 - vk) / 1024i64) };
+        let yv_hi = if(vv >= 0i64) { vv / 1024i64 } else { 0i64 - ((1023i64 - vv) / 1024i64) };
+        k_pre_a[i] = qzk_clamp_i64(qwen_det_round_div_i64(yk_hi * bb_to_i64_signed(mk_a[i]), qdk_a as i64) + bb_to_i64_signed(bk_a_bb[i]), -16384i64, 16383i64);
+        v_cur_a[i] = qzk_bb_from_i64(qzk_clamp_i64(qwen_det_round_div_i64(yv_hi * bb_to_i64_signed(mv_a[i]), qdv_a as i64) + bb_to_i64_signed(bv_a_bb[i]), -8192i64, 8191i64))
     };
     let mut q_rot_a = Vec::filled(4096usize, 0i64);
     for(0..28usize) { h =>
         for(0..64usize) { i =>
             let i0 = h * 128usize + i; let i1 = i0 + 64usize;
-            q_rot_a[i0] = qzk_clamp_i64(qzk_round_f32_i64((q_pre_a[i0] as f32) * cos64_r[i] - (q_pre_a[i1] as f32) * sin64_r[i]), -2048i64, 2047i64);
-            q_rot_a[i1] = qzk_clamp_i64(qzk_round_f32_i64((q_pre_a[i1] as f32) * cos64_r[i] + (q_pre_a[i0] as f32) * sin64_r[i]), -2048i64, 2047i64)
+            let cq = qzk_round_f32_i64(cos64_r[i] * 1024.0f32);
+            let sq = qzk_round_f32_i64(sin64_r[i] * 1024.0f32);
+            q_rot_a[i0] = qzk_clamp_i64(qwen_det_round_div_i64(q_pre_a[i0] * cq - q_pre_a[i1] * sq, 1024i64), -2048i64, 2047i64);
+            q_rot_a[i1] = qzk_clamp_i64(qwen_det_round_div_i64(q_pre_a[i1] * cq + q_pre_a[i0] * sq, 1024i64), -2048i64, 2047i64)
         }
     };
     let mut k_cur_a = Vec::filled(512usize, 0u32);
     for(0..4usize) { h =>
         for(0..64usize) { i =>
             let i0 = h * 128usize + i; let i1 = i0 + 64usize;
-            k_cur_a[i0] = qzk_bb_from_i64(qzk_clamp_i64(qzk_round_f32_i64((k_pre_a[i0] as f32) * cos64_r[i] - (k_pre_a[i1] as f32) * sin64_r[i]), -16384i64, 16383i64));
-            k_cur_a[i1] = qzk_bb_from_i64(qzk_clamp_i64(qzk_round_f32_i64((k_pre_a[i1] as f32) * cos64_r[i] + (k_pre_a[i0] as f32) * sin64_r[i]), -16384i64, 16383i64))
+            let cq = qzk_round_f32_i64(cos64_r[i] * 1024.0f32);
+            let sq = qzk_round_f32_i64(sin64_r[i] * 1024.0f32);
+            k_cur_a[i0] = qzk_bb_from_i64(qzk_clamp_i64(qwen_det_round_div_i64(k_pre_a[i0] * cq - k_pre_a[i1] * sq, 1024i64), -16384i64, 16383i64));
+            k_cur_a[i1] = qzk_bb_from_i64(qzk_clamp_i64(qwen_det_round_div_i64(k_pre_a[i1] * cq + k_pre_a[i0] * sq, 1024i64), -16384i64, 16383i64))
         }
     };
     let mut causal_k_a: Vec<Vec<u32>> = Vec::with_capacity(n_ctx_a);
@@ -6851,7 +7200,7 @@ pub fn run_qwen_zk_links_adversarial_tests(
         bb4_basefold_free(cmk); bb4_basefold_free(cmv)
     };
     let (_ta_ex_a, tb_ex_a) = qzk_build_exp_q4_table();
-    let (_co_hi_a, _co_lo_a, q_o_den_a, _o_eb_a) = qzk_attn_o_scale_params(x_o_sc);
+    let (co_hi_a, co_lo_a, q_o_den_a, _o_eb_a) = qzk_attn_o_scale_params(x_o_sc);
     let mut xo_a = Vec::filled(4096usize, 0u32);
     for(0..28usize) { qh =>
         let kvh = qh / 7usize;
@@ -6878,14 +7227,16 @@ pub fn run_qwen_zk_links_adversarial_tests(
         for(0..128usize) { d =>
             let mut ctx_r = 0i64;
             for(0..n_ctx_a) { s => ctx_r = ctx_r + prs[s] * bb_to_i64_signed(causal_v_a[s][kvh * 128usize + d]) };
-            let out_f = (ctx_r as f32) / 65536.0f32;
-            xo_a[qh * 128usize + d] = qzk_bb_from_i64(qzk_clamp_i64(qzk_round_f32_i64((out_f / x_o_sc) * 2.0f32), -896i64, 896i64))
+            let cqh = if(ctx_r >= 0i64) { ctx_r / 1024i64 } else { 0i64 - ((1023i64 - ctx_r) / 1024i64) };
+            let cql = ctx_r - cqh * 1024i64;
+            let zo = qzk_clamp_i64(qwen_det_round_div_i64(cqh * (co_hi_a as i64) + cql * (co_lo_a as i64), q_o_den_a as i64), -1024i64, 1023i64);
+            xo_a[qh * 128usize + d] = tb_fp8_a[(zo + 1024i64) as usize]
         }
     };
     let s_yq_a = os_csprng_seed256(); let rho_yq_a = qzk_derive_mask_bb(&s_yq_a, "ADV_AT_YQ", 4096usize);
     let s_yk_a = os_csprng_seed256(); let rho_yk_a = qzk_derive_mask_bb(&s_yk_a, "ADV_AT_YK", 512usize);
     let s_yv_a = os_csprng_seed256(); let rho_yv_a = qzk_derive_mask_bb(&s_yv_a, "ADV_AT_YV", 512usize);
-    let s_xo_a = os_csprng_seed256(); let rho_xo_a = qzk_derive_mask_bb(&s_xo_a, "ADV_AT_XO", 4096usize);
+    let s_xo_a = os_csprng_seed256(); let rho_xo_a = qzk_derive_mask_from_table(&s_xo_a, "ADV_AT_XO", 4096usize, &tb_fp8_a);
     let mut tr_at_hp = Transcript31::new("ADV_AT_HON");
     let pf_at_hon = prove_masked_rope_gqa_attn_v6_gpu(
         ctx, pcs_funcs, fm_funcs, md_funcs, audit_pos_a,
@@ -7086,5 +7437,190 @@ pub fn run_qwen_zk_links_adversarial_tests(
     } else {
         println("  [ADV PASS] A6 MaskedRopeGqaAttnV6Proof: Honest (Z=4096) PASS | QK/PV/x_o Wraparounds + Inactive-exp=4096 (61x Z) + Fake-prob=64 & Fake-prob=1 REJECTED 100%!")
     };
-    all_ok
+    let a10_ok = run_qwen_tight_tolerance_adversarial_a10(ctx, pcs_funcs, fm_funcs, md_funcs, q_queries);
+    all_ok and { a10_ok }
+}
+
+// ============================================================================
+// 11. Adversarial Suite A10 — Tight Deterministic Tolerance Enforcement (<= 2 LSBs)
+//     Injects a subtle +/-8 LSB activation perturbation (which previously hid inside
+//     the old +/-64 / +/-128 / +/-384 quantization slack!) into EVERY non-linear &
+//     affine ZK link and asserts 100% REJECTION!
+// ============================================================================
+pub fn run_qwen_tight_tolerance_adversarial_a10(
+    ctx: &CudaCtx,
+    pcs_funcs: &BB4PcsGpuFuncs,
+    fm_funcs: &FastMatMulGpuFuncs,
+    md_funcs: &MultiDtypeGpuFuncs,
+    q_queries: usize,
+) -> Bool / {Console, Process} {
+    let mut ok = true;
+    let (_ta_fp8, tb_fp8) = qzk_build_fp8_quant_table();
+
+    // A10a: Affine Q10 residual link — +8 LSB perturbation (old slack was +/-384!) -> REJECTED 100%!
+    let m_a = 1024usize; let log_m_a = 10usize;
+    let w_sc = Vec::filled(m_a, 0.002f32);
+    let (mult_a, _, q_div_a, _) = qzk_compute_affine_params(&w_sc, None, 0.05f32, 1024.0f32, m_a, log_m_a);
+    let mut y_a = Vec::filled(m_a, 0u32); let mut base_a = Vec::filled(m_a, 0u32); let mut out_a = Vec::filled(m_a, 0u32);
+    for(0..m_a) { i =>
+        let yi = (((i as i64) * 31i64) % 50000i64) - 25000i64;
+        let bi = (((i as i64) * 17i64) % 4000i64) - 2000i64;
+        let y_hi = if(yi >= 0i64) { yi / 1024i64 } else { 0i64 - ((1023i64 - yi) / 1024i64) };
+        y_a[i] = qzk_bb_from_i64(yi);
+        base_a[i] = qzk_bb_from_i64(bi);
+        out_a[i] = qzk_bb_from_i64(bi + qwen_det_round_div_i64(y_hi * bb_to_i64_signed(mult_a[i]), q_div_a as i64))
+    };
+    let s_y = os_csprng_seed256(); let rho_y = qzk_derive_mask_bb(&s_y, "A10_Y", m_a);
+    let s_b = os_csprng_seed256(); let rho_b = qzk_derive_mask_bb(&s_b, "A10_B", m_a);
+    let s_o = os_csprng_seed256(); let rho_o = qzk_derive_mask_bb(&s_o, "A10_O", m_a);
+    let mut out_p8 = out_a.clone();
+    out_p8[0] = bb_add(out_p8[0], 8u32);
+    let mut tr1p = Transcript31::new("A10_AFF_Q10");
+    let pf1 = prove_masked_affine_scale_gpu(ctx, pcs_funcs, fm_funcs, &y_a, &rho_y, &s_y, Some((&base_a, &rho_b, &s_b)), &out_p8, &rho_o, &s_o, &w_sc, None, 0.05f32, 1024.0f32, m_a, log_m_a, q_queries, &mut tr1p);
+    let mut tr1v = Transcript31::new("A10_AFF_Q10");
+    let rej_aff_q10 = not(verify_masked_affine_scale_cpu(&pf1.root_y, Some(&pf1.root_base), &pf1.root_out, &w_sc, None, 0.05f32, 1024.0f32, m_a, log_m_a, q_queries, &pf1, &mut tr1v));
+
+    // A10b: Affine Q4 gate/Q link — -8 LSB perturbation -> REJECTED 100%!
+    let (mult_q4, _, q_div_q4, _) = qzk_compute_affine_params(&w_sc, None, 0.05f32, 16.0f32, m_a, log_m_a);
+    let mut out_q4 = Vec::filled(m_a, 0u32);
+    for(0..m_a) { i =>
+        let yi = bb_to_i64_signed(y_a[i]);
+        let y_hi = if(yi >= 0i64) { yi / 1024i64 } else { 0i64 - ((1023i64 - yi) / 1024i64) };
+        out_q4[i] = qzk_bb_from_i64(qwen_det_round_div_i64(y_hi * bb_to_i64_signed(mult_q4[i]), q_div_q4 as i64))
+    };
+    out_q4[3] = bb_sub(out_q4[3], 8u32);
+    let mut tr2p = Transcript31::new("A10_AFF_Q4");
+    let pf2 = prove_masked_affine_scale_gpu(ctx, pcs_funcs, fm_funcs, &y_a, &rho_y, &s_y, None, &out_q4, &rho_o, &s_o, &w_sc, None, 0.05f32, 16.0f32, m_a, log_m_a, q_queries, &mut tr2p);
+    let mut tr2v = Transcript31::new("A10_AFF_Q4");
+    let rej_aff_q4 = not(verify_masked_affine_scale_cpu(&pf2.root_y, None, &pf2.root_out, &w_sc, None, 0.05f32, 16.0f32, m_a, log_m_a, q_queries, &pf2, &mut tr2v));
+
+    // A10c: RMSNorm (Q10 FinalNorm & FP8 RMSNorm1) — +8 LSB perturbation (old slack was +/-48 / +/-64!) -> REJECTED 100%!
+    let d_act = 3584usize; let d_pad = 4096usize;
+    let ln_w = Vec::filled(d_act, 1.25f32);
+    let mut h_a = Vec::filled(d_pad, 0u32);
+    let mut s_sq = 0u128;
+    for(0..d_act) { i =>
+        let hi = (((i as i64) * 53i64) % 8000i64) - 4000i64;
+        h_a[i] = qzk_bb_from_i64(hi);
+        s_sq = s_sq + ((hi * hi) as u128)
+    };
+    let (_, inv_f, _, s_hi_b) = qzk_rmsnorm_inv_rms_and_bounds(s_sq, d_act);
+    let (chi_q10, clo_q10, q_rn_q10, _) = qzk_rmsnorm_coeff_params(&ln_w, inv_f, s_hi_b, 1024.0f32, false, d_act, 12usize);
+    let mut hn_q10 = Vec::filled(d_pad, 0u32);
+    for(0..d_act) { i =>
+        let hs = bb_to_i64_signed(h_a[i]);
+        let hh = if(hs >= 0i64) { hs / 4096i64 } else { 0i64 - ((4095i64 - hs) / 4096i64) };
+        let hl = hs - hh * 4096i64;
+        hn_q10[i] = qzk_bb_from_i64(qwen_det_round_div_i64(hh * bb_to_i64_signed(chi_q10[i]) + hl * bb_to_i64_signed(clo_q10[i]), q_rn_q10 as i64))
+    };
+    hn_q10[0] = bb_add(hn_q10[0], 8u32);
+    let s_h = os_csprng_seed256(); let rho_h = qzk_derive_mask_bb(&s_h, "A10_RH", d_pad);
+    let s_hn = os_csprng_seed256(); let rho_hn = qzk_derive_mask_bb(&s_hn, "A10_RHN", d_pad);
+    let mut tr3p = Transcript31::new("A10_RN_Q10");
+    let pf3 = prove_masked_rmsnorm_v6_gpu(ctx, pcs_funcs, fm_funcs, &h_a, &rho_h, &s_h, &hn_q10, &rho_hn, &s_hn, &ln_w, 1024.0f32, false, d_act, 12usize, q_queries, &mut tr3p);
+    let mut tr3v = Transcript31::new("A10_RN_Q10");
+    let rej_rn_q10 = not(verify_masked_rmsnorm_v6_cpu(&pf3.root_h, &pf3.root_out, &ln_w, 1024.0f32, false, d_act, 12usize, q_queries, &pf3, &mut tr3v));
+
+    // FP8 RMSNorm1: honest passes, then shift out[0] to a valid FP8 value +8 LSBs away -> REJECTED 100%!
+    let fp8_sf = 128.0f32; // out_scale_factor = 2 / x_scale
+    let (chi_fp8, clo_fp8, q_rn_fp8, _) = qzk_rmsnorm_coeff_params(&ln_w, inv_f, s_hi_b, fp8_sf, true, d_act, 12usize);
+    let mut hn_fp8 = Vec::filled(d_pad, 0u32);
+    let mut z0_rn = 0i64;
+    for(0..d_act) { i =>
+        let hs = bb_to_i64_signed(h_a[i]);
+        let hh = if(hs >= 0i64) { hs / 4096i64 } else { 0i64 - ((4095i64 - hs) / 4096i64) };
+        let hl = hs - hh * 4096i64;
+        let zi = qzk_clamp_i64(qwen_det_round_div_i64(hh * bb_to_i64_signed(chi_fp8[i]) + hl * bb_to_i64_signed(clo_fp8[i]), q_rn_fp8 as i64), -1024i64, 1023i64);
+        if(i == 0usize) { z0_rn = zi };
+        hn_fp8[i] = tb_fp8[(zi + 1024i64) as usize]
+    };
+    let s_hf = os_csprng_seed256(); let rho_hf = qzk_derive_mask_from_table(&s_hf, "A10_RHF", d_pad, &tb_fp8);
+    let mut tr4hp = Transcript31::new("A10_RN_FP8H");
+    let pf4h = prove_masked_rmsnorm_v6_gpu(ctx, pcs_funcs, fm_funcs, &h_a, &rho_h, &s_h, &hn_fp8, &rho_hf, &s_hf, &ln_w, fp8_sf, true, d_act, 12usize, q_queries, &mut tr4hp);
+    let mut tr4hv = Transcript31::new("A10_RN_FP8H");
+    let ok_rn_fp8_hon = verify_masked_rmsnorm_v6_cpu(&pf4h.root_h, &pf4h.root_out, &ln_w, fp8_sf, true, d_act, 12usize, q_queries, &pf4h, &mut tr4hv);
+    let mut hn_fp8_p8 = hn_fp8.clone();
+    // Perturb `hn_fp8[0]` to a valid E4M3FN value +8 LSBs away (must fail `lu_fp8_opt`!)
+    let z0_bad = qzk_clamp_i64(z0_rn + 8i64, -896i64, 896i64);
+    hn_fp8_p8[0] = tb_fp8[(z0_bad + 1024i64) as usize];
+    let mut tr4p = Transcript31::new("A10_RN_FP8P8");
+    let pf4 = prove_masked_rmsnorm_v6_gpu(ctx, pcs_funcs, fm_funcs, &h_a, &rho_h, &s_h, &hn_fp8_p8, &rho_hf, &s_hf, &ln_w, fp8_sf, true, d_act, 12usize, q_queries, &mut tr4p);
+    let mut tr4v = Transcript31::new("A10_RN_FP8P8");
+    let rej_rn_fp8 = not(verify_masked_rmsnorm_v6_cpu(&pf4.root_h, &pf4.root_out, &ln_w, fp8_sf, true, d_act, 12usize, q_queries, &pf4, &mut tr4v));
+
+    // A10d: SwiGLU — +8 LSB perturbation on `x_down_dec[0]` (old slack was +/-128!) -> REJECTED 100%!
+    let log_ff_a = 10usize; let ff_a = 1024usize;
+    let wg_a = Vec::filled(ff_a, 0.002f32); let wu_a = Vec::filled(ff_a, 0.002f32);
+    let (_, tb_si_a) = qzk_build_silu_q4_table();
+    let (c_hi_s, c_lo_s, q_den_s, _) = qzk_swiglu_scale_params(0.05f32);
+    let (mg_a, _, qdg_a, _) = qzk_compute_affine_params(&wg_a, None, 0.05f32, 16.0f32, ff_a, log_ff_a);
+    let (mu_a, _, qdu_a, _) = qzk_compute_affine_params(&wu_a, None, 0.05f32, 16.0f32, ff_a, log_ff_a);
+    let mut yg_a = Vec::filled(ff_a, 0u32); let mut yu_a = Vec::filled(ff_a, 0u32); let mut xd_a = Vec::filled(ff_a, 0u32);
+    let mut zd0 = 0i64;
+    for(0..ff_a) { i =>
+        let ygi = (((i as i64) * 29i64) % 40000i64) - 20000i64;
+        let yui = (((i as i64) * 37i64) % 40000i64) - 20000i64;
+        yg_a[i] = qzk_bb_from_i64(ygi); yu_a[i] = qzk_bb_from_i64(yui);
+        let yg_hi = if(ygi >= 0i64) { ygi / 1024i64 } else { 0i64 - ((1023i64 - ygi) / 1024i64) };
+        let yu_hi = if(yui >= 0i64) { yui / 1024i64 } else { 0i64 - ((1023i64 - yui) / 1024i64) };
+        let gi = qzk_clamp_i64(qwen_det_round_div_i64(yg_hi * bb_to_i64_signed(mg_a[i]), qdg_a as i64), -2048i64, 2047i64);
+        let ui = qzk_clamp_i64(qwen_det_round_div_i64(yu_hi * bb_to_i64_signed(mu_a[i]), qdu_a as i64), -8192i64, 8191i64);
+        let si = bb_to_i64_signed(tb_si_a[(gi + 2048i64) as usize]);
+        let prod = si * ui;
+        let pqh = if(prod >= 0i64) { prod / 1024i64 } else { 0i64 - ((1023i64 - prod) / 1024i64) };
+        let pql = prod - pqh * 1024i64;
+        let zd = qzk_clamp_i64(qwen_det_round_div_i64(pqh * (c_hi_s as i64) + pql * (c_lo_s as i64), q_den_s as i64), -1024i64, 1023i64);
+        if(i == 0usize) { zd0 = zd };
+        xd_a[i] = tb_fp8[(zd + 1024i64) as usize]
+    };
+    xd_a[0] = tb_fp8[(qzk_clamp_i64(zd0 + 8i64, -896i64, 896i64) + 1024i64) as usize];
+    let s_yg = os_csprng_seed256(); let rho_yg = qzk_derive_mask_bb(&s_yg, "A10_YG", ff_a);
+    let s_yu = os_csprng_seed256(); let rho_yu = qzk_derive_mask_bb(&s_yu, "A10_YU", ff_a);
+    let s_xd = os_csprng_seed256(); let rho_xd = qzk_derive_mask_from_table(&s_xd, "A10_XD", ff_a, &tb_fp8);
+    let mut tr5p = Transcript31::new("A10_SW_P8");
+    let pf5 = prove_masked_swiglu_v6_gpu(ctx, pcs_funcs, fm_funcs, md_funcs, &yg_a, &rho_yg, &s_yg, &wg_a, &yu_a, &rho_yu, &s_yu, &wu_a, 0.05f32, &xd_a, &rho_xd, &s_xd, 0.05f32, ff_a, log_ff_a, q_queries, &mut tr5p);
+    let mut tr5v = Transcript31::new("A10_SW_P8");
+    let rej_sw_p8 = not(verify_masked_swiglu_v6_cpu(&pf5.root_y_gate, &pf5.root_y_up, &pf5.root_x_down, &wg_a, &wu_a, 0.05f32, 0.05f32, ff_a, log_ff_a, q_queries, &pf5, &mut tr5v));
+
+    // A10e: RoPE — +3 LSB perturbation on `rot[0]` (old slack was +/-8 LSBs!) -> REJECTED 100%!
+    let mut cos64_r = Vec::with_capacity(64); let mut sin64_r = Vec::with_capacity(64);
+    for(0..64usize) { i =>
+        let ang = ((i as f32) + 1.0f32) * 0.13f32;
+        Vec::push(&mut cos64_r, unsafe { cosf(ang) });
+        Vec::push(&mut sin64_r, unsafe { sinf(ang) })
+    };
+    let mut pre_r = Vec::filled(512usize, 0u32); let mut rot_r = Vec::filled(512usize, 0u32);
+    for(0..4usize) { h =>
+        for(0..64usize) { i =>
+            let i0 = h * 128usize + i; let i1 = i0 + 64usize;
+            let p0 = (((i0 as i64) * 19i64) % 1000i64) - 500i64;
+            let p1 = (((i1 as i64) * 23i64) % 1000i64) - 500i64;
+            pre_r[i0] = qzk_bb_from_i64(p0); pre_r[i1] = qzk_bb_from_i64(p1);
+            let cq = qzk_round_f32_i64(cos64_r[i] * 1024.0f32);
+            let sq = qzk_round_f32_i64(sin64_r[i] * 1024.0f32);
+            rot_r[i0] = qzk_bb_from_i64(qwen_det_round_div_i64(p0 * cq - p1 * sq, 1024i64));
+            rot_r[i1] = qzk_bb_from_i64(qwen_det_round_div_i64(p1 * cq + p0 * sq, 1024i64))
+        }
+    };
+    rot_r[0] = bb_add(rot_r[0], 3u32); // +3 LSB (> 1 LSB tight RoPE bound!)
+    let s_pr = os_csprng_seed256(); let rho_pr = qzk_derive_mask_bb(&s_pr, "A10_PR", 512usize);
+    let s_rr = os_csprng_seed256(); let rho_rr = qzk_derive_mask_bb(&s_rr, "A10_RR", 512usize);
+    let mut tr6p = Transcript31::new("A10_ROPE_P3");
+    let pf6 = prove_masked_rope_gpu(ctx, pcs_funcs, fm_funcs, &pre_r, &rho_pr, &s_pr, &rot_r, &rho_rr, &s_rr, &cos64_r, &sin64_r, 4usize, 9usize, 5usize, q_queries, &mut tr6p);
+    let mut tr6v = Transcript31::new("A10_ROPE_P3");
+    let rej_rope_p3 = not(verify_masked_rope_cpu(&pf6.root_pre, &pf6.root_rot, &cos64_r, &sin64_r, 4usize, 9usize, 5usize, q_queries, &pf6, &mut tr6v));
+
+    if(not(rej_aff_q10) or { not(rej_aff_q4) } or { not(rej_rn_q10) } or { not(ok_rn_fp8_hon) } or { not(rej_rn_fp8) } or { not(rej_sw_p8) } or { not(rej_rope_p3) }) {
+        eprintln(("  [ADV FAIL] A10 Tight Tolerance failed! aff10=" + (if(rej_aff_q10) { 1i64 } else { 0i64 })
+            + " aff4=" + (if(rej_aff_q4) { 1i64 } else { 0i64 })
+            + " rn10=" + (if(rej_rn_q10) { 1i64 } else { 0i64 })
+            + " rnf_h=" + (if(ok_rn_fp8_hon) { 1i64 } else { 0i64 })
+            + " rnf8=" + (if(rej_rn_fp8) { 1i64 } else { 0i64 })
+            + " sw8=" + (if(rej_sw_p8) { 1i64 } else { 0i64 })
+            + " rp3=" + (if(rej_rope_p3) { 1i64 } else { 0i64 })).as_str());
+        ok = false
+    } else {
+        println("  [ADV PASS] A10 Tight Deterministic Tolerances (<=2 LSBs Affine/RMSNorm/SwiGLU/GQA, <=1 LSB RoPE/Softmax): Subtle +/-8 LSB perturbations (+/-3 LSB RoPE) REJECTED 100%!")
+    };
+    ok
 }

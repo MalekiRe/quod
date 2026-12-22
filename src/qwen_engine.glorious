@@ -15,13 +15,16 @@
 use std::cuda::{CudaCtx, CudaFunc, CudaModule, DeviceBuf};
 use std::gpu::{
     gpu_tid_x, gpu_bid_x,
-    gpu_ld_global_u32, gpu_ld_global_f32, gpu_st_global_f32,
-    gpu_ld_shared_f32, gpu_st_shared_f32,
+    gpu_ld_global_u32, gpu_st_global_u32, gpu_ld_global_f32, gpu_st_global_f32,
+    gpu_ld_shared_u32, gpu_st_shared_u32, gpu_ld_shared_f32, gpu_st_shared_f32,
     gpu_syncthreads, gpu_shfl_down_f32,
     gpu_f32_add, gpu_f32_mul, gpu_f32_fma, gpu_f32_from_bits,
 };
 use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock};
-use std::intrinsics::{int_and, int_or, int_shl, int_shr, ptr_address, ptr_const};
+use std::intrinsics::{
+    int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_add, int_wrapping_mul,
+    ptr_address, ptr_const,
+};
 use std::vec::{Vec};
 
 use crate::safetensors::{
@@ -170,6 +173,88 @@ pub fn qwen_fp8_linear_kernel(
             };
             unsafe { gpu_st_global_f32(y_ptr, global_warp as u64, val) }
         };
+    };
+}
+
+// Exact Deterministic 64-Bit Integer FP8 E4M3FN GEMM/GEMV kernel:
+//   - Computes exact `y_int[t, o] = sum_k ocp_e4m3_binius_dec_i32(W[o,k]) * ocp_e4m3_binius_dec_i32(X[t,k])`
+//   - Shared memory [0..1023]: 256-entry shifted dec LUT (`dec + 1024`)
+//   - Shared memory [1024..3071]: 256 x 2 u32 (lo, hi) for exact i64 warp reduction
+//   - Stores `(lo_u32, hi_u32)` per `(t, o)` into `y_i64_u32_ptr` (bit-exact match to `QFP8V6` ZK circuit!)
+#[gpu_kernel]
+pub fn qwen_fp8_linear_int_kernel(
+    w_u32_ptr: u64,
+    x_u32_ptr: u64,
+    dec_lut_ptr: u64,
+    y_i64_u32_ptr: u64,
+    seq_len: u32,
+    in_u32: u32,
+    out_dim: u32,
+    cheat_mode: u32,
+) {
+    let tid = gpu_tid_x();
+    let bid = gpu_bid_x();
+
+    let lv = unsafe { gpu_ld_global_u32(dec_lut_ptr, tid as u64) };
+    unsafe { gpu_st_shared_u32(tid * 4u32, lv) };
+    unsafe { gpu_syncthreads() };
+
+    let lane = int_and(tid, 31u32);
+    let warp_in_blk = int_shr(tid, 5u32);
+    let global_warp = bid * 8u32 + warp_in_blk;
+    let total_out = seq_len * out_dim;
+
+    let mut acc = 0i64;
+    if(global_warp < total_out) {
+        let t = global_warp / out_dim;
+        let o = global_warp % out_dim;
+        let w_base = (o as u64) * (in_u32 as u64);
+        let x_base = (t as u64) * (in_u32 as u64);
+        let w_mask = if(cheat_mode == 0u32) { 0xFFFFFFFFu32 } else { 0xF8F8F8F8u32 };
+
+        let mut k = lane;
+        while({ k < in_u32 }) {
+            let w32 = int_and(unsafe { gpu_ld_global_u32(w_u32_ptr, w_base + (k as u64)) }, w_mask);
+            let x32 = unsafe { gpu_ld_global_u32(x_u32_ptr, x_base + (k as u64)) };
+
+            let w0 = (unsafe { gpu_ld_shared_u32(int_and(w32, 255u32) * 4u32) } as i32) - 1024i32;
+            let w1 = (unsafe { gpu_ld_shared_u32(int_and(int_shr(w32, 8u32), 255u32) * 4u32) } as i32) - 1024i32;
+            let w2 = (unsafe { gpu_ld_shared_u32(int_and(int_shr(w32, 16u32), 255u32) * 4u32) } as i32) - 1024i32;
+            let w3 = (unsafe { gpu_ld_shared_u32(int_shr(w32, 24u32) * 4u32) } as i32) - 1024i32;
+
+            let x0 = (unsafe { gpu_ld_shared_u32(int_and(x32, 255u32) * 4u32) } as i32) - 1024i32;
+            let x1 = (unsafe { gpu_ld_shared_u32(int_and(int_shr(x32, 8u32), 255u32) * 4u32) } as i32) - 1024i32;
+            let x2 = (unsafe { gpu_ld_shared_u32(int_and(int_shr(x32, 16u32), 255u32) * 4u32) } as i32) - 1024i32;
+            let x3 = (unsafe { gpu_ld_shared_u32(int_shr(x32, 24u32) * 4u32) } as i32) - 1024i32;
+
+            let prod = (w0 as i64) * (x0 as i64)
+                + (w1 as i64) * (x1 as i64)
+                + (w2 as i64) * (x2 as i64)
+                + (w3 as i64) * (x3 as i64);
+            acc = acc + prod;
+            k = k + 32u32
+        }
+    };
+
+    // Shift each lane's i64 accumulator by +10^12 so it is strictly positive in u64 (32 * 10^12 subtracted on host!)
+    let acc_u = (acc + 1000000000000i64) as u64;
+    let sh_off = 1024u32 + tid * 8u32;
+    unsafe { gpu_st_shared_u32(sh_off, int_and(acc_u, 0xFFFFFFFFu64) as u32) };
+    unsafe { gpu_st_shared_u32(sh_off + 4u32, int_shr(acc_u, 32u64) as u32) };
+    unsafe { gpu_syncthreads() };
+
+    if(global_warp < total_out and { lane == 0u32 }) {
+        let mut tot_u = 0u64;
+        let wbase = 1024u32 + warp_in_blk * 256u32;
+        for(0u32..32u32) { j =>
+            let lo = unsafe { gpu_ld_shared_u32(wbase + j * 8u32) } as u64;
+            let hi = unsafe { gpu_ld_shared_u32(wbase + j * 8u32 + 4u32) } as u64;
+            let v = int_or(lo, int_shl(hi, 32u64));
+            tot_u = tot_u + v
+        };
+        let dst = (global_warp as u64) * 2u64;
+        unsafe { gpu_st_global_u32(y_i64_u32_ptr, dst, int_and(tot_u, 0xFFFFFFFFu64) as u32) };
+        unsafe { gpu_st_global_u32(y_i64_u32_ptr, dst + 1u64, int_shr(tot_u, 32u64) as u32) }
     };
 }
 
@@ -368,14 +453,17 @@ pub fn build_qwen_model_idx(w: &QwenWeights) -> QwenModelIdx / {Console, Process
 
 pub struct QwenGpuEngine {
     pub fp8_fn: CudaFunc,
+    pub fp8_int_fn: CudaFunc,
     pub lmhead_fn: CudaFunc,
     pub d_weight: DeviceBuf,  // 120 MB reusable weight / lm_head chunk buffer
     pub d_x: DeviceBuf,       // 5 MB reusable input buffer (FP8 packed or f32)
     pub d_y: DeviceBuf,       // 5 MB reusable output buffer
+    pub d_y_i64: DeviceBuf,   // 19.4 MB reusable exact i64 FP8 dot-product buffer
     pub d_wscale: DeviceBuf,  // 128 KB weight_scale buffer
     pub d_xscale: DeviceBuf,  // 4 KB x_scale buffer
     pub d_bias: DeviceBuf,    // 128 KB bias buffer
     pub d_lut: DeviceBuf,     // 1 KB 256-entry f32 OCP E4M3FN LUT
+    pub d_dec_lut: DeviceBuf, // 1 KB 256-entry shifted int dec LUT (`dec + 1024`)
     pub pos_lut: Vec<f32>,    // 127 non-negative E4M3 magnitudes for quantization
     pub rope_cos: Vec<f32>,   // [QWEN_MAX_SEQ * 64]
     pub rope_sin: Vec<f32>,   // [QWEN_MAX_SEQ * 64]
@@ -383,18 +471,23 @@ pub struct QwenGpuEngine {
 
 pub fn qwen_gpu_engine_new(module: &CudaModule) -> QwenGpuEngine / {Console, Process} {
     let fp8_fn = check_cu_qwen("get qwen_fp8_linear_kernel", module.get_func("qwen_fp8_linear_kernel"));
+    let fp8_int_fn = check_cu_qwen("get qwen_fp8_linear_int_kernel", module.get_func("qwen_fp8_linear_int_kernel"));
     let lmhead_fn = check_cu_qwen("get qwen_bf16_lmhead_kernel", module.get_func("qwen_bf16_lmhead_kernel"));
 
-    let d_weight = check_cu_qwen("alloc d_weight", DeviceBuf::alloc(16384 * QWEN_HIDDEN * 2)); // 117.44 MB
-    let d_x      = check_cu_qwen("alloc d_x",      DeviceBuf::alloc(QWEN_MAX_SEQ * QWEN_INTER)); // 2.42 MB (FP8) / > 14 KB f32
-    let d_y      = check_cu_qwen("alloc d_y",      DeviceBuf::alloc(QWEN_MAX_SEQ * QWEN_INTER * 4)); // 9.70 MB
-    let d_wscale = check_cu_qwen("alloc d_wscale", DeviceBuf::alloc(QWEN_INTER * 4));
-    let d_xscale = check_cu_qwen("alloc d_xscale", DeviceBuf::alloc(QWEN_MAX_SEQ * 4));
-    let d_bias   = check_cu_qwen("alloc d_bias",   DeviceBuf::alloc(QWEN_HIDDEN * 4));
-    let d_lut    = check_cu_qwen("alloc d_lut",    DeviceBuf::alloc(256 * 4));
+    let d_weight  = check_cu_qwen("alloc d_weight",  DeviceBuf::alloc(16384 * QWEN_HIDDEN * 2)); // 117.44 MB
+    let d_x       = check_cu_qwen("alloc d_x",       DeviceBuf::alloc(QWEN_MAX_SEQ * QWEN_INTER)); // 2.42 MB (FP8) / > 14 KB f32
+    let d_y       = check_cu_qwen("alloc d_y",       DeviceBuf::alloc(QWEN_MAX_SEQ * QWEN_INTER * 4)); // 9.70 MB
+    let d_y_i64   = check_cu_qwen("alloc d_y_i64",   DeviceBuf::alloc(QWEN_MAX_SEQ * QWEN_INTER * 8)); // 19.40 MB
+    let d_wscale  = check_cu_qwen("alloc d_wscale",  DeviceBuf::alloc(QWEN_INTER * 4));
+    let d_xscale  = check_cu_qwen("alloc d_xscale",  DeviceBuf::alloc(QWEN_MAX_SEQ * 4));
+    let d_bias    = check_cu_qwen("alloc d_bias",    DeviceBuf::alloc(QWEN_HIDDEN * 4));
+    let d_lut     = check_cu_qwen("alloc d_lut",     DeviceBuf::alloc(256 * 4));
+    let d_dec_lut = check_cu_qwen("alloc d_dec_lut", DeviceBuf::alloc(256 * 4));
 
     let full_lut = build_ocp_e4m3_f32_lut();
     let _ = check_cu_qwen("upload lut", d_lut.upload_f32(&full_lut));
+    let (gpu_dec_lut, _) = build_qwen_fp8_binius_luts();
+    let _ = check_cu_qwen("upload dec lut", d_dec_lut.upload_u32(&gpu_dec_lut));
 
     let mut pos_lut = Vec::with_capacity(127);
     for(0usize..127usize) { i => Vec::push(&mut pos_lut, full_lut[i]) };
@@ -418,9 +511,10 @@ pub fn qwen_gpu_engine_new(module: &CudaModule) -> QwenGpuEngine / {Console, Pro
     };
 
     QwenGpuEngine {
-        fp8_fn: fp8_fn, lmhead_fn: lmhead_fn,
-        d_weight: d_weight, d_x: d_x, d_y: d_y,
-        d_wscale: d_wscale, d_xscale: d_xscale, d_bias: d_bias, d_lut: d_lut,
+        fp8_fn: fp8_fn, fp8_int_fn: fp8_int_fn, lmhead_fn: lmhead_fn,
+        d_weight: d_weight, d_x: d_x, d_y: d_y, d_y_i64: d_y_i64,
+        d_wscale: d_wscale, d_xscale: d_xscale, d_bias: d_bias,
+        d_lut: d_lut, d_dec_lut: d_dec_lut,
         pos_lut: pos_lut, rope_cos: rope_cos, rope_sin: rope_sin,
     }
 }
@@ -429,10 +523,12 @@ pub fn qwen_gpu_engine_free(eng: QwenGpuEngine) {
     let _ = eng.d_weight.free();
     let _ = eng.d_x.free();
     let _ = eng.d_y.free();
+    let _ = eng.d_y_i64.free();
     let _ = eng.d_wscale.free();
     let _ = eng.d_xscale.free();
     let _ = eng.d_bias.free();
     let _ = eng.d_lut.free();
+    let _ = eng.d_dec_lut.free();
 }
 
 // ============================================================================
@@ -774,6 +870,312 @@ fn gpu_fp8_linear(
     out
 }
 
+// Exact deterministic 64-bit integer FP8 linear layer on RTX 3080 (`y_int = sum w_dec * x_dec`)!
+// Matches `QFP8V6` ZK circuit BIT-FOR-BIT with ZERO float32 accumulation drift!
+fn gpu_fp8_linear_i64(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    w_idx: usize,
+    x_packed: &Vec<u32>,
+    seq_len: usize,
+    in_dim: usize,
+    out_dim: usize,
+    cheat_mode: u32,
+) -> Vec<i64> / {Console, Process} {
+    let wt = &w.tensors[w_idx];
+    let rc_w = unsafe { cuMemcpyHtoD_v2(eng.d_weight.dptr(), wt.data_ptr, wt.byte_len) };
+    if(rc_w != 0i32) { eprintln(("CUDA HtoD w_int failed: " + (rc_w as i64)).as_str()); exit(41i32) };
+    let _ = check_cu_qwen("up x_fp8_int", eng.d_x.upload_u32(x_packed));
+
+    let total_warps = (seq_len * out_dim) as u32;
+    let grid = (total_warps + 7u32) / 8u32;
+    let in_u32 = (in_dim / 4) as u32;
+    let mut params = Vec::from_array([
+        eng.d_weight.dptr(), eng.d_x.dptr(), eng.d_dec_lut.dptr(), eng.d_y_i64.dptr(),
+        seq_len as u64, in_u32 as u64, out_dim as u64, cheat_mode as u64,
+    ]);
+    let _ = check_cu_qwen("launch fp8_int", unsafe { eng.fp8_int_fn.launch_1d(grid, 256u32, 3072u32, &mut params) });
+    let _ = check_cu_qwen("sync fp8_int", ctx.sync());
+
+    let n_out = seq_len * out_dim;
+    let mut raw = Vec::filled(n_out * 2usize, 0u32);
+    let _ = check_cu_qwen("dl y_i64", eng.d_y_i64.download_u32(&mut raw));
+    let mut out = Vec::with_capacity(n_out);
+    for(0..n_out) { i =>
+        let lo = raw[i * 2usize] as u64;
+        let hi = raw[i * 2usize + 1usize] as u64;
+        let u = int_or(lo, int_shl(hi, 32u64));
+        Vec::push(&mut out, (u as i64) - 32000000000000i64)
+    };
+    out
+}
+
+// ============================================================================
+// 4b. Exact Deterministic Fixed-Point/FP8 Forward Arithmetic Helpers
+//     (100% bit-exact mirror of `qwen_zk_links.glorious` — eliminates ALL
+//      float32/ZK quantization slack so honest error is strictly <= 0.5 LSB!)
+// ============================================================================
+
+pub fn qwen_det_round_f32_i64(v: f32) -> i64 {
+    if(v >= 0.0f32) { (v + 0.5f32) as i64 } else { (v - 0.5f32) as i64 }
+}
+
+pub fn qwen_det_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if(v < lo) { lo } else if(v > hi) { hi } else { v }
+}
+
+pub fn qwen_det_floor_div_i64(v: i64, base: i64) -> i64 {
+    if(v >= 0i64) { v / base } else { 0i64 - (((base - 1i64) - v) / base) }
+}
+
+pub fn qwen_det_round_div_i64(num: i64, den: i64) -> i64 {
+    let half = den / 2i64;
+    if(num >= 0i64) { (num + half) / den } else { 0i64 - ((half - num) / den) }
+}
+
+pub fn qwen_det_i64_to_bb(v: i64) -> u32 {
+    if(v >= 0i64) {
+        ((v as u64) % (QWEN_BB_P as u64)) as u32
+    } else {
+        let rem = (((0i64 - v) as u64) % (QWEN_BB_P as u64)) as u32;
+        if(rem == 0u32) { 0u32 } else { QWEN_BB_P - rem }
+    }
+}
+
+// Deterministic 2048-entry nearest-FP8 quantization LUT for `z in [-1024..+1023]`:
+//   returns `(fp8_byte[2048], fp8_dec_i32[2048])`
+pub fn qwen_det_build_fp8_quant_luts(pos_lut: &Vec<f32>) -> (Vec<u32>, Vec<i32>) {
+    let mut bytes = Vec::with_capacity(2048);
+    let mut decs = Vec::with_capacity(2048);
+    for(0..2048usize) { idx =>
+        let z = (idx as i32) - 1024i32;
+        let b = f32_to_ocp_e4m3((z as f32) * 0.5f32, pos_lut);
+        let d = ocp_e4m3_binius_dec_i32(b);
+        Vec::push(&mut bytes, b);
+        Vec::push(&mut decs, d)
+    };
+    (bytes, decs)
+}
+
+fn qwen_det_silu_q4_i32_lut() -> Vec<i32> {
+    let mut lut = Vec::with_capacity(4096);
+    for(0..4096usize) { idx =>
+        let g = (idx as i32) - 2048i32;
+        let gf = (g as f32) / 16.0f32;
+        let sf = gf / (1.0f32 + unsafe { expf(0.0f32 - gf) });
+        let sq = qwen_det_clamp_i64(qwen_det_round_f32_i64(sf * 16.0f32), -2048i64, 2047i64) as i32;
+        Vec::push(&mut lut, sq)
+    };
+    lut
+}
+
+fn qwen_det_exp_q4_i32_lut() -> Vec<i32> {
+    let mut lut = Vec::with_capacity(256);
+    for(0..256usize) { k =>
+        let e = if(k == 255usize) { 0i32 } else {
+            let ef = unsafe { expf(0.0f32 - ((k as f32) / 16.0f32)) } * 4096.0f32;
+            qwen_det_clamp_i64(qwen_det_round_f32_i64(ef), 0i64, 4096i64) as i32
+        };
+        Vec::push(&mut lut, e)
+    };
+    lut
+}
+
+fn qwen_det_isqrt_u128(n: u128) -> u64 {
+    let mut lo = 0u64;
+    let mut hi = 1073741824u64;
+    for(0..31usize) { _ =>
+        let mid = lo + (hi - lo + 1u64) / 2u64;
+        if(((mid as u128) * (mid as u128)) <= n) { lo = mid } else { hi = mid - 1u64 }
+    };
+    lo
+}
+
+fn qwen_det_rmsnorm_inv_rms(s_sq_exact: u128, d_active: usize) -> (u32, f32, u128) {
+    let denom_scale = (d_active as f32) * 1048576.0f32;
+    let ms = (s_sq_exact as f32) / denom_scale + 0.000001f32;
+    let inv_f = 1.0f32 / unsafe { sqrtf(ms) };
+    let inv_q = qwen_det_clamp_i64(qwen_det_round_f32_i64(inv_f * 16384.0f32), 1i64, 16777215i64) as u32;
+    let inv_lo = if(inv_q > 2u32) { ((inv_q as f32) - 1.5f32) / 16384.0f32 } else { 0.00001f32 };
+    let ms_hi = (1.0f32 / (inv_lo * inv_lo)) - 0.000001f32;
+    let s_hi_raw = if(ms_hi > 0.0f32) { (ms_hi * denom_scale) as u128 + 1048576u128 } else { 1048576u128 };
+    let max_s = 1152921504606846975u128;
+    let s_hi = if(s_hi_raw > max_s) { max_s } else { s_hi_raw };
+    (inv_q, (inv_q as f32) / 16384.0f32, s_hi)
+}
+
+fn qwen_det_rmsnorm_row(
+    h_q10: &Vec<i64>,
+    h_off: usize,
+    ln_w: &Vec<f32>,
+    is_fp8_target: Bool,
+    fp8_byte_lut: &Vec<u32>,
+) -> (Vec<u32>, f32, Vec<i64>) {
+    let dim = QWEN_HIDDEN;
+    let mut s_sq = 0u128;
+    let mut h_hi = Vec::with_capacity(dim);
+    let mut h_lo = Vec::with_capacity(dim);
+    for(0..dim) { j =>
+        let hs = qwen_det_clamp_i64(h_q10[h_off + j], -16777216i64, 16777215i64);
+        let qh = qwen_det_floor_div_i64(hs, 4096i64);
+        let ql = hs - qh * 4096i64;
+        Vec::push(&mut h_hi, qh);
+        Vec::push(&mut h_lo, ql);
+        s_sq = s_sq + ((hs * hs) as u128)
+    };
+    let (_inv_q, inv_rms_f32, s_hi_b) = qwen_det_rmsnorm_inv_rms(s_sq, dim);
+    let (x_scale, out_scale_factor) = if(is_fp8_target) {
+        let mut amax = 1e-12f32;
+        for(0..dim) { j =>
+            let vf = ((h_q10[h_off + j] as f32) / 1024.0f32) * inv_rms_f32 * ln_w[j];
+            let av = if(vf >= 0.0f32) { vf } else { 0.0f32 - vf };
+            if(av > amax) { amax = av };
+        };
+        let sc = amax / 448.0f32;
+        (sc, 2.0f32 / sc)
+    } else {
+        (1.0f32, 1024.0f32)
+    };
+
+    let mut chi_f = Vec::with_capacity(dim);
+    let mut chi_ref = 0.0f32;
+    for(0..dim) { i =>
+        let v = 4.0f32 * ln_w[i] * inv_rms_f32 * out_scale_factor;
+        Vec::push(&mut chi_f, v);
+        let av = if(v < 0.0f32) { 0.0f32 - v } else { v };
+        if(av > chi_ref) { chi_ref = av };
+    };
+    let h_q_max = qwen_det_isqrt_u128(s_hi_b) as i64;
+    let h_hi_bound = qwen_det_clamp_i64((h_q_max + 4095i64) / 4096i64, 1i64, 4096i64);
+    let c_hi_by_h = 536870912i64 / h_hi_bound;
+    let c_hi_max = if(c_hi_by_h < 100000000i64) { c_hi_by_h } else { 100000000i64 };
+    let c_lo_max = (c_hi_max / 4096i64) + 1i64;
+    let q_rn_max = if(is_fp8_target) { 16000i64 } else { 600i64 };
+    let c_hi_target = ((c_hi_max * 3i64) / 4i64) as f32;
+    let q_rn_f = if(chi_ref > 1e-12f32) { c_hi_target / chi_ref } else { q_rn_max as f32 };
+    let q_rn_i = qwen_det_clamp_i64(qwen_det_round_f32_i64(q_rn_f), 1i64, q_rn_max);
+
+    if(is_fp8_target) {
+        let mut raw_bytes = Vec::with_capacity(dim);
+        for(0..dim) { i =>
+            let vhi = qwen_det_clamp_i64(qwen_det_round_f32_i64(chi_f[i] * (q_rn_i as f32)), 0i64 - c_hi_max, c_hi_max);
+            let vlo = qwen_det_clamp_i64(qwen_det_round_f32_i64((chi_f[i] / 4096.0f32) * (q_rn_i as f32)), 0i64 - c_lo_max, c_lo_max);
+            let num = h_hi[i] * vhi + h_lo[i] * vlo;
+            let zi = qwen_det_clamp_i64(qwen_det_round_div_i64(num, q_rn_i), -1024i64, 1023i64);
+            Vec::push(&mut raw_bytes, fp8_byte_lut[(zi + 1024i64) as usize])
+        };
+        (raw_bytes, x_scale, Vec::new())
+    } else {
+        let mut out_q10 = Vec::with_capacity(dim);
+        for(0..dim) { i =>
+            let vhi = qwen_det_clamp_i64(qwen_det_round_f32_i64(chi_f[i] * (q_rn_i as f32)), 0i64 - c_hi_max, c_hi_max);
+            let vlo = qwen_det_clamp_i64(qwen_det_round_f32_i64((chi_f[i] / 4096.0f32) * (q_rn_i as f32)), 0i64 - c_lo_max, c_lo_max);
+            let num = h_hi[i] * vhi + h_lo[i] * vlo;
+            let oi = qwen_det_clamp_i64(qwen_det_round_div_i64(num, q_rn_i), -524288i64, 524287i64);
+            Vec::push(&mut out_q10, oi)
+        };
+        (Vec::new(), 1.0f32, out_q10)
+    }
+}
+
+// Exact deterministic integer Affine dequant + optional bias + optional residual (`out_q = base_q + round(y_hi * mult_q / q_div) + bias_q`)!
+fn qwen_det_affine_row(
+    y_i64: &Vec<i64>,
+    y_off: usize,
+    base_opt: Option<(&Vec<i64>, usize)>,
+    w_scale: &Vec<f32>,
+    bias_opt: Option<&Vec<f32>>,
+    x_scale: f32,
+    out_q_scale: f32,
+    m_active: usize,
+    clamp_lo: i64,
+    clamp_hi: i64,
+) -> Vec<i64> {
+    let mut s_hi = Vec::with_capacity(m_active);
+    let mut s_ref = 0.0f32;
+    for(0..m_active) { i =>
+        let v = 256.0f32 * out_q_scale * w_scale[i] * x_scale;
+        Vec::push(&mut s_hi, v);
+        let av = if(v < 0.0f32) { 0.0f32 - v } else { v };
+        if(av > s_ref) { s_ref = av };
+    };
+    let q_div_max = if(out_q_scale >= 512.0f32) { 512i64 } else { 3072i64 };
+    let q_div_f = if(s_ref > 1e-12f32) { 448.0f32 / s_ref } else { q_div_max as f32 };
+    let q_div_i = qwen_det_clamp_i64(qwen_det_round_f32_i64(q_div_f), 1i64, q_div_max);
+
+    let d_lim = if(out_q_scale >= 512.0f32) {
+        if(q_div_i <= 28i64) { 16777216i64 }
+        else if(q_div_i <= 112i64) { 4194304i64 }
+        else { 524288i64 }
+    } else {
+        65536i64
+    };
+
+    let mut out = Vec::with_capacity(m_active);
+    for(0..m_active) { i =>
+        let ys = y_i64[y_off + i];
+        let y_hi = qwen_det_floor_div_i64(ys, 1024i64);
+        let mq = qwen_det_clamp_i64(qwen_det_round_f32_i64(s_hi[i] * (q_div_i as f32)), -512i64, 512i64);
+        let bq = match(bias_opt) {
+            Some(bf) => qwen_det_clamp_i64(qwen_det_round_f32_i64(bf[i] * out_q_scale), -65536i64, 65535i64),
+            None => 0i64
+        };
+        let delta_raw = qwen_det_round_div_i64(y_hi * mq, q_div_i) + bq;
+        let delta = qwen_det_clamp_i64(delta_raw, 0i64 - d_lim, d_lim - 1i64);
+        let base_v = match(base_opt) { Some((bv, bo)) => bv[bo + i], None => 0i64 };
+        Vec::push(&mut out, qwen_det_clamp_i64(base_v + delta, clamp_lo, clamp_hi))
+    };
+    out
+}
+
+fn qwen_det_pack_fp8_bytes(raw: &Vec<u32>) -> Vec<u32> {
+    let n_u32 = raw.len() / 4usize;
+    let mut pk = Vec::with_capacity(n_u32);
+    for(0..n_u32) { k =>
+        let c = k * 4usize;
+        let w = int_or(
+            int_or(raw[c + 0usize], int_shl(raw[c + 1usize], 8u32)),
+            int_or(int_shl(raw[c + 2usize], 16u32), int_shl(raw[c + 3usize], 24u32)),
+        );
+        Vec::push(&mut pk, w)
+    };
+    pk
+}
+
+fn qwen_det_rope_row_q10(
+    pre: &Vec<i64>,
+    rope_cos: &Vec<f32>,
+    rope_sin: &Vec<f32>,
+    pos: usize,
+    n_heads: usize,
+    clamp_lim: i64,
+) -> Vec<i64> {
+    let dim = n_heads * QWEN_HEAD_DIM;
+    let trig_base = pos * 64usize;
+    let mut out = Vec::filled(dim, 0i64);
+    for(0..n_heads) { h =>
+        let hb = h * QWEN_HEAD_DIM;
+        for(0..64usize) { d =>
+            let cv = qwen_det_round_f32_i64(rope_cos[trig_base + d] * 1024.0f32);
+            let sv = qwen_det_round_f32_i64(rope_sin[trig_base + d] * 1024.0f32);
+            let p0 = pre[hb + d];
+            let p1 = pre[hb + d + 64usize];
+            let r0 = qwen_det_round_div_i64(p0 * cv - p1 * sv, 1024i64);
+            let r1 = qwen_det_round_div_i64(p1 * cv + p0 * sv, 1024i64);
+            out[hb + d] = qwen_det_clamp_i64(r0, 0i64 - clamp_lim, clamp_lim - 1i64);
+            out[hb + d + 64usize] = qwen_det_clamp_i64(r1, 0i64 - clamp_lim, clamp_lim - 1i64)
+        }
+    };
+    out
+}
+
+fn qwen_det_i64_row_to_bb(v: &Vec<i64>, off: usize, dim: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(dim);
+    for(0..dim) { j => Vec::push(&mut out, qwen_det_i64_to_bb(v[off + j])) };
+    out
+}
+
 // NeoX half-split RoPE (exact Qwen2 modeling_qwen2.py semantics!)
 fn apply_rope_neox(
     vec: &mut Vec<f32>,
@@ -1014,6 +1416,12 @@ fn qwen_generate_impl(
             full_trace: empty_qwen_full_trace(),
             logit_error: false,
         }, @qwen_generate_impl)
+    };
+    if(capture_all) {
+        return(qwen_generate_det_full_impl(
+            ctx, eng, w, idx, prompt_tokens, max_new_tokens, safe_audit_layer,
+            cheat_mode, temperature, beacon, session_id
+        ), @qwen_generate_impl)
     };
     // Allocate KV-cache for all 28 layers: [28][QWEN_MAX_SEQ * 512]
     let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(QWEN_LAYERS);
@@ -1293,6 +1701,334 @@ fn qwen_generate_impl(
         decode_ns: decode_ns,
         trace: trace,
         full_trace: full_tr,
+        logit_error: logit_error,
+    }
+}
+
+// 100% Exact Deterministic Fixed-Point/FP8 Forward Pass (`capture_all == true`):
+//   Executes the EXACT same integer arithmetic as the `glorious-binius` v6 ZK circuit:
+//     - Exact i64 FP8 dot products (`qwen_fp8_linear_int_kernel`) using `ocp_e4m3_binius_dec_i32`
+//     - Exact 2-limb integer RMSNorm + exact 2048-entry nearest-FP8 quantization LUT
+//     - Exact integer Affine scale + bias + residual (`out = base + round(y_hi*mult_q/q_div) + bias_q`)
+//     - Exact Q10 integer NeoX RoPE
+//     - Exact integer Causal GQA (`dot / 181`, 256-entry Q4 exp LUT, `prob = round(exp*1024/Z)`, `ctx = sum prob*v`)
+//     - Exact 4096-entry Q4 SiLU LUT SwiGLU
+//   Honest error on EVERY single arithmetic link across all 28 layers is strictly <= 0.5 LSB!
+fn qwen_generate_det_full_impl(
+    ctx: &CudaCtx,
+    eng: &QwenGpuEngine,
+    w: &QwenWeights,
+    idx: &QwenModelIdx,
+    prompt_tokens: &Vec<u32>,
+    max_new_tokens: usize,
+    safe_audit_layer: usize,
+    cheat_mode: u32,
+    temperature: f32,
+    beacon: &[u8; 32],
+    session_id: &[u8; 32],
+) -> QwenGenResult / {Console, Process, Clock} {
+    let prompt_len = prompt_tokens.len();
+    let (fp8_byte_lut, _) = qwen_det_build_fp8_quant_luts(&eng.pos_lut);
+    let silu_lut = qwen_det_silu_q4_i32_lut();
+    let exp_lut  = qwen_det_exp_q4_i32_lut();
+
+    let mut k_cache_q4: Vec<Vec<i64>> = Vec::with_capacity(QWEN_LAYERS);
+    let mut v_cache_q6: Vec<Vec<i64>> = Vec::with_capacity(QWEN_LAYERS);
+    for(0..QWEN_LAYERS) { _ =>
+        Vec::push(&mut k_cache_q4, Vec::filled(QWEN_MAX_SEQ * QWEN_KV_DIM, 0i64));
+        Vec::push(&mut v_cache_q6, Vec::filled(QWEN_MAX_SEQ * QWEN_KV_DIM, 0i64))
+    };
+
+    let mut full_h_bounds: Vec<Vec<Vec<u32>>> = Vec::with_capacity(QWEN_LAYERS + 1usize);
+    let mut full_cells: Vec<Vec<QwenLayerCellTrace>> = Vec::with_capacity(QWEN_LAYERS);
+    for(0..(QWEN_LAYERS + 1usize)) { _ => Vec::push(&mut full_h_bounds, Vec::new()) };
+    for(0..QWEN_LAYERS) { _ => Vec::push(&mut full_cells, Vec::new()) };
+    let mut all_toks_cap: Vec<u32> = Vec::new();
+    let mut out_pos_cap: Vec<usize> = Vec::new();
+    let mut runner_up_cap: Vec<u32> = Vec::new();
+
+    let mut generated: Vec<u32> = Vec::new();
+    let mut total_surp_mb = 0u64;
+    let mut prefill_ns = 0i64;
+    let mut decode_ns = 0i64;
+    let mut cur_tokens = prompt_tokens.clone();
+    let mut cur_pos = 0usize;
+    let mut step = 0usize;
+    let mut gen_done = false;
+    let mut logit_error = false;
+
+    while({ step < max_new_tokens and { not(gen_done) } }) {
+        let seq_len = cur_tokens.len();
+        if(seq_len == 0usize or { cur_pos + seq_len > QWEN_MAX_SEQ }) {
+            gen_done = true
+        } else {
+            let t_step0 = monotonic();
+
+            // 1. Exact Q10 token embeddings
+            let emb_t = &w.tensors[idx.embed_w];
+            let mut h_q10 = Vec::with_capacity(seq_len * QWEN_HIDDEN);
+            for(0..seq_len) { t =>
+                let tid = cur_tokens[t];
+                Vec::push(&mut all_toks_cap, tid);
+                let row = safetensors_read_bf16_row_as_f32(emb_t, tid as usize, QWEN_HIDDEN);
+                for(0..QWEN_HIDDEN) { j =>
+                    Vec::push(&mut h_q10, qwen_det_clamp_i64(qwen_det_round_f32_i64(row[j] * 1024.0f32), -16777216i64, 16777215i64))
+                }
+            };
+            for(0..seq_len) { t =>
+                Vec::push(&mut full_h_bounds[0], qwen_det_i64_row_to_bb(&h_q10, t * QWEN_HIDDEN, QWEN_HIDDEN))
+            };
+
+            // 2. Stream all 28 Transformer layers with exact deterministic integer/FP8 arithmetic!
+            for(0..QWEN_LAYERS) { l =>
+                let ly = &idx.layers[l];
+                let ln1_w = safetensors_read_bf16_as_f32(&w.tensors[ly.ln1_w]);
+                let q_s = safetensors_read_bf16_as_f32(&w.tensors[ly.q_s]);
+                let q_b = safetensors_read_bf16_as_f32(&w.tensors[ly.q_b]);
+                let k_s = safetensors_read_bf16_as_f32(&w.tensors[ly.k_s]);
+                let k_b = safetensors_read_bf16_as_f32(&w.tensors[ly.k_b]);
+                let v_s = safetensors_read_bf16_as_f32(&w.tensors[ly.v_s]);
+                let v_b = safetensors_read_bf16_as_f32(&w.tensors[ly.v_b]);
+                let o_s = safetensors_read_bf16_as_f32(&w.tensors[ly.o_s]);
+                let ln2_w = safetensors_read_bf16_as_f32(&w.tensors[ly.ln2_w]);
+                let g_s = safetensors_read_bf16_as_f32(&w.tensors[ly.gate_s]);
+                let u_s = safetensors_read_bf16_as_f32(&w.tensors[ly.up_s]);
+                let d_s = safetensors_read_bf16_as_f32(&w.tensors[ly.down_s]);
+
+                // RMSNorm1 -> packed FP8 `x1_pk` + `x1_sc`
+                let mut x1_pk: Vec<u32> = Vec::with_capacity(seq_len * (QWEN_HIDDEN / 4usize));
+                let mut x1_sc: Vec<f32> = Vec::with_capacity(seq_len);
+                for(0..seq_len) { t =>
+                    let (raw_b, sc, _) = qwen_det_rmsnorm_row(&h_q10, t * QWEN_HIDDEN, &ln1_w, true, &fp8_byte_lut);
+                    let pk = qwen_det_pack_fp8_bytes(&raw_b);
+                    for(0..pk.len()) { i => Vec::push(&mut x1_pk, pk[i]) };
+                    Vec::push(&mut x1_sc, sc)
+                };
+
+                // Exact i64 Q, K, V FP8 matmuls on RTX 3080!
+                let yq_i64 = gpu_fp8_linear_i64(ctx, eng, w, ly.q_w, &x1_pk, seq_len, QWEN_HIDDEN, QWEN_HIDDEN, cheat_mode);
+                let yk_i64 = gpu_fp8_linear_i64(ctx, eng, w, ly.k_w, &x1_pk, seq_len, QWEN_HIDDEN, QWEN_KV_DIM, cheat_mode);
+                let yv_i64 = gpu_fp8_linear_i64(ctx, eng, w, ly.v_w, &x1_pk, seq_len, QWEN_HIDDEN, QWEN_KV_DIM, cheat_mode);
+
+                // Exact Affine + Q10 RoPE + Causal GQA Attention -> `xo_pk`, `xo_sc`
+                let mut k_rope_step: Vec<Vec<u32>> = Vec::with_capacity(seq_len);
+                let mut v_real_step: Vec<Vec<u32>> = Vec::with_capacity(seq_len);
+                let mut xo_pk: Vec<u32> = Vec::with_capacity(seq_len * (QWEN_HIDDEN / 4usize));
+                let mut xo_sc: Vec<f32> = Vec::with_capacity(seq_len);
+
+                for(0..seq_len) { t =>
+                    let abs_t = cur_pos + t;
+                    let n_ctx = abs_t + 1usize;
+                    let q_pre = qwen_det_affine_row(&yq_i64, t * QWEN_HIDDEN, None, &q_s, Some(&q_b), x1_sc[t], 16.0f32, QWEN_HIDDEN, -2048i64, 2047i64);
+                    let k_pre = qwen_det_affine_row(&yk_i64, t * QWEN_KV_DIM, None, &k_s, Some(&k_b), x1_sc[t], 16.0f32, QWEN_KV_DIM, -16384i64, 16383i64);
+                    let v_real = qwen_det_affine_row(&yv_i64, t * QWEN_KV_DIM, None, &v_s, Some(&v_b), x1_sc[t], 64.0f32, QWEN_KV_DIM, -8192i64, 8191i64);
+
+                    let q_rope = qwen_det_rope_row_q10(&q_pre, &eng.rope_cos, &eng.rope_sin, abs_t, QWEN_Q_HEADS, 2048i64);
+                    let k_rope = qwen_det_rope_row_q10(&k_pre, &eng.rope_cos, &eng.rope_sin, abs_t, QWEN_KV_HEADS, 16384i64);
+
+                    Vec::push(&mut k_rope_step, qwen_det_i64_row_to_bb(&k_rope, 0usize, QWEN_KV_DIM));
+                    Vec::push(&mut v_real_step, qwen_det_i64_row_to_bb(&v_real, 0usize, QWEN_KV_DIM));
+                    let dst_base = abs_t * QWEN_KV_DIM;
+                    for(0..QWEN_KV_DIM) { j =>
+                        k_cache_q4[l][dst_base + j] = k_rope[j];
+                        v_cache_q6[l][dst_base + j] = v_real[j]
+                    };
+
+                    // Exact integer Causal GQA Attention (identical to `qzk_attn_build_witness`!)
+                    let mut ctx_raw = Vec::filled(QWEN_HIDDEN, 0i64);
+                    let mut amax_ctx = 1e-12f32;
+                    for(0..QWEN_Q_HEADS) { qh =>
+                        let kvh = qh / QWEN_GQA_GROUPS;
+                        let mut sc_row = Vec::with_capacity(n_ctx);
+                        let mut mx = -1000000000i64;
+                        for(0..n_ctx) { s =>
+                            let k_off = s * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
+                            let mut dot = 0i64;
+                            for(0..QWEN_HEAD_DIM) { d =>
+                                dot = dot + q_rope[qh * QWEN_HEAD_DIM + d] * k_cache_q4[l][k_off + d]
+                            };
+                            let sq = qwen_det_clamp_i64(qwen_det_round_div_i64(dot, 181i64), -262144i64, 262143i64);
+                            if(sq > mx) { mx = sq };
+                            Vec::push(&mut sc_row, sq)
+                        };
+                        let mut z_tot = 0i64;
+                        let mut exp_row = Vec::with_capacity(n_ctx);
+                        for(0..n_ctx) { s =>
+                            let df = qwen_det_clamp_i64(sc_row[s] - mx, -255i64, 0i64);
+                            let ev = exp_lut[(0i64 - df) as usize] as i64;
+                            z_tot = z_tot + ev;
+                            Vec::push(&mut exp_row, ev)
+                        };
+                        if(z_tot <= 0i64) { z_tot = 1i64 };
+                        for(0..n_ctx) { s =>
+                            let pr = qwen_det_clamp_i64((exp_row[s] * 1024i64 + z_tot / 2i64) / z_tot, 0i64, 1024i64);
+                            let v_off = s * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
+                            let o_off = qh * QWEN_HEAD_DIM;
+                            for(0..QWEN_HEAD_DIM) { d =>
+                                ctx_raw[o_off + d] = ctx_raw[o_off + d] + pr * v_cache_q6[l][v_off + d]
+                            }
+                        }
+                    };
+                    for(0..QWEN_HIDDEN) { j =>
+                        let af = (ctx_raw[j] as f32) / 65536.0f32;
+                        let aav = if(af >= 0.0f32) { af } else { 0.0f32 - af };
+                        if(aav > amax_ctx) { amax_ctx = aav };
+                    };
+                    let sc_o = amax_ctx / 448.0f32;
+                    let s_hi = 1.0f32 / (32.0f32 * sc_o);
+                    let q_den_f = if(s_hi > 1e-6f32) { 16384.0f32 / s_hi } else { 8000.0f32 };
+                    let q_den_i = qwen_det_clamp_i64(qwen_det_round_f32_i64(q_den_f), 1i64, 8000i64);
+                    let c_hi_i  = qwen_det_clamp_i64(qwen_det_round_f32_i64(s_hi * (q_den_i as f32)), 0i64, 32768i64);
+                    let c_lo_i  = qwen_det_clamp_i64(qwen_det_round_f32_i64((s_hi / 1024.0f32) * (q_den_i as f32)), 0i64, 32i64);
+
+                    let mut xo_raw = Vec::with_capacity(QWEN_HIDDEN);
+                    for(0..QWEN_HIDDEN) { j =>
+                        let cqh = qwen_det_floor_div_i64(ctx_raw[j], 1024i64);
+                        let cql = ctx_raw[j] - cqh * 1024i64;
+                        let zo = qwen_det_clamp_i64(qwen_det_round_div_i64(cqh * c_hi_i + cql * c_lo_i, q_den_i), -1024i64, 1023i64);
+                        Vec::push(&mut xo_raw, fp8_byte_lut[(zo + 1024i64) as usize])
+                    };
+                    let pk_o = qwen_det_pack_fp8_bytes(&xo_raw);
+                    for(0..pk_o.len()) { i => Vec::push(&mut xo_pk, pk_o[i]) };
+                    Vec::push(&mut xo_sc, sc_o)
+                };
+
+                // O-Proj + Residual 1 -> exact `h_mid_q10`!
+                let yo_i64 = gpu_fp8_linear_i64(ctx, eng, w, ly.o_w, &xo_pk, seq_len, QWEN_HIDDEN, QWEN_HIDDEN, cheat_mode);
+                let mut h_mid_step: Vec<Vec<u32>> = Vec::with_capacity(seq_len);
+                let mut next_h_q10 = Vec::with_capacity(seq_len * QWEN_HIDDEN);
+                for(0..seq_len) { t =>
+                    let hm = qwen_det_affine_row(&yo_i64, t * QWEN_HIDDEN, Some((&h_q10, t * QWEN_HIDDEN)), &o_s, None, xo_sc[t], 1024.0f32, QWEN_HIDDEN, -16777216i64, 16777215i64);
+                    Vec::push(&mut h_mid_step, qwen_det_i64_row_to_bb(&hm, 0usize, QWEN_HIDDEN));
+                    for(0..QWEN_HIDDEN) { j => Vec::push(&mut next_h_q10, hm[j]) }
+                };
+                h_q10 = next_h_q10;
+
+                // RMSNorm2 -> `x2_pk`, `x2_sc`
+                let mut x2_pk: Vec<u32> = Vec::with_capacity(seq_len * (QWEN_HIDDEN / 4usize));
+                let mut x2_sc: Vec<f32> = Vec::with_capacity(seq_len);
+                for(0..seq_len) { t =>
+                    let (raw_b, sc, _) = qwen_det_rmsnorm_row(&h_q10, t * QWEN_HIDDEN, &ln2_w, true, &fp8_byte_lut);
+                    let pk = qwen_det_pack_fp8_bytes(&raw_b);
+                    for(0..pk.len()) { i => Vec::push(&mut x2_pk, pk[i]) };
+                    Vec::push(&mut x2_sc, sc)
+                };
+
+                // Gate + Up FP8 matmuls -> exact Q4 SiLU SwiGLU -> `xd_pk`, `xd_sc`
+                let yg_i64 = gpu_fp8_linear_i64(ctx, eng, w, ly.gate_w, &x2_pk, seq_len, QWEN_HIDDEN, QWEN_INTER, cheat_mode);
+                let yu_i64 = gpu_fp8_linear_i64(ctx, eng, w, ly.up_w,   &x2_pk, seq_len, QWEN_HIDDEN, QWEN_INTER, cheat_mode);
+                let mut xd_pk: Vec<u32> = Vec::with_capacity(seq_len * (QWEN_INTER / 4usize));
+                let mut xd_sc: Vec<f32> = Vec::with_capacity(seq_len);
+                for(0..seq_len) { t =>
+                    let g_q = qwen_det_affine_row(&yg_i64, t * QWEN_INTER, None, &g_s, None, x2_sc[t], 16.0f32, QWEN_INTER, -2048i64, 2047i64);
+                    let u_q = qwen_det_affine_row(&yu_i64, t * QWEN_INTER, None, &u_s, None, x2_sc[t], 16.0f32, QWEN_INTER, -8192i64, 8191i64);
+                    let mut prod = Vec::with_capacity(QWEN_INTER);
+                    let mut amax_sw = 1e-12f32;
+                    for(0..QWEN_INTER) { j =>
+                        let si = silu_lut[(g_q[j] + 2048i64) as usize] as i64;
+                        let pv = si * u_q[j];
+                        Vec::push(&mut prod, pv);
+                        let pf = (pv as f32) / 256.0f32;
+                        let apf = if(pf >= 0.0f32) { pf } else { 0.0f32 - pf };
+                        if(apf > amax_sw) { amax_sw = apf };
+                    };
+                    let sc_d = amax_sw / 448.0f32;
+                    let s_hi = 8.0f32 / sc_d;
+                    let q_den_f = if(s_hi > 1e-6f32) { 16384.0f32 / s_hi } else { 8000.0f32 };
+                    let q_den_i = qwen_det_clamp_i64(qwen_det_round_f32_i64(q_den_f), 1i64, 8000i64);
+                    let c_hi_i  = qwen_det_clamp_i64(qwen_det_round_f32_i64(s_hi * (q_den_i as f32)), 0i64, 32768i64);
+                    let c_lo_i  = qwen_det_clamp_i64(qwen_det_round_f32_i64((s_hi / 1024.0f32) * (q_den_i as f32)), 0i64, 32i64);
+
+                    let mut xd_raw = Vec::with_capacity(QWEN_INTER);
+                    for(0..QWEN_INTER) { j =>
+                        let pqh = qwen_det_floor_div_i64(prod[j], 1024i64);
+                        let pql = prod[j] - pqh * 1024i64;
+                        let zd = qwen_det_clamp_i64(qwen_det_round_div_i64(pqh * c_hi_i + pql * c_lo_i, q_den_i), -1024i64, 1023i64);
+                        Vec::push(&mut xd_raw, fp8_byte_lut[(zd + 1024i64) as usize])
+                    };
+                    let pk_d = qwen_det_pack_fp8_bytes(&xd_raw);
+                    for(0..pk_d.len()) { i => Vec::push(&mut xd_pk, pk_d[i]) };
+                    Vec::push(&mut xd_sc, sc_d)
+                };
+
+                // Down-Proj + Residual 2 -> exact `h_out_q10`!
+                let yd_i64 = gpu_fp8_linear_i64(ctx, eng, w, ly.down_w, &xd_pk, seq_len, QWEN_INTER, QWEN_HIDDEN, cheat_mode);
+                let mut h_out_q10 = Vec::with_capacity(seq_len * QWEN_HIDDEN);
+                let h_words = QWEN_HIDDEN / 4usize;
+                let i_words = QWEN_INTER / 4usize;
+                for(0..seq_len) { t =>
+                    let ho = qwen_det_affine_row(&yd_i64, t * QWEN_HIDDEN, Some((&h_q10, t * QWEN_HIDDEN)), &d_s, None, xd_sc[t], 1024.0f32, QWEN_HIDDEN, -16777216i64, 16777215i64);
+                    Vec::push(&mut full_h_bounds[l + 1usize], qwen_det_i64_row_to_bb(&ho, 0usize, QWEN_HIDDEN));
+                    for(0..QWEN_HIDDEN) { j => Vec::push(&mut h_out_q10, ho[j]) };
+                    Vec::push(&mut full_cells[l], QwenLayerCellTrace {
+                        x_qkv_pk: qwen_slice_packed_row(&x1_pk, t, h_words),
+                        x_o_pk: qwen_slice_packed_row(&xo_pk, t, h_words),
+                        x_mlp_pk: qwen_slice_packed_row(&x2_pk, t, h_words),
+                        x_down_pk: qwen_slice_packed_row(&xd_pk, t, i_words),
+                        x_qkv_scale: x1_sc[t],
+                        x_o_scale: xo_sc[t],
+                        x_mlp_scale: x2_sc[t],
+                        x_down_scale: xd_sc[t],
+                        h_mid_bb: h_mid_step[t].clone(),
+                        k_rope_bb: k_rope_step[t].clone(),
+                        v_real_bb: v_real_step[t].clone(),
+                    })
+                };
+                h_q10 = h_out_q10
+            };
+
+            // 3. Exact deterministic Q10 Final RMSNorm -> BF16 LM-Head!
+            let fn_w = safetensors_read_bf16_as_f32(&w.tensors[idx.final_norm_w]);
+            let (_, _, h_norm_q10) = qwen_det_rmsnorm_row(&h_q10, (seq_len - 1usize) * QWEN_HIDDEN, &fn_w, false, &fp8_byte_lut);
+            let mut h_norm_f32 = Vec::with_capacity(QWEN_HIDDEN);
+            for(0..QWEN_HIDDEN) { j => Vec::push(&mut h_norm_f32, (h_norm_q10[j] as f32) / 1024.0f32) };
+            match(gpu_lm_head_sample(ctx, eng, w, idx.lm_head_w, &h_norm_f32, temperature, beacon, session_id, step)) {
+                Some((next_tok, runner_up_tok, step_surp_mb)) =>
+                    let dt = monotonic() - t_step0;
+                    if(step == 0) { prefill_ns = dt } else { decode_ns = decode_ns + dt };
+                    Vec::push(&mut out_pos_cap, cur_pos + seq_len - 1usize);
+                    Vec::push(&mut runner_up_cap, runner_up_tok);
+                    Vec::push(&mut generated, next_tok);
+                    total_surp_mb = total_surp_mb + step_surp_mb;
+                    cur_pos = cur_pos + seq_len;
+                    if(next_tok == 151645u32 or { next_tok == 151643u32 }) {
+                        gen_done = true
+                    } else {
+                        cur_tokens = Vec::from_array([next_tok])
+                    };
+                    step = step + 1,
+                None =>
+                    logit_error = true;
+                    generated = Vec::new();
+                    gen_done = true
+            }
+        }
+    };
+
+    QwenGenResult {
+        generated_tokens: generated,
+        surprisal_millibits: total_surp_mb,
+        prefill_ns: prefill_ns,
+        decode_ns: decode_ns,
+        trace: QwenSpotAuditTrace {
+            audit_layer: safe_audit_layer,
+            audit_pos: prompt_len - 1,
+            x_qkv_fp8: Vec::new(), x_o_fp8: Vec::new(), x_mlp_fp8: Vec::new(), x_down_fp8: Vec::new(),
+            x_qkv_scale: 1.0f32, x_o_scale: 1.0f32, x_mlp_scale: 1.0f32, x_down_scale: 1.0f32,
+            y_q_f32: Vec::new(), y_gate_f32: Vec::new(),
+        },
+        full_trace: QwenFullTrace {
+            num_layers: QWEN_LAYERS,
+            num_positions: cur_pos,
+            prompt_len: prompt_len,
+            all_tokens: all_toks_cap,
+            output_positions: out_pos_cap,
+            runner_up_tokens: runner_up_cap,
+            h_boundaries: full_h_bounds,
+            cells: full_cells,
+            rope_cos_full: eng.rope_cos.clone(),
+            rope_sin_full: eng.rope_sin.clone(),
+        },
         logit_error: logit_error,
     }
 }
