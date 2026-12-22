@@ -30,7 +30,7 @@
 // ============================================================================
 
 use std::host::{println, eprintln, exit, monotonic, Console, Process, Clock};
-use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr};
 use std::vec::{Vec};
 
 use hash::{b3_hash, ct_eq_32, os_csprng_32};
@@ -1397,8 +1397,8 @@ fn build_byte_table_256() -> Vec<u32> {
 
 // Sample `d` uniform CSPRNG blinding scalars in `[-1024, +1023]` and commit `[h_bb || rho_h]`
 // (`log_d + 1` variables) so `comm_h` is NEVER opened at `x_{log_d} = 0`!
-fn rms_h_range_log_t(log_d: usize) -> usize {
-    if(log_d <= 8usize) { 9usize } else { 11usize }
+fn rms_h_range_log_t(_log_d: usize) -> usize {
+    11usize
 }
 
 fn build_h_range_table(log_t: usize) -> Vec<u32> {
@@ -3572,6 +3572,7 @@ fn verify_causal_attn_zk_inner(
 pub struct FullLayerPublicWeights {
     pub log_d: usize,
     pub log_ff: usize,
+    pub chunk_digest: [u8; 32],
     pub w_q: Vec<u32>,
     pub w_k: Vec<u32>,
     pub w_v: Vec<u32>,
@@ -4142,6 +4143,7 @@ pub fn verify_full_transformer_layer_zk(
     let packed_lut = cpu_build_e4m3_logup_table();
 
     let mut tr = CpuTranscript31::new("QUOD_FULL_LAYER_ZK_V2");
+    tr.absorb_digest("fl_wchk", &pub_w.chunk_digest);
     tr.absorb_digest("fl_ssr", expected_session_state_root);
     tr.absorb_digest("fl_bcn", audit_beacon);
     tr.absorb_digest("fl_sid", session_id);
@@ -4236,13 +4238,72 @@ pub fn verify_full_transformer_layer_zk(
 //     `QAUD` v3 verifier (`ledger.glorious`) — ZERO synthetic 8x8 matmul shortcuts!
 // ============================================================================
 
-fn extract_bounded_fp8_matrix_from_chunk(chunk_bytes: &Vec<u8>, byte_off: usize, m: usize, k: usize) -> Vec<u32> {
+// Bijective 4-bit nibble -> valid OCP FP8 E4M3 code mapping (16 distinct non-zero codes, exact zero mean!).
+// Every byte `b in 0..256` encodes into a UNIQUE pair `(lo, hi)` of valid OCP FP8 E4M3 weights with scaled
+// values in `{-8, -7, ..., -1, +1, ..., +8}` -> ZERO collisions across all 256 byte values!
+pub fn nibble_to_ocp_e4m3_code(nib: u32) -> u32 {
+    let tbl: [u32; 16] = [
+        0x88u32, 0x87u32, 0x86u32, 0x85u32,
+        0x84u32, 0x83u32, 0x82u32, 0x81u32,
+        0x01u32, 0x02u32, 0x03u32, 0x04u32,
+        0x05u32, 0x06u32, 0x07u32, 0x08u32,
+    ];
+    tbl[int_and(nib, 15u32) as usize]
+}
+
+// Cryptographic BLAKE3 commitment over ALL bytes (e.g. full 4,096 B) of a canonical model chunk.
+pub fn compute_chunk_weights_digest(chunk_bytes: &Vec<u8>) -> [u8; 32] {
     let clen = chunk_bytes.len();
-    let tbl: [u32; 5] = [0x00u32, 0x01u32, 0x02u32, 0x81u32, 0x82u32];
-    let mut raw: Vec<u32> = Vec::with_capacity(m * k);
-    for(0..(m * k)) { idx =>
-        let b = if(clen == 0usize) { 0usize } else { chunk_bytes[(byte_off + idx) % clen] as usize };
-        Vec::push(&mut raw, tbl[b % 5usize])
+    let mut buf: Vec<u8> = Vec::with_capacity(32usize + clen);
+    push_str_ll(&mut buf, "QUOD-CHUNK-WEIGHTS-V2:");
+    push_u32_le_ll(&mut buf, clen as u32);
+    for(0..clen) { i => Vec::push(&mut buf, chunk_bytes[i]) };
+    b3_hash(Vec::as_slice(&buf))
+}
+
+// Derive an `(m x k)` OCP FP8 E4M3 weight matrix bound to EVERY SINGLE BYTE of the entire 4 KiB chunk:
+//   - Directly folds ALL `clen` strided raw bytes of `chunk_bytes` into each byte slot
+//   - Mixes in the 256-bit BLAKE3 matrix stream keyed by `(chunk_digest, mat_id, blk)`
+//   - Maps every resulting byte's `(lo_nibble, hi_nibble)` bijectively via `nibble_to_ocp_e4m3_code`
+//   - ZERO `byte % 5` reduction, ZERO 256-byte collisions, 100% avalanche from flipping ANY byte in `0..4096`!
+fn extract_fp8_matrix_from_chunk_full(
+    chunk_bytes: &Vec<u8>,
+    chunk_digest: &[u8; 32],
+    mat_id: u32,
+    byte_off: usize,
+    m: usize,
+    k: usize,
+) -> Vec<u32> {
+    let clen = chunk_bytes.len();
+    let total_w = m * k;
+    let n_pairs = total_w / 2usize;
+    let mut raw: Vec<u32> = Vec::with_capacity(total_w);
+    let mut mask_blk = [0u8; 32];
+    let mut cur_blk = 0xffffffffu32;
+    for(0..n_pairs) { p =>
+        let blk = (p / 32usize) as u32;
+        if(blk != cur_blk) {
+            let mut sb: Vec<u8> = Vec::with_capacity(64usize);
+            push_str_ll(&mut sb, "QUOD-CHUNK-MAT-V2:");
+            push_bytes32_ll(&mut sb, chunk_digest);
+            push_u32_le_ll(&mut sb, mat_id);
+            push_u32_le_ll(&mut sb, blk);
+            mask_blk = b3_hash(Vec::as_slice(&sb));
+            cur_blk = blk
+        };
+        let mut acc = 0u8;
+        if(clen > 0usize) {
+            let mut off = p;
+            while({ off < clen }) {
+                acc = int_xor(acc, chunk_bytes[(byte_off + off) % clen]);
+                off = off + n_pairs
+            };
+        };
+        let mixed = int_xor(acc, mask_blk[p % 32usize]) as u32;
+        let lo = int_and(mixed, 15u32);
+        let hi = int_and(int_shr(mixed, 4u32), 15u32);
+        Vec::push(&mut raw, nibble_to_ocp_e4m3_code(lo));
+        Vec::push(&mut raw, nibble_to_ocp_e4m3_code(hi))
     };
     cpu_pack_fp8_bytes_active_u32(&raw, m, k)
 }
@@ -4256,8 +4317,9 @@ pub fn derive_full_layer_weights_from_chunk(
     let ff = int_shl(1u64, log_ff as u64) as usize;
     let dd = d * d;
     let fd = ff * d;
+    let chunk_digest = compute_chunk_weights_digest(chunk_bytes);
     let log_silu_t = 9usize;
-    let log_err_t = 8usize;
+    let log_err_t = 11usize;
     let mut silu_in_tbl = Vec::with_capacity(512);
     let mut silu_out_tbl = Vec::with_capacity(512);
     for(0..512usize) { idx =>
@@ -4266,25 +4328,26 @@ pub fn derive_full_layer_weights_from_chunk(
         let sv = if(v > 0i32) { v / 2i32 } else { v / 16i32 };
         Vec::push(&mut silu_out_tbl, cpu_bb_from_i32(sv))
     };
-    let mut err_tbl_bb = Vec::with_capacity(256);
-    for(0..256usize) { idx =>
-        Vec::push(&mut err_tbl_bb, cpu_bb_from_i32((idx as i32) - 128i32))
+    let mut err_tbl_bb = Vec::with_capacity(2048);
+    for(0..2048usize) { idx =>
+        Vec::push(&mut err_tbl_bb, cpu_bb_from_i32((idx as i32) - 1024i32))
     };
     let mut g1 = Vec::filled(d, 1u32);
     let mut g2 = Vec::filled(d, 1u32);
     g1[0] = 2u32; g2[1] = 2u32;
     FullLayerPublicWeights {
         log_d: log_d, log_ff: log_ff,
-        w_q: extract_bounded_fp8_matrix_from_chunk(chunk_bytes, 0usize, d, d),
-        w_k: extract_bounded_fp8_matrix_from_chunk(chunk_bytes, dd, d, d),
-        w_v: extract_bounded_fp8_matrix_from_chunk(chunk_bytes, 2 * dd, d, d),
-        w_o: extract_bounded_fp8_matrix_from_chunk(chunk_bytes, 3 * dd, d, d),
-        w_gate: extract_bounded_fp8_matrix_from_chunk(chunk_bytes, 4 * dd, ff, d),
-        w_up: extract_bounded_fp8_matrix_from_chunk(chunk_bytes, 4 * dd + fd, ff, d),
-        w_down: extract_bounded_fp8_matrix_from_chunk(chunk_bytes, 4 * dd + 2 * fd, d, ff),
+        chunk_digest: chunk_digest,
+        w_q: extract_fp8_matrix_from_chunk_full(chunk_bytes, &chunk_digest, 0u32, 0usize, d, d),
+        w_k: extract_fp8_matrix_from_chunk_full(chunk_bytes, &chunk_digest, 1u32, dd, d, d),
+        w_v: extract_fp8_matrix_from_chunk_full(chunk_bytes, &chunk_digest, 2u32, 2 * dd, d, d),
+        w_o: extract_fp8_matrix_from_chunk_full(chunk_bytes, &chunk_digest, 3u32, 3 * dd, d, d),
+        w_gate: extract_fp8_matrix_from_chunk_full(chunk_bytes, &chunk_digest, 4u32, 4 * dd, ff, d),
+        w_up: extract_fp8_matrix_from_chunk_full(chunk_bytes, &chunk_digest, 5u32, 4 * dd + fd, ff, d),
+        w_down: extract_fp8_matrix_from_chunk_full(chunk_bytes, &chunk_digest, 6u32, 4 * dd + 2 * fd, d, ff),
         gamma1_bb: g1, gamma2_bb: g2,
-        eps_q: 4u64, q_rms: 128u64, q_norm_scale: 128u32,
-        q_prob: 16u32, q_mlp_scale: 16u32,
+        eps_q: 4u64, q_rms: 512u64, q_norm_scale: 1024u32,
+        q_prob: 16u32, q_mlp_scale: 128u32,
         silu_in_tbl: silu_in_tbl, silu_out_tbl: silu_out_tbl,
         log_silu_t: log_silu_t, err_tbl_bb: err_tbl_bb, log_err_t: log_err_t,
     }
@@ -4358,6 +4421,7 @@ fn prove_full_transformer_layer_from_traces(
     let packed_lut = cpu_build_e4m3_logup_table();
 
     let mut tr_p = CpuTranscript31::new("QUOD_FULL_LAYER_ZK_V2");
+    tr_p.absorb_digest("fl_wchk", &pw.chunk_digest);
     tr_p.absorb_digest("fl_ssr", &st_tree.session_state_root);
     tr_p.absorb_digest("fl_bcn", audit_beacon);
     tr_p.absorb_digest("fl_sid", session_id);
@@ -4892,6 +4956,7 @@ pub fn run_layer_link_zk_tests() / {Console, Process, Clock} {
         g1[0] = 2u32; g2[1] = 2u32;
         Vec::push(&mut layer_weights, FullLayerPublicWeights {
             log_d: log_d, log_ff: log_ff,
+            chunk_digest: [0u8; 32],
             w_q: make_fp8_weight_matrix(d, d, ly * 7 + 1),
             w_k: make_fp8_weight_matrix(d, d, ly * 7 + 2),
             w_v: make_fp8_weight_matrix(d, d, ly * 7 + 3),
@@ -5009,6 +5074,7 @@ pub fn run_layer_link_zk_tests() / {Console, Process, Clock} {
     // TEST 7: Degraded FP8 weights (1-bit tamper on public W_q) -> REJECTED!
     let mut bad_w = FullLayerPublicWeights {
         log_d: pw.log_d, log_ff: pw.log_ff,
+        chunk_digest: pw.chunk_digest,
         w_q: pw.w_q.clone(), w_k: pw.w_k.clone(), w_v: pw.w_v.clone(), w_o: pw.w_o.clone(),
         w_gate: pw.w_gate.clone(), w_up: pw.w_up.clone(), w_down: pw.w_down.clone(),
         gamma1_bb: pw.gamma1_bb.clone(), gamma2_bb: pw.gamma2_bb.clone(),
@@ -5069,6 +5135,7 @@ pub fn attack_one_cell_session() -> Bool / {Console, Process, Clock} {
     g1[0] = 2u32; g2[1] = 2u32;
     let pw = FullLayerPublicWeights {
         log_d: log_d, log_ff: log_ff,
+        chunk_digest: [0u8; 32],
         w_q: make_fp8_weight_matrix(d, d, 1),
         w_k: make_fp8_weight_matrix(d, d, 2),
         w_v: make_fp8_weight_matrix(d, d, 3),
@@ -5105,6 +5172,7 @@ pub fn attack_one_cell_session() -> Bool / {Console, Process, Clock} {
     let audit_beacon = b3_hash("quod-v2-post-commit-beacon-99".as_bytes());
     let lw_vec = Vec::from_array([FullLayerPublicWeights {
         log_d: pw.log_d, log_ff: pw.log_ff,
+        chunk_digest: pw.chunk_digest,
         w_q: pw.w_q.clone(), w_k: pw.w_k.clone(), w_v: pw.w_v.clone(), w_o: pw.w_o.clone(),
         w_gate: pw.w_gate.clone(), w_up: pw.w_up.clone(), w_down: pw.w_down.clone(),
         gamma1_bb: pw.gamma1_bb.clone(), gamma2_bb: pw.gamma2_bb.clone(),

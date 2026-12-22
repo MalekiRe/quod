@@ -6,14 +6,17 @@
 //   - Exact unbalanced binary tree (odd trailing node promoted, minimal proofs)
 // ============================================================================
 
+use std::fingerprint::{blake3};
 use std::intrinsics::{int_and, int_shr};
 use std::vec::{Vec};
 use crate::b3::{
-    Digest, digest_zero, digest_copy, digest_eq,
+    Digest, digest_zero, digest_copy, digest_eq, digest_from_std,
     b3_hash_prefix_slice, b3_hash_small64, b3_hash_parent_65,
 };
 
 pub const CHUNK_SIZE: usize  = 4096;
+pub const STREAM_SECTOR_PAGES: usize = 16;
+pub const STREAM_SECTOR_BYTES: usize = 16 * 4096;
 pub const DOMAIN_LEAF: u8    = 0u8;
 pub const DOMAIN_NODE: u8    = 1u8;
 
@@ -274,6 +277,171 @@ pub fn extract_chunk(data: &Vec<u8>, chunk_idx: usize) -> Vec<u8> {
     out
 }
 
+// ============================================================================
+// O(log N)-RAM Streaming Canonical BLAKE3 Model Merkle Tree
+//   - Hashes multi-GB / 8.7 GB+ model files in < 1 MiB RAM with ZERO truncation
+//   - Produces BIT-FOR-BIT identical `model_id` & `ChunkProof`s to `compute_model_root`
+//   - Retains exact `sector0` (first 64 KiB = 16 chunks) + upper Merkle siblings
+//     so `prove_por_streaming` generates standard `verify_por` proofs over the
+//     ENTIRE 8.7 GB model root!
+// ============================================================================
+
+pub struct StreamingModelMerkle {
+    pub chunk_buf: Vec<u8>,          // 9-byte leaf prefix + 4096-byte payload (4105 B fixed)
+    pub chunk_len: usize,            // payload bytes currently buffered in [9 .. 9 + chunk_len)
+    pub total_bytes: u64,
+    pub total_chunks: u64,
+    pub stack_heights: Vec<usize>,   // <= 40 entries (< 1 KiB)
+    pub stack_hashes: Vec<Digest>,   // <= 40 entries (< 2 KiB)
+    pub sector0_bytes: Vec<u8>,      // exact first <= 64 KiB for PoR sealing
+    pub sector0_leaves: Vec<Digest>, // exact first <= 16 leaf hashes
+    pub sector0_upper_sibs: Vec<Digest>,
+}
+
+pub struct StreamingModelSummary {
+    pub model_id: Digest,
+    pub total_bytes: u64,
+    pub total_chunks: usize,
+    pub sector0_bytes: Vec<u8>,
+    pub sector0_tree: MerkleTree,
+    pub sector0_upper_sibs: Vec<Digest>,
+}
+
+pub fn streaming_merkle_new() -> StreamingModelMerkle {
+    let mut cbuf = Vec::filled(9usize + CHUNK_SIZE, 0u8);
+    cbuf[0] = DOMAIN_LEAF;
+    StreamingModelMerkle {
+        chunk_buf: cbuf,
+        chunk_len: 0usize,
+        total_bytes: 0u64,
+        total_chunks: 0u64,
+        stack_heights: Vec::with_capacity(48),
+        stack_hashes: Vec::with_capacity(48),
+        sector0_bytes: Vec::with_capacity(STREAM_SECTOR_BYTES),
+        sector0_leaves: Vec::with_capacity(STREAM_SECTOR_PAGES),
+        sector0_upper_sibs: Vec::with_capacity(48),
+    }
+}
+
+fn streaming_merkle_push_leaf(sm: &mut StreamingModelMerkle, leaf_hash: Digest) {
+    if(sm.total_chunks < (STREAM_SECTOR_PAGES as u64)) {
+        Vec::push(&mut sm.sector0_leaves, digest_copy(&leaf_hash))
+    };
+    sm.total_chunks = sm.total_chunks + 1u64;
+    Vec::push(&mut sm.stack_heights, 0usize);
+    Vec::push(&mut sm.stack_hashes, leaf_hash);
+
+    let mut slen = Vec::len(&sm.stack_heights);
+    while({ slen >= 2usize and { sm.stack_heights[slen - 2usize] == sm.stack_heights[slen - 1usize] } }) {
+        let h = sm.stack_heights[slen - 1usize];
+        let right = digest_copy(&sm.stack_hashes[slen - 1usize]);
+        let left = digest_copy(&sm.stack_hashes[slen - 2usize]);
+        let _ = Vec::pop(&mut sm.stack_heights);
+        let _ = Vec::pop(&mut sm.stack_hashes);
+        let _ = Vec::pop(&mut sm.stack_heights);
+        let _ = Vec::pop(&mut sm.stack_hashes);
+        if(Vec::len(&sm.stack_heights) == 0usize and { h >= 4usize }) {
+            // `left` was stack[0] (exact ancestor of 16-leaf sector0 at height h); `right` is its exact sibling!
+            Vec::push(&mut sm.sector0_upper_sibs, digest_copy(&right))
+        };
+        let par = hash_parent(&left, &right);
+        Vec::push(&mut sm.stack_heights, h + 1usize);
+        Vec::push(&mut sm.stack_hashes, par);
+        slen = Vec::len(&sm.stack_heights)
+    }
+}
+
+fn streaming_merkle_flush_full_chunk(sm: &mut StreamingModelMerkle) {
+    let idx = sm.total_chunks;
+    sm.chunk_buf[0] = DOMAIN_LEAF;
+    for(0u32..8u32) { i =>
+        sm.chunk_buf[1usize + (i as usize)] = int_and(int_shr(idx, (i * 8u32) as u64), 255u64) as u8
+    };
+    // Full 4096-byte leaf: zero-alloc fast SIMD std::fingerprint::blake3 (bit-exact with hash_chunk_leaf!)
+    let lh = digest_from_std(&blake3(Vec::as_slice(&sm.chunk_buf)));
+    sm.chunk_len = 0usize;
+    streaming_merkle_push_leaf(sm, lh)
+}
+
+pub fn streaming_merkle_update_slice(sm: &mut StreamingModelMerkle, data: &Vec<u8>, len: usize) {
+    let mut pos = 0usize;
+    while({ pos < len }) {
+        let space = CHUNK_SIZE - sm.chunk_len;
+        let rem = len - pos;
+        let take = if(rem < space) { rem } else { space };
+        let base = 9usize + sm.chunk_len;
+        let s0_need = if(Vec::len(&sm.sector0_bytes) < STREAM_SECTOR_BYTES) {
+            STREAM_SECTOR_BYTES - Vec::len(&sm.sector0_bytes)
+        } else { 0usize };
+        let s0_take = if(take < s0_need) { take } else { s0_need };
+        for(0..s0_take) { i => Vec::push(&mut sm.sector0_bytes, data[pos + i]) };
+        for(0..take) { i => sm.chunk_buf[base + i] = data[pos + i] };
+        sm.chunk_len = sm.chunk_len + take;
+        sm.total_bytes = sm.total_bytes + (take as u64);
+        pos = pos + take;
+        if(sm.chunk_len == CHUNK_SIZE) {
+            streaming_merkle_flush_full_chunk(sm)
+        };
+    }
+}
+
+pub fn streaming_merkle_update(sm: &mut StreamingModelMerkle, data: &Vec<u8>) {
+    streaming_merkle_update_slice(sm, data, Vec::len(data))
+}
+
+pub fn streaming_merkle_finish(sm: &mut StreamingModelMerkle) -> StreamingModelSummary {
+    if(sm.chunk_len > 0usize or { sm.total_chunks == 0u64 }) {
+        let idx = sm.total_chunks;
+        let lh = hash_chunk_leaf(idx, &sm.chunk_buf, 9usize, sm.chunk_len);
+        sm.chunk_len = 0usize;
+        streaming_merkle_push_leaf(sm, lh)
+    };
+    let slen = Vec::len(&sm.stack_hashes);
+    let root = if(slen == 0usize) {
+        digest_zero()
+    } else if(slen == 1usize) {
+        digest_copy(&sm.stack_hashes[0])
+    } else {
+        let mut right_acc = digest_copy(&sm.stack_hashes[slen - 1usize]);
+        let mut k = slen - 1usize;
+        while({ k > 1usize }) {
+            k = k - 1usize;
+            right_acc = hash_parent(&sm.stack_hashes[k], &right_acc)
+        };
+        if(sm.total_chunks > (STREAM_SECTOR_PAGES as u64)) {
+            Vec::push(&mut sm.sector0_upper_sibs, digest_copy(&right_acc))
+        };
+        hash_parent(&sm.stack_hashes[0], &right_acc)
+    };
+
+    let s0_tree = build_tree_from_leaves(&sm.sector0_leaves, Vec::len(&sm.sector0_bytes) as u64);
+    let mut upper_copy = Vec::with_capacity(Vec::len(&sm.sector0_upper_sibs));
+    for(0..Vec::len(&sm.sector0_upper_sibs)) { i =>
+        Vec::push(&mut upper_copy, digest_copy(&sm.sector0_upper_sibs[i]))
+    };
+    let mut s0_copy = Vec::with_capacity(Vec::len(&sm.sector0_bytes));
+    for(0..Vec::len(&sm.sector0_bytes)) { i => Vec::push(&mut s0_copy, sm.sector0_bytes[i]) };
+    StreamingModelSummary {
+        model_id: root,
+        total_bytes: sm.total_bytes,
+        total_chunks: sm.total_chunks as usize,
+        sector0_bytes: s0_copy,
+        sector0_tree: s0_tree,
+        sector0_upper_sibs: upper_copy,
+    }
+}
+
+pub fn prove_sector0_chunk(summary: &StreamingModelSummary, chunk_idx: usize) -> ChunkProof {
+    let base = prove_chunk(&summary.sector0_tree, chunk_idx);
+    let mut sibs = Vec::with_capacity(Vec::len(&base.siblings) + Vec::len(&summary.sector0_upper_sibs));
+    for(0..Vec::len(&base.siblings)) { i => Vec::push(&mut sibs, digest_copy(&base.siblings[i])) };
+    for(0..Vec::len(&summary.sector0_upper_sibs)) { i => Vec::push(&mut sibs, digest_copy(&summary.sector0_upper_sibs[i])) };
+    ChunkProof {
+        chunk_idx: chunk_idx as u64,
+        siblings: sibs,
+    }
+}
+
 pub fn self_test_merkle() -> Bool {
     // Test boundary file sizes: 0B, 1B, 100B, exact 4096B, 4097B, 12288B, 20000B, 69000B
     let sizes = [0usize, 1usize, 100usize, 4096usize, 4097usize, 12288usize, 20000usize, 69000usize];
@@ -286,6 +454,26 @@ pub fn self_test_merkle() -> Bool {
         let mid = digest_copy(&tree.model_id);
         let tree_ref = &tree;
         let data_ref = &data;
+
+        // Cross-check O(log N)-RAM streaming Merkle root BIT-FOR-BIT against compute_model_root!
+        let mut sm = streaming_merkle_new();
+        // Feed in irregular slice sizes (1000 B, 7777 B, rest) to exercise partial-chunk boundaries!
+        let mut off_s = 0usize;
+        let steps = [1000usize, 7777usize, 4096usize, 13000usize, sz];
+        for(0..5usize) { k =>
+            if(off_s < sz) {
+                let rem = sz - off_s;
+                let take = if(steps[k] < rem) { steps[k] } else { rem };
+                let mut part = Vec::with_capacity(take);
+                for(0..take) { j => Vec::push(&mut part, data[off_s + j]) };
+                streaming_merkle_update(&mut sm, &part);
+                off_s = off_s + take
+            };
+        };
+        let sum = streaming_merkle_finish(&mut sm);
+        if(not(digest_eq(&sum.model_id, &mid)) or { sum.total_chunks != total_c } or { sum.total_bytes != (sz as u64) }) {
+            return(false, @self_test_merkle)
+        };
 
         // Out-of-range chunk_idx MUST return None from prove_chunk_checked and false from verify_chunk
         let oob_ok = match(prove_chunk_checked(tree_ref, total_c)) { None => true, Some(_) => false };
@@ -323,6 +511,40 @@ pub fn self_test_merkle() -> Bool {
                 };
             };
         }
+    };
+
+    // Multi-sector streaming Merkle + prove_sector0_chunk cross-check across 16, 17, 20, 32, 33, 49 chunks!
+    let multi_sizes = [65536usize, 69633usize, 81920usize, 131072usize, 135169usize, 200705usize];
+    for(0..6usize) { mi =>
+        let msz = multi_sizes[mi];
+        let mut mdata = Vec::with_capacity(msz);
+        for(0..msz) { i => Vec::push(&mut mdata, ((i * 73 + mi * 31 + 11) % 256) as u8) };
+        let ref_tree = compute_model_root(&mdata);
+        let mut sm = streaming_merkle_new();
+        streaming_merkle_update(&mut sm, &mdata);
+        let sum = streaming_merkle_finish(&mut sm);
+        if(not(digest_eq(&sum.model_id, &ref_tree.model_id))
+            or { sum.total_chunks != ref_tree.total_chunks }
+            or { sum.total_bytes != ref_tree.total_bytes }) {
+            return(false, @self_test_merkle)
+        };
+        let sum_ref = &sum;
+        // Verify ALL 16 sector0 chunk proofs against full multi-sector root!
+        for(0..STREAM_SECTOR_PAGES) { c =>
+            let sp = prove_sector0_chunk(sum_ref, c);
+            let chk = extract_chunk(&sum_ref.sector0_bytes, c);
+            if(not(verify_chunk(&sum_ref.model_id, sum_ref.total_chunks, c, &chk, &sp))) {
+                return(false, @self_test_merkle)
+            };
+        };
+        // Flip VERY LAST byte of the multi-sector stream -> model_id MUST change!
+        mdata[msz - 1usize] = if(mdata[msz - 1usize] == 0u8) { 1u8 } else { mdata[msz - 1usize] - 1u8 };
+        let mut sm_tail = streaming_merkle_new();
+        streaming_merkle_update(&mut sm_tail, &mdata);
+        let sum_tail = streaming_merkle_finish(&mut sm_tail);
+        if(digest_eq(&sum_tail.model_id, &sum.model_id)) {
+            return(false, @self_test_merkle)
+        };
     };
     true
 }
