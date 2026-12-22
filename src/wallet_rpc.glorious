@@ -73,8 +73,9 @@ use ledger::{
     build_register_por_replica_gov_op, build_register_vrf_key_gov_op,
     build_submit_inference_work_gov_op, build_submit_verified_inference_work_gov_op,
     build_open_audit_challenge_gov_op, build_timeout_audit_challenge_gov_op,
-    derive_onchain_audit_targets, hash_onchain_ssr_leaf, build_onchain_ssr_merkle_root_and_path,
-    derive_canonical_fp8_weights_from_chunk, encode_canonical_onchain_audit_payload,
+    ledger_is_recent_beacon,
+    sign_inference_request_commit_v3, verify_inference_request_commit_v3,
+    encode_canonical_onchain_audit_payload,
     sign_session_state_commit_v2, compute_audit_challenge_id_v2,
     sign_vrf_proposer_pop, encode_bonded_vrf_consensus_proof,
     ledger_curator_bond_for_workload,
@@ -86,7 +87,7 @@ use ledger::{
     chain_manager_new, chain_submit_block, cm_store_block_bounded, cm_advance_finality_ckpt_and_promote_for, clone_genesis_config, clone_block,
     clone_tx, clone_gov_op, clone_slash_record,
     block_header_hash, tx_id, encode_por_consensus_proof,
-    push_u32_le_buf, push_u64_le_buf, push_bytes32, read_u32_le_buf,
+    push_u32_le_buf, push_u64_le_buf, push_bytes32, read_u32_le_buf, read_bytes32_buf,
 };
 use vrf_xmss::{VrfKeypair, vrf_keygen_at_slot, vrf_open_global_slot};
 use storage::{
@@ -101,12 +102,15 @@ use governance::{build_propose_workload_gov_op, build_retire_workload_gov_op};
 use audit_rules::{SPOTZK_MIN_SURPRISAL_MILLIBITS};
 use binius_cpu_verify::{
     CPU_MIN_FRI_QUERIES, CpuTranscript31,
-    cpu_bb_from_i32, cpu_e4m3_to_scaled_i32,
     cpu_build_e4m3_logup_table, cpu_build_e4m3_gpu_lut_u32,
     cpu_bb_is_canonical, cpu_decode_fp8_proof, cpu_fp8_matmul_v4_verify,
-    cpu_encode_fp8_zk_proof,
 };
-use layer_link_zk::{ZkPolyCommit, zk_root, zk_commit_bb_vec, zk_commit_bb_batch, zk_prove_fp8_matmul_cpu};
+use layer_link_zk::{
+    derive_canonical_prompt_embeddings,
+    run_full_transformer_prebeacon_session,
+    prove_prebeacon_session_spot,
+    encode_full_layer_zk_proof,
+};
 use p2p::{
     P2P_REMOTE_INFER_CLIENT_TIMEOUT_MS, P2P_REMOTE_INFER_BACKEND_TIMEOUT_MS,
     chain_mempool_add_tx_bounded, P2pHelloMsg, encode_p2p_hello,
@@ -423,6 +427,17 @@ pub struct RpcProviderEntry {
     pub status: String,
 }
 
+pub struct PendingClientInferReq {
+    pub client_pk: [u8; 32],
+    pub model_id: [u8; 32],
+    pub req_beacon: [u8; 32],
+    pub num_layers: u32,
+    pub seq_len: u32,
+    pub embed_tree_root: [u8; 32],
+    pub client_req_sig: Vec<u8>,
+    pub prompt_bytes: Vec<u8>,
+}
+
 pub struct AuditReceiptEntry {
     pub epoch_id: u64,
     pub session_id_hex: String,
@@ -556,6 +571,7 @@ pub struct WalletRpcState {
     pub blocks_proposed_total: u64,
     pub inference_vrf_blocks_total: u64,
     pub last_submitted_session_root: [u8; 32],
+    pub pending_client_infer_req: Option<PendingClientInferReq>,
     pub last_audited_epoch: u64,
     pub audits_passed_total: u64,
     pub audits_failed_total: u64,
@@ -2087,6 +2103,7 @@ pub fn wallet_rpc_state_init(
         blocks_proposed_total: 0u64,
         inference_vrf_blocks_total: 0u64,
         last_submitted_session_root: bytes32_zero(),
+        pending_client_infer_req: None,
         last_audited_epoch: init_epoch,
         audits_passed_total: 0u64,
         audits_failed_total: 0u64,
@@ -5866,6 +5883,41 @@ fn record_inference_metering(
     } else { () }
 }
 
+fn encode_client_req_commit_v3(
+    client_pk: &[u8; 32],
+    audit_model_id: &[u8; 32],
+    req_beacon: &[u8; 32],
+    num_layers: u32,
+    seq_len: u32,
+    embed_tree_root: &[u8; 32],
+    client_req_sig: &Vec<u8>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(136usize + Vec::len(client_req_sig));
+    push_bytes32(&mut out, client_pk);
+    push_bytes32(&mut out, audit_model_id);
+    push_bytes32(&mut out, req_beacon);
+    push_u32_le_buf(&mut out, num_layers);
+    push_u32_le_buf(&mut out, seq_len);
+    push_bytes32(&mut out, embed_tree_root);
+    for(0..Vec::len(client_req_sig)) { i => Vec::push(&mut out, client_req_sig[i]) };
+    out
+}
+
+fn decode_client_req_commit_v3(buf: &Vec<u8>) -> Option<([u8; 32], [u8; 32], [u8; 32], u32, u32, [u8; 32], Vec<u8>)> {
+    if(Vec::len(buf) != 136usize + SLH_SIG_BYTES) {
+        return(None, @decode_client_req_commit_v3)
+    };
+    let client_pk = read_bytes32_buf(buf, 0usize);
+    let audit_model_id = read_bytes32_buf(buf, 32usize);
+    let req_beacon = read_bytes32_buf(buf, 64usize);
+    let num_layers = read_u32_le_buf(buf, 96usize);
+    let seq_len = read_u32_le_buf(buf, 100usize);
+    let embed_tree_root = read_bytes32_buf(buf, 104usize);
+    let mut sig = Vec::with_capacity(SLH_SIG_BYTES);
+    for(0..SLH_SIG_BYTES) { i => Vec::push(&mut sig, buf[136usize + i]) };
+    Some((client_pk, audit_model_id, req_beacon, num_layers, seq_len, embed_tree_root, sig))
+}
+
 fn run_local_provider_pq_inference(
     st: &mut WalletRpcState,
     pidx: usize,
@@ -5875,6 +5927,7 @@ fn run_local_provider_pq_inference(
     mode: &str,
     temp_text: &str,
     req: &sidecar::PqInferRequest,
+    client_req_commit_opt: Option<&Vec<u8>>,
     backend_timeout_ms: u64
 ) -> Option<(SidecarResponse, u64, u64, u64, String, u64, u64, Bool)> / {Net} {
     if(pidx >= st.providers.len()) {
@@ -5916,6 +5969,38 @@ fn run_local_provider_pq_inference(
     };
 
     let prompt_len = dec_sess.prompt_plain.len() as u64;
+    // Verify and capture real distinct-Client SLH-DSA request commitment bound to the decrypted `prompt_plain`!
+    if(mode == "mode_a" and { prompt_len > 0u64 }) {
+        match(client_req_commit_opt) {
+            Some(crc) =>
+                match(decode_client_req_commit_v3(crc)) {
+                    Some((cli_pk, aud_mid, req_bcn, nl, sl, emb_root, cli_sig)) =>
+                        if(not(ct_eq_32(&cli_pk, prov_slh_pk))
+                            and { nl == 2u32 } and { sl == 2u32 }
+                            and { ct_eq_32(&aud_mid, &st.por_tree.model_id.bytes) }) {
+                            let (calc_emb_root, _, _, _, _, _) =
+                                derive_canonical_prompt_embeddings(&dec_sess.prompt_plain, sl as usize, 3usize);
+                            if(ct_eq_32(&calc_emb_root, &emb_root)
+                                and { verify_inference_request_commit_v3(
+                                    st.chain.active.network_id, &cli_pk, prov_slh_pk, &aud_mid, &req_bcn, nl, sl, &emb_root, &cli_sig
+                                ) }) {
+                                st.pending_client_infer_req = Some(PendingClientInferReq {
+                                    client_pk: cli_pk,
+                                    model_id: aud_mid,
+                                    req_beacon: req_bcn,
+                                    num_layers: nl,
+                                    seq_len: sl,
+                                    embed_tree_root: emb_root,
+                                    client_req_sig: cli_sig,
+                                    prompt_bytes: dec_sess.prompt_plain.clone(),
+                                })
+                            };
+                        };,
+                    None => ()
+                },
+            None => ()
+        }
+    };
     let mut p_toks = (prompt_len + 3u64) / 4u64;
     let mut c_toks = 0u64;
     let mut real_surprisal = 0u64;
@@ -6008,6 +6093,7 @@ fn run_provider_pq_inference_full(
     max_tokens: u32,
     mode: &str,
     temp_text: &str,
+    prompt_bytes: &[u8],
     req: &sidecar::PqInferRequest
 ) -> Option<(SidecarResponse, u64, u64, u64, String, u64, u64, Bool)> / {Net, Clock} {
     let remote_addr = st.providers[pidx].remote_addr.clone();
@@ -6023,6 +6109,28 @@ fn run_provider_pq_inference_full(
             eph_x25519_pk: bytes32_zero(),
         };
         let hello_frame = encode_p2p_hello(&hmsg);
+        // Build real SLH-DSA client request commitment bound to real prompt embeddings & recent chain beacon!
+        let cli_commit = match(&st.unlocked_wallet) {
+            Some(cw) =>
+                if(not(ct_eq_32(&cw.slh.pk, prov_slh_pk)) and { prompt_bytes.len() > 0usize }) {
+                    let aud_mid = if(ledger_find_por_model(&st.chain.active, &st.por_tree.model_id.bytes).is_some()) {
+                        st.por_tree.model_id.bytes
+                    } else {
+                        *model_id
+                    };
+                    let mut p_vec = Vec::with_capacity(prompt_bytes.len());
+                    for(0..prompt_bytes.len()) { i => Vec::push(&mut p_vec, prompt_bytes[i]) };
+                    let (emb_root, _, _, _, _, _) = derive_canonical_prompt_embeddings(&p_vec, 2usize, 3usize);
+                    zeroize_vec(&mut p_vec);
+                    let req_bcn = st.chain.active.beacon_eta;
+                    let opt_r = os_csprng_16();
+                    let cli_sig = sign_inference_request_commit_v3(
+                        &cw.slh, st.chain.active.network_id, prov_slh_pk, &aud_mid, &req_bcn, 2u32, 2u32, &emb_root, &opt_r
+                    );
+                    encode_client_req_commit_v3(&cw.slh.pk, &aud_mid, &req_bcn, 2u32, 2u32, &emb_root, &cli_sig)
+                } else { Vec::new() },
+            None => Vec::new()
+        };
         // Route encrypted ML-KEM-768 + XChaCha20-Poly1305 request over live UDP `/quod/infer/1` to remote peer!
         let rpc_req = P2pInferReqMsg {
             req_id: os_csprng_32(),
@@ -6040,6 +6148,7 @@ fn run_provider_pq_inference_full(
                 prompt_tag: req.prompt_tag,
                 client_pk: req.client_pk,
             },
+            client_req_commit: cli_commit,
         };
         // [R2 M16] 35s client remote inference deadline (10s above provider's 25s backend execution timeout!)
         let resp = match(p2p_udp_remote_infer_rpc(
@@ -6065,7 +6174,7 @@ fn run_provider_pq_inference_full(
         let safe_c_toks = clamp_peer_tokens(resp.completion_tokens);
         Some((sc, surp, safe_p_toks, safe_c_toks, String::new(), 0u64, 0u64, false))
     } else {
-        run_local_provider_pq_inference(st, pidx, model_id, prov_slh_pk, max_tokens, mode, temp_text, req, 300000u64)
+        run_local_provider_pq_inference(st, pidx, model_id, prov_slh_pk, max_tokens, mode, temp_text, req, None, 300000u64)
     }
 }
 
@@ -6127,7 +6236,7 @@ pub fn handle_p2p_inbound_infer_req(
     // [R2 M16] 25s provider backend execution timeout (reserving 10s for transport & response delivery inside client's 35s deadline!)
     match(run_local_provider_pq_inference(
         st, pidx, &auth_model_id, &local_pk, max_toks,
-        effective_mode, canon_temp.as_str(), &req_msg.pq_req, P2P_REMOTE_INFER_BACKEND_TIMEOUT_MS
+        effective_mode, canon_temp.as_str(), &req_msg.pq_req, Some(&req_msg.client_req_commit), P2P_REMOTE_INFER_BACKEND_TIMEOUT_MS
     )) {
         Some((sc_resp, surp, p_toks, c_toks, trace_id, audit_tl, audit_tp, has_audit_t)) =>
             let beacon_hex = hex_32(&st.chain.active.beacon_eta);
@@ -6278,7 +6387,7 @@ fn handle_ai_chat(
 
     let height = st.chain.active.height;
     let (sc_resp, real_surp, p_toks, c_toks, trace_id, audit_tl, audit_tp, has_audit_t) = match(run_provider_pq_inference_full(
-        st, pidx, &model_id, &prov_slh_pk, 64u32, mode.as_str(), temp_text.as_str(), &sess.request
+        st, pidx, &model_id, &prov_slh_pk, 64u32, mode.as_str(), temp_text.as_str(), prompt.as_bytes(), &sess.request
     )) {
         Some(r) => r,
         None =>
@@ -6686,7 +6795,7 @@ fn handle_openai_chat_completions(
 
     let prov_is_remote = st.providers[pidx].remote_addr.len() > 0usize;
     let (sc_resp, real_surp, p_toks, c_toks, trace_id, audit_tl, audit_tp, has_audit_t) = match(run_provider_pq_inference_full(
-        st, pidx, &model_id, &prov_slh_pk, max_toks, mode, temp_raw.as_str(), &sess.request
+        st, pidx, &model_id, &prov_slh_pk, max_toks, mode, temp_raw.as_str(), prompt.as_bytes(), &sess.request
     )) {
         Some(r) => r,
         None =>
@@ -8325,102 +8434,39 @@ fn ensure_user_vrf_key(st: &mut WalletRpcState, pk32: &[u8; 32]) -> Bool {
     true
 }
 
-fn build_canonical_por_audit_payload_rpc(
+// Build real client-signed, full-transformer-layer `QAUD` v3 payload strictly from a verified inbound
+// remote client's decrypted prompt bytes — ZERO synthetic inputs & ZERO partial 8x8 matmul shortcuts!
+fn build_real_client_qaud_v3_rpc(
     por_tree: &MerkleTree,
     por_model_data: &Vec<u8>,
     provider_pk: &[u8; 32],
     audit_beacon: &[u8; 32],
-    session_seed: &[u8; 32],
+    creq: &PendingClientInferReq,
 ) -> ([u8; 32], Vec<u8>) {
-    let num_layers = 2u32;
-    let seq_len = 2u32;
-    let m_act = 8usize;
-    let k_act = 8usize;
-    let lm = 3usize;
-    let lk = 3usize;
-    let total_cells = (num_layers as usize) * (seq_len as usize);
+    let nl = creq.num_layers as usize;
+    let sl = creq.seq_len as usize;
+    let log_d = 3usize;
+    let log_ff = 4usize;
     let tc = if(por_tree.total_chunks == 0usize) { 1usize } else { por_tree.total_chunks };
-
-    let mut leaf_hashes: Vec<[u8; 32]> = Vec::with_capacity(total_cells);
-    let mut cell_x_raws: Vec<Vec<u32>> = Vec::with_capacity(total_cells);
-    let mut cell_x_decs: Vec<Vec<u32>> = Vec::with_capacity(total_cells);
-    let mut cell_ys: Vec<Vec<u32>> = Vec::with_capacity(total_cells);
-    let mut cell_cr1s: Vec<ZkPolyCommit> = Vec::with_capacity(total_cells);
-    let mut cell_cys: Vec<ZkPolyCommit> = Vec::with_capacity(total_cells);
-    let mut cell_rys: Vec<[u8; 32]> = Vec::with_capacity(total_cells);
-
-    let fp8_in_tbl: [u32; 4] = [0x08u32, 0x10u32, 0x88u32, 0x18u32];
-    for(0..(num_layers as usize)) { ly =>
-        let chk_idx = ly % tc;
-        let chk_bytes = extract_chunk(por_model_data, chk_idx);
-        let (w_raw, _) = derive_canonical_fp8_weights_from_chunk(&chk_bytes, m_act, k_act);
-        for(0..(seq_len as usize)) { pos =>
-            let mut x_raw: Vec<u32> = Vec::with_capacity(k_act);
-            let mut x_dec: Vec<u32> = Vec::with_capacity(k_act);
-            for(0..k_act) { c =>
-                let b = fp8_in_tbl[((session_seed[(ly * 8usize + pos * 4usize + c) % 32usize] as usize) + c) % 4usize];
-                Vec::push(&mut x_raw, b);
-                Vec::push(&mut x_dec, cpu_bb_from_i32(cpu_e4m3_to_scaled_i32(b)))
-            };
-            let mut y_bb: Vec<u32> = Vec::with_capacity(m_act);
-            for(0..m_act) { r =>
-                let mut s = 0i32;
-                for(0..k_act) { c =>
-                    s = s + cpu_e4m3_to_scaled_i32(w_raw[r * k_act + c]) * cpu_e4m3_to_scaled_i32(x_raw[c])
-                };
-                Vec::push(&mut y_bb, cpu_bb_from_i32(s))
-            };
-            let mut pr: Vec<Vec<u32>> = Vec::with_capacity(2);
-            Vec::push(&mut pr, x_raw.clone());
-            Vec::push(&mut pr, x_dec.clone());
-            let cr1 = zk_commit_bb_batch(&pr, &Vec::from_array([lk, lk]), &os_csprng_32());
-            let cy = zk_commit_bb_vec(&y_bb, lm, &os_csprng_32());
-            let ry = zk_root(&cy);
-            Vec::push(&mut leaf_hashes, hash_onchain_ssr_leaf(ly as u32, pos as u32, &ry));
-            Vec::push(&mut cell_x_raws, x_raw);
-            Vec::push(&mut cell_x_decs, x_dec);
-            Vec::push(&mut cell_ys, y_bb);
-            Vec::push(&mut cell_cr1s, cr1);
-            Vec::push(&mut cell_cys, cy);
-            Vec::push(&mut cell_rys, ry)
-        };
+    let mut layer_chunks: Vec<Vec<u8>> = Vec::with_capacity(nl);
+    for(0..nl) { ly =>
+        Vec::push(&mut layer_chunks, extract_chunk(por_model_data, ly % tc))
     };
-
-    let (ssr, _) = build_onchain_ssr_merkle_root_and_path(&leaf_hashes, 0usize);
+    // Phase 1 (Pre-Beacon): execute FULL `(num_layers x seq_len)` transformer pass from real decrypted prompt!
+    let pre_sess = run_full_transformer_prebeacon_session(&layer_chunks, &creq.prompt_bytes, nl, sl, log_d, log_ff);
+    let ssr = pre_sess.session_state_root;
+    // Phase 2 (Post-Beacon): prove canonical post-beacon spot `(l*, t*)` with unified single-FRI `FullLayerZkProof`!
     let cid = compute_audit_challenge_id_v2(provider_pk, &ssr);
-    let (exp_chk, exp_ly, exp_pos) = derive_onchain_audit_targets(
-        audit_beacon, &cid, &ssr, por_tree.total_chunks as u64, num_layers, seq_len
-    );
-    let leaf_idx = (exp_ly as usize) * (seq_len as usize) + (exp_pos as usize);
-    let (_, state_sibs) = build_onchain_ssr_merkle_root_and_path(&leaf_hashes, leaf_idx);
-
+    let (l_star, _, full_pf) = prove_prebeacon_session_spot(&pre_sess, audit_beacon, &cid, CPU_MIN_FRI_QUERIES);
+    let exp_chk = l_star % tc;
     let chk_bytes = extract_chunk(por_model_data, exp_chk);
-    let (_, w_pk) = derive_canonical_fp8_weights_from_chunk(&chk_bytes, m_act, k_act);
     let cp = prove_chunk(por_tree, exp_chk);
     let mut chunk_sibs: Vec<[u8; 32]> = Vec::with_capacity(Vec::len(&cp.siblings));
     for(0..Vec::len(&cp.siblings)) { si => Vec::push(&mut chunk_sibs, cp.siblings[si].bytes) };
-
-    let glut = cpu_build_e4m3_gpu_lut_u32();
-    let plut = cpu_build_e4m3_logup_table();
-    let mut tr = CpuTranscript31::new("QUOD_ONCHAIN_AUDIT_V5");
-    tr.absorb_digest("oa_cid", &cid);
-    tr.absorb_digest("oa_bcn", audit_beacon);
-    tr.absorb_digest("oa_ssr", &ssr);
-    tr.absorb_digest("oa_mid", &por_tree.model_id.bytes);
-    tr.absorb_u64("oa_chk", exp_chk as u64);
-    tr.absorb_u64("oa_lyr", exp_ly as u64);
-    tr.absorb_u64("oa_pos", exp_pos as u64);
-    let zk_p = zk_prove_fp8_matmul_cpu(
-        &w_pk, &glut, &plut,
-        &cell_x_raws[leaf_idx], &cell_x_decs[leaf_idx], &cell_ys[leaf_idx],
-        &cell_cr1s[leaf_idx], &cell_cys[leaf_idx],
-        m_act, k_act, lm, lk, CPU_MIN_FRI_QUERIES,
-        &os_csprng_32(), &os_csprng_32(), &mut tr,
-    );
-    let zk_wire = cpu_encode_fp8_zk_proof(&zk_p);
+    let full_wire = encode_full_layer_zk_proof(&full_pf);
     let payload = encode_canonical_onchain_audit_payload(
-        num_layers, seq_len, m_act, k_act, lm, lk,
-        &chk_bytes, &chunk_sibs, &cell_rys[leaf_idx], &state_sibs, &zk_wire,
+        &creq.client_pk, &creq.req_beacon, creq.num_layers, creq.seq_len, log_d, log_ff,
+        &creq.embed_tree_root, &creq.client_req_sig, &chk_bytes, &chunk_sibs, &full_wire,
     );
     (ssr, payload)
 }
@@ -8428,7 +8474,7 @@ fn build_canonical_por_audit_payload_rpc(
 fn try_queue_local_inference_work(
     st: &mut WalletRpcState,
     pk32: &[u8; 32],
-    session_state_root: &[u8; 32],
+    _session_state_root: &[u8; 32],
     raw_gflops: u64,
 ) -> Bool {
     if(st.storage_failed or { raw_gflops == 0u64 }) {
@@ -8449,8 +8495,25 @@ fn try_queue_local_inference_work(
     if(cur_gf >= max_gf) {
         return(false, @try_queue_local_inference_work)
     };
+
+    // STRICT: ONLY submit inference work backed by a REAL distinct-Client SLH-DSA signed prompt request!
+    let creq = match(&st.pending_client_infer_req) {
+        Some(c) =>
+            if(not(ct_eq_32(&c.client_pk, pk32))
+                and { ledger_is_recent_beacon(&st.chain.active, &c.req_beacon) }
+                and { ledger_find_por_model(&st.chain.active, &c.model_id).is_some() }) {
+                PendingClientInferReq {
+                    client_pk: c.client_pk, model_id: c.model_id, req_beacon: c.req_beacon,
+                    num_layers: c.num_layers, seq_len: c.seq_len, embed_tree_root: c.embed_tree_root,
+                    client_req_sig: c.client_req_sig.clone(), prompt_bytes: c.prompt_bytes.clone(),
+                }
+            } else { return(false, @try_queue_local_inference_work) },
+        None => return(false, @try_queue_local_inference_work)
+    };
     let rem_gf = max_gf - cur_gf;
-    let add_gf = if(raw_gflops > rem_gf) { rem_gf } else { raw_gflops };
+    let max_spec_gf = creq.seq_len as u64;
+    let mut add_gf = if(raw_gflops > rem_gf) { rem_gf } else { raw_gflops };
+    if(add_gf > max_spec_gf) { add_gf = max_spec_gf };
     if(add_gf == 0u64) {
         return(false, @try_queue_local_inference_work)
     };
@@ -8470,14 +8533,9 @@ fn try_queue_local_inference_work(
         return(false, @try_queue_local_inference_work)
     };
 
-    // Must match our local registered PoR model so we can attach a real canonical `QAUD` v2 Spot-ZK proof!
-    let mid = st.por_tree.model_id.bytes;
-    if(ledger_find_por_model(&st.chain.active, &mid).is_none()) {
-        return(false, @try_queue_local_inference_work)
-    };
     let bcn = st.chain.active.beacon_eta;
-    let (canon_ssr, qaud_payload) = build_canonical_por_audit_payload_rpc(
-        &st.por_tree, &st.por_model_data, pk32, &bcn, session_state_root
+    let (canon_ssr, qaud_payload) = build_real_client_qaud_v3_rpc(
+        &st.por_tree, &st.por_model_data, pk32, &bcn, &creq
     );
     st.last_submitted_session_root = canon_ssr;
 
@@ -8486,7 +8544,7 @@ fn try_queue_local_inference_work(
         Some(uw) =>
             if(ct_eq_32(&uw.slh.pk, pk32)) {
                 Some(build_submit_verified_inference_work_gov_op(
-                    &uw.slh, st.chain.active.network_id, &mid, &canon_ssr, add_gf, req_burn, qaud_payload, &opt_r
+                    &uw.slh, st.chain.active.network_id, &creq.model_id, &canon_ssr, add_gf, req_burn, qaud_payload, &opt_r
                 ))
             } else { None },
         None => None
@@ -8495,6 +8553,12 @@ fn try_queue_local_inference_work(
         Some(gop) =>
             if(wallet_rpc_queue_gov_op(st, &gop)) {
                 Vec::push(&mut st.p2p_outbox_gov_ops, gop);
+                // Zeroize decrypted client prompt immediately after proving & queuing!
+                match(&mut st.pending_client_infer_req) {
+                    Some(pc) => zeroize_vec(&mut pc.prompt_bytes),
+                    None => ()
+                };
+                st.pending_client_infer_req = None;
                 true
             } else { false },
         None => false
