@@ -1,6 +1,6 @@
 # Quod (QOD) / SpotZK-PoVI Formal Proofs (Lean 4)
 
-Machine-checked Lean 4 proofs covering Quod's economic cancellation, Spot-ZK audit soundness, L1 protocol state-machine invariants, and exact-integer BabyBear block-split RMSNorm soundness.
+Machine-checked Lean 4 proofs covering Quod's economic cancellation, Spot-ZK audit soundness, L1 protocol state-machine invariants & hardened economics, exact-integer BabyBear block-split RMSNorm soundness, and formal Zero-Knowledge privacy over `BB` / `BB4`.
 
 All proofs compile with `-DwarningAsError=true -DautoImplicit=false`, **zero** `sorry`, **zero** custom `axiom`s, and **zero** external library dependencies (pure Lean 4 core).
 
@@ -66,20 +66,38 @@ Directly models the actual L1 governance & audit transitions (`GOV_OP_SUBMIT_INF
 - `bond_and_burn_gated_weight_caps` (**Theorem 15**):
   - Unconditional caps directly from `providerInferenceWeight`: `W ≤ kappa * fActive`, `W ≤ 4 * burnActive`, `20 * W ≤ activeBond` (`W ≤ activeBond / 20`), `activeBond < minProposerBond → W = 0`, and `burnActive = 0 → W = 0`.
   - Under Rule 2 solvency (`80 * kappa * fActive ≤ activeBond`, enforced on every accepted `submitWork`), `80 * W ≤ activeBond` (`W ≤ activeBond / 80`).
+- `weight_coupled_subsidy_wash_burn_unprofitable` (**Theorem 18 — Hardened L1 Economics `f49bd42` / Attack 19**):
+  - Proves `weightCoupledSubsidy W_tot = (85 * W_tot) / (100 * 4 * 1440)` and proves over exact `ℕ` that under `S_block_eff ≤ (85 * W_tot) / (100 * 4 * 1440)` and Rule 1 `W_A ≤ 4 * b_A`, across any `1440`-block day an attacker burning `b_A` captures strictly `≤ (85 * b_A) / 100 < b_A` (strictly negative EV with `≥ 15%` guaranteed loss for all `b_A ≥ 2`, invariant at ANY positive QOD/USD price `P > 0`, including 100%-monopoly `W_A = W_tot` and `W_tot = 0`).
+- `bip9_hardened_slash_100_conservation` & `bip9_timeout_slash_v1_v2_conservation` (**Theorem 19 — BIP-9 `BIT 0` 100% Timeout Slash & Sibling Escrow Auto-Refund `f49bd42`**):
+  - Directly models `applyBip9TimeoutSlash` dispatching on `bit0HardenedSlash100Active` (`false` → `3/4` = 75% `slashedTimeout75`; `true` → `1/1` = 100% `slashedTimeout100`) plus `ledger_close_and_refund_remaining_open_challenges` whenever remaining bond hits `0`, across all four supply pools (`totalBondSupply + totalEscrowSupply + totalLiquidSupply + totalBurned`).
+  - Proves exact 100% bond slash (`slashFraction avail 1 1 = avail`, `bondOf p = 0`, zero active weight), exact global supply conservation in both v1 and v2, exact per-account `liquidOf` refund accounting (`refundMatchingEscrowsToLiquid_apply`: every primary & sibling challenger receives 100% of their open escrows targeting `p` and bystanders are untouched), zero bricked sibling challenger escrows (`openEscrowSumForProvider p = 0`), non-interference with other providers & terminal challenges, inductive escrow-accounting preservation, and idempotent conservation on already-slashed (`avail = 0`) providers.
 
 ### 5. `SpotZK/RmsNormSoundness.lean` — Block-Split RMSNorm No-Wraparound Soundness (Attack 6)
-Directly models both block-split RMSNorm circuits over BabyBear `p = 2013265921 = 15 * 2^27 + 1`:
+Directly models all three block-split RMSNorm circuits over BabyBear `p = 2013265921 = 15 * 2^27 + 1`:
 
 - `mod_eq_implies_eq_of_lt`, `no_kp_forgery_of_lt`: Core exact-integer lifting lemmas ruling out `s_sq + k * p` forgeries for all `k ≥ 1`.
 - `rmsnorm_single_limb_block_split_soundness` & `rmsnorm_multiblock_range_soundness` (**Theorem 16a** — `src/layer_link_zk.glorious` `RmsNormQuantZkProof`):
   - For every block of length `≤ 1024` with range-checked signed entries in `[-1024, +1023]`: exact block sum `≤ 1,073,741,824 < p`; committed 4-byte block witness with modular top-byte cap `b3 + b3_cap ≡ 64 (mod p)` satisfies `≤ 1,090,519,039 < p`; modular sumcheck congruence forces exact integer equality (`listSumSq h = blk.val`).
   - Across up to `64` blocks (`d ≤ 65536`), the 8 modular carry/borrow/diff linear equations from `build_rmsnorm_lin_coeffs` all hold without wraparound over `ℕ` and imply exact integer bounds `s_lo ≤ sumBlocksTotal blks ≤ s_hi`.
-- `rmsnorm_two_limb_qwen_block_split_soundness` & `rmsnorm_two_limb_qwen_32block_range_soundness` (**Theorem 16b** — `src/qwen_zk_links.glorious` `MaskedRmsNormQuantV6Proof` & `build_rmsnorm_bvec_rlc`):
+- `rmsnorm_two_limb_qwen_block_split_soundness` & `rmsnorm_two_limb_qwen_32block_range_soundness` (**Theorem 16b** — `src/qwen_zk_links.glorious` 32-block `B_H = 1024` circuit):
   - **Per-block (`rmsnorm_two_limb_qwen_block_split_soundness`)**: For every Qwen2.5-7B block of length `≤ 128` with 2-limb entries `h = 1024 * h_hi + h_lo` (`h_lo ∈ [0, 1023]`, `h_hi ∈ [-2048, +2047]`): proves `S_lo ≤ 133,955,712 < p`, `S_mid_u = S_mid + 2^28 ∈ [262,144, 536,477,824] ⊂ [0, p)`, and `S_hi ≤ 536,870,912 < p`; upper-byte slack checks (`8`, `32`, `32`) keep all 4-byte committed block values `< p`, so modular sumcheck congruence forces exact integer equality for all three partial sums (ruling out every `k * p` forgery) and satisfies the exact algebraic identity `blockExactSqInt xs + 2^11 * 2^28 = S_lo + 2^11 * S_mid_u + 2^20 * S_hi`.
-  - **Full 32-block byte-column carry & range (`rmsnorm_two_limb_qwen_32block_range_soundness`)**: Models all 7 modular byte-column carry equations (`col[c] + car_in ≡ sp[c] + 256 * car_out mod p`, with 2-byte carry witnesses `car[c] ≤ 65535`), all 12 modular borrow-bit cap equations (`bor + inv ≡ 1 mod p`), and all 14 modular 7-byte `d_lo`/`d_hi` subtraction equations from `build_rmsnorm_bvec_rlc` (`src/qwen_zk_links.glorious:2150-2258`), proving:
-    1. Inductively `car[c] < 1000`, `col[c] + car_in < 250,000 < p`, and all 7 carry equations lift without mod-`p` wraparound over `ℕ`;
-    2. Exact 32-block integer reconstruction `bytes7Val sp = ∑_k (S_lo[k] + 2^11 S_mid_u[k] + 2^20 S_hi[k]) = (∑_k blockExactSqInt) + 2^44`;
-    3. Exact integer range soundness `(sLoBound : Int) ≤ totalTwoLimbExactSqInt blks ≤ (sHiBound : Int)`.
+  - **Full 32-block byte-column carry & range (`rmsnorm_two_limb_qwen_32block_range_soundness`)**: Models all 7 modular byte-column carry equations (`col[c] + car_in ≡ sp[c] + 256 * car_out mod p`, with 2-byte carry witnesses `car[c] ≤ 65535`), all 12 modular borrow-bit cap equations (`bor + inv ≡ 1 mod p`), and all 14 modular 7-byte `d_lo`/`d_hi` subtraction equations, proving `car[c] < 1000`, `col[c] + car_in < 250,000 < p`, exact reconstruction `bytes7Val sp = (∑_k blockExactSqInt) + 2^44`, and exact range `(sLoBound : Int) ≤ totalTwoLimbExactSqInt blks ≤ (sHiBound : Int)`.
+- `h_hi_bound_of_sq_le` & `rmsnorm_128block_4096_qwen_soundness` (**Theorem 16c** — live upgraded `src/qwen_zk_links.glorious:1912-2258` 128-block × 32 `B_H = 4096` circuit):
+  - Models `h = 4096 * h_hi + h_lo` (`h_lo ∈ [0..4095]`, `h_hi ∈ [-4096..+4095]`), 128 blocks × 32 elements, `MID_BIAS_29 = 2^29`, `BIAS_49 = 2^49 = 562,949,953,421,312`, upper-byte slacks `(31, 63, 32)`, 8-byte `s_plus`, 7 two-byte carries (`car[c] < 5000 < 65535`), all 8 modular byte-column carry equations (`col[c] + car_in < 1,100,000 < BABYBEAR_P`), 14 modular borrow-bit caps, and 16 modular 8-byte `d_lo`/`d_hi` subtraction equations.
+  - Proves zero BabyBear wraparound, exact reconstruction `(bytes8Val sp : Int) = totalTwoLimb4096ExactSqInt blks + 2^49`, exact range `(sLoBound : Int) ≤ totalTwoLimb4096ExactSqInt blks ≤ (sHiBound : Int)`, exact per-element bound `∀ i, |h_hi[i]| ≤ h_hi_bound = clamp((isqrt(s_hi_b) + 4095) / 4096, 1, 4096)`, and downstream norm-check no-wraparound `|c_hi * h_hi + c_lo * h_lo| ≤ 636,875,007 < BABYBEAR_P / 2`.
+
+### 6. `SpotZK/ZeroKnowledgePrivacy.lean` — Formal Zero-Knowledge Privacy over `BB` & `BB4` (Item 7)
+Self-contained primality proof (`babybear_p_prime`, Pratt/Lucas certificate with `g = 31`), exact field arithmetic & inversion over `BB = Fin 2013265921` and `BB4 = F_p[w] / (w^4 - 11)` (`bb4Mul_inv`, matching `src/bb31.glorious` 1-to-1), and formal ZK privacy theorems:
+
+- `otp_masking_bijection_and_zk` (**Theorem 17a** — One-Time-Pad Masking Bijection for `lam ≠ 0`):
+  - Proves `rho ↦ (1 - lam) * v + lam * rho` is `Function.Bijective` on `BB4` (and `BB`) for every `lam ≠ 0` and secret `v`, with a unique preimage for every target output `y`.
+  - Exhibits an explicit simulator re-blinding bijection `otpReblind lam v1 v2` mapping any two secret evaluations `v1, v2` identically, and generalizes to arbitrary `m`-opening vectors (`QFP8V6`, `RMSNorm`, `SwiGLU`, `GQA`, `Affine`, `LM-Head`), plus proves that `lam = 0` leaks `v` completely (not bijective).
+- `folded_rmsnorm_t1_zero_leakage` (**Theorem 17b** — Folded RMSNorm `t1 = cross - M` Zero-Leakage, Attack 7):
+  - Proves exact algebraic cancellation of `M` in `foldedRmsClaim` (`src/qwen_zk_links.glorious:2556`), exact joint bijection `(M, cross) ↦ ((1 - lam) * S_lo + lam * M, cross - M)` on `BB4 × BB4` (`lam ≠ 0`), exact joint simulator re-blinding across any two secrets `S_lo1, S_lo2`, individual uniform marginals + cross-term `rho_h` blinding bijection (since `2 ≠ 0` in BabyBear), and proves that leaking `M` separately alongside `v_slo` (`lam ≠ 1`) uniquely recovers `S_lo`.
+- `salted_embed_tree_root_preimage_hiding`, `exists_unqueried_salt`, & `exists_two_distinct_unqueried_salts` (**Theorem 17c** — Salted `embed_tree_root` Preimage Hiding & Unlinkability, Attack 13):
+  - Formalizes the random-oracle commitment model over `SaltSpace = Fin (2^256)` (`client_salt : [u8; 32]`): proves single-session preimage-hiding involution (`swapRO`) and two-session unlinkability bijection (`swapRO2`) preserving adversary query-log consistency (`ConsistentWith log`) for unqueried fresh independent salts `s1 ≠ s2`.
+  - Proves finite-space existence directly tied to `log.length` (`log.length < 2^256 → ∃ s, ¬ SaltQueried log s`; `log.length + 1 < 2^256 → ∃ s1 ≠ s2, ¬ SaltQueried log s1 ∧ ¬ SaltQueried log s2`; `log.length ≤ 2^128 ⇒ log.length * 2^128 ≤ 2^256 ∧ 2 * log.length + 1 < 2^256`).
+  - Proves the genuine Attack-13 separation: under any deterministic/known salt `sDet`, a 1-entry log `log = [⟨p1, sDet, ro p1 sDet⟩]` (`log.length = 1`, `SaltQueried log sDet`) strictly breaks consistency of `swapRO p1 p2 sDet ro` whenever `ro p1 sDet ≠ ro p2 sDet`, whereas for any two distinct unqueried salts `s1 ≠ s2` and distinct digests `d1 ≠ d2`, `reprogramRO2` produces a consistent oracle `ro'` with `ro' p s1 = d1 ≠ d2 = ro' p s2`.
 
 ---
 
@@ -88,13 +106,15 @@ Directly models both block-split RMSNorm circuits over BabyBear `p = 2013265921 
 ### Formally Proved (Machine-Checked in Lean 4)
 - All exact integer arithmetic inequalities, concavity/Bernoulli/hypergeometric probability bounds, and coin-price scaling invariance.
 - All L1 protocol state-machine transitions, multi-step trace invariants (`Nodup` nullifiers, strict post-commit finalization heights, per-session expiry, spam non-extension, non-rechallengeability of passed sessions, self-challenge rejection, slashing fractions, global supply conservation, and bond/burn weight caps) for the formalized state machine.
-- Exact-integer no-wraparound soundness of the block-split RMSNorm range & carry/borrow equations modulo BabyBear `p = 2013265921`.
+- Exact-integer no-wraparound soundness of the block-split RMSNorm range & carry/borrow equations modulo BabyBear `p = 2013265921` (including the live 128×32 `B_H = 4096` circuit and `h_hi_bound` implication).
+- BabyBear primality (`p = 15 * 2^27 + 1`), `BB4 = F_p[w]/(w^4 - 11)` field inversion, one-time-pad masking & folded RMSNorm `t1 = cross - M` bijections/re-blinding over uniform `BB4`/`BB` field masks, and random-oracle preimage hiding & unlinkability over `SaltSpace = Fin (2^256)`.
 
 ### Outside the Lean 4 Formal Model (Trusted / Verified by Separate Mechanisms)
-1. **Cryptographic hardness & proof-system soundness assumptions:**
-   - BLAKE3 collision/preimage resistance and Fiat–Shamir random-oracle security.
+1. **Cryptographic hardness, mask-distribution refinement, & proof-system soundness assumptions:**
+   - BLAKE3 collision/preimage resistance and Fiat–Shamir random-oracle security (Theorem 17c is proved in the idealized random-oracle model).
    - SLH-DSA-BLAKE3-128s EUF-CMA signature unforgeability and XMSS/WOTS one-time security.
    - BabyBear / BB4 (`p = 2013265921`, extension degree 4) FRI/BaseFold PCS, Sumcheck, and LogUp soundness (the Lean 4 RMSNorm theorems assume the verified modular congruences and LogUp range checks hold, and prove they lift to exact integer inequalities with zero mod-`p` wraparound).
+   - **Mask distribution boundary (Theorems 17a & 17b):** Theorems 17a and 17b prove exact bijection and simulator re-blinding for **uniform** `BB4`/`BB` field masks (such as `rho_h`, `rho_out`, and full-field evaluations); in the live `src/qwen_zk_links.glorious` prover, range-checked witness masks (e.g., `rho_b ∈ [0..255]`, `rho_hlo ∈ [0..4095]`, `rho_hhi ∈ [-4096..+4095]`) are drawn from range-table-safe subsets rather than uniform over all of `BB4` so that masked LogUp queries stay within their tables (evaluated at random `BB4` challenges `r_blk, alpha_n`, this is distinct from uniform `BB4` one-time-padding and sits outside the uniform-mask bijection theorem).
    - Verifiable randomness / unpredictability of the block beacon `eta` under honest proposer majority.
 2. **Code-to-model refinement & compiler/runtime correctness:**
    - Refinement equivalence between the Glorious source (`src/ledger.glorious`, `src/layer_link_zk.glorious`, `src/qwen_zk_links.glorious`), the Glorious compiler/lowerer, and the Lean 4 state-machine definitions.
@@ -126,9 +146,21 @@ import SpotZK
 #print axioms SpotZK.ProtocolSafety.protocolTrace_preserves_terminal_challenge
 #print axioms SpotZK.ProtocolSafety.slashing_semantics_and_supply_conservation
 #print axioms SpotZK.ProtocolSafety.bond_and_burn_gated_weight_caps
+#print axioms SpotZK.ProtocolSafety.weight_coupled_subsidy_wash_burn_unprofitable
+#print axioms SpotZK.ProtocolSafety.refundMatchingEscrowsToLiquid_apply
+#print axioms SpotZK.ProtocolSafety.bip9_timeout_slash_v1_v2_conservation
+#print axioms SpotZK.ProtocolSafety.bip9_hardened_slash_100_conservation
 #print axioms SpotZK.RmsNormSoundness.rmsnorm_single_limb_block_split_soundness
 #print axioms SpotZK.RmsNormSoundness.rmsnorm_multiblock_range_soundness
 #print axioms SpotZK.RmsNormSoundness.rmsnorm_two_limb_qwen_block_split_soundness
 #print axioms SpotZK.RmsNormSoundness.rmsnorm_two_limb_qwen_32block_range_soundness
+#print axioms SpotZK.RmsNormSoundness.rmsnorm_128block_4096_qwen_soundness
+#print axioms SpotZK.ZeroKnowledgePrivacy.babybear_p_prime
+#print axioms SpotZK.ZeroKnowledgePrivacy.bb4Mul_inv
+#print axioms SpotZK.ZeroKnowledgePrivacy.otp_masking_bijection_and_zk
+#print axioms SpotZK.ZeroKnowledgePrivacy.folded_rmsnorm_t1_zero_leakage
+#print axioms SpotZK.ZeroKnowledgePrivacy.exists_unqueried_salt
+#print axioms SpotZK.ZeroKnowledgePrivacy.exists_two_distinct_unqueried_salts
+#print axioms SpotZK.ZeroKnowledgePrivacy.salted_embed_tree_root_preimage_hiding
 EOF
 ```

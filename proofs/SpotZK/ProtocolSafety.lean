@@ -7,6 +7,10 @@
 --     - Theorem 14: Slashing Semantics, Attack 15 Non-Rechallengeability,
 --                   Self-Challenge Rejection, & Exact Supply Conservation
 --     - Theorem 15: Bond-Gated & Burn-Gated Work-Weight Caps
+--     - Theorem 18: Weight-Coupled Subsidy Wash-Burn Unprofitability (`f49bd42`,
+--                   Attack A / Attack 19, price-invariant across all QOD/USD prices)
+--     - Theorem 19: BIP-9 `BIT 0` 100% Timeout Slash + Sibling Challenger Escrow
+--                   Auto-Refund Exact Supply Conservation (`f49bd42`)
 --   ZERO `sorry`, ZERO custom axioms, ZERO warnings!
 -- ============================================================================
 
@@ -1557,5 +1561,641 @@ theorem bond_and_burn_gated_weight_caps
     | submitWork _ _ _ _ _ _ _ _ _ _ _ _ _ _ hRule1Cum hRule2Cum hMinBond =>
       exact ⟨hRule1Cum, hRule2Cum, hMinBond⟩
   exact ⟨⟨hW_kf, hW_burn, h20W, hW_b20, hmin0, hburn0⟩, hrule2, hsub⟩
+
+-- ============================================================================
+-- 11. Theorem 18: Weight-Coupled Subsidy Wash-Burn Unprofitability (`f49bd42`)
+--     (1-to-1 with `ledger_effective_block_subsidy` in `src/ledger.glorious:1936-1944`)
+-- ============================================================================
+
+/-- Overflow-safe weight-coupled per-block inference subsidy from `ledger_effective_block_subsidy`:
+    `(W_tot / (100 * 4 * 1440)) * 85 + ((W_tot % (100 * 4 * 1440)) * 85) / (100 * 4 * 1440)`. -/
+def weightCoupledSubsidy (wTot : Nat) : Nat :=
+  slashFraction wTot 85 (100 * 4 * 1440)
+
+/-- Exact identity: the overflow-safe `slashFraction` split in `ledger_effective_block_subsidy`
+    equals `(85 * W_tot) / (100 * 4 * 1440)` identically over `ℕ`. -/
+theorem weightCoupledSubsidy_eq (wTot : Nat) :
+    weightCoupledSubsidy wTot = (85 * wTot) / (100 * 4 * 1440) := by
+  unfold weightCoupledSubsidy slashFraction
+  have hden : 0 < 100 * 4 * 1440 := by decide
+  have hdiv := (Nat.div_add_mod wTot (100 * 4 * 1440)).symm
+  have h85 : 85 * wTot = (100 * 4 * 1440) * ((wTot / (100 * 4 * 1440)) * 85) +
+      (wTot % (100 * 4 * 1440)) * 85 := by
+    calc 85 * wTot = 85 * (100 * 4 * 1440 * (wTot / (100 * 4 * 1440)) + wTot % (100 * 4 * 1440)) := by
+          rw [← hdiv]
+      _ = 85 * (100 * 4 * 1440 * (wTot / (100 * 4 * 1440))) + 85 * (wTot % (100 * 4 * 1440)) :=
+          Nat.mul_add _ _ _
+      _ = (100 * 4 * 1440) * ((wTot / (100 * 4 * 1440)) * 85) + (wTot % (100 * 4 * 1440)) * 85 := by
+          have h1 : 85 * (100 * 4 * 1440 * (wTot / (100 * 4 * 1440))) =
+              (100 * 4 * 1440) * ((wTot / (100 * 4 * 1440)) * 85) := by ac_rfl
+          have h2 : 85 * (wTot % (100 * 4 * 1440)) = (wTot % (100 * 4 * 1440)) * 85 := Nat.mul_comm _ _
+          rw [h1, h2]
+  rw [h85, Nat.mul_add_div hden]
+
+/-- Theorem 18 (Weight-Coupled Subsidy Wash-Burn Unprofitability — Hardened L1 Economics `f49bd42`):
+    Under the live weight-coupled inference subsidy cap
+      `S_block_eff ≤ (85 * W_tot) / (100 * 4 * 1440)` (`= weightCoupledSubsidy W_tot`)
+    and Rule 1 burn-derived weight cap
+      `W_A ≤ 4 * b_A` (Theorem 15 / `ledger_provider_inference_weight`),
+    across ANY `1440`-block day an attacker burning `b_A` native QOD coins satisfies:
+      (1) Exact cross-multiplied expected daily reward bound (zero rounding slack):
+            `100 * (1440 * W_A * S_block_eff) ≤ 85 * b_A * W_tot` (≥ 15% guaranteed loss!);
+      (2) For every `W_tot > 0`, integer expected daily capture strictly obeys:
+            `(1440 * W_A * S_block_eff) / W_tot ≤ (85 * b_A) / 100`;
+      (3) For every `b_A ≥ 2` (in fact even `b_A ≥ 1`):
+            `(85 * b_A) / 100 < b_A`,
+            so `(1440 * W_A * S_block_eff) / W_tot ≤ (85 * b_A) / 100 < b_A`
+            AND `100 * (1440 * W_A * S_block_eff) < 100 * b_A * W_tot` (strictly negative EV!),
+            and when `W_tot = 0`, `S_block_eff = 0` so `1440 * S_block_eff = 0 < b_A`;
+      (4) Exact QOD/USD price invariance: for ANY positive coin price `P > 0`,
+            `100 * (1440 * W_A * S_block_eff * P) ≤ 85 * (b_A * P) * W_tot < 100 * (b_A * P) * W_tot`
+            and `((1440 * W_A * S_block_eff) / W_tot) * P ≤ ((85 * b_A) / 100) * P < b_A * P`;
+      (5) 100%-monopoly (`W_A = W_tot ≤ 4 * b_A`) bound:
+            `1440 * S_block_eff ≤ (85 * b_A) / 100 < b_A` for all `b_A ≥ 2`! -/
+theorem weight_coupled_subsidy_wash_burn_unprofitable
+    (W_A W_tot b_A S_block_eff : Nat)
+    (hsub : S_block_eff ≤ (85 * W_tot) / (100 * 4 * 1440))
+    (hrule1 : W_A ≤ 4 * b_A) :
+    -- (1) Exact cross-multiplied daily capture bound (`≤ 85%` of burned coins `b_A`)
+    100 * (1440 * W_A * S_block_eff) ≤ 85 * b_A * W_tot ∧
+    -- (2) Integer expected daily capture `≤ (85 * b_A) / 100` for any `W_tot > 0`
+    (0 < W_tot → (1440 * W_A * S_block_eff) / W_tot ≤ (85 * b_A) / 100) ∧
+    -- (3) Strictly negative EV for all `b_A ≥ 2` (whether `W_tot > 0` or `W_tot = 0`)
+    (2 ≤ b_A →
+      (85 * b_A) / 100 < b_A ∧
+      (0 < W_tot →
+        (1440 * W_A * S_block_eff) / W_tot ≤ (85 * b_A) / 100 ∧
+        (1440 * W_A * S_block_eff) / W_tot < b_A ∧
+        100 * (1440 * W_A * S_block_eff) < 100 * b_A * W_tot) ∧
+      (W_tot = 0 → S_block_eff = 0 ∧ 1440 * S_block_eff < b_A)) ∧
+    -- (4) Exact price invariance at ANY positive QOD/USD price `P > 0`
+    (∀ P : Nat, 0 < P → 0 < W_tot → 2 ≤ b_A →
+      100 * (1440 * W_A * S_block_eff * P) ≤ 85 * (b_A * P) * W_tot ∧
+      100 * (1440 * W_A * S_block_eff * P) < 100 * (b_A * P) * W_tot ∧
+      ((1440 * W_A * S_block_eff) / W_tot) * P ≤ ((85 * b_A) / 100) * P ∧
+      ((1440 * W_A * S_block_eff) / W_tot) * P < b_A * P) ∧
+    -- (5) 100%-monopoly (`W_tot ≤ 4 * b_A`) bound
+    (W_tot ≤ 4 * b_A → 1440 * S_block_eff ≤ (85 * b_A) / 100 ∧ (2 ≤ b_A → 1440 * S_block_eff < b_A)) := by
+  have hmul_sub : (100 * 4 * 1440) * S_block_eff ≤ 85 * W_tot := by
+    have h1 := Nat.mul_le_mul_left (100 * 4 * 1440) hsub
+    exact Nat.le_trans h1 (Nat.mul_div_le (85 * W_tot) (100 * 4 * 1440))
+  have hcross4 : 4 * (100 * (1440 * W_A * S_block_eff)) ≤ 4 * (85 * b_A * W_tot) := by
+    calc 4 * (100 * (1440 * W_A * S_block_eff))
+        = W_A * ((100 * 4 * 1440) * S_block_eff) := by ac_rfl
+      _ ≤ W_A * (85 * W_tot) := Nat.mul_le_mul_left W_A hmul_sub
+      _ ≤ (4 * b_A) * (85 * W_tot) := Nat.mul_le_mul_right (85 * W_tot) hrule1
+      _ = 4 * (85 * b_A * W_tot) := by ac_rfl
+  have hcross : 100 * (1440 * W_A * S_block_eff) ≤ 85 * b_A * W_tot :=
+    Nat.le_of_mul_le_mul_left hcross4 (by decide : 0 < 4)
+  have hdiv_bound : 0 < W_tot → (1440 * W_A * S_block_eff) / W_tot ≤ (85 * b_A) / 100 := by
+    intro hwt
+    have h1 : 100 * ((1440 * W_A * S_block_eff) / W_tot) * W_tot ≤ 85 * b_A * W_tot := by
+      calc 100 * ((1440 * W_A * S_block_eff) / W_tot) * W_tot
+          = 100 * (((1440 * W_A * S_block_eff) / W_tot) * W_tot) := by ac_rfl
+        _ ≤ 100 * (1440 * W_A * S_block_eff) :=
+            Nat.mul_le_mul_left 100 (Nat.div_mul_le_self _ _)
+        _ ≤ 85 * b_A * W_tot := hcross
+    have h2 : 100 * ((1440 * W_A * S_block_eff) / W_tot) ≤ 85 * b_A :=
+      Nat.le_of_mul_le_mul_right h1 hwt
+    exact (Nat.le_div_iff_mul_le (by decide : 0 < 100)).mpr (by rw [Nat.mul_comm]; exact h2)
+  have hlt85 : ∀ b : Nat, 2 ≤ b → (85 * b) / 100 < b := fun b hb => by omega
+  refine ⟨hcross, hdiv_bound, ?_, ?_, ?_⟩
+  · intro hb2
+    have hlt := hlt85 b_A hb2
+    refine ⟨hlt, ?_, ?_⟩
+    · intro hwt
+      have hd := hdiv_bound hwt
+      have hstrict : 85 * b_A * W_tot < 100 * b_A * W_tot := by
+        have h1 : 85 * b_A < 100 * b_A := by omega
+        exact Nat.mul_lt_mul_of_pos_right h1 hwt
+      exact ⟨hd, Nat.lt_of_le_of_lt hd hlt, Nat.lt_of_le_of_lt hcross hstrict⟩
+    · intro hwt0
+      rw [hwt0] at hsub
+      have hs0 : S_block_eff = 0 := by omega
+      exact ⟨hs0, by omega⟩
+  · intro P hP hwt hb2
+    have hlt := hlt85 b_A hb2
+    have hd := hdiv_bound hwt
+    have hstrict_P : 85 * (b_A * P) * W_tot < 100 * (b_A * P) * W_tot := by
+      have hbp : 0 < b_A * P := Nat.mul_pos (by omega) hP
+      have h1 : 85 * (b_A * P) < 100 * (b_A * P) := by omega
+      exact Nat.mul_lt_mul_of_pos_right h1 hwt
+    have hcross_P : 100 * (1440 * W_A * S_block_eff * P) ≤ 85 * (b_A * P) * W_tot := by
+      calc 100 * (1440 * W_A * S_block_eff * P)
+          = (100 * (1440 * W_A * S_block_eff)) * P := by ac_rfl
+        _ ≤ (85 * b_A * W_tot) * P := Nat.mul_le_mul_right P hcross
+        _ = 85 * (b_A * P) * W_tot := by ac_rfl
+    exact ⟨hcross_P, Nat.lt_of_le_of_lt hcross_P hstrict_P,
+      Nat.mul_le_mul_right P hd,
+      Nat.mul_lt_mul_of_pos_right (Nat.lt_of_le_of_lt hd hlt) hP⟩
+  · intro hmono
+    have h400 : 4 * (100 * (1440 * S_block_eff)) ≤ 4 * (85 * b_A) := by
+      calc 4 * (100 * (1440 * S_block_eff))
+          = (100 * 4 * 1440) * S_block_eff := by ac_rfl
+        _ ≤ 85 * W_tot := hmul_sub
+        _ ≤ 85 * (4 * b_A) := Nat.mul_le_mul_left 85 hmono
+        _ = 4 * (85 * b_A) := by ac_rfl
+    have h100 : 100 * (1440 * S_block_eff) ≤ 85 * b_A :=
+      Nat.le_of_mul_le_mul_left h400 (by decide : 0 < 4)
+    have hdiv : 1440 * S_block_eff ≤ (85 * b_A) / 100 :=
+      (Nat.le_div_iff_mul_le (by decide : 0 < 100)).mpr (by rw [Nat.mul_comm]; exact h100)
+    exact ⟨hdiv, fun hb2 => Nat.lt_of_le_of_lt hdiv (hlt85 b_A hb2)⟩
+
+-- ============================================================================
+-- 12. Theorem 19: BIP-9 `BIT 0` 100% Timeout Slash + Sibling Challenger Escrow
+--     Auto-Refund Exact Supply Conservation (`f49bd42`, `src/ledger.glorious:7583-7745`)
+-- ============================================================================
+
+/-- Extended BIP-9 audit challenge status including `BIT 0` `AUDIT_STATUS_SLASHED_TIMEOUT_100`. -/
+inductive Bip9AuditStatus where
+  | openChallenge
+  | passed
+  | slashedFraud100
+  | slashedTimeout75
+  | slashedTimeout100
+  deriving DecidableEq, Repr
+
+/-- Escrow-backed audit challenge (`ledger_lock_challenger_bond_escrow`, `src/ledger.glorious:7495`). -/
+structure EscrowChallenge where
+  challengeId : Nat
+  providerPk : Nat
+  challengerPk : Nat
+  escrowBond : Nat
+  status : Bip9AuditStatus
+  deriving DecidableEq, Repr
+
+/-- Total challenger bond currently locked in open escrows across all challenges. -/
+def openEscrowSum : List EscrowChallenge → Nat
+  | [] => 0
+  | c :: rest =>
+      (if c.status == Bip9AuditStatus.openChallenge then c.escrowBond else 0) + openEscrowSum rest
+
+/-- Total open challenger bond escrow targeting provider `p`. -/
+def openEscrowSumForProvider (p : Nat) : List EscrowChallenge → Nat
+  | [] => 0
+  | c :: rest =>
+      (if c.status == Bip9AuditStatus.openChallenge && c.providerPk == p then c.escrowBond else 0) +
+        openEscrowSumForProvider p rest
+
+/-- Total open challenger bond escrow targeting all OTHER providers `q ≠ p`. -/
+def openEscrowSumOtherProviders (p : Nat) : List EscrowChallenge → Nat
+  | [] => 0
+  | c :: rest =>
+      (if c.status == Bip9AuditStatus.openChallenge && !(c.providerPk == p) then c.escrowBond else 0) +
+        openEscrowSumOtherProviders p rest
+
+/-- Total open challenger bond escrow targeting provider `p` owned by challenger `ch`. -/
+def openEscrowSumForProviderAndChallenger (p ch : Nat) : List EscrowChallenge → Nat
+  | [] => 0
+  | c :: rest =>
+      (if c.status == Bip9AuditStatus.openChallenge && c.providerPk == p && c.challengerPk == ch
+       then c.escrowBond else 0) +
+        openEscrowSumForProviderAndChallenger p ch rest
+
+/-- Predicate selecting which open challenges targeting `p` are closed & refunded on timeout:
+      - Always includes the primary timed-out challenge (`c.challengeId == primaryCid`);
+      - Whenever `wipeSiblings = true` (remaining bond after slash is `0`, which ALWAYS holds
+        under `BIT 0` 100% slash and also holds in v1 if `avail = 0`), includes ALL open sibling
+        challenges targeting `p` (`src/ledger.glorious:7621-7623, 7729-7745`)! -/
+def shouldCloseOnTimeout (p primaryCid : Nat) (wipeSiblings : Bool) (c : EscrowChallenge) : Bool :=
+  c.status == Bip9AuditStatus.openChallenge && c.providerPk == p &&
+    (wipeSiblings || c.challengeId == primaryCid)
+
+/-- Sum of `escrowBond` across challenges satisfying `pred`. -/
+def matchingEscrowSum (pred : EscrowChallenge → Bool) : List EscrowChallenge → Nat
+  | [] => 0
+  | c :: rest => (if pred c then c.escrowBond else 0) + matchingEscrowSum pred rest
+
+/-- Sum of `escrowBond` for challenger `ch` across challenges satisfying `pred`. -/
+def matchingEscrowSumForChallenger (pred : EscrowChallenge → Bool) (ch : Nat) : List EscrowChallenge → Nat
+  | [] => 0
+  | c :: rest =>
+      (if pred c && c.challengerPk == ch then c.escrowBond else 0) +
+        matchingEscrowSumForChallenger pred ch rest
+
+/-- Close every challenge satisfying `pred` to `closeStatus`. -/
+def closeMatchingChallenges
+    (pred : EscrowChallenge → Bool) (closeStatus : Bip9AuditStatus) (cs : List EscrowChallenge) :
+    List EscrowChallenge :=
+  cs.map (fun c => if pred c then { c with status := closeStatus } else c)
+
+/-- Credit every challenger whose challenge satisfies `pred` with 100% of their locked escrow bond. -/
+def refundMatchingEscrowsToLiquid
+    (pred : EscrowChallenge → Bool) : List EscrowChallenge → (Nat → Nat) → (Nat → Nat)
+  | [], liq => liq
+  | c :: rest, liq =>
+      let liq1 :=
+        if pred c then
+          updateMap liq c.challengerPk (liq c.challengerPk + c.escrowBond)
+        else
+          liq
+      refundMatchingEscrowsToLiquid pred rest liq1
+
+/-- BIP-9 v1/v2 escrow-aware ledger state modeling `BIT 0` (`HARDENED_SLASH_100`) timeout slashing
+    with challenger bond escrows (`src/ledger.glorious:7583-7745`). -/
+structure Bip9LedgerState where
+  bit0HardenedSlash100Active : Bool
+  bondOf : Nat → Nat
+  liquidOf : Nat → Nat
+  totalBondSupply : Nat
+  totalEscrowSupply : Nat
+  totalLiquidSupply : Nat
+  totalBurned : Nat
+  sessions : List WorkSession
+  challenges : List EscrowChallenge
+
+/-- Global conserved QOD supply across bonds, challenger escrows, liquid UTXOs, and burned coins. -/
+def bip9TotalConservedSupply (st : Bip9LedgerState) : Nat :=
+  st.totalBondSupply + st.totalEscrowSupply + st.totalLiquidSupply + st.totalBurned
+
+/-- Liquid balance map immediately after crediting the slash bounty (before escrow refunds). -/
+def bip9LiqAfterBounty (st : Bip9LedgerState) (p bountyPk slashed : Nat) : Nat → Nat :=
+  let bounty := slashBounty slashed p bountyPk
+  if bountyPk ≠ 0 ∧ bountyPk ≠ p then
+    updateMap st.liquidOf bountyPk (st.liquidOf bountyPk + bounty)
+  else
+    st.liquidOf
+
+/-- Exact BIP-9 timeout slash transition dispatching on `st.bit0HardenedSlash100Active`
+    (1-to-1 with `src/ledger.glorious:7602-7625` & `7729-7745`):
+      - `bit0 = false` (v1): slashes `3/4` (75%), status `slashedTimeout75`;
+      - `bit0 = true`  (v2): slashes `1/1` (100%), status `slashedTimeout100`;
+      - Refunds primary challenger escrow, and whenever remaining bond hits `0` (`remBond == 0`),
+        auto-closes and 100%-refunds ALL remaining open sibling challenges targeting `p`;
+      - Zeroes provider `p`'s active work sessions (`zeroProviderSessions`). -/
+def applyBip9TimeoutSlash (st : Bip9LedgerState) (primaryCid p bountyPk : Nat) : Bip9LedgerState :=
+  let slashNum := if st.bit0HardenedSlash100Active then 1 else 3
+  let slashDen := if st.bit0HardenedSlash100Active then 1 else 4
+  let closeStatus :=
+    if st.bit0HardenedSlash100Active then Bip9AuditStatus.slashedTimeout100
+    else Bip9AuditStatus.slashedTimeout75
+  let avail := st.bondOf p
+  let slashed := slashFraction avail slashNum slashDen
+  let remBond := avail - slashed
+  let bounty := slashBounty slashed p bountyPk
+  let burned := slashBurned slashed p bountyPk
+  let pred := shouldCloseOnTimeout p primaryCid (remBond == 0)
+  let refundedEscrow := matchingEscrowSum pred st.challenges
+  let liqAfterBounty := bip9LiqAfterBounty st p bountyPk slashed
+  { st with
+    bondOf := updateMap st.bondOf p remBond
+    liquidOf := refundMatchingEscrowsToLiquid pred st.challenges liqAfterBounty
+    totalBondSupply := st.totalBondSupply - slashed
+    totalEscrowSupply := st.totalEscrowSupply - refundedEscrow
+    totalLiquidSupply := st.totalLiquidSupply + bounty + refundedEscrow
+    totalBurned := st.totalBurned + burned
+    sessions := zeroProviderSessions p st.sessions
+    challenges := closeMatchingChallenges pred closeStatus st.challenges }
+
+private theorem openEscrowSum_split (p : Nat) :
+    ∀ cs : List EscrowChallenge,
+      openEscrowSum cs = openEscrowSumForProvider p cs + openEscrowSumOtherProviders p cs
+  | [] => rfl
+  | c :: rest => by
+      have ih := openEscrowSum_split p rest
+      simp only [openEscrowSum, openEscrowSumForProvider, openEscrowSumOtherProviders]
+      cases hst : (c.status == Bip9AuditStatus.openChallenge) <;>
+        cases hp : (c.providerPk == p) <;> simp <;> omega
+
+/-- Exact per-account liquid-balance refund accounting: EVERY account `ch` receives its exact
+    sum of refunded escrows `matchingEscrowSumForChallenger pred ch cs`, and accounts with no
+    matching challenge are completely unchanged. -/
+theorem refundMatchingEscrowsToLiquid_apply (pred : EscrowChallenge → Bool) :
+    ∀ (cs : List EscrowChallenge) (liq : Nat → Nat) (ch : Nat),
+      refundMatchingEscrowsToLiquid pred cs liq ch =
+        liq ch + matchingEscrowSumForChallenger pred ch cs
+  | [], liq, ch => by
+      simp [refundMatchingEscrowsToLiquid, matchingEscrowSumForChallenger]
+  | c :: rest, liq, ch => by
+      simp only [refundMatchingEscrowsToLiquid, matchingEscrowSumForChallenger]
+      rw [refundMatchingEscrowsToLiquid_apply pred rest]
+      by_cases hpred : pred c = true
+      · simp only [hpred, Bool.true_and, ↓reduceIte, updateMap]
+        by_cases hch : ch = c.challengerPk
+        · subst hch; simp; omega
+        · have hne : c.challengerPk ≠ ch := Ne.symm hch
+          have hbeq : (c.challengerPk == ch) = false := beq_false_of_ne hne
+          simp [hch, hbeq]
+      · simp only [hpred, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+
+private theorem matchingEscrowSum_le_openEscrowSum
+    (p primaryCid : Nat) (wipeSiblings : Bool) :
+    ∀ cs : List EscrowChallenge,
+      matchingEscrowSum (shouldCloseOnTimeout p primaryCid wipeSiblings) cs ≤ openEscrowSum cs
+  | [] => Nat.le_refl 0
+  | c :: rest => by
+      have ih := matchingEscrowSum_le_openEscrowSum p primaryCid wipeSiblings rest
+      simp only [matchingEscrowSum, openEscrowSum, shouldCloseOnTimeout]
+      by_cases hst : c.status = Bip9AuditStatus.openChallenge
+      · by_cases hp : c.providerPk = p
+        · cases wipeSiblings
+          · simp [hst, hp]; split <;> omega
+          · simp [hst, hp]; exact ih
+        · simp [hst, hp]; omega
+      · simp [hst]; exact ih
+
+private theorem openEscrowSum_closeMatching
+    (p primaryCid : Nat) (wipeSiblings : Bool) (closeStatus : Bip9AuditStatus)
+    (hne : closeStatus ≠ Bip9AuditStatus.openChallenge) :
+    ∀ cs : List EscrowChallenge,
+      openEscrowSum (closeMatchingChallenges (shouldCloseOnTimeout p primaryCid wipeSiblings) closeStatus cs) +
+        matchingEscrowSum (shouldCloseOnTimeout p primaryCid wipeSiblings) cs =
+      openEscrowSum cs
+  | [] => rfl
+  | c :: rest => by
+      have ih := openEscrowSum_closeMatching p primaryCid wipeSiblings closeStatus hne rest
+      unfold closeMatchingChallenges at ih ⊢
+      simp only [List.map_cons, openEscrowSum, matchingEscrowSum]
+      have hhead :
+          (if ((if shouldCloseOnTimeout p primaryCid wipeSiblings c = true
+                then { c with status := closeStatus } else c).status == Bip9AuditStatus.openChallenge) = true
+           then (if shouldCloseOnTimeout p primaryCid wipeSiblings c = true
+                 then { c with status := closeStatus } else c).escrowBond
+           else 0) +
+          (if shouldCloseOnTimeout p primaryCid wipeSiblings c = true then c.escrowBond else 0) =
+          (if (c.status == Bip9AuditStatus.openChallenge) = true then c.escrowBond else 0) := by
+        dsimp only [shouldCloseOnTimeout]
+        by_cases hst : c.status = Bip9AuditStatus.openChallenge
+        · by_cases hp : c.providerPk = p
+          · by_cases hw : (wipeSiblings || c.challengeId == primaryCid) = true
+            · simp [hst, hp, hw, hne]
+            · simp [hst, hp, hw]
+          · simp [hst, hp]
+        · simp [hst]
+      omega
+
+private theorem matchingEscrowSum_wipeTrue_eq (p primaryCid : Nat) :
+    ∀ cs : List EscrowChallenge,
+      matchingEscrowSum (shouldCloseOnTimeout p primaryCid true) cs = openEscrowSumForProvider p cs
+  | [] => rfl
+  | c :: rest => by
+      have ih := matchingEscrowSum_wipeTrue_eq p primaryCid rest
+      simp only [matchingEscrowSum, openEscrowSumForProvider, shouldCloseOnTimeout, Bool.true_or,
+                 Bool.and_true, ih]
+
+private theorem matchingEscrowSumForChallenger_wipeTrue_eq (p primaryCid ch : Nat) :
+    ∀ cs : List EscrowChallenge,
+      matchingEscrowSumForChallenger (shouldCloseOnTimeout p primaryCid true) ch cs =
+        openEscrowSumForProviderAndChallenger p ch cs
+  | [] => rfl
+  | c :: rest => by
+      have ih := matchingEscrowSumForChallenger_wipeTrue_eq p primaryCid ch rest
+      simp only [matchingEscrowSumForChallenger, openEscrowSumForProviderAndChallenger,
+                 shouldCloseOnTimeout, Bool.true_or, Bool.and_true, ih]
+
+private theorem openEscrowSum_after_wipeTrue (p primaryCid : Nat) (closeStatus : Bip9AuditStatus)
+    (hne : closeStatus ≠ Bip9AuditStatus.openChallenge) :
+    ∀ cs : List EscrowChallenge,
+      openEscrowSum (closeMatchingChallenges (shouldCloseOnTimeout p primaryCid true) closeStatus cs) =
+        openEscrowSumOtherProviders p cs ∧
+      openEscrowSumForProvider p
+        (closeMatchingChallenges (shouldCloseOnTimeout p primaryCid true) closeStatus cs) = 0
+  | [] => ⟨rfl, rfl⟩
+  | c :: rest => by
+      have ⟨ihAll, ihP⟩ := openEscrowSum_after_wipeTrue p primaryCid closeStatus hne rest
+      unfold closeMatchingChallenges at ihAll ihP ⊢
+      simp only [List.map_cons, openEscrowSum, openEscrowSumForProvider, openEscrowSumOtherProviders]
+      rw [ihAll, ihP]
+      dsimp only [shouldCloseOnTimeout]
+      by_cases hst : c.status = Bip9AuditStatus.openChallenge
+      · by_cases hp : c.providerPk = p
+        · simp [hst, hp, hne]
+        · simp [hst, hp]
+      · simp [hst]
+
+/-- Both BIP-9 timeout slash modes (`bit0 = false` 75% v1 AND `bit0 = true` 100% v2) strictly
+    conserve global supply across all 4 pools AND preserve the inductive escrow accounting invariant. -/
+theorem bip9_timeout_slash_v1_v2_conservation
+    (st : Bip9LedgerState) (primaryCid p bountyPk : Nat)
+    (hBondLeTot : st.bondOf p ≤ st.totalBondSupply)
+    (hEscLeTot : openEscrowSum st.challenges ≤ st.totalEscrowSupply) :
+    let st' := applyBip9TimeoutSlash st primaryCid p bountyPk
+    bip9TotalConservedSupply st' = bip9TotalConservedSupply st ∧
+    (st.totalEscrowSupply = openEscrowSum st.challenges →
+      st'.totalEscrowSupply = openEscrowSum st'.challenges) := by
+  dsimp only
+  cases hbit : st.bit0HardenedSlash100Active
+  · have hcons := slash_split_exact_conservation (st.bondOf p) 3 4 p bountyPk
+      (by decide : 0 < 4) (by decide : 3 ≤ 4)
+    have hle_esc := matchingEscrowSum_le_openEscrowSum p primaryCid
+      (st.bondOf p - slashFraction (st.bondOf p) 3 4 == 0) st.challenges
+    have hclose := openEscrowSum_closeMatching p primaryCid
+      (st.bondOf p - slashFraction (st.bondOf p) 3 4 == 0) Bip9AuditStatus.slashedTimeout75
+      (by decide) st.challenges
+    constructor
+    · unfold bip9TotalConservedSupply applyBip9TimeoutSlash
+      simp only [hbit, Bool.false_eq_true, ↓reduceIte]
+      have h1 := hcons.1
+      have hsum := hcons.2.2.1
+      omega
+    · intro heq
+      unfold applyBip9TimeoutSlash
+      simp only [hbit, Bool.false_eq_true, ↓reduceIte]
+      omega
+  · have hcons := slash_split_exact_conservation (st.bondOf p) 1 1 p bountyPk
+      (by decide : 0 < 1) (Nat.le_refl 1)
+    have hle_esc := matchingEscrowSum_le_openEscrowSum p primaryCid
+      (st.bondOf p - slashFraction (st.bondOf p) 1 1 == 0) st.challenges
+    have hclose := openEscrowSum_closeMatching p primaryCid
+      (st.bondOf p - slashFraction (st.bondOf p) 1 1 == 0) Bip9AuditStatus.slashedTimeout100
+      (by decide) st.challenges
+    constructor
+    · unfold bip9TotalConservedSupply applyBip9TimeoutSlash
+      simp only [hbit, ↓reduceIte]
+      have h1 := hcons.1
+      have hsum := hcons.2.2.1
+      omega
+    · intro heq
+      unfold applyBip9TimeoutSlash
+      simp only [hbit, ↓reduceIte]
+      omega
+
+/-- Theorem 19 (BIP-9 `BIT 0` 100% Timeout Slash + Sibling Challenger Escrow Auto-Refund
+    Exact Supply & Per-Account Balance Conservation — `f49bd42`, `src/ledger.glorious:7583-7745`):
+    Under active `BIT 0` (`hbit0 : st.bit0HardenedSlash100Active = true`), for ANY primary
+    challenge `primaryCid`, provider `p`, `bountyPk`, and arbitrary open & historical challenges
+    (including arbitrary open sibling challenges targeting `p` and challenges targeting other
+    providers `q ≠ p`), assuming ledger solvency (`st.bondOf p ≤ st.totalBondSupply` and
+    `openEscrowSum st.challenges ≤ st.totalEscrowSupply`), executing
+    `st' := applyBip9TimeoutSlash st primaryCid p bountyPk` guarantees:
+      (1) Exact `BIT 0` 100% timeout slash (`slashFraction avail 1 1 = avail`), `st'.bondOf p = 0`,
+          exact `bounty + burned = avail`, and zero active inference weight for `p`;
+      (2) Exact global supply conservation across ALL four pools
+          (`totalBondSupply + totalEscrowSupply + totalLiquidSupply + totalBurned`):
+            `bip9TotalConservedSupply st' = bip9TotalConservedSupply st`;
+      (3) Exact per-account liquid-balance refund accounting for EVERY account `ch : Nat`:
+            `st'.liquidOf ch = bip9LiqAfterBounty st p bountyPk avail ch +
+                               openEscrowSumForProviderAndChallenger p ch st.challenges`
+          (every primary & sibling challenger receives 100% of their open escrows targeting `p`,
+           and every bystander account with no open challenge targeting `p` and `ch ≠ bountyPk`
+           has `st'.liquidOf ch = st.liquidOf ch`!);
+      (4) Zero bricked sibling escrows:
+            - NO open challenge targeting `p` remains in `st'.challenges`;
+            - `openEscrowSumForProvider p st'.challenges = 0`;
+            - Every previously open challenge targeting `p` (primary + all siblings!) transitions
+              to `slashedTimeout100`;
+      (5) Non-interference: every challenge targeting any other provider `q ≠ p` and every
+          already-terminal challenge (`status ≠ openChallenge`) is preserved identically;
+      (6) Exact inductive escrow-accounting invariant:
+            `st.totalEscrowSupply = openEscrowSum st.challenges →
+             st'.totalEscrowSupply = openEscrowSum st'.challenges`;
+      (7) Already-slashed (`avail = 0`) / repeated-slash idempotent conservation AND contrast
+          with pre-BIP-9 v1 (`bit0 = false` → `3/4` = 75% slash, `slashedTimeout75`, conserving supply)! -/
+theorem bip9_hardened_slash_100_conservation
+    (st : Bip9LedgerState) (primaryCid p bountyPk h window kappa minProposerBond : Nat)
+    (hbit0 : st.bit0HardenedSlash100Active = true)
+    (hBondLeTot : st.bondOf p ≤ st.totalBondSupply)
+    (hEscLeTot : openEscrowSum st.challenges ≤ st.totalEscrowSupply) :
+    let st' := applyBip9TimeoutSlash st primaryCid p bountyPk
+    let avail := st.bondOf p
+    -- (1) Exact 100% bond slash, zero remaining bond, exact split, zero inference weight
+    (slashFraction avail 1 1 = avail ∧
+     st'.bondOf p = 0 ∧
+     slashBounty avail p bountyPk + slashBurned avail p bountyPk = avail ∧
+     providerInferenceWeight h window kappa minProposerBond (st'.bondOf p) p st'.sessions = 0) ∧
+    -- (2) Exact global supply conservation (bonds + escrows + liquid + burned)
+    (bip9TotalConservedSupply st' = bip9TotalConservedSupply st) ∧
+    -- (3) Exact per-account `liquidOf` refund accounting for every challenger & bystander
+    (∀ ch : Nat,
+      st'.liquidOf ch =
+        bip9LiqAfterBounty st p bountyPk avail ch +
+        openEscrowSumForProviderAndChallenger p ch st.challenges) ∧
+    -- (4) Zero bricked sibling escrows: all open challenges for `p` closed to `slashedTimeout100`
+    ((∀ c' ∈ st'.challenges, c'.providerPk = p → c'.status ≠ Bip9AuditStatus.openChallenge) ∧
+     openEscrowSumForProvider p st'.challenges = 0 ∧
+     (∀ c ∈ st.challenges, c.providerPk = p → c.status = Bip9AuditStatus.openChallenge →
+       { c with status := Bip9AuditStatus.slashedTimeout100 } ∈ st'.challenges)) ∧
+    -- (5) Non-interference with other providers & terminal challenges
+    ((∀ c ∈ st.challenges, c.providerPk ≠ p → c ∈ st'.challenges) ∧
+     (∀ c ∈ st.challenges, c.status ≠ Bip9AuditStatus.openChallenge → c ∈ st'.challenges) ∧
+     openEscrowSum st'.challenges = openEscrowSumOtherProviders p st.challenges) ∧
+    -- (6) Inductive escrow-accounting invariant preservation
+    (st.totalEscrowSupply = openEscrowSum st.challenges →
+      st'.totalEscrowSupply = openEscrowSum st'.challenges) ∧
+    -- (7) Repeated / zero-bond slash conservation + pre-BIP-9 v1 75% contrast
+    (bip9TotalConservedSupply (applyBip9TimeoutSlash st' primaryCid p bountyPk) =
+      bip9TotalConservedSupply st ∧
+     ∀ stV1 : Bip9LedgerState,
+      stV1.bit0HardenedSlash100Active = false →
+      stV1.bondOf p ≤ stV1.totalBondSupply →
+      openEscrowSum stV1.challenges ≤ stV1.totalEscrowSupply →
+      (applyBip9TimeoutSlash stV1 primaryCid p bountyPk).bondOf p =
+        stV1.bondOf p - (3 * stV1.bondOf p) / 4 ∧
+      bip9TotalConservedSupply (applyBip9TimeoutSlash stV1 primaryCid p bountyPk) =
+        bip9TotalConservedSupply stV1) := by
+  dsimp only
+  have hcons := slash_split_exact_conservation (st.bondOf p) 1 1 p bountyPk
+    (by decide : 0 < 1) (Nat.le_refl 1)
+  have h100 : slashFraction (st.bondOf p) 1 1 = st.bondOf p := slashFraction_one_one (st.bondOf p)
+  have hrem0 : (st.bondOf p - slashFraction (st.bondOf p) 1 1 == 0) = true := by
+    rw [h100, Nat.sub_self]; rfl
+  have hsplit_sum : slashBounty (st.bondOf p) p bountyPk + slashBurned (st.bondOf p) p bountyPk =
+      st.bondOf p := by
+    have h1 := hcons.2.2.1
+    rw [h100] at h1
+    exact h1
+  have hbond0 : (applyBip9TimeoutSlash st primaryCid p bountyPk).bondOf p = 0 := by
+    unfold applyBip9TimeoutSlash updateMap
+    simp only [hbit0, ↓reduceIte, h100, Nat.sub_self]
+  have hw0 : providerInferenceWeight h window kappa minProposerBond
+      ((applyBip9TimeoutSlash st primaryCid p bountyPk).bondOf p) p
+      (applyBip9TimeoutSlash st primaryCid p bountyPk).sessions = 0 := by
+    have hsess : (applyBip9TimeoutSlash st primaryCid p bountyPk).sessions =
+        zeroProviderSessions p st.sessions := rfl
+    rw [hsess]
+    unfold providerInferenceWeight
+    split
+    · rfl
+    · dsimp only
+      rw [zeroProviderSessions_zeroes_activeFlops]
+      simp
+  have ⟨hsupply, hesc_inv⟩ := bip9_timeout_slash_v1_v2_conservation st primaryCid p bountyPk hBondLeTot hEscLeTot
+  have hliq_exact : ∀ ch : Nat,
+      (applyBip9TimeoutSlash st primaryCid p bountyPk).liquidOf ch =
+        bip9LiqAfterBounty st p bountyPk (st.bondOf p) ch +
+        openEscrowSumForProviderAndChallenger p ch st.challenges := by
+    intro ch
+    unfold applyBip9TimeoutSlash
+    simp only [hbit0, ↓reduceIte, h100, Nat.sub_self, beq_self_eq_true]
+    rw [refundMatchingEscrowsToLiquid_apply, matchingEscrowSumForChallenger_wipeTrue_eq]
+  have hch_eq : (applyBip9TimeoutSlash st primaryCid p bountyPk).challenges =
+      closeMatchingChallenges (shouldCloseOnTimeout p primaryCid true)
+        Bip9AuditStatus.slashedTimeout100 st.challenges := by
+    unfold applyBip9TimeoutSlash
+    simp only [hbit0, ↓reduceIte, h100, Nat.sub_self, beq_self_eq_true]
+  have hclose_esc := openEscrowSum_after_wipeTrue p primaryCid Bip9AuditStatus.slashedTimeout100
+    (by decide : Bip9AuditStatus.slashedTimeout100 ≠ Bip9AuditStatus.openChallenge) st.challenges
+  have hno_open : ∀ c' ∈ (applyBip9TimeoutSlash st primaryCid p bountyPk).challenges,
+      c'.providerPk = p → c'.status ≠ Bip9AuditStatus.openChallenge := by
+    rw [hch_eq]
+    intro c' hc' hp'
+    unfold closeMatchingChallenges at hc'
+    rcases List.mem_map.mp hc' with ⟨c, _, rfl⟩
+    simp only [shouldCloseOnTimeout, Bool.true_or, Bool.and_true] at hp' ⊢
+    by_cases hst : c.status = Bip9AuditStatus.openChallenge
+    · by_cases hp : c.providerPk = p
+      · simp [hst, hp]
+      · simp [hst, hp] at hp'
+    · simp [hst]
+  have hclosed_mem : ∀ c ∈ st.challenges, c.providerPk = p → c.status = Bip9AuditStatus.openChallenge →
+      { c with status := Bip9AuditStatus.slashedTimeout100 } ∈
+        (applyBip9TimeoutSlash st primaryCid p bountyPk).challenges := by
+    rw [hch_eq]
+    intro c hc hp hopen
+    unfold closeMatchingChallenges
+    refine List.mem_map.mpr ⟨c, hc, ?_⟩
+    simp [shouldCloseOnTimeout, hp, hopen]
+  have hother_mem : ∀ c ∈ st.challenges, c.providerPk ≠ p →
+      c ∈ (applyBip9TimeoutSlash st primaryCid p bountyPk).challenges := by
+    rw [hch_eq]
+    intro c hc hne
+    unfold closeMatchingChallenges
+    refine List.mem_map.mpr ⟨c, hc, ?_⟩
+    have hbeq : (c.providerPk == p) = false := beq_false_of_ne hne
+    simp [shouldCloseOnTimeout, hbeq]
+  have hterm_mem : ∀ c ∈ st.challenges, c.status ≠ Bip9AuditStatus.openChallenge →
+      c ∈ (applyBip9TimeoutSlash st primaryCid p bountyPk).challenges := by
+    rw [hch_eq]
+    intro c hc hne
+    unfold closeMatchingChallenges
+    refine List.mem_map.mpr ⟨c, hc, ?_⟩
+    have hbeq : (c.status == Bip9AuditStatus.openChallenge) = false := beq_false_of_ne hne
+    simp [shouldCloseOnTimeout, hbeq]
+  have hrepeat : bip9TotalConservedSupply
+      (applyBip9TimeoutSlash (applyBip9TimeoutSlash st primaryCid p bountyPk) primaryCid p bountyPk) =
+      bip9TotalConservedSupply st := by
+    have hbond_le2 : (applyBip9TimeoutSlash st primaryCid p bountyPk).bondOf p ≤
+        (applyBip9TimeoutSlash st primaryCid p bountyPk).totalBondSupply := by
+      rw [hbond0]; exact Nat.zero_le _
+    have hesc_le2 : openEscrowSum (applyBip9TimeoutSlash st primaryCid p bountyPk).challenges ≤
+        (applyBip9TimeoutSlash st primaryCid p bountyPk).totalEscrowSupply := by
+      have h1 : (applyBip9TimeoutSlash st primaryCid p bountyPk).totalEscrowSupply =
+          st.totalEscrowSupply - openEscrowSumForProvider p st.challenges := by
+        unfold applyBip9TimeoutSlash
+        simp only [hbit0, ↓reduceIte, h100, Nat.sub_self, beq_self_eq_true, matchingEscrowSum_wipeTrue_eq]
+      rw [hch_eq, hclose_esc.1, h1]
+      have hsp := openEscrowSum_split p st.challenges
+      omega
+    have h2 := (bip9_timeout_slash_v1_v2_conservation
+      (applyBip9TimeoutSlash st primaryCid p bountyPk) primaryCid p bountyPk hbond_le2 hesc_le2).1
+    exact h2.trans hsupply
+  have hv1_contrast : ∀ stV1 : Bip9LedgerState,
+      stV1.bit0HardenedSlash100Active = false →
+      stV1.bondOf p ≤ stV1.totalBondSupply →
+      openEscrowSum stV1.challenges ≤ stV1.totalEscrowSupply →
+      (applyBip9TimeoutSlash stV1 primaryCid p bountyPk).bondOf p =
+        stV1.bondOf p - (3 * stV1.bondOf p) / 4 ∧
+      bip9TotalConservedSupply (applyBip9TimeoutSlash stV1 primaryCid p bountyPk) =
+        bip9TotalConservedSupply stV1 := by
+    intro stV1 hv1 hbl1 hel1
+    refine ⟨?_, (bip9_timeout_slash_v1_v2_conservation stV1 primaryCid p bountyPk hbl1 hel1).1⟩
+    unfold applyBip9TimeoutSlash updateMap
+    simp only [hv1, Bool.false_eq_true, ↓reduceIte, (slashFraction_three_four (stV1.bondOf p)).1]
+  refine ⟨⟨h100, hbond0, hsplit_sum, hw0⟩, hsupply, hliq_exact,
+    ⟨hno_open, ?_, hclosed_mem⟩,
+    ⟨hother_mem, hterm_mem, ?_⟩,
+    hesc_inv, ⟨hrepeat, hv1_contrast⟩⟩
+  · rw [hch_eq]; exact hclose_esc.2
+  · rw [hch_eq]; exact hclose_esc.1
 
 end SpotZK.ProtocolSafety
