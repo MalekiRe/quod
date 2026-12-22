@@ -39,30 +39,37 @@ use crate::audit_rules::{
 };
 use crate::bb31::{
     BB_P, BB_P_U64, bb_add, bb_from_i32, bb_to_i64_signed, blake3_u32_vec,
-    os_csprng_u64, os_csprng_seed256, Transcript31,
+    BB4, bb4_eq, os_csprng_u64, os_csprng_seed256, Transcript31,
 };
 use crate::transcript::{digest_eq};
 use crate::bb31_pcs::{BB4PcsGpuFuncs};
 use crate::pcs::{MIN_FRI_QUERIES, gpu_vram_used_mb};
 use crate::fast_matmul::{FastMatMulGpuFuncs};
-use crate::multidtype::{MultiDtypeGpuFuncs};
+use crate::multidtype::{MultiDtypeGpuFuncs, eval_public_w_fp8_mle_cpu};
+use crate::weight_pcs::{
+    WPCS_LAYER_NUM_ROOTS,
+    WeightPcsGpuFuncs, QwenWeightPcsRegistry, QwenLayerWeightPcsProof,
+    bf16_bytes_to_f32_vec, hash_layer_wpcs_17_roots, hash_qwen_layer_aux_weights,
+    prove_qwen_layer_weight_pcs_gpu, verify_qwen_layer_weight_pcs_cpu,
+    qwen_layer_weight_pcs_proof_bytes,
+};
 use crate::qwen_zk_links::{
     qzk_bb_from_i64, qzk_is_valid_pos_scale, qzk_derive_mask_bb, qzk_derive_fp8_mask_pair,
     qzk_commit_masked_vec_root, qzk_compute_fp8_matvec_bb,
     Fp8MatMulZkV6Proof, fp8_commit_y_v6_root,
-    fp8_matmul_zk_v6_prove_with_seeds, fp8_matmul_zk_v6_verify, fp8_matmul_zk_v6_proof_bytes,
+    fp8_matmul_zk_v6_prove_with_seeds, fp8_matmul_zk_v6_verify, fp8_matmul_zk_v6_verify_defer_w, fp8_matmul_zk_v6_proof_bytes,
     MaskedBlockSumV6Proof, prove_masked_block_sum_v6_gpu, verify_masked_block_sum_v6_cpu, masked_block_sum_v6_proof_bytes,
     MaskedSliceConcatV6Proof, prove_masked_slice_concat_v6_gpu, verify_masked_slice_concat_v6_cpu, masked_slice_concat_v6_proof_bytes,
     MaskedAffineScaleLinkProof, prove_masked_affine_scale_gpu, verify_masked_affine_scale_cpu, masked_affine_scale_proof_bytes,
     MaskedRmsNormQuantV6Proof, prove_masked_rmsnorm_v6_gpu, verify_masked_rmsnorm_v6_cpu, masked_rmsnorm_v6_proof_bytes,
     MaskedSwiGluQuantV6Proof, prove_masked_swiglu_v6_gpu, verify_masked_swiglu_v6_cpu, masked_swiglu_v6_proof_bytes,
     MaskedRopeGqaAttnV6Proof, prove_masked_rope_gqa_attn_v6_gpu, verify_masked_rope_gqa_attn_v6_cpu, masked_gqa_attn_v6_proof_bytes,
-    QwenOutputTokenProof, qwen_derive_output_chal_tokens,
-    prove_qwen_output_token_v6_gpu, verify_qwen_output_token_v6_cpu, qwen_output_token_proof_bytes,
+    QwenOutputTokenProof,
+    prove_qwen_output_token_v6_gpu, verify_qwen_output_token_v6_cpu, verify_qwen_output_token_v6_defer_w, qwen_output_token_proof_bytes,
 };
 use crate::safetensors::{
     QwenWeights, safetensors_copy_u8, safetensors_copy_u32,
-    safetensors_read_bf16_as_f32, safetensors_read_bf16_row_as_f32,
+    safetensors_read_bf16_as_f32,
 };
 use crate::qwen_engine::{
     QwenModelIdx, QwenSpotAuditTrace, QwenFullTrace,
@@ -674,6 +681,7 @@ pub struct QwenLayerProofBundle {
     pub state_proof_prev: Option<QwenStateMerkleProof>,
     pub state_proof_next: Option<QwenStateMerkleProof>,
     pub links: Option<QwenLayerLinksBundle>,
+    pub weight_pcs: Option<QwenLayerWeightPcsProof>,
     pub projs: Vec<QwenProjProofBundle>,
     pub proof_bundle_bytes: Vec<u8>,
     pub provider_proof_digest: [u8; 32],
@@ -903,6 +911,9 @@ pub struct ProjAuditRes {
     pub verified: Bool,
     pub y_total_bb: Vec<u32>,
     pub rho_y_total: Vec<u32>,
+    pub blk_r_rows: Vec<Vec<BB4>>,
+    pub blk_r_cols: Vec<Vec<BB4>>,
+    pub blk_evals: Vec<BB4>,
     pub proj_bundle: QwenProjProofBundle,
 }
 
@@ -939,6 +950,9 @@ fn audit_one_qwen_proj_v6(
     let mut rho_y_blks: Vec<Vec<u32>> = Vec::with_capacity(n_blocks);
     let mut y_blk_seeds: Vec<Digest256> = Vec::with_capacity(n_blocks);
     let mut y_blk_roots: Vec<Digest256> = Vec::with_capacity(n_blocks);
+    let mut blk_r_rows: Vec<Vec<BB4>> = Vec::with_capacity(n_blocks);
+    let mut blk_r_cols: Vec<Vec<BB4>> = Vec::with_capacity(n_blocks);
+    let mut blk_evals: Vec<BB4> = Vec::with_capacity(n_blocks);
     let mut y_total_i64 = Vec::filled(m_active, 0i64);
     let mut rho_y_total = Vec::filled(m_pad, 0u32);
     let mut prove_ns = 0i64;
@@ -989,10 +1003,22 @@ fn audit_one_qwen_proj_v6(
         let tv0 = monotonic();
         let mut tr_v = Transcript31::new(tag.as_str());
         bind_qwen_audit_context(&mut tr_v, audit_ctx, proj_id, b, &w_scale_dig, &bias_dig, x_scale_bits);
-        let ok = fp8_matmul_zk_v6_verify(
-            &w_blk, gpu_lut, &root_y_blk, packed_lut,
+        let ok = match(fp8_matmul_zk_v6_verify_defer_w(
+            &w_blk_dig, gpu_lut, &root_y_blk, packed_lut,
             m_active, k_blk, log_m, QWEN_FP8_LOG_K_BLOCK, q_queries, &proof, &mut tr_v
-        );
+        )) {
+            Some((rr, rc, fa)) =>
+                let w_pub = eval_public_w_fp8_mle_cpu(&w_blk, gpu_lut, &rr, &rc, m_active, k_blk);
+                Vec::push(&mut blk_r_rows, rr);
+                Vec::push(&mut blk_r_cols, rc);
+                Vec::push(&mut blk_evals, fa);
+                bb4_eq(w_pub, fa),
+            None =>
+                Vec::push(&mut blk_r_rows, Vec::new());
+                Vec::push(&mut blk_r_cols, Vec::new());
+                Vec::push(&mut blk_evals, crate::bb31::bb4_zero());
+                false,
+        };
         verify_ns = verify_ns + (monotonic() - tv0);
         if(not(ok)) { all_blk_ok = false };
 
@@ -1042,6 +1068,9 @@ fn audit_one_qwen_proj_v6(
         verified: all_blk_ok,
         y_total_bb: y_total_bb,
         rho_y_total: rho_y_total,
+        blk_r_rows: blk_r_rows,
+        blk_r_cols: blk_r_cols,
+        blk_evals: blk_evals,
         proj_bundle: QwenProjProofBundle {
             proj_id: proj_id,
             m_active: m_active,
@@ -1382,11 +1411,10 @@ pub fn verify_qwen_layer_proof_bundle_with_anchors(
         return(false, @verify_qwen_layer_proof_bundle_with_anchors)
     };
 
-    // Link 7: Layer-28 Final-Norm + REAL `lm_head.weight` Output-to-User-Token Binding!
+    // Link 7: Layer-28 Final-Norm + FULL-152,064-VOCAB `lm_head.weight` Output-to-User-Token Binding!
     let out_pos = lk.output_token_proof.out_pos;
     let tok_out = lk.output_token_proof.tok_out;
-    let tok_alt = lk.output_token_proof.tok_alt;
-    if((tok_out as usize) >= QWEN_VOCAB or { (tok_alt as usize) >= QWEN_VOCAB }) {
+    if((tok_out as usize) >= QWEN_VOCAB) {
         return(false, @verify_qwen_layer_proof_bundle_with_anchors)
     };
     match(expected_out_pos_opt) {
@@ -1407,15 +1435,11 @@ pub fn verify_qwen_layer_proof_bundle_with_anchors(
     };
     let fn_w = safetensors_read_bf16_as_f32(&w.tensors[idx.final_norm_w]);
     let lm_t = &w.tensors[idx.lm_head_w];
-    let lm_row_out = safetensors_read_bf16_row_as_f32(lm_t, (tok_out as usize) % QWEN_VOCAB, QWEN_HIDDEN);
-    let lm_row_alt = safetensors_read_bf16_row_as_f32(lm_t, (tok_alt as usize) % QWEN_VOCAB, QWEN_HIDDEN);
-    let chal_toks = qwen_derive_output_chal_tokens(&audit_ctx.audit_beacon, out_pos, tok_out, tok_alt);
-    let lm_rows_chal = load_qwen_lm_rows_f32(w, idx, &chal_toks);
     let mut tr_out = Transcript31::new("QUOD_OUT_TOK_V6");
     tr_out.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_out.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
     if(not(verify_qwen_output_token_v6_cpu(
-        out_pos, tok_out, &chal_toks, &lk.out_state_proof.leaf.root_h_out,
-        &fn_w, &lm_row_out, &lm_row_alt, &lm_rows_chal, require_argmax_beat_alt,
+        out_pos, tok_out, &lk.out_state_proof.leaf.root_h_out,
+        &fn_w, lm_t, require_argmax_beat_alt,
         bundle.q_queries, &lk.output_token_proof, &mut tr_out
     ))) {
         return(false, @verify_qwen_layer_proof_bundle_with_anchors)
@@ -1427,6 +1451,396 @@ pub fn verify_qwen_layer_proof_bundle_with_anchors(
     for(0..recomputed_bytes.len()) { i =>
         if(recomputed_bytes[i] != bundle.proof_bundle_bytes[i]) {
             return(false, @verify_qwen_layer_proof_bundle_with_anchors)
+        };
+    };
+    true
+}
+
+// ============================================================================
+// 3b. TRUE ZERO-WEIGHT-FILE LIGHTWEIGHT L1 VALIDATOR VERIFIER!
+//     Takes NO `&QwenWeights` and NO `&QwenModelIdx` and ZERO access to the
+//     8.7 GB Safetensors file — verifies 100% of ALL 7 projections (43 FP8 blocks)
+//     + ALL 7 masked arithmetic links + ALL 152,064 LM-Head rows using ONLY
+//     the ~1.88 KiB `QwenWeightPcsRegistry`!
+// ============================================================================
+
+fn qwen_proj_spec_lw(proj_id: usize) -> (usize, usize, usize, &str, usize) {
+    if(proj_id == 0)      { (QWEN_HIDDEN, QWEN_HIDDEN, 12, "q_proj   ", 0usize) }
+    else if(proj_id == 1) { (QWEN_KV_DIM, QWEN_HIDDEN, 9,  "k_proj   ", 4usize) }
+    else if(proj_id == 2) { (QWEN_KV_DIM, QWEN_HIDDEN, 9,  "v_proj   ", 8usize) }
+    else if(proj_id == 3) { (QWEN_HIDDEN, QWEN_HIDDEN, 12, "o_proj   ", 12usize) }
+    else if(proj_id == 4) { (QWEN_INTER,  QWEN_HIDDEN, 15, "gate_proj", 16usize) }
+    else if(proj_id == 5) { (QWEN_INTER,  QWEN_HIDDEN, 15, "up_proj  ", 20usize) }
+    else                  { (QWEN_HIDDEN, QWEN_INTER,  12, "down_proj", 24usize) }
+}
+
+fn compute_scale_and_bias_digests_lw(
+    aux: &crate::weight_pcs::QwenLayerAuxWeights,
+    proj_id: usize,
+) -> (Digest256, Digest256) {
+    if(proj_id == 0)      { (blake3(Vec::as_slice(&aux.q_s_bf16)),    blake3(Vec::as_slice(&aux.q_b_bf16))) }
+    else if(proj_id == 1) { (blake3(Vec::as_slice(&aux.k_s_bf16)),    blake3(Vec::as_slice(&aux.k_b_bf16))) }
+    else if(proj_id == 2) { (blake3(Vec::as_slice(&aux.v_s_bf16)),    blake3(Vec::as_slice(&aux.v_b_bf16))) }
+    else if(proj_id == 3) { (blake3(Vec::as_slice(&aux.o_s_bf16)),    zero_digest256()) }
+    else if(proj_id == 4) { (blake3(Vec::as_slice(&aux.gate_s_bf16)), zero_digest256()) }
+    else if(proj_id == 5) { (blake3(Vec::as_slice(&aux.up_s_bf16)),   zero_digest256()) }
+    else                  { (blake3(Vec::as_slice(&aux.down_s_bf16)), zero_digest256()) }
+}
+
+pub fn verify_qwen_layer_proof_bundle_lightweight(
+    weight_pcs_reg: &QwenWeightPcsRegistry,
+    audit_ctx: &QwenAuditContext,
+    bundle: &QwenLayerProofBundle,
+    require_all_7: Bool,
+    expected_embed_tree_root_opt: Option<&[u8; 32]>,
+    expected_out_pos_opt: Option<usize>,
+    expected_tok_out_opt: Option<u32>,
+    require_argmax_beat_alt: Bool,
+) -> Bool {
+    let z32 = bytes32_zero();
+    if(not(ct_eq_32(&weight_pcs_reg.model_id, &audit_ctx.model_id))
+        or { bundle.audit_layer != audit_ctx.audit_layer }
+        or { bundle.audit_pos != audit_ctx.audit_pos }
+        or { ct_eq_32(&audit_ctx.com_kv, &z32) }
+        or { bundle.audit_layer >= QWEN_LAYERS }
+        or { bundle.q_queries < MIN_FRI_QUERIES }
+        or { not(require_all_7) }
+        or { bundle.projs.len() != 7usize }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let wpcs_pf = match(&bundle.weight_pcs) {
+        Some(wp) => wp,
+        None => return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    // Fail-fast authentication of `layer_17_roots`, `aux_weights`, and `final_norm_w` BEFORE any parsing/crypto!
+    // Prevents remote verifier OOB-panic DoS on truncated/tampered `aux_weights` AND avoids wasting CPU on bad payloads!
+    if(bundle.audit_layer >= weight_pcs_reg.num_layers
+        or { bundle.audit_layer >= weight_pcs_reg.layer_wpcs_roots.len() }
+        or { bundle.audit_layer >= weight_pcs_reg.layer_aux_digests.len() }
+        or { wpcs_pf.layer != bundle.audit_layer }
+        or { wpcs_pf.aux_weights.layer != bundle.audit_layer }
+        or { wpcs_pf.aux_weights.w_blk_digests.len() != 43usize }
+        or { wpcs_pf.layer_17_roots.len() != WPCS_LAYER_NUM_ROOTS }
+        or { wpcs_pf.proj_openings.len() != WPCS_LAYER_NUM_ROOTS }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let comp_lroot_early = hash_layer_wpcs_17_roots(&wpcs_pf.layer_17_roots);
+    if(not(digest_eq(&comp_lroot_early, &weight_pcs_reg.layer_wpcs_roots[bundle.audit_layer]))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let comp_aux_early = hash_qwen_layer_aux_weights(&wpcs_pf.aux_weights);
+    if(not(digest_eq(&comp_aux_early, &weight_pcs_reg.layer_aux_digests[bundle.audit_layer]))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let comp_fn_early = blake3(Vec::as_slice(&wpcs_pf.aux_weights.final_norm_w_bf16));
+    if(not(digest_eq(&comp_fn_early, &weight_pcs_reg.final_norm_digest))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    // Explicit BF16 byte-length defense-in-depth checks
+    if(wpcs_pf.aux_weights.ln1_w_bf16.len() != QWEN_HIDDEN * 2usize
+        or { wpcs_pf.aux_weights.ln2_w_bf16.len() != QWEN_HIDDEN * 2usize }
+        or { wpcs_pf.aux_weights.q_s_bf16.len() != QWEN_HIDDEN * 2usize }
+        or { wpcs_pf.aux_weights.q_b_bf16.len() != QWEN_HIDDEN * 2usize }
+        or { wpcs_pf.aux_weights.k_s_bf16.len() != QWEN_KV_DIM * 2usize }
+        or { wpcs_pf.aux_weights.k_b_bf16.len() != QWEN_KV_DIM * 2usize }
+        or { wpcs_pf.aux_weights.v_s_bf16.len() != QWEN_KV_DIM * 2usize }
+        or { wpcs_pf.aux_weights.v_b_bf16.len() != QWEN_KV_DIM * 2usize }
+        or { wpcs_pf.aux_weights.o_s_bf16.len() != QWEN_HIDDEN * 2usize }
+        or { wpcs_pf.aux_weights.gate_s_bf16.len() != QWEN_INTER * 2usize }
+        or { wpcs_pf.aux_weights.up_s_bf16.len() != QWEN_INTER * 2usize }
+        or { wpcs_pf.aux_weights.down_s_bf16.len() != QWEN_HIDDEN * 2usize }
+        or { wpcs_pf.aux_weights.final_norm_w_bf16.len() != QWEN_HIDDEN * 2usize }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+
+    let (gpu_lut, packed_lut) = build_qwen_fp8_binius_luts();
+    let mut recomputed_bytes: Vec<u8> = Vec::new();
+    let mut proj_x_roots: Vec<Vec<Digest256>> = Vec::with_capacity(7);
+    let mut proj_y_roots: Vec<Digest256> = Vec::with_capacity(7);
+    let mut proj_x_scales: Vec<f32> = Vec::with_capacity(7);
+    let mut proj_r_rows: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(7);
+    let mut proj_r_cols: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(7);
+    let mut proj_evals: Vec<Vec<BB4>> = Vec::with_capacity(7);
+
+    // 1. Verify all 7 projections (43 FP8 blocks) deferring `W_blk(r_row, r_col)` to Weight PCS!
+    for(0..7usize) { pi =>
+        let pb = &bundle.projs[pi];
+        if(pb.proj_id != pi) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+        let (exp_m, exp_k, exp_log_m, name, blk_dig_off) = qwen_proj_spec_lw(pi);
+        if(pb.m_active != exp_m or { pb.k_active != exp_k } or { pb.log_m != exp_log_m }) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+        let exp_n_blocks = (exp_k + QWEN_FP8_K_BLOCK - 1usize) / QWEN_FP8_K_BLOCK;
+        if(pb.blocks.len() != exp_n_blocks) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+
+        let (w_scale_dig, bias_dig) = compute_scale_and_bias_digests_lw(&wpcs_pf.aux_weights, pi);
+        let tag = String::from("QUOD_QWEN25_7B_FP8_V6_") + name;
+        let mut blk_r1s: Vec<Digest256> = Vec::with_capacity(exp_n_blocks);
+        let mut blk_rys: Vec<Digest256> = Vec::with_capacity(exp_n_blocks);
+        let mut p_rrs: Vec<Vec<BB4>> = Vec::with_capacity(exp_n_blocks);
+        let mut p_rcs: Vec<Vec<BB4>> = Vec::with_capacity(exp_n_blocks);
+        let mut p_evs: Vec<BB4> = Vec::with_capacity(exp_n_blocks);
+
+        for(0..exp_n_blocks) { b =>
+            let blk = &pb.blocks[b];
+            let col_start = b * QWEN_FP8_K_BLOCK;
+            let rem = exp_k - col_start;
+            let exp_k_blk = if(rem > QWEN_FP8_K_BLOCK) { QWEN_FP8_K_BLOCK } else { rem };
+            if(blk.block_idx != b or { blk.k_blk != exp_k_blk } or { blk.k_blk > QWEN_FP8_K_BLOCK }) {
+                return(false, @verify_qwen_layer_proof_bundle_lightweight)
+            };
+            let w_blk_dig = &wpcs_pf.aux_weights.w_blk_digests[blk_dig_off + b];
+            let mut tr_v = Transcript31::new(tag.as_str());
+            bind_qwen_audit_context(&mut tr_v, audit_ctx, pb.proj_id, b, &w_scale_dig, &bias_dig, pb.x_scale_bits);
+            match(fp8_matmul_zk_v6_verify_defer_w(
+                w_blk_dig, &gpu_lut, &blk.proof.root_y, &packed_lut,
+                exp_m, exp_k_blk, exp_log_m, QWEN_FP8_LOG_K_BLOCK, bundle.q_queries, &blk.proof, &mut tr_v
+            )) {
+                Some((rr, rc, fa)) =>
+                    Vec::push(&mut p_rrs, rr);
+                    Vec::push(&mut p_rcs, rc);
+                    Vec::push(&mut p_evs, fa),
+                None => return(false, @verify_qwen_layer_proof_bundle_lightweight),
+            };
+            Vec::push(&mut blk_r1s, blk.proof.root_r1);
+            Vec::push(&mut blk_rys, blk.proof.root_y);
+            append_zk_v6_binding_bytes(&mut recomputed_bytes, pb.proj_id, b, pb.x_scale_bits, &blk.proof)
+        };
+
+        let mut tr_bsv = Transcript31::new((String::from("QUOD_MBS6_") + name).as_str());
+        bind_qwen_audit_context(&mut tr_bsv, audit_ctx, pb.proj_id, 9999, &w_scale_dig, &bias_dig, pb.x_scale_bits);
+        if(not(verify_masked_block_sum_v6_cpu(&blk_rys, &pb.root_y_total, exp_log_m, bundle.q_queries, &pb.block_sum_proof, &mut tr_bsv))) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+        let x_scale_f32 = f32_from_bits_sa(pb.x_scale_bits);
+        if(not(qzk_is_valid_pos_scale(x_scale_f32))) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+        Vec::push(&mut proj_x_roots, blk_r1s);
+        Vec::push(&mut proj_y_roots, pb.root_y_total);
+        Vec::push(&mut proj_x_scales, x_scale_f32);
+        Vec::push(&mut proj_r_rows, p_rrs);
+        Vec::push(&mut proj_r_cols, p_rcs);
+        Vec::push(&mut proj_evals, p_evs)
+    };
+
+    // 2. Verify SessionStateTree root & Merkle layer custody
+    let exp_ssr = compute_qwen_session_root(
+        QWEN_LAYERS, bundle.seq_len,
+        &bundle.state_tree_root, &bundle.embed_tree_root, &bundle.logit_tree_root,
+    );
+    if(not(ct_eq_32(&exp_ssr, &audit_ctx.com_kv))
+        or { not(ct_eq_32(&audit_ctx.com_kv, &audit_ctx.expected_r2_heads_root)) }
+        or { not(ct_eq_32(&audit_ctx.expected_r2_heads_root, &bundle.recomputed_r2_root)) }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    match(expected_embed_tree_root_opt) {
+        Some(exp_emb) => if(not(ct_eq_32(&bundle.embed_tree_root, exp_emb))) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };,
+        None => ()
+    };
+    let cur_mp = match(&bundle.state_proof_cur) { Some(mp) => mp, None => return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+    if(cur_mp.leaf.layer != audit_ctx.audit_layer or { cur_mp.leaf.pos != audit_ctx.audit_pos }
+        or { not(qwen_session_state_verify(&bundle.state_tree_root, QWEN_LAYERS, bundle.seq_len, cur_mp)) }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    if(audit_ctx.audit_layer > 0usize) {
+        let prev_mp = match(&bundle.state_proof_prev) { Some(mp) => mp, None => return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+        if(prev_mp.leaf.layer + 1usize != audit_ctx.audit_layer or { prev_mp.leaf.pos != audit_ctx.audit_pos }
+            or { not(qwen_session_state_verify(&bundle.state_tree_root, QWEN_LAYERS, bundle.seq_len, prev_mp)) }
+            or { not(digest_eq(&prev_mp.leaf.root_h_out, &cur_mp.leaf.root_h_in)) }) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+    };
+    if(audit_ctx.audit_layer + 1usize < QWEN_LAYERS) {
+        let next_mp = match(&bundle.state_proof_next) { Some(mp) => mp, None => return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+        if(next_mp.leaf.layer != audit_ctx.audit_layer + 1usize or { next_mp.leaf.pos != audit_ctx.audit_pos }
+            or { not(qwen_session_state_verify(&bundle.state_tree_root, QWEN_LAYERS, bundle.seq_len, next_mp)) }
+            or { not(digest_eq(&cur_mp.leaf.root_h_out, &next_mp.leaf.root_h_in)) }) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+    };
+
+    // 3. Enforce shared-input `root_r1` equality across (Q, K, V) and (Gate, Up)
+    let n_qkv = proj_x_roots[0].len();
+    if(proj_x_roots[1].len() != n_qkv or { proj_x_roots[2].len() != n_qkv }
+        or { bundle.projs[0].x_scale_bits != bundle.projs[1].x_scale_bits }
+        or { bundle.projs[0].x_scale_bits != bundle.projs[2].x_scale_bits }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    for(0..n_qkv) { b =>
+        if(not(digest_eq(&proj_x_roots[0][b], &proj_x_roots[1][b]))
+            or { not(digest_eq(&proj_x_roots[0][b], &proj_x_roots[2][b])) }) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+    };
+    let n_mlp = proj_x_roots[4].len();
+    if(proj_x_roots[5].len() != n_mlp or { bundle.projs[4].x_scale_bits != bundle.projs[5].x_scale_bits }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    for(0..n_mlp) { b =>
+        if(not(digest_eq(&proj_x_roots[4][b], &proj_x_roots[5][b]))) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+    };
+
+    // 4. Verify ALL 7 REAL MASKED ARITHMETIC LINKS using ONLY authenticated `aux_weights` (ZERO disk file!)
+    let lk = match(&bundle.links) { Some(l) => l, None => return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+    if(not(digest_eq(&lk.root_h_in, &cur_mp.leaf.root_h_in))
+        or { not(digest_eq(&lk.root_h_out, &cur_mp.leaf.root_h_out)) }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let pad_t = next_pow2_sa(if(bundle.seq_len == 0usize) { 1usize } else { bundle.seq_len });
+    if(audit_ctx.audit_layer == 0usize) {
+        match(&lk.embed_leaf_branch_opt) {
+            Some(ebr) =>
+                let elh = hash_qwen_anchor_leaf("QUOD-QWEN-EMB-V6", audit_ctx.audit_pos, &cur_mp.leaf.root_h_in);
+                if(not(verify_merkle_branch_sa(&bundle.embed_tree_root, &elh, audit_ctx.audit_pos, pad_t, ebr))) {
+                    return(false, @verify_qwen_layer_proof_bundle_lightweight)
+                };,
+            None => return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        }
+    };
+
+    let mut tr_sq = Transcript31::new("QUOD_SLICE_QKV_V6");
+    tr_sq.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_sq.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_slice_concat_v6_cpu(&lk.root_x_qkv_dec, &proj_x_roots[0], QWEN_LOG_HIDDEN, QWEN_FP8_LOG_K_BLOCK, bundle.q_queries, &lk.slice_qkv, &mut tr_sq))) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+    let mut tr_so = Transcript31::new("QUOD_SLICE_O_V6");
+    tr_so.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_so.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_slice_concat_v6_cpu(&lk.root_x_o_dec, &proj_x_roots[3], QWEN_LOG_HIDDEN, QWEN_FP8_LOG_K_BLOCK, bundle.q_queries, &lk.slice_o, &mut tr_so))) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+    let mut tr_sm = Transcript31::new("QUOD_SLICE_MLP_V6");
+    tr_sm.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_sm.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_slice_concat_v6_cpu(&lk.root_x_mlp_dec, &proj_x_roots[4], QWEN_LOG_HIDDEN, QWEN_FP8_LOG_K_BLOCK, bundle.q_queries, &lk.slice_mlp, &mut tr_sm))) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+    let mut tr_sd = Transcript31::new("QUOD_SLICE_DOWN_V6");
+    tr_sd.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_sd.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_slice_concat_v6_cpu(&lk.root_x_down_dec, &proj_x_roots[6], QWEN_LOG_INTER, QWEN_FP8_LOG_K_BLOCK, bundle.q_queries, &lk.slice_down, &mut tr_sd))) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+
+    let ln1_w = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.ln1_w_bf16);
+    let ln2_w = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.ln2_w_bf16);
+    let w_q_s = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.q_s_bf16);
+    let q_b   = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.q_b_bf16);
+    let w_k_s = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.k_s_bf16);
+    let k_b   = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.k_b_bf16);
+    let w_v_s = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.v_s_bf16);
+    let v_b   = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.v_b_bf16);
+    let w_o_s = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.o_s_bf16);
+    let w_g_s = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.gate_s_bf16);
+    let w_u_s = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.up_s_bf16);
+    let w_d_s = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.down_s_bf16);
+    let fn_w  = bf16_bytes_to_f32_vec(&wpcs_pf.aux_weights.final_norm_w_bf16);
+
+    let mut tr_rn1 = Transcript31::new("QUOD_RMS1_V6");
+    tr_rn1.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_rn1.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_rmsnorm_v6_cpu(&lk.root_h_in, &lk.root_x_qkv_dec, &ln1_w, 2.0f32 / proj_x_scales[0], true, QWEN_HIDDEN, QWEN_LOG_HIDDEN, bundle.q_queries, &lk.rms1_proof, &mut tr_rn1))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let n_ctx = audit_ctx.audit_pos + 1usize;
+    if(lk.causal_kv_proofs.len() != n_ctx) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+    let mut causal_k_roots: Vec<Digest256> = Vec::with_capacity(n_ctx);
+    let mut causal_v_roots: Vec<Digest256> = Vec::with_capacity(n_ctx);
+    for(0..n_ctx) { s =>
+        let mp_s = &lk.causal_kv_proofs[s];
+        if(mp_s.leaf.layer != audit_ctx.audit_layer or { mp_s.leaf.pos != s }
+            or { not(qwen_session_state_verify(&bundle.state_tree_root, QWEN_LAYERS, bundle.seq_len, mp_s)) }) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
+        };
+        Vec::push(&mut causal_k_roots, mp_s.leaf.root_k_rope);
+        Vec::push(&mut causal_v_roots, mp_s.leaf.root_v_real)
+    };
+    let (cos64, sin64) = compute_rope_pos_f32_sa(audit_ctx.audit_pos);
+    let mut tr_at = Transcript31::new("QUOD_ATTN_V6");
+    tr_at.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_at.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_rope_gqa_attn_v6_cpu(
+        audit_ctx.audit_pos,
+        &proj_y_roots[0], &w_q_s, &q_b,
+        &proj_y_roots[1], &w_k_s, &k_b,
+        &proj_y_roots[2], &w_v_s, &v_b,
+        proj_x_scales[0], &cos64, &sin64,
+        &causal_k_roots, &causal_v_roots,
+        &lk.root_x_o_dec, proj_x_scales[3],
+        bundle.q_queries, &lk.attn_proof, &mut tr_at
+    ))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let mut tr_r1 = Transcript31::new("QUOD_RES1_AFF_V6");
+    tr_r1.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_r1.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_affine_scale_cpu(
+        &proj_y_roots[3], Some(&lk.root_h_in), &lk.root_h_mid,
+        &w_o_s, None, proj_x_scales[3], 1024.0f32, QWEN_HIDDEN, QWEN_LOG_HIDDEN,
+        bundle.q_queries, &lk.res1_aff_proof, &mut tr_r1
+    ))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let mut tr_rn2 = Transcript31::new("QUOD_RMS2_V6");
+    tr_rn2.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_rn2.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_rmsnorm_v6_cpu(&lk.root_h_mid, &lk.root_x_mlp_dec, &ln2_w, 2.0f32 / proj_x_scales[4], true, QWEN_HIDDEN, QWEN_LOG_HIDDEN, bundle.q_queries, &lk.rms2_proof, &mut tr_rn2))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let mut tr_sw = Transcript31::new("QUOD_SWIGLU_V6");
+    tr_sw.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_sw.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_swiglu_v6_cpu(
+        &proj_y_roots[4], &proj_y_roots[5], &lk.root_x_down_dec,
+        &w_g_s, &w_u_s, proj_x_scales[4], proj_x_scales[6],
+        QWEN_INTER, QWEN_LOG_INTER, bundle.q_queries, &lk.swiglu_proof, &mut tr_sw
+    ))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let mut tr_r2 = Transcript31::new("QUOD_RES2_AFF_V6");
+    tr_r2.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_r2.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    if(not(verify_masked_affine_scale_cpu(
+        &proj_y_roots[6], Some(&lk.root_h_mid), &lk.root_h_out,
+        &w_d_s, None, proj_x_scales[6], 1024.0f32, QWEN_HIDDEN, QWEN_LOG_HIDDEN,
+        bundle.q_queries, &lk.res2_aff_proof, &mut tr_r2
+    ))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+
+    // Link 7 (FULL 152,064-ROW VOCAB, deferring `W_lm(r_row, r_col)` to Weight PCS!)
+    let out_pos = lk.output_token_proof.out_pos;
+    let tok_out = lk.output_token_proof.tok_out;
+    if((tok_out as usize) >= QWEN_VOCAB) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };
+    match(expected_out_pos_opt) {
+        Some(ep) => if(out_pos != ep) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };,
+        None => ()
+    };
+    match(expected_tok_out_opt) {
+        Some(et) => if(tok_out != et) { return(false, @verify_qwen_layer_proof_bundle_lightweight) };,
+        None => ()
+    };
+    if(lk.out_state_proof.leaf.layer != QWEN_LAYERS - 1usize or { lk.out_state_proof.leaf.pos != out_pos }
+        or { not(qwen_session_state_verify(&bundle.state_tree_root, QWEN_LAYERS, bundle.seq_len, &lk.out_state_proof)) }) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let llh = hash_qwen_anchor_leaf("QUOD-QWEN-LOGIT-V6", out_pos, &lk.out_state_proof.leaf.root_h_out);
+    if(not(verify_merkle_branch_sa(&bundle.logit_tree_root, &llh, out_pos, pad_t, &lk.out_logit_branch))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    let mut tr_out = Transcript31::new("QUOD_OUT_TOK_V6");
+    tr_out.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_out.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
+    let (lm_r_row, lm_r_col, lm_eval) = match(verify_qwen_output_token_v6_defer_w(
+        out_pos, tok_out, &lk.out_state_proof.leaf.root_h_out,
+        &fn_w, require_argmax_beat_alt, bundle.q_queries, &lk.output_token_proof, &mut tr_out
+    )) {
+        Some(t) => t,
+        None => return(false, @verify_qwen_layer_proof_bundle_lightweight),
+    };
+
+    // 5. Verify ALL 17 Layer FP8 Weight PCS Openings + Full 152,064x3584 LM-Head PCS Opening + Aux Weights
+    //    against the ~1.88 KiB `weight_pcs_reg` (ZERO 8.7 GB weight file!)!
+    if(not(verify_qwen_layer_weight_pcs_cpu(
+        weight_pcs_reg, bundle.audit_layer,
+        &proj_r_rows, &proj_r_cols, &proj_evals,
+        &lm_r_row, &lm_r_col, lm_eval,
+        bundle.q_queries, &audit_ctx.session_id, &audit_ctx.com_kv, wpcs_pf
+    ))) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+
+    if(recomputed_bytes.len() != bundle.proof_bundle_bytes.len()) {
+        return(false, @verify_qwen_layer_proof_bundle_lightweight)
+    };
+    for(0..recomputed_bytes.len()) { i =>
+        if(recomputed_bytes[i] != bundle.proof_bundle_bytes[i]) {
+            return(false, @verify_qwen_layer_proof_bundle_lightweight)
         };
     };
     true
@@ -1466,20 +1880,13 @@ pub struct LayerSpotAuditSummary {
     pub bundle: QwenLayerProofBundle,
 }
 
-fn load_qwen_lm_rows_f32(w: &QwenWeights, idx: &QwenModelIdx, toks: &Vec<u32>) -> Vec<Vec<f32>> {
-    let lm_t = &w.tensors[idx.lm_head_w];
-    let mut rows: Vec<Vec<f32>> = Vec::with_capacity(toks.len());
-    for(0..toks.len()) { k =>
-        Vec::push(&mut rows, safetensors_read_bf16_row_as_f32(lm_t, (toks[k] as usize) % QWEN_VOCAB, QWEN_HIDDEN))
-    };
-    rows
-}
-
 pub fn run_phase3_qwen_spot_zk_audit(
     ctx: &CudaCtx,
     pcs_funcs: &BB4PcsGpuFuncs,
     fm_funcs: &FastMatMulGpuFuncs,
     md_funcs: &MultiDtypeGpuFuncs,
+    wpcs_funcs: &WeightPcsGpuFuncs,
+    weight_pcs_reg_opt: Option<&QwenWeightPcsRegistry>,
     w: &QwenWeights,
     idx: &QwenModelIdx,
     full_trace: &QwenFullTrace,
@@ -1492,7 +1899,6 @@ pub fn run_phase3_qwen_spot_zk_audit(
     audit_ctx: &QwenAuditContext,
     out_tok_step_idx: usize,
     tok_out: u32,
-    tok_alt: u32,
     q_queries: usize,
 ) -> LayerSpotAuditSummary / {Console, Process, Clock} {
     let (gpu_lut, packed_lut) = build_qwen_fp8_binius_luts();
@@ -1534,6 +1940,9 @@ pub fn run_phase3_qwen_spot_zk_audit(
     let mut rs: Vec<ProjAuditRes> = Vec::with_capacity(7);
     Vec::push(&mut rs, r0); Vec::push(&mut rs, r1); Vec::push(&mut rs, r2);
     Vec::push(&mut rs, r3); Vec::push(&mut rs, r4); Vec::push(&mut rs, r5); Vec::push(&mut rs, r6);
+    let mut proj_r_rows: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(7);
+    let mut proj_r_cols: Vec<Vec<Vec<BB4>>> = Vec::with_capacity(7);
+    let mut proj_evals: Vec<Vec<BB4>> = Vec::with_capacity(7);
     for(0..7) { i =>
         tot_p = tot_p + rs[i].prove_ns;
         tot_v = tot_v + rs[i].verify_ns;
@@ -1541,6 +1950,9 @@ pub fn run_phase3_qwen_spot_zk_audit(
         tot_m = tot_m + rs[i].macs;
         if(rs[i].peak_vram_mb > peak_v) { peak_v = rs[i].peak_vram_mb };
         if(not(rs[i].verified)) { all_ok = false };
+        Vec::push(&mut proj_r_rows, rs[i].blk_r_rows.clone());
+        Vec::push(&mut proj_r_cols, rs[i].blk_r_cols.clone());
+        Vec::push(&mut proj_evals, rs[i].blk_evals.clone())
     };
     let mut projs_rev: Vec<QwenProjProofBundle> = Vec::with_capacity(7);
     while({ rs.len() > 0 }) { match(Vec::pop(&mut rs)) { Some(r) => Vec::push(&mut projs_rev, r.proj_bundle), None => () } };
@@ -1676,7 +2088,7 @@ pub fn run_phase3_qwen_spot_zk_audit(
         &w_d_s, None, trace.x_down_scale, 1024.0f32, QWEN_HIDDEN, QWEN_LOG_HIDDEN, q_queries, &mut tr_r2
     );
 
-    // Link 7: Layer-28 Final-Norm + REAL `lm_head.weight` Output-to-User-Token Binding!
+    // Link 7: Layer-28 Final-Norm + FULL-152,064-VOCAB `lm_head.weight` Output-to-User-Token Binding!
     let out_pos = if(out_tok_step_idx < full_trace.output_positions.len()
         and { full_trace.output_positions[out_tok_step_idx] < state_tree.num_positions }) {
         full_trace.output_positions[out_tok_step_idx]
@@ -1688,18 +2100,15 @@ pub fn run_phase3_qwen_spot_zk_audit(
     let rho_h_fin  = qzk_derive_mask_bb(&seed_h_fin, "QZK-VEC-RHO-V6:", 4096usize);
     let fn_w = safetensors_read_bf16_as_f32(&w.tensors[idx.final_norm_w]);
     let lm_t = &w.tensors[idx.lm_head_w];
-    let lm_row_out = safetensors_read_bf16_row_as_f32(lm_t, (tok_out as usize) % QWEN_VOCAB, QWEN_HIDDEN);
-    let lm_row_alt = safetensors_read_bf16_row_as_f32(lm_t, (tok_alt as usize) % QWEN_VOCAB, QWEN_HIDDEN);
-    let chal_toks = qwen_derive_output_chal_tokens(&audit_ctx.audit_beacon, out_pos, tok_out, tok_alt);
-    let lm_rows_chal = load_qwen_lm_rows_f32(w, idx, &chal_toks);
     let mut tr_out = Transcript31::new("QUOD_OUT_TOK_V6");
     tr_out.absorb_bytes32("ql_sid", &audit_ctx.session_id); tr_out.absorb_bytes32("ql_ckv", &audit_ctx.com_kv);
-    let out_tok_p = prove_qwen_output_token_v6_gpu(
-        ctx, pcs_funcs, fm_funcs,
-        out_pos, tok_out, tok_alt, &chal_toks,
+    let (out_tok_p, lm_r_row, lm_r_col) = prove_qwen_output_token_v6_gpu(
+        ctx, pcs_funcs, fm_funcs, wpcs_funcs,
+        out_pos, tok_out, true,
         &h_final_bb, &rho_h_fin, &seed_h_fin,
-        &fn_w, &lm_row_out, &lm_row_alt, &lm_rows_chal, q_queries, &mut tr_out
+        &fn_w, lm_t, q_queries, &mut tr_out
     );
+    let lm_eval_val = { let r = &out_tok_p; r.sc_lm.final_a };
     let out_state_mp = match(qwen_session_state_open(state_tree, QWEN_LAYERS - 1usize, out_pos)) {
         Some(mp) => mp,
         None => eprintln("[spot_audit] Missing (27, out_pos) leaf!"); exit(51i32)
@@ -1709,6 +2118,24 @@ pub fn run_phase3_qwen_spot_zk_audit(
         Some(open_merkle_branch_sa(&state_tree.embed_leaf_hashes, audit_ctx.audit_pos))
     } else { None };
 
+    // Optional Validator-Lightweight Weight PCS Opening Proof (17 layer PCS roots + full 152,064x3584 lm_head!)
+    let mut wpcs_prove_ns = 0i64;
+    let mut wpcs_bytes = 0usize;
+    let weight_pcs_opt = match(weight_pcs_reg_opt) {
+        Some(_) =>
+            let twp0 = monotonic();
+            let wp = prove_qwen_layer_weight_pcs_gpu(
+                ctx, pcs_funcs, wpcs_funcs, w, idx, audit_ctx.audit_layer,
+                &proj_r_rows, &proj_r_cols, &proj_evals,
+                &lm_r_row, &lm_r_col, lm_eval_val, q_queries,
+                &audit_ctx.session_id, &audit_ctx.com_kv
+            );
+            wpcs_prove_ns = monotonic() - twp0;
+            wpcs_bytes = qwen_layer_weight_pcs_proof_bytes(&wp);
+            Some(wp),
+        None => None,
+    };
+
     let link_prove_ns = monotonic() - tl0;
     tot_p = tot_p + link_prove_ns;
     tot_b = tot_b
@@ -1717,7 +2144,7 @@ pub fn run_phase3_qwen_spot_zk_audit(
         + masked_rmsnorm_v6_proof_bytes(&rms1_p) + masked_gqa_attn_v6_proof_bytes(&attn_p)
         + masked_affine_scale_proof_bytes(&res1_p) + masked_rmsnorm_v6_proof_bytes(&rms2_p)
         + masked_swiglu_v6_proof_bytes(&swiglu_p) + masked_affine_scale_proof_bytes(&res2_p)
-        + qwen_output_token_proof_bytes(&out_tok_p);
+        + qwen_output_token_proof_bytes(&out_tok_p) + wpcs_bytes;
 
     let links = QwenLayerLinksBundle {
         root_x_qkv_dec: sl_qkv.root_x_dec_full,
@@ -1758,6 +2185,7 @@ pub fn run_phase3_qwen_spot_zk_audit(
         state_proof_prev: mp_prev,
         state_proof_next: mp_next,
         links: Some(links),
+        weight_pcs: weight_pcs_opt,
         projs: ordered_projs,
         proof_bundle_bytes: bundle_bytes,
         provider_proof_digest: prov_dig,
@@ -1775,9 +2203,24 @@ pub fn run_phase3_qwen_spot_zk_audit(
     tot_v = tot_v + full_v_ns;
     if(not(full_verified)) { all_ok = false };
     println(("  [LINKS6]  Pre-Beacon (28x" + (state_tree.num_positions as i64)
-        + ") StateTree+KV+Embed+Logit + RMSNorm1/2 + RoPE+GQA(28Q/4KV) + O/Down-Res + SwiGLU(4096-LUT) + LM-Head | Prove="
-        + fmt_ms_sa(link_prove_ns).as_str() + " | Full CPU Verify=" + fmt_ms_sa(full_v_ns).as_str()
+        + ") StateTree+KV+Embed+Logit + RMSNorm1/2 + RoPE+GQA(28Q/4KV) + O/Down-Res + SwiGLU(4096-LUT) + FULL-152,064-Vocab LM-Head | Prove="
+        + fmt_ms_sa(link_prove_ns - wpcs_prove_ns).as_str() + " | Direct CPU Verify=" + fmt_ms_sa(full_v_ns).as_str()
         + " | " + (if(full_verified) { "VERIFIED (100% MASKED!)" } else { "FAILED!" })).as_str());
+
+    match(weight_pcs_reg_opt) {
+        Some(reg) =>
+            let tv_lw = monotonic();
+            let lw_ok = verify_qwen_layer_proof_bundle_lightweight(
+                reg, audit_ctx, &bundle, true,
+                Some(&state_tree.embed_tree_root), Some(out_pos), Some(tok_out), true
+            );
+            let lw_v_ns = monotonic() - tv_lw;
+            if(not(lw_ok)) { all_ok = false };
+            println(("  [WPCS-LW] ZERO-WEIGHT-FILE L1 Validator (ONLY 1.88 KiB Registry, NO 8.7 GB Model!) | Open="
+                + fmt_ms_sa(wpcs_prove_ns).as_str() + " (" + ((wpcs_bytes / 1024usize) as i64) + " KB) | Lightweight CPU Verify="
+                + fmt_ms_sa(lw_v_ns).as_str() + " | " + (if(lw_ok) { "VERIFIED 100%!" } else { "FAILED!" })).as_str()),
+        None => ()
+    };
 
     LayerSpotAuditSummary {
         all_verified: all_ok,
@@ -1884,7 +2327,7 @@ pub fn build_zero_activation_qwen_attack_bundle(
         audit_layer: audit_ctx.audit_layer, audit_pos: audit_ctx.audit_pos, seq_len: 0usize, q_queries: q_queries,
         state_tree_root: [0u8; 32], embed_tree_root: [0u8; 32], logit_tree_root: [0u8; 32],
         state_proof_cur: None, state_proof_prev: None, state_proof_next: None,
-        links: None, projs: projs,
+        links: None, weight_pcs: None, projs: projs,
         proof_bundle_bytes: atk_bytes, provider_proof_digest: atk_dig, recomputed_r2_root: [0u8; 32],
         r2_provider_sig: Vec::new(), r3_provider_sig: Vec::new(),
     })
@@ -2042,7 +2485,7 @@ pub fn run_phase4_provider_c_cheat_audit(
             audit_layer: audit_ctx_c.audit_layer, audit_pos: audit_ctx_c.audit_pos, seq_len: 0usize, q_queries: q_queries,
             state_tree_root: [0u8; 32], embed_tree_root: [0u8; 32], logit_tree_root: [0u8; 32],
             state_proof_cur: None, state_proof_prev: None, state_proof_next: None,
-            links: None, projs: forged_projs,
+            links: None, weight_pcs: None, projs: forged_projs,
             proof_bundle_bytes: forged_bytes, provider_proof_digest: forged_dig, recomputed_r2_root: [0u8; 32],
             r2_provider_sig: Vec::new(), r3_provider_sig: Vec::new(),
         },
