@@ -4056,15 +4056,16 @@ pub fn tx_meets_pause_fee_density(ledger: &Ledger, tx: &Transaction) -> Bool {
     tx_implied_fee_burn(ledger, tx) >= min_fee
 }
 
-// [R5-Attack-28 + R6-Attack-29] Only economically-bounded / verified proof-bearing SlashRecords
-// may count toward congestion timeout-pause bytes:
+// [R5-Attack-28 + R6-Attack-29 + R7-Attack-30] Static pause-byte eligibility for SlashRecords:
 //   - Non-gov fraud / equivocation SlashRecords: MUST carry `slash_amount >= MIN_PROPOSER_BOND`
 //     AND `slash_amount >= rec_bytes * MIN_PAUSE_FEE_ATTO_PER_BYTE` (blocks 7-atto disposable
 //     self-equivocation deadline-freeze!).
-//   - GovernanceOps: ONLY verified large ZK proof ops (`GOV_OP_FINALIZE_INFERENCE_WORK` and
-//     `GOV_OP_ANSWER_AUDIT_CHALLENGE`) count; zero-fee metadata ops, `GOV_OP_OPEN_AUDIT_CHALLENGE`,
-//     and small `GOV_OP_SUBMIT_INFERENCE_WORK` ops contribute 0 bytes (blocks 320x-discounted
-//     submit spam & zero-fee metadata freezes!).
+//   - GovernanceOps: ONLY `GOV_OP_FINALIZE_INFERENCE_WORK` (which ONLY applies when the ZK proof
+//     genuinely passes verification) is statically eligible; `GOV_OP_ANSWER_AUDIT_CHALLENGE` MUST
+//     be evaluated POST-APPLY via `slash_record_post_apply_pause_bytes` so failed garbage answers
+//     slashing `< MIN_PROPOSER_BOND` add 0 pause bytes!
+//   - Zero-fee metadata ops, `GOV_OP_OPEN_AUDIT_CHALLENGE`, and `GOV_OP_SUBMIT_INFERENCE_WORK`
+//     contribute 0 bytes.
 pub fn slash_record_counts_toward_pause_bytes(s: &SlashRecord) -> Bool {
     if(s.reason_code != SLASH_REASON_GOV_OP) {
         let rec_bytes = (117usize + Vec::len(&s.evidence_bytes)) as u128;
@@ -4075,12 +4076,119 @@ pub fn slash_record_counts_toward_pause_bytes(s: &SlashRecord) -> Bool {
         s.slash_amount >= MIN_PROPOSER_BOND and { s.slash_amount >= min_slash }
     } else {
         match(decode_governance_op(&s.evidence_bytes)) {
-            Some(op) =>
-                op.op_kind == GOV_OP_FINALIZE_INFERENCE_WORK
-                    or { op.op_kind == GOV_OP_ANSWER_AUDIT_CHALLENGE },
+            Some(op) => op.op_kind == GOV_OP_FINALIZE_INFERENCE_WORK,
             None => false
         }
     }
+}
+
+// [R7-Attack-30] Capture `(challenge_id, provider_pk, pre_bond)` before applying a
+// `GOV_OP_ANSWER_AUDIT_CHALLENGE` record so post-apply pause-byte accounting can inspect
+// the exact post-apply challenge status and actual slashed bond.
+pub fn gov_record_pre_apply_answer_snapshot(ledger: &Ledger, s: &SlashRecord) -> Option<([u8; 32], [u8; 32], u128)> {
+    if(s.reason_code != SLASH_REASON_GOV_OP) {
+        return(None, @gov_record_pre_apply_answer_snapshot)
+    };
+    match(decode_governance_op(&s.evidence_bytes)) {
+        Some(op) =>
+            if(op.op_kind == GOV_OP_ANSWER_AUDIT_CHALLENGE) {
+                let pre_b = ledger_total_slashable_bond(ledger, &op.signer_pk);
+                Some((op.workload_id, op.signer_pk, pre_b))
+            } else {
+                None
+            },
+        None => None
+    }
+}
+
+// [R7-Attack-30] Post-apply pause-byte accounting for SlashRecords & GovernanceOps:
+//   - Non-gov slashes: `slash_amount >= MIN_PROPOSER_BOND` AND `>= rec_bytes * MIN_PAUSE_FEE_ATTO_PER_BYTE`.
+//   - `GOV_OP_FINALIZE_INFERENCE_WORK`: `ledger_apply_gov_record` returns `true` ONLY when ZK passes.
+//   - `GOV_OP_ANSWER_AUDIT_CHALLENGE`: counts ONLY IF the challenge transitioned to `AUDIT_STATUS_PASSED`
+//     (genuinely verified ZK proof) OR transitioned to `AUDIT_STATUS_SLASHED_FRAUD_100` with
+//     `actual_slashed >= MIN_PROPOSER_BOND` AND `actual_slashed >= rec_bytes * MIN_PAUSE_FEE_ATTO_PER_BYTE`!
+//   - All other gov ops: 0 bytes.
+pub fn slash_record_post_apply_pause_bytes(
+    post_ledger: &Ledger,
+    s: &SlashRecord,
+    ans_snap: &Option<([u8; 32], [u8; 32], u128)>
+) -> usize {
+    let rec_bytes = 117usize + Vec::len(&s.evidence_bytes);
+    if(s.reason_code != SLASH_REASON_GOV_OP) {
+        if(slash_record_counts_toward_pause_bytes(s)) { rec_bytes } else { 0usize }
+    } else {
+        match(ans_snap) {
+            Some((cid, prov_pk, pre_bond)) =>
+                let mut c_status = 0u8;
+                let mut found = false;
+                for(0..Vec::len(&post_ledger.audit_challenges)) { ci =>
+                    if(ct_eq_32(&post_ledger.audit_challenges[ci].challenge_id, cid)) {
+                        c_status = post_ledger.audit_challenges[ci].status;
+                        found = true
+                    };
+                };
+                if(not(found)) {
+                    0usize
+                } else if(c_status == AUDIT_STATUS_PASSED) {
+                    rec_bytes
+                } else if(c_status == AUDIT_STATUS_SLASHED_FRAUD_100) {
+                    let post_bond = ledger_total_slashable_bond(post_ledger, prov_pk);
+                    let actual_slashed = if(*pre_bond >= post_bond) { *pre_bond - post_bond } else { 0u128 };
+                    let min_slash = match(checked_mul_u128(rec_bytes as u128, MIN_PAUSE_FEE_ATTO_PER_BYTE)) {
+                        Some(v) => v,
+                        None => u128_max()
+                    };
+                    if(actual_slashed >= MIN_PROPOSER_BOND and { actual_slashed >= min_slash }) {
+                        rec_bytes
+                    } else {
+                        0usize
+                    }
+                } else {
+                    0usize
+                },
+            None =>
+                if(slash_record_counts_toward_pause_bytes(s)) { rec_bytes } else { 0usize }
+        }
+    }
+}
+
+// [R7-Attack-30] Evict the oldest closed (`status != AUDIT_STATUS_OPEN`) challenge when
+// `audit_challenges` reaches `max_cap`, preventing 65,536 closed dummy entries from permanently
+// bricking `GOV_OP_OPEN_AUDIT_CHALLENGE`. Returns `false` ONLY if all `max_cap` entries are OPEN!
+pub fn ledger_recycle_closed_audit_challenge_if_full(ledger: &mut Ledger, max_cap: usize) -> Bool {
+    let n = Vec::len(&ledger.audit_challenges);
+    if(n < max_cap) {
+        return(true, @ledger_recycle_closed_audit_challenge_if_full)
+    };
+    let mut evict_idx_opt: Option<usize> = None;
+    for(0..n) { i =>
+        if(evict_idx_opt.is_none() and { ledger.audit_challenges[i].status != AUDIT_STATUS_OPEN }) {
+            evict_idx_opt = Some(i)
+        };
+    };
+    let evict_idx = match(evict_idx_opt) {
+        Some(idx) => idx,
+        None => return(false, @ledger_recycle_closed_audit_challenge_if_full)
+    };
+    let mut kept: Vec<OnChainAuditChallenge> = Vec::with_capacity(n - 1usize);
+    for(0..n) { i =>
+        if(i != evict_idx) {
+            let c = &ledger.audit_challenges[i];
+            Vec::push(&mut kept, OnChainAuditChallenge {
+                challenge_id: c.challenge_id,
+                provider_pk: c.provider_pk,
+                challenger_pk: c.challenger_pk,
+                model_id: c.model_id,
+                session_state_root: c.session_state_root,
+                audit_beacon: c.audit_beacon,
+                opened_height: c.opened_height,
+                deadline_height: c.deadline_height,
+                status: c.status,
+            })
+        };
+    };
+    ledger.audit_challenges = kept;
+    true
 }
 
 // Item 15 (Attack D) + QCOMP1 Block-Stuffing Guard + R4-Attack-24 Finalize Congestion Pause:
@@ -4320,9 +4428,7 @@ pub fn ledger_produce_block_with_version_bits(
 
     for(0..Vec::len(slashes)) { i =>
         let s = &slashes[i];
-        if(slash_record_counts_toward_pause_bytes(s)) {
-            charged_block_bytes = charged_block_bytes + 117usize + Vec::len(&s.evidence_bytes)
-        };
+        let ans_snap = gov_record_pre_apply_answer_snapshot(&scratch, s);
         if(s.reason_code == SLASH_REASON_GOV_OP) {
             if(not(ledger_apply_gov_record(&mut scratch, s, next_height))) {
                 return(None, @ledger_produce_block_with_version_bits)
@@ -4333,6 +4439,7 @@ pub fn ledger_produce_block_with_version_bits(
                 return(None, @ledger_produce_block_with_version_bits)
             };
         };
+        charged_block_bytes = charged_block_bytes + slash_record_post_apply_pause_bytes(&scratch, s, &ans_snap);
         Vec::push(&mut block_slashes, clone_slash_record(s))
     };
 
@@ -4541,9 +4648,7 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
     let n_sl = Vec::len(&blk.slashes);
     for(0..n_sl) { i =>
         let s = &blk.slashes[i];
-        if(slash_record_counts_toward_pause_bytes(s)) {
-            charged_block_bytes = charged_block_bytes + 117usize + Vec::len(&s.evidence_bytes)
-        };
+        let ans_snap = gov_record_pre_apply_answer_snapshot(&scratch, s);
         if(s.reason_code == SLASH_REASON_GOV_OP) {
             if(not(ledger_apply_gov_record(&mut scratch, s, expected_height))) {
                 return(false, @ledger_apply_block)
@@ -4554,6 +4659,7 @@ pub fn ledger_apply_block(ledger: &mut Ledger, blk: &Block) -> Bool {
                 return(false, @ledger_apply_block)
             };
         };
+        charged_block_bytes = charged_block_bytes + slash_record_post_apply_pause_bytes(&scratch, s, &ans_snap);
     };
 
     // Pause open challenge & finalize deadlines if paid block congestion left < reserved bytes free!
@@ -7505,6 +7611,15 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
             or { Vec::len(&op.fraud_proof_bytes) != SEAL_LAYERS * 32usize }) {
             return(false, @ledger_apply_gov_op)
         };
+        // [R7-Attack-30] Post-bootstrap (`block_height >= BOOTSTRAP_POR_BLOCKS`), require active
+        // proposer bond to register a PoR replica (preserving zero-capital PoR bootstrap below 10,080!).
+        if(block_height >= BOOTSTRAP_POR_BLOCKS) {
+            let eff_min = ledger_effective_min_bond(ledger);
+            let req_por_bond = if(eff_min > 0u128) { eff_min } else { MIN_PROPOSER_BOND };
+            if(ledger_active_bond(ledger, provider_pk) < req_por_bond) {
+                return(false, @ledger_apply_gov_op)
+            };
+        };
         match(ledger_find_por_model(ledger, model_id)) {
             None =>
                 if(op.cols_n >= (SECTOR_BYTES as u64) and { op.cols_n <= MAX_POR_MODEL_BYTES }) {
@@ -7536,7 +7651,12 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         let rid = compute_replica_id(&d_pk, &d_mid, shard_idx).bytes;
         for(0..Vec::len(&ledger.registered_por_replicas)) { i =>
             if(ct_eq_32(&ledger.registered_por_replicas[i].replica_id, &rid)) {
-                // [Astra #4] Compare ALL immutable fields (`replica_root` AND every `key_roots[k]`)!
+                // [R7-Attack-30] Reject duplicate replay of any replica ALREADY anchored in-block (`reg_height > 0`)!
+                // If `reg_height == 0` (local/genesis bootstrap entry not yet anchored in-block), verify ALL
+                // immutable fields (`replica_root` AND every `key_roots[k]`) and anchor `reg_height = block_height` once!
+                if(ledger.registered_por_replicas[i].reg_height > 0u64) {
+                    return(false, @ledger_apply_gov_op)
+                };
                 let ex = &ledger.registered_por_replicas[i];
                 let mut krs_match = Vec::len(&ex.key_roots) == Vec::len(&krs);
                 if(krs_match) {
@@ -7546,7 +7666,12 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
                         };
                     };
                 };
-                return(ct_eq_32(&ex.replica_root, replica_root) and { krs_match }, @ledger_apply_gov_op)
+                if(ct_eq_32(&ex.replica_root, replica_root) and { krs_match }) {
+                    ledger.registered_por_replicas[i].reg_height = block_height;
+                    return(true, @ledger_apply_gov_op)
+                } else {
+                    return(false, @ledger_apply_gov_op)
+                }
             };
         };
         if(Vec::len(&ledger.registered_por_replicas) >= MAX_ONCHAIN_REG_ENTRIES) {
@@ -7894,8 +8019,12 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
                 return(false, @ledger_apply_gov_op)
             };
         };
+        // [R7-Attack-30] Reject 1-atto / dust disposable bonds (`< MIN_PROPOSER_BOND / 4 = 6.25 QOD`)
+        // so attackers cannot open cheap disposable challenges to stuff blocks with 750 KiB garbage answers,
+        // while still allowing watchers to challenge a 25 QOD provider after one 75% timeout slash (6.25 QOD)!
         let target_bond = ledger_total_slashable_bond(ledger, provider_pk);
-        if(target_bond == 0u128) {
+        let min_challengeable_bond = MIN_PROPOSER_BOND / 4u128;
+        if(target_bond < min_challengeable_bond) {
             return(false, @ledger_apply_gov_op)
         };
         let cid = compute_audit_challenge_id_v2(provider_pk, session_state_root);
@@ -7907,7 +8036,10 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         let deadline = match(checked_add_u64(block_height, AUDIT_CHALLENGE_TIMEOUT_BLOCKS)) {
             Some(v) => v, None => return(false, @ledger_apply_gov_op)
         };
-        if(Vec::len(&ledger.audit_challenges) >= MAX_ONCHAIN_REG_ENTRIES) { return(false, @ledger_apply_gov_op) };
+        // [R7-Attack-30] Recycle oldest closed challenge when at cap; reject only if all 65,536 are OPEN!
+        if(not(ledger_recycle_closed_audit_challenge_if_full(ledger, MAX_ONCHAIN_REG_ENTRIES))) {
+            return(false, @ledger_apply_gov_op)
+        };
         let ch_bond = ledger_required_challenger_bond(ledger, provider_pk);
         if(not(ledger_lock_challenger_bond_escrow(ledger, challenger_pk, &cid, ch_bond, block_height))) {
             return(false, @ledger_apply_gov_op)
@@ -7938,6 +8070,7 @@ pub fn ledger_apply_gov_op(ledger: &mut Ledger, op: &GovernanceOp, block_height:
         let c_idx = match(c_idx_opt) { Some(i) => i, None => return(false, @ledger_apply_gov_op) };
         if(ledger.audit_challenges[c_idx].status != AUDIT_STATUS_OPEN
             or { not(ct_eq_32(&ledger.audit_challenges[c_idx].provider_pk, provider_pk)) }
+            or { block_height <= ledger.audit_challenges[c_idx].opened_height }
             or { block_height >= ledger.audit_challenges[c_idx].deadline_height }) {
             return(false, @ledger_apply_gov_op)
         };
