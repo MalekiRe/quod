@@ -114,7 +114,8 @@ rm -rf target/.glorious-cache/front && glorious-build build --release
 
 # Run core CPU-only security, crypto, API, model-registry & adversarial suites (zero GPU required)
 ./target/bin/quod-cpu kat-test          # 112/112 NIST/RFC/Wycheproof KATs, Argon2id v4, dudect
-./target/bin/quod-cpu attack-test       # 21/21 adversarial attacks blocked
+./target/bin/quod-cpu attack-test       # 29/29 adversarial attacks blocked (Attacks 1-13, 15-30)
+./target/bin/quod-cpu attack4-test      # 9/9 Round-4-7 red-team regression suite (Attacks 22-30)
 ./target/bin/quod-cpu cpu-verify-test   # Standalone CPU-only Spot-ZK verifier & exploit suite
 ./target/bin/quod-cpu openai-test       # 12/12 OpenAI /v1 parity, SSE & u128 escrow metering
 ./target/bin/quod-cpu model-reg-test    # 5/5 multi-model catalog, TP planner & 32K CoW KV suite
