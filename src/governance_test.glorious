@@ -12,6 +12,7 @@
 
 use std::fs::{create_dir_all, read, write_file_atomic, path_exists};
 use std::host::{println, eprintln, monotonic, exit, Console, Clock, Process, FileRead, FileWrite, FileChange, FileMetadata};
+use std::net::{Net};
 use std::intrinsics::{int_and, int_or, int_xor, int_shr};
 use std::vec::{Vec};
 
@@ -64,7 +65,10 @@ use ledger::{
     GOV_OP_OPEN_AUDIT_CHALLENGE, GOV_OP_ANSWER_AUDIT_CHALLENGE, GOV_OP_TIMEOUT_AUDIT_CHALLENGE,
     GOV_OP_REGISTER_VRF_KEY, GOV_OP_SLASH_UNFINALIZED_WORK, GOV_OP_REGISTER_MODEL_WEIGHT_PCS,
     MAINNET_AUDIT_CELLS_K, derive_k_audit_spots,
+    RECENT_BEACON_RING_CAP,
     ledger_register_approved_model, ledger_lookup_approved_model,
+    ledger_model_has_weight_pcs_registry, ledger_required_audit_reserved_bytes,
+    ledger_stamp_post_commit_beacons, ledger_is_recent_beacon,
     build_register_model_weight_pcs_gov_op, build_finalize_inference_work_cell_gov_op,
     CONSENSUS_KIND_INFERENCE_VRF, AUDIT_CHALLENGE_TIMEOUT_BLOCKS,
     AUDIT_STATUS_OPEN, AUDIT_STATUS_PASSED, AUDIT_STATUS_SLASHED_FRAUD_100,
@@ -109,7 +113,7 @@ use ledger::{
     ledger_archive_epoch_beacon, ledger_lookup_epoch_beacon, ledger_register_por_model, ledger_register_por_replica,
     ledger_find_por_model, ledger_find_por_replica, build_register_por_replica_gov_op,
     ledger_set_por_eligibility_target, por_eligibility_effective_target, estimate_tx_serialized_bytes,
-    block_header_hash, next_beacon_eta,
+    block_header_hash, next_beacon_eta, next_beacon_eta_v2,
     ledger_copy_registries, ledger_clone_state, ledger_find_onchain_workload_idx, ledger_active_onchain_workload_count,
     ledger_supports_circuit, ledger_add_versionbit_deployment, ledger_total_curator_bond_utxos_for_workload,
     ledger_apply_gov_op, verify_governance_op_sig, encode_governance_op, decode_governance_op,
@@ -167,6 +171,12 @@ use p2p::{
     QUODCOOK_ECHO, QUODCOOK_KEYBOUND_PACKET_BYTES,
     p2p_compute_cookie_key_tag, p2p_encode_cookie_pkt, p2p_encode_keybound_cookie_echo, p2p_decode_cookie_pkt_ext,
     p2p_x25519_public_32, p2p_derive_session_mac_key, p2p_check_and_update_replay_window,
+};
+use wallet_rpc::{
+    PendingClientInferReq,
+    can_queue_toy_prebeacon_work, daemon_may_submit_inference_work,
+    try_queue_local_inference_work, wallet_rpc_state_init, wallet_rpc_proposer_tick,
+    wallet_rpc_queue_gov_op,
 };
 
 fn g_seed32(tag: &str, ctr: u64) -> [u8; 32] {
@@ -3173,14 +3183,19 @@ pub fn run_governance_test() / {Console, Process, Clock, FileRead, FileWrite, Fi
 
     // 12m. [FP5-A] Final Audit A Regressions (C1 Beacon Proof Chaining, H1 Ephemeral X25519 + Replay Window,
     //      H2 Oversized Orphan Cap + Deep-Fork Cap, M5 Sparsity Epoch Pinning, M6 Self-Challenge Rejection):
-    //   (i) [FP5-A C1] Block beacon_eta hashes canonical consensus_proof_hash (NOT malleable header hash!)
+    //   (i) [FP5-A C1 + R4-Attack-22] Block beacon_eta hashes canonical consensus_proof_hash AND tx_root!
     let fp5_b1 = &por_chain.blocks[1];
     let fp5_b1_cph = fp5_b1.header.consensus_proof_hash;
+    let fp5_b1_txr = fp5_b1.header.tx_root;
     let fp5_b0_h = block_header_hash(&por_chain.blocks[0].header);
-    let fp5_exp_eta = next_beacon_eta(&fair_cfg.initial_beacon, 1u64, &fp5_b1_cph);
+    let fp5_exp_eta = next_beacon_eta_v2(&fair_cfg.initial_beacon, 1u64, &fp5_b1_cph, &fp5_b1_txr);
     let fp5_old_eta = next_beacon_eta(&fair_cfg.initial_beacon, 1u64, &fp5_b0_h);
-    check_gov(ct_eq_32(&fp5_b1.header.beacon_eta, &fp5_exp_eta) and { not(ct_eq_32(&fp5_b1.header.beacon_eta, &fp5_old_eta)) },
-        "Suite 12m [FP5-A C1]: next_beacon_eta chains strictly off canonical consensus_proof_hash!");
+    let fp5_alt_txr = g_seed32("fp5-alt-txroot", 1u64);
+    let fp5_diff_txr_eta = next_beacon_eta_v2(&fair_cfg.initial_beacon, 1u64, &fp5_b1_cph, &fp5_alt_txr);
+    check_gov(ct_eq_32(&fp5_b1.header.beacon_eta, &fp5_exp_eta)
+        and { not(ct_eq_32(&fp5_b1.header.beacon_eta, &fp5_old_eta)) }
+        and { not(ct_eq_32(&fp5_b1.header.beacon_eta, &fp5_diff_txr_eta)) },
+        "Suite 12m [FP5-A C1 + R4-Atk22]: next_beacon_eta_v2 chains strictly off canonical consensus_proof_hash AND tx_root!");
 
     //   (ii) [FP5-A H1] Ephemeral X25519 DH session key derivation & 64-packet sliding replay window
     let fp5_sk_a = g_seed32("fp5-x25519-a", 1u64);
@@ -4225,13 +4240,23 @@ fn run_suite_13_econ_slashing_bip9(synth_model: &Vec<u8>) / {Console, Process} {
     check_gov(not(ledger_utxo_is_spendable(&dl, &pa_bond_out, pa_bond_out.unlock_height + 10u64)),
         "Suite 13c: Provider bond FROZEN while unfinalized work session exists (even past unlock_height)!");
 
-    // Permissionless `GOV_OP_SLASH_UNFINALIZED_WORK`: rejected before +12, 100% slash + 10% bounty at +12!
+    // Permissionless `GOV_OP_SLASH_UNFINALIZED_WORK`:
+    //   - Rejected BEFORE independent proposer stamps `post_commit_beacon` (`beacon_ready == false`)!
+    //   - After independent proposer `w_ch` mines H_b = h_sub_unf + 1, rejected before H_b + 12,
+    //     100% slash + 10% bounty at H_b + 12!
     let sl_unf = build_slash_unfinalized_work_gov_op(&w_ch, NETWORK_DEVNET, &p_a.pk, &ssr_unf, &g_seed16("s13-slu", 1u64));
-    check_gov(not(ledger_apply_gov_op(&mut dl, &sl_unf, h_sub_unf + AUDIT_CHALLENGE_TIMEOUT_BLOCKS - 1u64)),
-        "Suite 13c: Premature GOV_OP_SLASH_UNFINALIZED_WORK before +12 blocks REJECTED!");
+    check_gov(not(ledger_apply_gov_op(&mut dl, &sl_unf, h_sub_unf + AUDIT_CHALLENGE_TIMEOUT_BLOCKS + 5u64)),
+        "Suite 13c: GOV_OP_SLASH_UNFINALIZED_WORK BEFORE post-commit beacon is stamped REJECTED!");
+    check_gov(mine_por_block_with_gov_test(&mut dl, &w_ch, &mtree, synth_model, &empty_spends, &empty_gov),
+        "Suite 13c: Independent proposer w_ch mined beacon block stamping post_commit_beacon");
+    let h_bcn_unf = dl.height;
+    check_gov(dl.work_sessions[0].beacon_ready and { dl.work_sessions[0].beacon_height == h_bcn_unf },
+        "Suite 13c: Independent block stamped beacon_ready==true and finalize_deadline");
+    check_gov(not(ledger_apply_gov_op(&mut dl, &sl_unf, h_bcn_unf + AUDIT_CHALLENGE_TIMEOUT_BLOCKS - 1u64)),
+        "Suite 13c: Premature GOV_OP_SLASH_UNFINALIZED_WORK before beacon_height + 12 REJECTED!");
     let w_bal_pre_unf = ledger_balance(&dl, &w_ch.pk).total;
-    check_gov(ledger_apply_gov_op(&mut dl, &sl_unf, h_sub_unf + AUDIT_CHALLENGE_TIMEOUT_BLOCKS),
-        "Suite 13c: Permissionless GOV_OP_SLASH_UNFINALIZED_WORK executed 100% slash at submitted_height + 12!");
+    check_gov(ledger_apply_gov_op(&mut dl, &sl_unf, h_bcn_unf + AUDIT_CHALLENGE_TIMEOUT_BLOCKS),
+        "Suite 13c: Permissionless GOV_OP_SLASH_UNFINALIZED_WORK executed 100% slash at beacon_height + 12!");
     check_gov(ledger_total_slashable_bond(&dl, &p_a.pk) == 0u128
         and { ledger_balance(&dl, &w_ch.pk).total == w_bal_pre_unf + (10u128 * ONE_QOD) },
         "Suite 13c: Unfinalized session slashed 100% of p_a bond + paid 10% (10 QOD) watcher bounty!");
@@ -4245,6 +4270,8 @@ fn run_suite_13_econ_slashing_bip9(synth_model: &Vec<u8>) / {Console, Process} {
         fresh_gflops: 2000u64, burn_amount: ONE_QOD, submitted_height: dl_cap.height,
         audited: true, audited_height: dl_cap.height,
         required_cells_k: 1u32, verified_cells_mask: 1u32, session_req_nullifier: z,
+        post_commit_beacon: dl_cap.beacon_eta, beacon_ready: true,
+        beacon_height: dl_cap.height, finalize_deadline: dl_cap.height + AUDIT_CHALLENGE_TIMEOUT_BLOCKS,
     });
     let w_pb_80 = ledger_provider_inference_weight(&dl_cap, &p_b.pk);
     check_gov(w_pb_80 == (100u128 * ONE_QOD) / 80u128,
@@ -4311,6 +4338,8 @@ fn run_suite_13_econ_slashing_bip9(synth_model: &Vec<u8>) / {Console, Process} {
             fresh_gflops: 100000u64, burn_amount: 100u128 * ONE_QOD, submitted_height: 1u64,
             audited: true, audited_height: 1u64,
             required_cells_k: 1u32, verified_cells_mask: 1u32, session_req_nullifier: z,
+            post_commit_beacon: mn_q.beacon_eta, beacon_ready: true,
+            beacon_height: 1u64, finalize_deadline: 13u64,
         });
         if(pi == 6u64) {
             check_gov(ledger_active_inference_provider_count(&mn_q) == 7usize
@@ -4787,31 +4816,39 @@ fn run_suite_14_qcomp1_and_multicell(synth_model: &Vec<u8>) / {Console, Process}
     check_gov(not(ledger_apply_gov_op(&mut dl, &op_alt, h_reg + 1u64)),
         "Suite 14b: Overwriting anchored WeightPcsRegistry REJECTED (immutable)!");
 
-    // 14c: Multi-cell k=4 `derive_k_audit_spots` distinctness + bitmask refusing premature finalization
+    // 14c: Multi-cell k=4 stratified distinct-layer `derive_k_audit_spots` + bitmask refusing premature finalization
     let eta_k = g_seed32("s14-k-beacon", 7u64);
     let cid_k = g_seed32("s14-k-cid", 9u64);
+    let spots1 = derive_k_audit_spots(&eta_k, &cid_k, 28usize, 64usize, 1u32);
+    let (l0_single, t0_single) = derive_audit_spot(&eta_k, &cid_k, 28usize, 64usize);
+    check_gov(Vec::len(&spots1) == 1usize and { spots1[0].0 == l0_single } and { spots1[0].1 == t0_single },
+        "Suite 14c: k=1 derive_k_audit_spots matches canonical derive_audit_spot bit-exact!");
     let spots = derive_k_audit_spots(&eta_k, &cid_k, 28usize, 64usize, MAINNET_AUDIT_CELLS_K);
     check_gov(Vec::len(&spots) == 4usize, "Suite 14c: derive_k_audit_spots returned exact k=4 cells");
-    let (l0_single, t0_single) = derive_audit_spot(&eta_k, &cid_k, 28usize, 64usize);
-    check_gov(spots[0].0 == l0_single and { spots[0].1 == t0_single },
-        "Suite 14c: Cell 0 matches canonical derive_audit_spot bit-exact!");
-    let mut all_distinct = true;
+    let mut all_distinct_layers = true;
+    let mut s14_q = [false, false, false, false];
     for(0..4usize) { i =>
+        let qi = spots[i].0 / 7usize;
+        if(qi < 4usize) { s14_q[qi] = true };
         for((i + 1usize)..4usize) { j =>
-            if(spots[i].0 == spots[j].0 and { spots[i].1 == spots[j].1 }) { all_distinct = false };
+            if(spots[i].0 == spots[j].0) { all_distinct_layers = false };
         };
     };
-    check_gov(all_distinct, "Suite 14c: All k=4 derived (layer, token_pos) audit cells are pairwise distinct!");
+    check_gov(all_distinct_layers and { s14_q[0] } and { s14_q[1] } and { s14_q[2] } and { s14_q[3] },
+        "Suite 14c: All k=4 stratified audit cells have strictly distinct layers covering all 4 quartiles [0..7), [7..14), [14..21), [21..28)!");
 
     // Verify partial k=4 work session (3/4 cells proven: mask=0b0111=7, audited=false) earns ZERO consensus weight
-    // AND persists bit-exact through `storage.glorious` QWP5 trailer!
+    // AND persists bit-exact through `storage.glorious` QWP5 + QPB6 trailers!
     let ssr_k4 = g_seed32("s14-k4-ssr", 1u64);
     let null_k4 = g_seed32("s14-k4-null", 1u64);
+    let pcb_k4 = g_seed32("s14-k4-pcb", 1u64);
     Vec::push(&mut dl.work_sessions, ledger::OnChainWorkSession {
         provider_pk: p_a.pk, model_id: mid, session_state_root: ssr_k4,
         fresh_gflops: 100u64, burn_amount: ONE_QOD, submitted_height: dl.height,
         audited: false, audited_height: 0u64,
         required_cells_k: 4u32, verified_cells_mask: 7u32, session_req_nullifier: null_k4,
+        post_commit_beacon: pcb_k4, beacon_ready: true,
+        beacon_height: dl.height + 1u64, finalize_deadline: dl.height + 25u64,
     });
     check_gov(ledger_provider_inference_weight(&dl, &p_a.pk) == 0u128,
         "Suite 14c: Partial k=4 session (3/4 cells verified, mask=0b0111) earns ZERO inference weight!");
@@ -4826,8 +4863,12 @@ fn run_suite_14_qcomp1_and_multicell(synth_model: &Vec<u8>) / {Console, Process}
         and { Vec::len(&dl_re.work_sessions) == 1usize }
         and { dl_re.work_sessions[0].required_cells_k == 4u32 }
         and { dl_re.work_sessions[0].verified_cells_mask == 7u32 }
-        and { ct_eq_32(&dl_re.work_sessions[0].session_req_nullifier, &null_k4) },
-        "Suite 14c: storage.glorious QWP5 trailer persisted & reloaded 1,896 B WeightPcsRegistry + k=4 session bitmask bit-exact!");
+        and { ct_eq_32(&dl_re.work_sessions[0].session_req_nullifier, &null_k4) }
+        and { ct_eq_32(&dl_re.work_sessions[0].post_commit_beacon, &pcb_k4) }
+        and { dl_re.work_sessions[0].beacon_ready }
+        and { dl_re.work_sessions[0].beacon_height == dl.height + 1u64 }
+        and { dl_re.work_sessions[0].finalize_deadline == dl.height + 25u64 },
+        "Suite 14c: storage.glorious QWP5+QPB6 trailers persisted & reloaded WeightPcsRegistry + k=4 bitmask + post_commit_beacon + finalize_deadline bit-exact!");
 
     // 14c-neg: Truncated "QWP5" trailer inside validly checksummed GSTA blob MUST be REJECTED!
     let mut trunc_10_inner: Vec<u8> = Vec::with_capacity(Vec::len(&blob_qwp5) - 42usize);
@@ -5054,6 +5095,10 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
     mint_locked_curator_bond(&mut l, &lazy, 100u128 * ONE_QOD, 1000000u64, &z, &sm);
     let mt = compute_model_root(&sm);
     let mid = mt.model_id.bytes;
+    // Register independent proposer `watcher`'s PoR replica so it can mine independent post-commit beacon blocks!
+    let sec0_w = extract_sector(&sm, 0u64);
+    let rep_w = seal_sector(&Digest { bytes: watcher.pk }, &mt.model_id, 0u64, &sec0_w);
+    reg_gov_por_on_ledger(&mut l, &watcher.pk, &mt, &rep_w);
 
     // Fund `lazy` with 10 QOD liquid UTXO from `honest`'s genesis allocation so both have liquid burn balance at live height!
     let h_utxos = ledger_utxos_for_owner(&l, &honest.pk);
@@ -5108,16 +5153,25 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
     let wh_before_fin = ledger_provider_inference_weight(&l, &honest.pk);
     let wl_before_fin = ledger_provider_inference_weight(&l, &lazy.pk);
 
-    // 10b: Attempting to finalize at SAME height H (`block_height == submitted_height`) MUST be REJECTED!
-    let eta_commit = ledger_beacon_at_height(&l, h_commit).unwrap();
+    // 10b: Attempting to finalize at SAME height H (or before independent beacon stamped!) MUST be REJECTED!
+    let eta_h_same = ledger_beacon_at_height(&l, h_commit).unwrap();
+    let (_, qaud_h_same) = prove_qaud_from_prebeacon_for_test(
+        &mt, &sm, &pre_h, &client.pk, &honest.pk, &req_bcn_h, &eta_h_same, &cli_sig_h
+    );
+    let fin_same_op = build_finalize_inference_work_gov_op(&honest, l.network_id, &mid, &ssr_h, qaud_h_same, &g_seed16("a10", 2u64));
+    let atk10_same_h_rej = not(ledger_apply_gov_op(&mut l, &fin_same_op, h_commit))
+        and { not(ledger_apply_gov_op(&mut l, &fin_same_op, h_commit + 1u64)) };
+
+    // Independent proposer `watcher` (!= honest && != lazy) mines block H+1 to stamp unpredictable post-commit beacon!
+    let bcn_mined = mine_por_block_with_gov_test(&mut l, &watcher, &mt, &sm, &empty_sp, &empty_gov);
+    let eta_commit = l.work_sessions[0].post_commit_beacon;
     let (_, qaud_h_post) = prove_qaud_from_prebeacon_for_test(
         &mt, &sm, &pre_h, &client.pk, &honest.pk, &req_bcn_h, &eta_commit, &cli_sig_h
     );
-    let fin_h_op = build_finalize_inference_work_gov_op(&honest, l.network_id, &mid, &ssr_h, qaud_h_post, &g_seed16("a10", 2u64));
-    let atk10_same_h_rej = not(ledger_apply_gov_op(&mut l, &fin_h_op, h_commit));
+    let fin_h_op = build_finalize_inference_work_gov_op(&honest, l.network_id, &mid, &ssr_h, qaud_h_post, &g_seed16("a10", 3u64));
 
-    // 10c: Honest Step 2 finalize in block H+1 using post-commit `eta_H` SUCCEEDS!
-    let fin_mined = mine_por_block_with_gov_test(&mut l, &honest, &mt, &sm, &empty_sp, &Vec::from_array([fin_h_op]));
+    // 10c: Honest Step 2 finalize in block H+2 using independent post-commit beacon SUCCEEDS!
+    let fin_mined = bcn_mined and { mine_por_block_with_gov_test(&mut l, &honest, &mt, &sm, &empty_sp, &Vec::from_array([fin_h_op])) };
     let h_aud = l.height;
     let wh = ledger_provider_inference_weight(&l, &honest.pk);
     let wl = ledger_provider_inference_weight(&l, &lazy.pk);
@@ -5141,8 +5195,9 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
     let mut ssr_rep = ssr_h;
     ssr_rep[0usize] = int_xor(ssr_rep[0usize], 0x01u8);
     let w_rep = build_submit_inference_work_gov_op(&honest, l11.network_id, &mid, &ssr_rep, 2u64, ONE_QOD / 100u128, &g_seed16("a11", 1u64));
-    let rep_mined = mine_por_block_with_gov_test(&mut l11, &honest, &mt, &sm, &empty_sp, &Vec::from_array([w_rep]));
-    let eta_rep = ledger_beacon_at_height(&l11, l11.height).unwrap();
+    let rep_mined = mine_por_block_with_gov_test(&mut l11, &honest, &mt, &sm, &empty_sp, &Vec::from_array([w_rep]))
+        and { mine_por_block_with_gov_test(&mut l11, &watcher, &mt, &sm, &empty_sp, &empty_gov) };
+    let eta_rep = l11.work_sessions[Vec::len(&l11.work_sessions) - 1usize].post_commit_beacon;
     let (_, qaud_rep) = prove_qaud_from_prebeacon_for_test(
         &mt, &sm, &pre_h_rep, &client.pk, &honest.pk, &req_bcn_h, &eta_rep, &cli_sig_h
     );
@@ -5196,8 +5251,9 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
     let pre_8a = build_prebeacon_for_test(&mt, &sm, &g_seed32("s8a", 1u64), "Self-served synthetic prompt");
     let ssr_8a = pre_8a.session_state_root;
     let c_8a = build_submit_inference_work_gov_op(&honest, l8a.network_id, &mid, &ssr_8a, 2u64, ONE_QOD / 100u128, &g_seed16("a8c", 1u64));
-    let m_8a = mine_por_block_with_gov_test(&mut l8a, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8a]));
-    let eta_8a = ledger_beacon_at_height(&l8a, l8a.height).unwrap();
+    let m_8a = mine_por_block_with_gov_test(&mut l8a, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8a]))
+        and { mine_por_block_with_gov_test(&mut l8a, &watcher, &mt, &sm, &empty_sp, &empty_gov) };
+    let eta_8a = l8a.work_sessions[Vec::len(&l8a.work_sessions) - 1usize].post_commit_beacon;
     let sig_8a = sign_inference_request_commit_v3(&honest, l8a.network_id, &honest.pk, &mid, &bcn_8a, 2u32, 2u32, &pre_8a.embed_tree_root, &g_seed16("a8s", 1u64));
     let (_, qaud_8a) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_8a, &honest.pk, &honest.pk, &bcn_8a, &eta_8a, &sig_8a);
     let op_8a = build_finalize_inference_work_gov_op(&honest, l8a.network_id, &mid, &ssr_8a, qaud_8a, &g_seed16("a8", 1u64));
@@ -5210,8 +5266,9 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
     let pre_8b = build_prebeacon_for_test(&mt, &sm, &g_seed32("s8b", 2u64), "Overclaimed GFLOP prompt");
     let ssr_8b = pre_8b.session_state_root;
     let c_8b = build_submit_inference_work_gov_op(&honest, l8b.network_id, &mid, &ssr_8b, 1000u64, ONE_QOD / 2u128, &g_seed16("a8c", 2u64));
-    let m_8b = mine_por_block_with_gov_test(&mut l8b, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8b]));
-    let eta_8b = ledger_beacon_at_height(&l8b, l8b.height).unwrap();
+    let m_8b = mine_por_block_with_gov_test(&mut l8b, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8b]))
+        and { mine_por_block_with_gov_test(&mut l8b, &watcher, &mt, &sm, &empty_sp, &empty_gov) };
+    let eta_8b = l8b.work_sessions[Vec::len(&l8b.work_sessions) - 1usize].post_commit_beacon;
     let sig_8b = sign_inference_request_commit_v3(&client, l8b.network_id, &honest.pk, &mid, &bcn_8b, 2u32, 2u32, &pre_8b.embed_tree_root, &g_seed16("a8s", 2u64));
     let (_, qaud_8b) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_8b, &client.pk, &honest.pk, &bcn_8b, &eta_8b, &sig_8b);
     let op_8b = build_finalize_inference_work_gov_op(&honest, l8b.network_id, &mid, &ssr_8b, qaud_8b.clone(), &g_seed16("a8", 2u64));
@@ -5221,8 +5278,9 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
     //   8c: Synthetic/swapped prompt (`embed_tree_root` tampered) & 8d: Legacy QAUD v2 payload (version = 2u8)
     let mut l8c = ledger_clone_state(&l);
     let c_8c = build_submit_inference_work_gov_op(&honest, l8c.network_id, &mid, &ssr_8b, 2u64, ONE_QOD / 100u128, &g_seed16("a8c", 3u64));
-    let m_8c = mine_por_block_with_gov_test(&mut l8c, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8c]));
-    let eta_8c = ledger_beacon_at_height(&l8c, l8c.height).unwrap();
+    let m_8c = mine_por_block_with_gov_test(&mut l8c, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8c]))
+        and { mine_por_block_with_gov_test(&mut l8c, &watcher, &mt, &sm, &empty_sp, &empty_gov) };
+    let eta_8c = l8c.work_sessions[Vec::len(&l8c.work_sessions) - 1usize].post_commit_beacon;
     let (_, qaud_8c_base) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_8b, &client.pk, &honest.pk, &bcn_8b, &eta_8c, &sig_8b);
     let mut qaud_8c = qaud_8c_base.clone();
     qaud_8c[85usize] = int_xor(qaud_8c[85usize], 0x55u8);
@@ -5240,8 +5298,9 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
     let pre_8e = build_prebeacon_for_test(&mt, &sm, &g_seed32("s8e", 5u64), "Stale beacon prompt");
     let ssr_8e = pre_8e.session_state_root;
     let c_8e = build_submit_inference_work_gov_op(&honest, l8e.network_id, &mid, &ssr_8e, 2u64, ONE_QOD / 100u128, &g_seed16("a8c", 5u64));
-    let m_8e = mine_por_block_with_gov_test(&mut l8e, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8e]));
-    let eta_8e = ledger_beacon_at_height(&l8e, l8e.height).unwrap();
+    let m_8e = mine_por_block_with_gov_test(&mut l8e, &honest, &mt, &sm, &empty_sp, &Vec::from_array([c_8e]))
+        and { mine_por_block_with_gov_test(&mut l8e, &watcher, &mt, &sm, &empty_sp, &empty_gov) };
+    let eta_8e = l8e.work_sessions[Vec::len(&l8e.work_sessions) - 1usize].post_commit_beacon;
     let sig_8e = sign_inference_request_commit_v3(&client, l8e.network_id, &honest.pk, &mid, &fake_bcn, 2u32, 2u32, &pre_8e.embed_tree_root, &g_seed16("a8s", 5u64));
     let (_, qaud_8e) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_8e, &client.pk, &honest.pk, &fake_bcn, &eta_8e, &sig_8e);
     let op_8e = build_finalize_inference_work_gov_op(&honest, l8e.network_id, &mid, &ssr_8e, qaud_8e, &g_seed16("a8", 5u64));
@@ -5515,4 +5574,592 @@ pub fn attack_onchain() -> Bool / {Console, Process} {
         and { atk15_blocked } and { atk16_blocked }
         and { atk17_blocked } and { atk18_blocked } and { atk19_blocked }
         and { atk20_blocked } and { atk21_blocked }
+}
+
+// ============================================================================
+// Round-4 Adversarial Red-Team Regression Suite (Attacks 22, 23, 24, 25, 26)
+//   - Attack 22: Proposer beacon grinding (`tx_root` mixed into `next_beacon_eta_v2`
+//                + strictly future-block, independent-proposer `post_commit_beacon`!)
+//   - Attack 23: Stratified distinct-layer `derive_k_audit_spots` (0 hits in 100k draws
+//                for partial-layer grinders with 1, 2, 7, or 21 of 28 layers!)
+//   - Attack 24: Congestion pause + block-space reservation for `GOV_OP_FINALIZE_INFERENCE_WORK`
+//                (12 full blocks extend `finalize_deadline`, zero slash, real block packer prioritizes FINALIZE!)
+//   - Attack 25: Delayed watcher challenge on old honest off-chain receipt (+2, +70, +1,600 blocks
+//                past 1,504-entry beacon ring -> AUDIT_STATUS_PASSED, bond 100% intact, zero false fraud slash!)
+//   - Attack 26: Mainnet daemon self-slash prevention (on-chain mainnet Weight-PCS requirement on
+//                `GOV_OP_SUBMIT_INFERENCE_WORK` + daemon toy-d=8 refusal guard!)
+// ============================================================================
+pub fn attack_round4() -> Bool / {Console, Process, Clock, Net, FileRead, FileWrite, FileChange, FileMetadata} {
+    let mut sm: Vec<u8> = Vec::with_capacity(SECTOR_BYTES);
+    for(0..SECTOR_BYTES) { i => Vec::push(&mut sm, ((i * 97 + 41) % 251) as u8) };
+    let mt = compute_model_root(&sm);
+    let mid = mt.model_id.bytes;
+    let z = bytes32_zero();
+    let empty_sp: Vec<Transaction> = Vec::new();
+    let empty_gov: Vec<GovernanceOp> = Vec::new();
+
+    let cheat   = g_slh_kp("r4-cheat", 1u64);
+    let honest  = g_slh_kp("r4-honest", 2u64);
+    let watcher = g_slh_kp("r4-watch", 3u64);
+    let client  = g_slh_kp("r4-client", 4u64);
+
+    let cfg = GenesisConfig {
+        network_id: NETWORK_DEVNET,
+        fair_launch: false,
+        founder_pk: cheat.pk,
+        founder_vest_days: 1u64,
+        founder_vest_interval_blocks: 0u64,
+        initial_beacon: g_seed32("r4-genesis-bcn", 0u64),
+    };
+    let mut base_l = ledger_from_genesis(&cfg);
+    mint_locked_curator_bond(&mut base_l, &cheat, 100u128 * ONE_QOD, 1000000u64, &z, &sm);
+    mint_locked_curator_bond(&mut base_l, &honest, 100u128 * ONE_QOD, 1000000u64, &z, &sm);
+    let sec0_w = extract_sector(&sm, 0u64);
+    let rep_w = seal_sector(&Digest { bytes: watcher.pk }, &mt.model_id, 0u64, &sec0_w);
+    reg_gov_por_on_ledger(&mut base_l, &watcher.pk, &mt, &rep_w);
+
+    // Fund `honest` and `watcher` with liquid QOD from `cheat`'s genesis allocation
+    let c_utxos = ledger_utxos_for_owner(&base_l, &cheat.pk);
+    let mut fund_in_opt: Option<UtxoEntry> = None;
+    for(0..Vec::len(&c_utxos)) { ui =>
+        if(not(c_utxos[ui].out.is_bond) and { c_utxos[ui].out.amount >= 50u128 * ONE_QOD } and { fund_in_opt.is_none() }) {
+            fund_in_opt = Some(UtxoEntry { txid: c_utxos[ui].txid, vout: c_utxos[ui].vout, out: TxOut {
+                amount: c_utxos[ui].out.amount, owner_pk: c_utxos[ui].out.owner_pk,
+                unlock_height: c_utxos[ui].out.unlock_height, is_bond: false, bond_workload_id: z,
+            } })
+        };
+    };
+    let fin = fund_in_opt.unwrap();
+    let mut f_tx = Transaction {
+        version: TX_VERSION, network_id: base_l.network_id, is_coinbase: false,
+        inputs: Vec::from_array([TxIn { prev_txid: fin.txid, prev_vout: fin.vout, sig: Vec::new() }]),
+        outputs: Vec::from_array([
+            TxOut { amount: 20u128 * ONE_QOD, owner_pk: honest.pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z },
+            TxOut { amount: 20u128 * ONE_QOD, owner_pk: watcher.pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z },
+            TxOut { amount: fin.out.amount - 40u128 * ONE_QOD, owner_pk: cheat.pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z },
+        ]),
+        burn: 0u128, nonce: 1u64,
+    };
+    sign_transaction_all_inputs(&mut f_tx, &cheat, &g_seed16("r4-fund", 1u64));
+    check_gov(mine_por_block_with_gov_test(&mut base_l, &cheat, &mt, &sm, &Vec::from_array([f_tx]), &empty_gov), "r4 fund");
+
+    // ========================================================================
+    // Attack 22: Proposer Beacon Grinding (`eta_H` Known Before Choosing Block H)
+    // ========================================================================
+    let mut l22 = ledger_clone_state(&base_l);
+    let req_bcn_22 = l22.beacon_eta;
+    let pre_22 = build_prebeacon_for_test(&mt, &sm, &g_seed32("r4-atk22-salt", 1u64), "Attack 22 proposer beacon grinding");
+    let ssr_22 = pre_22.session_state_root;
+    let sig_22 = sign_inference_request_commit_v3(
+        &client, l22.network_id, &cheat.pk, &mid, &req_bcn_22, 2u32, 2u32, &pre_22.embed_tree_root, &g_seed16("a22-cli", 1u64)
+    );
+    let sub_22 = build_submit_inference_work_gov_op(&cheat, l22.network_id, &mid, &ssr_22, 2u64, ONE_QOD / 100u128, &g_seed16("a22-sub", 1u64));
+    let sub_22_sig = sub_22.sig.clone();
+
+    // 22a: `cheat` dry-runs block H WITHOUT `[sub_22]` to predict `eta_H`, then mines real block H WITH `[sub_22]`!
+    let mut l22_dry = ledger_clone_state(&l22);
+    let dry_ok = mine_por_block_with_gov_test(&mut l22_dry, &cheat, &mt, &sm, &empty_sp, &empty_gov);
+    let eta_dry = l22_dry.beacon_eta;
+    let commit_22_ok = mine_por_block_with_gov_test(&mut l22, &cheat, &mt, &sm, &empty_sp, &Vec::from_array([sub_22]));
+    let eta_h = l22.beacon_eta;
+    let pred_ok = ct_eq_32(&eta_dry, &eta_h); // MUST BE FALSE!
+
+    // 22b: Right after block H, `ws.beacon_ready` MUST be `false`! Pre-ground proof against `eta_dry` or `eta_h` REJECTED!
+    let not_ready_at_h = Vec::len(&l22.work_sessions) == 1usize and { not(l22.work_sessions[0].beacon_ready) };
+    let (_, qaud_dry) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_22, &client.pk, &cheat.pk, &req_bcn_22, &eta_dry, &sig_22);
+    let (_, qaud_eh)  = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_22, &client.pk, &cheat.pk, &req_bcn_22, &eta_h, &sig_22);
+    let fin_dry = build_finalize_inference_work_gov_op(&cheat, l22.network_id, &mid, &ssr_22, qaud_dry.clone(), &g_seed16("a22-fd", 1u64));
+    let fin_eh  = build_finalize_inference_work_gov_op(&cheat, l22.network_id, &mid, &ssr_22, qaud_eh.clone(), &g_seed16("a22-fh", 1u64));
+    let h22_next = l22.height + 1u64;
+    let rej_pre_beacon = not(ledger_apply_gov_op(&mut l22, &fin_dry, h22_next))
+        and { not(ledger_apply_gov_op(&mut l22, &fin_eh, h22_next)) };
+
+    // 22c: `cheat` mines block H+1 ITSELF (`proposer_pk == cheat.pk == ws.provider_pk`) -> MUST NOT stamp `post_commit_beacon`!
+    let self_mined_h1 = mine_por_block_with_gov_test(&mut l22, &cheat, &mt, &sm, &empty_sp, &empty_gov);
+    let eta_h1_self = l22.beacon_eta;
+    let still_not_ready_after_self = not(l22.work_sessions[0].beacon_ready);
+    let (_, qaud_self_h1) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_22, &client.pk, &cheat.pk, &req_bcn_22, &eta_h1_self, &sig_22);
+    let fin_self_h1 = build_finalize_inference_work_gov_op(&cheat, l22.network_id, &mid, &ssr_22, qaud_self_h1.clone(), &g_seed16("a22-fs", 1u64));
+    let h22_after_self = l22.height + 1u64;
+    let rej_self_stamp = not(ledger_apply_gov_op(&mut l22, &fin_self_h1, h22_after_self));
+
+    // 22d: Independent proposer `watcher` (`watcher.pk != cheat.pk`) mines block H+2 -> stamps unpredictable `post_commit_beacon`!
+    let indep_mined_h2 = mine_por_block_with_gov_test(&mut l22, &watcher, &mt, &sm, &empty_sp, &empty_gov);
+    let eta_indep = l22.beacon_eta;
+    let stamped_by_indep = l22.work_sessions[0].beacon_ready
+        and { l22.work_sessions[0].beacon_height == l22.height }
+        and { ct_eq_32(&l22.work_sessions[0].post_commit_beacon, &eta_indep) };
+
+    // 22e: Pre-ground proofs against `eta_dry`, `eta_h`, or `eta_h1_self` ALL REJECTED against independent `eta_indep`,
+    //      and submitting a pre-ground proof to `GOV_OP_ANSWER_AUDIT_CHALLENGE` triggers 100% bond slash!
+    let h22_after_indep = l22.height + 1u64;
+    let rej_stale_proofs = not(ledger_apply_gov_op(&mut l22, &fin_dry, h22_after_indep))
+        and { not(ledger_apply_gov_op(&mut l22, &fin_eh, h22_after_indep)) }
+        and { not(ledger_apply_gov_op(&mut l22, &fin_self_h1, h22_after_indep)) };
+    let mut l22_sl = ledger_clone_state(&l22);
+    let cid_22 = compute_audit_challenge_id_v2(&cheat.pk, &ssr_22);
+    let open_22 = build_open_audit_challenge_gov_op(&watcher, l22_sl.network_id, &cheat.pk, &mid, &ssr_22, &sub_22_sig, &g_seed16("a22-oc", 1u64));
+    let opened_22 = ledger_apply_gov_op(&mut l22_sl, &open_22, h22_after_indep);
+    // `cheat` answers watcher's fresh challenge with its pre-ground `qaud_dry` (wrong beacon!) -> 100% SLASH!
+    let bad_ans_22 = build_canonical_answer_audit_challenge_gov_op(&cheat, l22_sl.network_id, &cid_22, &g_seed32("a22-ry", 1u64), qaud_dry, &g_seed16("a22-ba", 1u64));
+    let slashed_22 = opened_22
+        and { ledger_apply_gov_op(&mut l22_sl, &bad_ans_22, h22_after_indep + 1u64) }
+        and { ledger_total_slashable_bond(&l22_sl, &cheat.pk) == 0u128 };
+
+    // 22f: Honest proof computed against the independent `eta_indep` finalizes cleanly in block H+3!
+    let (_, qaud_indep) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_22, &client.pk, &cheat.pk, &req_bcn_22, &eta_indep, &sig_22);
+    let fin_indep = build_finalize_inference_work_gov_op(&cheat, l22.network_id, &mid, &ssr_22, qaud_indep, &g_seed16("a22-ok", 1u64));
+    let fin_indep_ok = mine_por_block_with_gov_test(&mut l22, &cheat, &mt, &sm, &empty_sp, &Vec::from_array([fin_indep]))
+        and { l22.work_sessions[0].audited }
+        and { ledger_provider_inference_weight(&l22, &cheat.pk) == 2u128 * ONCHAIN_KAPPA_ATTO_PER_GFLOP };
+
+    let atk22_blocked = dry_ok and { commit_22_ok } and { not(pred_ok) }
+        and { not_ready_at_h } and { rej_pre_beacon }
+        and { self_mined_h1 } and { still_not_ready_after_self } and { rej_self_stamp }
+        and { indep_mined_h2 } and { stamped_by_indep }
+        and { rej_stale_proofs } and { slashed_22 } and { fin_indep_ok };
+    println(if(atk22_blocked) { "[attack 22 blocked] proposer beacon grinding impossible: tx_root mixed into beacon + self-proposer cannot stamp post_commit_beacon (independent proposer required)" } else { "[ATTACK 22 SUCCEEDS] proposer predicted or self-stamped post_commit_beacon" });
+
+    // ========================================================================
+    // Attack 23: Stratified Distinct-Layer `derive_k_audit_spots` (100,000 draws)
+    // ========================================================================
+    let mut hits_1l = 0u64;
+    let mut hits_2l = 0u64;
+    let mut hits_7l = 0u64;
+    let mut hits_21l = 0u64;
+    let mut all_strat_ok = true;
+    let eta23 = g_seed32("r4-atk23-eta", 1u64);
+    for(0u64..100000u64) { it =>
+        let cid_it = g_seed32("r4-atk23-cid", it);
+        let sp = derive_k_audit_spots(&eta23, &cid_it, 28usize, 64usize, MAINNET_AUDIT_CELLS_K);
+        if(Vec::len(&sp) != 4usize) { all_strat_ok = false };
+        let mut q0 = false; let mut q1 = false; let mut q2 = false; let mut q3 = false;
+        let mut max_l = 0usize;
+        for(0usize..4usize) { si =>
+            let ly = sp[si].0;
+            if(ly > max_l) { max_l = ly };
+            if(ly < 7usize) { q0 = true }
+            else if(ly < 14usize) { q1 = true }
+            else if(ly < 21usize) { q2 = true }
+            else if(ly < 28usize) { q3 = true }
+            else { all_strat_ok = false };
+            for((si + 1usize)..4usize) { sj =>
+                if(sp[si].0 == sp[sj].0) { all_strat_ok = false };
+            };
+        };
+        if(not(q0) or { not(q1) } or { not(q2) } or { not(q3) }) { all_strat_ok = false };
+        if(max_l < 1usize) { hits_1l = hits_1l + 1u64 };
+        if(max_l < 2usize) { hits_2l = hits_2l + 1u64 };
+        if(max_l < 7usize) { hits_7l = hits_7l + 1u64 };
+        if(max_l < 21usize) { hits_21l = hits_21l + 1u64 };
+    };
+    // Also verify small-model `nl=2 < k=4` covers both layers evenly with 4 distinct `(layer, pos)` pairs
+    let sp_small = derive_k_audit_spots(&eta23, &g_seed32("r4-atk23-sm", 1u64), 2usize, 8usize, 4u32);
+    let mut c_l0 = 0usize;
+    let mut c_l1 = 0usize;
+    let mut sm_distinct = Vec::len(&sp_small) == 4usize;
+    for(0usize..4usize) { si =>
+        if(sp_small[si].0 == 0usize) { c_l0 = c_l0 + 1usize }
+        else if(sp_small[si].0 == 1usize) { c_l1 = c_l1 + 1usize }
+        else { sm_distinct = false };
+        for((si + 1usize)..4usize) { sj =>
+            if(sp_small[si].0 == sp_small[sj].0 and { sp_small[si].1 == sp_small[sj].1 }) { sm_distinct = false };
+        };
+    };
+    let atk23_blocked = all_strat_ok and { hits_1l == 0u64 } and { hits_2l == 0u64 }
+        and { hits_7l == 0u64 } and { hits_21l == 0u64 }
+        and { sm_distinct } and { c_l0 == 2usize } and { c_l1 == 2usize };
+    println(if(atk23_blocked) { "[attack 23 blocked] stratified distinct-layer derive_k_audit_spots: 0/100,000 hits for 1, 2, 7, or 21 of 28 layers (all 4 quartiles covered every draw)" } else { "[ATTACK 23 SUCCEEDS] partial-layer grinder landed all k=4 cells in subset of layers" });
+
+    // ========================================================================
+    // Attack 24: Congestion Pause & Block-Space Reservation for FINALIZE
+    // ========================================================================
+    let mut l24 = ledger_clone_state(&base_l);
+    let req_bcn_24 = l24.beacon_eta;
+    let pre_24 = build_prebeacon_for_test(&mt, &sm, &g_seed32("r4-atk24-salt", 1u64), "Attack 24 honest session under congestion");
+    let ssr_24 = pre_24.session_state_root;
+    let sig_24 = sign_inference_request_commit_v3(
+        &client, l24.network_id, &honest.pk, &mid, &req_bcn_24, 2u32, 2u32, &pre_24.embed_tree_root, &g_seed16("a24-cli", 1u64)
+    );
+    let sub_24 = build_submit_inference_work_gov_op(&honest, l24.network_id, &mid, &ssr_24, 2u64, ONE_QOD / 100u128, &g_seed16("a24-sub", 1u64));
+    let m24_sub = mine_por_block_with_gov_test(&mut l24, &honest, &mt, &sm, &empty_sp, &Vec::from_array([sub_24]));
+    let h24_sub = l24.height;
+    let sl_24 = build_slash_unfinalized_work_gov_op(&watcher, l24.network_id, &honest.pk, &ssr_24, &g_seed16("a24-sl", 1u64));
+    // 24a: Cannot slash before independent post-commit beacon is stamped!
+    let rej_sl_pre_bcn = not(ledger_apply_gov_op(&mut l24, &sl_24, h24_sub + 100u64));
+    // Independent proposer `watcher` mines H_b = h24_sub + 1 -> stamps beacon & sets finalize_deadline = H_b + 12
+    let m24_bcn = mine_por_block_with_gov_test(&mut l24, &watcher, &mt, &sm, &empty_sp, &empty_gov);
+    let h24_bcn = l24.height;
+    let eta_24 = l24.work_sessions[0].post_commit_beacon;
+    let res_dev_ok = ledger_required_audit_reserved_bytes(&l24) == AUDIT_ANSWER_RESERVED_BYTES;
+    let mut l24_mn_res = ledger_clone_state(&l24);
+    l24_mn_res.network_id = NETWORK_MAINNET_ID;
+    let res_mn_ok = ledger_required_audit_reserved_bytes(&l24_mn_res) == QCOMP1_AUDIT_ANSWER_RESERVED_BYTES;
+    // 24b: Trigger 12 consecutive completely full blocks via `ledger_maybe_pause_audit_deadlines`!
+    let mut paused_total = 0usize;
+    for(1u64..13u64) { d =>
+        paused_total = paused_total + ledger_maybe_pause_audit_deadlines(&mut l24, h24_bcn + d, MAX_CONSENSUS_BLOCK_BYTES)
+    };
+    let bond_24_before = ledger_total_slashable_bond(&l24, &honest.pk);
+    let sl_at_12_rej = not(ledger_apply_gov_op(&mut l24, &sl_24, h24_bcn + AUDIT_CHALLENGE_TIMEOUT_BLOCKS));
+    let sl_at_23_rej = not(ledger_apply_gov_op(&mut l24, &sl_24, h24_bcn + AUDIT_CHALLENGE_TIMEOUT_BLOCKS + 11u64));
+    let bond_24_after = ledger_total_slashable_bond(&l24, &honest.pk);
+    // Honest provider can STILL finalize cleanly after congestion clears!
+    let (_, qaud_24) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_24, &client.pk, &honest.pk, &req_bcn_24, &eta_24, &sig_24);
+    let fin_24 = build_finalize_inference_work_gov_op(&honest, l24.network_id, &mid, &ssr_24, qaud_24, &g_seed16("a24-fin", 1u64));
+    let fin_24_ok = ledger_apply_gov_op(&mut l24, &fin_24, h24_bcn + AUDIT_CHALLENGE_TIMEOUT_BLOCKS + 1u64)
+        and { l24.work_sessions[0].audited };
+
+    // 24c: Real daemon block builder (`wallet_rpc_proposer_tick`) prioritizes `GOV_OP_FINALIZE_INFERENCE_WORK`
+    //      ahead of > 600 KiB of valid mempool filler spend transactions!
+    let (queued_fin_24, pack_fin_included, pack_overflow_deferred) = attack_round4_block_packer_test(&honest, &client);
+
+    let atk24_blocked = m24_sub and { rej_sl_pre_bcn } and { m24_bcn }
+        and { res_dev_ok } and { res_mn_ok }
+        and { paused_total == 12usize }
+        and { l24.work_sessions[0].finalize_deadline == h24_bcn + AUDIT_CHALLENGE_TIMEOUT_BLOCKS + 12u64 }
+        and { sl_at_12_rej } and { sl_at_23_rej }
+        and { bond_24_after == bond_24_before } and { bond_24_before > 0u128 }
+        and { fin_24_ok } and { queued_fin_24 } and { pack_fin_included } and { pack_overflow_deferred };
+    println(if(atk24_blocked) { "[attack 24 blocked] 12 full blocks extended finalize_deadline (+12), slash rejected with 100% bond intact, & block packer prioritized FINALIZE ahead of 80 mempool filler txs!" } else { "[ATTACK 24 SUCCEEDS] congestion caused unfinalized-work slash or crowded out FINALIZE" });
+
+    // ========================================================================
+    // Attack 25: Delayed Watcher Challenge on Old Honest Off-Chain Receipt
+    // ========================================================================
+    let mut l25 = ledger_clone_state(&base_l);
+    let ring_cap_ok = RECENT_BEACON_RING_CAP == 1504usize;
+    let old_req_bcn = l25.beacon_eta;
+    let pre_25a = build_prebeacon_for_test(&mt, &sm, &g_seed32("r4-a25-s1", 1u64), "Attack 25 honest off-chain receipt +2 blocks");
+    let pre_25b = build_prebeacon_for_test(&mt, &sm, &g_seed32("r4-a25-s2", 2u64), "Attack 25 honest off-chain receipt +70 blocks");
+    let pre_25c = build_prebeacon_for_test(&mt, &sm, &g_seed32("r4-a25-s3", 3u64), "Attack 25 honest off-chain receipt +1600 blocks");
+    let sig_25a = sign_inference_request_commit_v3(&client, l25.network_id, &honest.pk, &mid, &old_req_bcn, 2u32, 2u32, &pre_25a.embed_tree_root, &g_seed16("a25c", 1u64));
+    let sig_25b = sign_inference_request_commit_v3(&client, l25.network_id, &honest.pk, &mid, &old_req_bcn, 2u32, 2u32, &pre_25b.embed_tree_root, &g_seed16("a25c", 2u64));
+    let sig_25c = sign_inference_request_commit_v3(&client, l25.network_id, &honest.pk, &mid, &old_req_bcn, 2u32, 2u32, &pre_25c.embed_tree_root, &g_seed16("a25c", 3u64));
+    let com_25a = sign_session_state_commit_v2(&honest, l25.network_id, &mid, &pre_25a.session_state_root, &g_seed16("a25p", 1u64));
+    let com_25b = sign_session_state_commit_v2(&honest, l25.network_id, &mid, &pre_25b.session_state_root, &g_seed16("a25p", 2u64));
+    let com_25c = sign_session_state_commit_v2(&honest, l25.network_id, &mid, &pre_25c.session_state_root, &g_seed16("a25p", 3u64));
+
+    // 25a: +2 blocks
+    let _ = mine_por_block_with_gov_test(&mut l25, &watcher, &mt, &sm, &empty_sp, &empty_gov);
+    let _ = mine_por_block_with_gov_test(&mut l25, &watcher, &mt, &sm, &empty_sp, &empty_gov);
+    let bb_25a = ledger_total_slashable_bond(&l25, &honest.pk);
+    let op_25a = build_open_audit_challenge_gov_op(&watcher, l25.network_id, &honest.pk, &mid, &pre_25a.session_state_root, &com_25a, &g_seed16("a25o", 1u64));
+    let h25a = l25.height + 1u64;
+    let opened_25a = ledger_apply_gov_op(&mut l25, &op_25a, h25a);
+    let cid_25a = compute_audit_challenge_id_v2(&honest.pk, &pre_25a.session_state_root);
+    let bcn_25a = l25.audit_challenges[0].audit_beacon;
+    let (ry_25a, qaud_25a) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_25a, &client.pk, &honest.pk, &old_req_bcn, &bcn_25a, &sig_25a);
+    let ans_25a = build_canonical_answer_audit_challenge_gov_op(&honest, l25.network_id, &cid_25a, &ry_25a, qaud_25a, &g_seed16("a25a", 1u64));
+    let ok_25a = opened_25a
+        and { ledger_apply_gov_op(&mut l25, &ans_25a, h25a + 1u64) }
+        and { l25.audit_challenges[0].status == AUDIT_STATUS_PASSED }
+        and { ledger_total_slashable_bond(&l25, &honest.pk) == bb_25a };
+
+    // 25b: +70 blocks (past old 32-entry ring, STILL inside 1,504-entry ring!)
+    for(0u64..70u64) { bi =>
+        let nh = l25.height + 1u64;
+        let nb = g_seed32("r4-a25-b70", bi);
+        l25.height = nh;
+        l25.beacon_eta = nb;
+        Vec::push(&mut l25.recent_beacons, nb);
+        Vec::push(&mut l25.recent_beacon_heights, nh)
+    };
+    let still_recent_at_70 = ledger_is_recent_beacon(&l25, &old_req_bcn);
+    let bb_25b = ledger_total_slashable_bond(&l25, &honest.pk);
+    let op_25b = build_open_audit_challenge_gov_op(&watcher, l25.network_id, &honest.pk, &mid, &pre_25b.session_state_root, &com_25b, &g_seed16("a25o", 2u64));
+    let h25b = l25.height + 1u64;
+    let opened_25b = ledger_apply_gov_op(&mut l25, &op_25b, h25b);
+    let cid_25b = compute_audit_challenge_id_v2(&honest.pk, &pre_25b.session_state_root);
+    let bcn_25b = l25.audit_challenges[1].audit_beacon;
+    let (ry_25b, qaud_25b) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_25b, &client.pk, &honest.pk, &old_req_bcn, &bcn_25b, &sig_25b);
+    let ans_25b = build_canonical_answer_audit_challenge_gov_op(&honest, l25.network_id, &cid_25b, &ry_25b, qaud_25b, &g_seed16("a25a", 2u64));
+    let ok_25b = still_recent_at_70 and { opened_25b }
+        and { ledger_apply_gov_op(&mut l25, &ans_25b, h25b + 1u64) }
+        and { l25.audit_challenges[1].status == AUDIT_STATUS_PASSED }
+        and { ledger_total_slashable_bond(&l25, &honest.pk) == bb_25b };
+
+    // 25c: +1,600 blocks (COMPLETELY aged out past even the 1,504-entry ring!)
+    let mut aged_rbs: Vec<[u8; 32]> = Vec::with_capacity(RECENT_BEACON_RING_CAP);
+    let mut aged_hs: Vec<u64> = Vec::with_capacity(RECENT_BEACON_RING_CAP);
+    for(0..RECENT_BEACON_RING_CAP) { bi =>
+        let hh = l25.height + 100u64 + (bi as u64);
+        Vec::push(&mut aged_rbs, g_seed32("r4-a25-aged", bi as u64));
+        Vec::push(&mut aged_hs, hh)
+    };
+    l25.recent_beacons = aged_rbs;
+    l25.recent_beacon_heights = aged_hs;
+    l25.height = l25.height + 100u64 + (RECENT_BEACON_RING_CAP as u64);
+    l25.beacon_eta = g_seed32("r4-a25-aged-tip", 1u64);
+    l25.epoch_beacons = Vec::new();
+    let truly_aged_out = not(ledger_is_recent_beacon(&l25, &old_req_bcn));
+    // Verify FINALIZE still rejects aged-out req_beacon (cannot mint new consensus weight from ancient beacon!)
+    let mut l25_fin = ledger_clone_state(&l25);
+    let fin_bcn_25 = g_seed32("r4-a25-finb", 1u64);
+    Vec::push(&mut l25_fin.work_sessions, ledger::OnChainWorkSession {
+        provider_pk: honest.pk, model_id: mid, session_state_root: pre_25c.session_state_root,
+        fresh_gflops: 2u64, burn_amount: ONE_QOD / 100u128, submitted_height: l25_fin.height - 2u64,
+        audited: false, audited_height: 0u64,
+        required_cells_k: 1u32, verified_cells_mask: 0u32, session_req_nullifier: z,
+        post_commit_beacon: fin_bcn_25, beacon_ready: true,
+        beacon_height: l25_fin.height - 1u64, finalize_deadline: l25_fin.height + 11u64,
+    });
+    let (_, qaud_25c_fin) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_25c, &client.pk, &honest.pk, &old_req_bcn, &fin_bcn_25, &sig_25c);
+    let fin_op_25c = build_finalize_inference_work_gov_op(&honest, l25_fin.network_id, &mid, &pre_25c.session_state_root, qaud_25c_fin, &g_seed16("a25f", 1u64));
+    let h25_fin = l25_fin.height + 1u64;
+    let aged_fin_rej = not(ledger_apply_gov_op(&mut l25_fin, &fin_op_25c, h25_fin));
+    // Now watcher challenges the 1,600-block-old honest off-chain receipt -> honest answers against FRESH audit_beacon -> PASSED!
+    let bb_25c = ledger_total_slashable_bond(&l25, &honest.pk);
+    let wb_25c_before = ledger_balance(&l25, &watcher.pk).total;
+    let op_25c = build_open_audit_challenge_gov_op(&watcher, l25.network_id, &honest.pk, &mid, &pre_25c.session_state_root, &com_25c, &g_seed16("a25o", 3u64));
+    let h25c = l25.height + 1u64;
+    let opened_25c = ledger_apply_gov_op(&mut l25, &op_25c, h25c);
+    let cid_25c = compute_audit_challenge_id_v2(&honest.pk, &pre_25c.session_state_root);
+    let bcn_25c = l25.audit_challenges[2].audit_beacon;
+    let (ry_25c, qaud_25c) = prove_qaud_from_prebeacon_for_test(&mt, &sm, &pre_25c, &client.pk, &honest.pk, &old_req_bcn, &bcn_25c, &sig_25c);
+    let ans_25c = build_canonical_answer_audit_challenge_gov_op(&honest, l25.network_id, &cid_25c, &ry_25c, qaud_25c, &g_seed16("a25a", 3u64));
+    let ok_25c = truly_aged_out and { aged_fin_rej } and { opened_25c }
+        and { ledger_apply_gov_op(&mut l25, &ans_25c, h25c + 1u64) }
+        and { l25.audit_challenges[2].status == AUDIT_STATUS_PASSED }
+        and { ledger_total_slashable_bond(&l25, &honest.pk) == bb_25c }
+        and { ledger_balance(&l25, &watcher.pk).total < wb_25c_before };
+
+    let atk25_blocked = ring_cap_ok and { ok_25a } and { ok_25b } and { ok_25c };
+    println(if(atk25_blocked) { "[attack 25 blocked] delayed watcher challenge (+2, +70, +1,600 blocks past 1,504-entry ring) on honest off-chain receipt PASSED with 100% bond intact & watcher bond forfeited!" } else { "[ATTACK 25 SUCCEEDS] honest provider slashed as fraud on delayed challenge of old off-chain receipt" });
+
+    // ========================================================================
+    // Attack 26: Mainnet Daemon Self-Slash Prevention (Ledger + Daemon Guards)
+    // ========================================================================
+    // 26a: On-chain mainnet ledger guard rejects `GOV_OP_SUBMIT_INFERENCE_WORK` for any model without WeightPcsRegistry!
+    let mn26_cfg = GenesisConfig {
+        network_id: NETWORK_MAINNET_ID,
+        fair_launch: false,
+        founder_pk: honest.pk,
+        founder_vest_days: 1u64,
+        founder_vest_interval_blocks: 0u64,
+        initial_beacon: g_seed32("r4-a26-mn", 0u64),
+    };
+    let mut l26 = ledger_from_genesis(&mn26_cfg);
+    let _ = ledger_register_por_model(&mut l26, &mid, mt.total_bytes, mt.total_chunks as u64);
+    // Give `honest` a 1,000 QOD active bond UTXO on mainnet so Rule 2 & Weight-PCS auth pass
+    let b26_txid = g_seed32("r4-a26-bond", 1u64);
+    let b26_out = TxOut { amount: 1000u128 * ONE_QOD, owner_pk: honest.pk, unlock_height: 100000u64, is_bond: true, bond_workload_id: z };
+    let b26_key = ledger::utxo_smt_key(&b26_txid, 0u32);
+    let b26_val = ledger::serialize_txout(&b26_out);
+    smt::smt_insert(&mut l26.smt, &b26_key, Vec::as_slice(&b26_val));
+    Vec::push(&mut l26.utxos, UtxoEntry { txid: b26_txid, vout: 0u32, out: b26_out });
+    l26.total_minted = l26.total_minted + (1000u128 * ONE_QOD);
+
+    let ssr_26 = g_seed32("r4-a26-ssr", 1u64);
+    let sub_26_no_wpcs = build_submit_inference_work_gov_op(&honest, NETWORK_MAINNET_ID, &mid, &ssr_26, 2u64, ONE_QOD / 100u128, &g_seed16("a26-s", 1u64));
+    let mn_no_wpcs_rej = not(ledger_model_has_weight_pcs_registry(&l26, &mid))
+        and { not(ledger_apply_gov_op(&mut l26, &sub_26_no_wpcs, 1u64)) }
+        and { Vec::len(&l26.work_sessions) == 0usize };
+    // Once a valid 1,896 B QwenWeightPcsRegistry is anchored on `mid`, mainnet submit SUCCEEDS!
+    let reg_26 = build_synthetic_weight_pcs_reg_bytes(&mid, "r4-a26-wpcs");
+    let reg_op_26 = build_register_model_weight_pcs_gov_op(
+        &honest, NETWORK_MAINNET_ID, &mid, 152064u32, 8700000000u64, MAINNET_AUDIT_CELLS_K, reg_26, &g_seed16("a26-r", 1u64)
+    );
+    let mn_with_wpcs_ok = ledger_apply_gov_op(&mut l26, &reg_op_26, 1u64)
+        and { ledger_model_has_weight_pcs_registry(&l26, &mid) }
+        and { ledger_apply_gov_op(&mut l26, &sub_26_no_wpcs, 2u64) }
+        and { Vec::len(&l26.work_sessions) == 1usize };
+
+    // 26b: Pure daemon guard helper truth-table check
+    let helpers_26_ok = not(can_queue_toy_prebeacon_work(NETWORK_MAINNET_ID, false))
+        and { not(can_queue_toy_prebeacon_work(NETWORK_MAINNET_ID, true)) }
+        and { not(can_queue_toy_prebeacon_work(NETWORK_DEVNET, true)) }
+        and { can_queue_toy_prebeacon_work(NETWORK_DEVNET, false) }
+        and { not(daemon_may_submit_inference_work(NETWORK_MAINNET_ID, false, false)) }
+        and { not(daemon_may_submit_inference_work(NETWORK_MAINNET_ID, false, true)) }
+        and { not(daemon_may_submit_inference_work(NETWORK_MAINNET_ID, true, false)) }
+        and { daemon_may_submit_inference_work(NETWORK_MAINNET_ID, true, true) }
+        and { not(daemon_may_submit_inference_work(NETWORK_DEVNET, true, false)) }
+        and { daemon_may_submit_inference_work(NETWORK_DEVNET, false, false) };
+
+    // 26c: Live daemon `try_queue_local_inference_work` refuses toy d=8 submission on mainnet AND on Weight-PCS devnet!
+    let daemon_mn_refused = attack_round4_daemon_mainnet_guard_test(&client, &ssr_26);
+
+    let atk26_blocked = mn_no_wpcs_rej and { mn_with_wpcs_ok } and { helpers_26_ok } and { daemon_mn_refused };
+    println(if(atk26_blocked) { "[attack 26 blocked] mainnet ledger rejects submit without WeightPcsRegistry & daemon refuses toy d=8 submit on mainnet/Weight-PCS (zero self-slash!)" } else { "[ATTACK 26 SUCCEEDS] mainnet daemon or ledger accepted unfinalizable toy d=8 work session" });
+
+    atk22_blocked and { atk23_blocked } and { atk24_blocked } and { atk25_blocked } and { atk26_blocked }
+}
+
+fn attack_round4_block_packer_test(
+    honest: &SlhKeypair,
+    client: &SlhKeypair,
+) -> (Bool, Bool, Bool) / {Console, Process, Clock, Net, FileRead, FileWrite, FileChange, FileMetadata} {
+    let z = bytes32_zero();
+    let pack_dir = String::from("/tmp/quod_atk24_pack_") + u128_to_decimal_string(monotonic() as u128).as_str();
+    let mut st24 = wallet_rpc_state_init(pack_dir.as_str(), "web", "testnet", true, true, "", 0u64).unwrap();
+    let p24_net_id = st24.chain.active.network_id;
+    let w24_prop = wallet_generate("r4-atk24-prop", p24_net_id, &g_seed32("r4-atk24-prop", 1u64));
+    let w24_pk = w24_prop.slh.pk;
+    let w24_slh = SlhKeypair { sk: w24_prop.slh.sk, pk: w24_prop.slh.pk };
+    let founder_slh = SlhKeypair { sk: st24.proposer_wallet.slh.sk, pk: st24.proposer_wallet.slh.pk };
+    st24.unlocked_wallet = Some(w24_prop);
+    st24.auto_provide_enabled = true;
+    st24.block_interval_secs = 1u64;
+    st24.last_propose_tick_ns = 0i64;
+
+    // Block 1: Genuine split tx from sandbox founder -> 80 liquid UTXOs (10 QOD each) for `w24_pk`
+    //          + 100 QOD active bond + 10 QOD liquid for `honest.pk`!
+    let f_utxos = ledger_utxos_for_owner(&st24.chain.active, &founder_slh.pk);
+    if(Vec::len(&f_utxos) == 0usize) {
+        return((false, false, false), @attack_round4_block_packer_test)
+    };
+    let mut split_outs: Vec<TxOut> = Vec::with_capacity(83);
+    for(0u64..80u64) { _ =>
+        Vec::push(&mut split_outs, TxOut {
+            amount: 10u128 * ONE_QOD, owner_pk: w24_pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z,
+        })
+    };
+    Vec::push(&mut split_outs, TxOut {
+        amount: 100u128 * ONE_QOD, owner_pk: honest.pk, unlock_height: 100000u64, is_bond: true, bond_workload_id: z,
+    });
+    Vec::push(&mut split_outs, TxOut {
+        amount: 10u128 * ONE_QOD, owner_pk: honest.pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z,
+    });
+    let spent_sum = 910u128 * ONE_QOD;
+    let change_amt = f_utxos[0].out.amount - spent_sum;
+    Vec::push(&mut split_outs, TxOut {
+        amount: change_amt, owner_pk: founder_slh.pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z,
+    });
+    let mut split_tx = Transaction {
+        version: TX_VERSION, network_id: p24_net_id, is_coinbase: false,
+        inputs: Vec::from_array([TxIn { prev_txid: f_utxos[0].txid, prev_vout: f_utxos[0].vout, sig: Vec::new() }]),
+        outputs: split_outs, burn: 0u128, nonce: 1u64,
+    };
+    sign_transaction_all_inputs(&mut split_tx, &founder_slh, &g_seed16("a24-split", 1u64));
+    let split_txid = ledger::tx_id(&split_tx);
+    let snap_b0 = ledger_clone_state(&st24.chain.active);
+    let added_split = mempool_add_tx(&mut st24.chain.mempool, &snap_b0, &split_tx);
+    if(not(added_split)) {
+        return((false, false, false), @attack_round4_block_packer_test)
+    };
+    if(wallet_rpc_proposer_tick(&mut st24).is_none()) {
+        return((false, false, false), @attack_round4_block_packer_test)
+    };
+
+    // Block 2: `honest` commits genuine pre-beacon session via `GOV_OP_SUBMIT_INFERENCE_WORK`!
+    let p24_mt = compute_model_root(&st24.por_model_data);
+    let p24_mid = p24_mt.model_id.bytes;
+    let p24_req_bcn = st24.chain.active.beacon_eta;
+    let p24_pre = build_prebeacon_for_test(&p24_mt, &st24.por_model_data, &g_seed32("r4-a24p-salt", 1u64), "Attack 24 block packer finalize");
+    let p24_ssr = p24_pre.session_state_root;
+    let p24_sig = sign_inference_request_commit_v3(
+        client, p24_net_id, &honest.pk, &p24_mid, &p24_req_bcn, 2u32, 2u32, &p24_pre.embed_tree_root, &g_seed16("a24p-c", 1u64)
+    );
+    let p24_sub = build_submit_inference_work_gov_op(honest, p24_net_id, &p24_mid, &p24_ssr, 2u64, ONE_QOD / 100u128, &g_seed16("a24p-sub", 1u64));
+    if(not(wallet_rpc_queue_gov_op(&mut st24, &p24_sub))) {
+        return((false, false, false), @attack_round4_block_packer_test)
+    };
+    st24.last_propose_tick_ns = 0i64;
+    if(wallet_rpc_proposer_tick(&mut st24).is_none()) {
+        return((false, false, false), @attack_round4_block_packer_test)
+    };
+
+    // Block 3: Independent proposer `w24_pk != honest.pk` mines empty block -> stamps `post_commit_beacon`!
+    st24.last_propose_tick_ns = 0i64;
+    if(wallet_rpc_proposer_tick(&mut st24).is_none()) {
+        return((false, false, false), @attack_round4_block_packer_test)
+    };
+    if(Vec::len(&st24.chain.active.work_sessions) == 0usize or { not(st24.chain.active.work_sessions[0].beacon_ready) }) {
+        return((false, false, false), @attack_round4_block_packer_test)
+    };
+    let p24_pcb = st24.chain.active.work_sessions[0].post_commit_beacon;
+
+    // Block 4: Flood mempool with 80 valid signed spend txs (~648 KiB > tx_budget_cap = 531 KiB!)
+    //          AND queue `honest`'s valid `GOV_OP_FINALIZE_INFERENCE_WORK` -> MUST pack FINALIZE FIRST!
+    let snap_b3 = ledger_clone_state(&st24.chain.active);
+    for(0u64..80u64) { fi =>
+        let mut ftx = Transaction {
+            version: TX_VERSION, network_id: p24_net_id, is_coinbase: false,
+            inputs: Vec::from_array([TxIn { prev_txid: split_txid, prev_vout: fi as u32, sig: Vec::new() }]),
+            outputs: Vec::from_array([TxOut { amount: 9u128 * ONE_QOD, owner_pk: w24_pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z }]),
+            burn: ONE_QOD, nonce: fi + 10u64,
+        };
+        sign_transaction_all_inputs(&mut ftx, &w24_slh, &g_seed16("a24-ftx", fi));
+        let _ = mempool_add_tx(&mut st24.chain.mempool, &snap_b3, &ftx);
+    };
+    let (_, p24_qaud) = prove_qaud_from_prebeacon_for_test(&p24_mt, &st24.por_model_data, &p24_pre, &client.pk, &honest.pk, &p24_req_bcn, &p24_pcb, &p24_sig);
+    let p24_fin_op = build_finalize_inference_work_gov_op(honest, p24_net_id, &p24_mid, &p24_ssr, p24_qaud, &g_seed16("a24p-f", 1u64));
+    let queued_fin_24 = wallet_rpc_queue_gov_op(&mut st24, &p24_fin_op);
+    st24.last_propose_tick_ns = 0i64;
+    let blk24_opt = wallet_rpc_proposer_tick(&mut st24);
+    let mut pack_fin_included = false;
+    let mut pack_overflow_deferred = false;
+    match(blk24_opt) {
+        Some(blk24) =>
+            let gops24 = block_extract_gov_ops(&blk24);
+            for(0..Vec::len(&gops24)) { gi =>
+                if(gops24[gi].op_kind == GOV_OP_FINALIZE_INFERENCE_WORK) { pack_fin_included = true };
+            };
+            pack_overflow_deferred = Vec::len(&st24.chain.mempool.txs) > 0usize
+                and { st24.chain.active.work_sessions[0].audited },
+        None => ()
+    };
+    (queued_fin_24, pack_fin_included, pack_overflow_deferred)
+}
+
+fn attack_round4_daemon_mainnet_guard_test(
+    client: &SlhKeypair,
+    ssr_26: &[u8; 32],
+) -> Bool / {Console, Clock, FileRead, FileWrite, FileChange, FileMetadata} {
+    let z = bytes32_zero();
+    let mn_dir = String::from("/tmp/quod_atk26_mn_") + u128_to_decimal_string(monotonic() as u128).as_str();
+    let mut st_mn = wallet_rpc_state_init(mn_dir.as_str(), "web", "mainnet", true, true, "", 0u64).unwrap();
+    st_mn.chain.active.network_id = NETWORK_MAINNET_ID;
+    let w26 = wallet_generate("r4-atk26-w", NETWORK_MAINNET_ID, &g_seed32("r4-atk26-w", 1u64));
+    let w26_pk = w26.slh.pk;
+    st_mn.unlocked_wallet = Some(w26);
+    let mn_mid = st_mn.por_tree.model_id.bytes;
+    let _ = ledger_register_por_model(&mut st_mn.chain.active, &mn_mid, st_mn.por_tree.total_bytes, st_mn.por_tree.total_chunks as u64);
+    let mn_bcn = st_mn.chain.active.beacon_eta;
+    let u26_b = TxOut { amount: 1000u128 * ONE_QOD, owner_pk: w26_pk, unlock_height: 100000u64, is_bond: true, bond_workload_id: z };
+    let u26_l = TxOut { amount: 100u128 * ONE_QOD, owner_pk: w26_pk, unlock_height: 0u64, is_bond: false, bond_workload_id: z };
+    Vec::push(&mut st_mn.chain.active.utxos, UtxoEntry { txid: g_seed32("r4-26-ub", 1u64), vout: 0u32, out: u26_b });
+    Vec::push(&mut st_mn.chain.active.utxos, UtxoEntry { txid: g_seed32("r4-26-ul", 1u64), vout: 0u32, out: u26_l });
+    let p26_sig = sign_inference_request_commit_v3(
+        client, NETWORK_MAINNET_ID, &w26_pk, &mn_mid, &mn_bcn, 2u32, 2u32, &g_seed32("r4-26-emb", 1u64), &g_seed16("a26-p", 1u64)
+    );
+    st_mn.pending_client_infer_req = Some(PendingClientInferReq {
+        client_pk: client.pk, model_id: mn_mid, req_beacon: mn_bcn,
+        num_layers: 2u32, seq_len: 2u32, embed_tree_root: g_seed32("r4-26-emb", 1u64),
+        client_req_sig: p26_sig, client_salt: g_seed32("r4-26-slt", 1u64),
+        prompt_bytes: "Mainnet toy self-slash attempt".as_bytes().to_vec(),
+    });
+    let mn_refused = not(try_queue_local_inference_work(&mut st_mn, &w26_pk, ssr_26, 2u64, false))
+        and { Vec::len(&st_mn.pending_gov_ops) == 0usize }
+        and { st_mn.pending_client_infer_req.is_none() };
+    // Also verify Weight-PCS model on non-mainnet testnet/devnet refuses toy d=8 submit when no serve-qwen QCOMP1 commit exists!
+    let dev_dir = String::from("/tmp/quod_atk26_wp_") + u128_to_decimal_string(monotonic() as u128).as_str();
+    let mut st_wp = wallet_rpc_state_init(dev_dir.as_str(), "web", "testnet", true, true, "", 0u64).unwrap();
+    let w26_d = wallet_generate("r4-atk26-wd", st_wp.chain.active.network_id, &g_seed32("r4-atk26-wd", 2u64));
+    let w26_dpk = w26_d.slh.pk;
+    let wp_nid = st_wp.chain.active.network_id;
+    let wp_mid = st_wp.por_tree.model_id.bytes;
+    let wp_bcn = st_wp.chain.active.beacon_eta;
+    let wp_reg = build_synthetic_weight_pcs_reg_bytes(&wp_mid, "r4-atk26-wpdev");
+    let _ = ledger::ledger_register_approved_model_with_weight_pcs(
+        &mut st_wp.chain.active, &wp_mid, 152064u32, 8700000000u64, &wp_reg, MAINNET_AUDIT_CELLS_K
+    );
+    st_wp.unlocked_wallet = Some(w26_d);
+    Vec::push(&mut st_wp.chain.active.utxos, UtxoEntry { txid: g_seed32("r4-26-db", 1u64), vout: 0u32,
+        out: TxOut { amount: 1000u128 * ONE_QOD, owner_pk: w26_dpk, unlock_height: 100000u64, is_bond: true, bond_workload_id: z } });
+    Vec::push(&mut st_wp.chain.active.utxos, UtxoEntry { txid: g_seed32("r4-26-dl", 1u64), vout: 0u32,
+        out: TxOut { amount: 100u128 * ONE_QOD, owner_pk: w26_dpk, unlock_height: 0u64, is_bond: false, bond_workload_id: z } });
+    let p26_dsig = sign_inference_request_commit_v3(
+        client, wp_nid, &w26_dpk, &wp_mid, &wp_bcn, 2u32, 2u32, &g_seed32("r4-26-demb", 1u64), &g_seed16("a26-dp", 1u64)
+    );
+    st_wp.pending_client_infer_req = Some(PendingClientInferReq {
+        client_pk: client.pk, model_id: wp_mid, req_beacon: wp_bcn,
+        num_layers: 2u32, seq_len: 2u32, embed_tree_root: g_seed32("r4-26-demb", 1u64),
+        client_req_sig: p26_dsig, client_salt: g_seed32("r4-26-dslt", 1u64),
+        prompt_bytes: "Weight-PCS devnet toy self-slash attempt".as_bytes().to_vec(),
+    });
+    let wp_refused = not(try_queue_local_inference_work(&mut st_wp, &w26_dpk, ssr_26, 2u64, false))
+        and { Vec::len(&st_wp.pending_gov_ops) == 0usize }
+        and { st_wp.pending_client_infer_req.is_none() };
+    mn_refused and { wp_refused }
 }
